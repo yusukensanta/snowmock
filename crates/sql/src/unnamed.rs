@@ -158,6 +158,9 @@ impl VisitorMut for Hide<'_> {
 
     // The subqueries inside it have their aliases by now.
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
+        if let Err(error) = self.hidden_columns(&mut query.body) {
+            return ControlFlow::Break(error);
+        }
         if let Some(name) = self.repeat_over_hierarchy(&query.body) {
             return ControlFlow::Break(crate::ddl::duplicate_column(&name));
         }
@@ -286,6 +289,65 @@ impl Hide<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Fails for a name in the `WHERE` of a hierarchy that is a column of its
+    /// table and of an item of its list, and gives the others their name back.
+    fn hidden_columns(&self, body: &mut SetExpr) -> SfResult<()> {
+        let select = match body {
+            SetExpr::Select(select) => select,
+            SetExpr::SetOperation { left, right, .. } => {
+                self.hidden_columns(left)?;
+                return self.hidden_columns(right);
+            }
+            _ => return Ok(()),
+        };
+        let [
+            TableWithJoins {
+                relation: TableFactor::Table { name, .. },
+                ..
+            },
+        ] = select.from.as_slice()
+        else {
+            return Ok(());
+        };
+        let name = parts(name);
+        if !matches!(name.as_slice(), [name] if crate::connect_by::is_any_recursion(name)) {
+            return Ok(());
+        }
+        let columns = self.table(&name);
+        let Some(selection) = &mut select.selection else {
+            return Ok(());
+        };
+        let mut failed = None;
+        let _ = crate::walk::visit_expressions_mut(selection, |expr| {
+            let id = match expr {
+                Expr::Identifier(id) => Some(id),
+                Expr::CompoundIdentifier(parts) => parts.last_mut(),
+                _ => None,
+            };
+            let Some(id) = id else {
+                return ControlFlow::Continue(());
+            };
+            let prefix = crate::connect_by::HIDDEN_COLUMN;
+            let Some(name) = id.value.strip_prefix(prefix).map(str::to_string) else {
+                return ControlFlow::Continue(());
+            };
+            match &columns {
+                Some(columns) if !columns.iter().any(|c| column_name(c) == name) => {
+                    id.value = name;
+                    return ControlFlow::Continue(());
+                }
+                Some(_) => failed = Some(crate::ddl::duplicate_column(&name)),
+                None => {
+                    failed = Some(SfError::not_supported(
+                        "CONNECT BY with this name in WHERE, over columns that aren't known",
+                    ));
+                }
+            }
+            ControlFlow::Break(())
+        });
+        failed.map_or(Ok(()), Err)
     }
 
     /// The name that two columns of a query with `CONNECT BY` have, which

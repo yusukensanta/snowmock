@@ -1104,4 +1104,140 @@ snowmock: ERR SNOWMOCK-0001
 
 > select id, upper(name) as name from ~t start with id = 1 connect by parent = prior id and prior name <> 'A' order by 1
 [{"ID":1,"NAME":"ROOT"},{"ID":2,"NAME":"A"},{"ID":3,"NAME":"B"},{"ID":5,"NAME":"D"}]
-snowmock: [{"ID":1,"NAME":"ROOT"},{"ID":2,"NAME":"A"},{"ID":3,"NAME":"B"},{"ID":4,"NAME":"C"},{"ID":5,"NAME":"D"},{"ID":6,"NAME":"E"}]
+
+> CREATE TABLE ~p (id INT, parent INT, name VARCHAR(10), k INT)
+ok
+
+> INSERT INTO ~p VALUES (1,NULL,'root',10),(2,1,'a',20),(3,1,'b',30),(4,2,'c',40),(5,3,'d',50),(6,2,'e',60)
+[{"#rows inserted":6}]
+
+> select id, k*100 as k from ~p start with id = 1 connect by parent = prior id and prior k < 100 order by 1
+[{"ID":1,"K":1000}]
+
+> select id, k*100 as z from ~p start with id = 1 connect by parent = prior id and prior z < 2500 order by 1
+[{"ID":1,"Z":1000},{"ID":2,"Z":2000},{"ID":3,"Z":3000},{"ID":4,"Z":4000},{"ID":6,"Z":6000}]
+
+> select id, k*100 as k from ~p start with id = 1 connect by parent = prior id and k < 45 order by 1
+[{"ID":1,"K":1000},{"ID":2,"K":2000},{"ID":3,"K":3000},{"ID":4,"K":4000}]
+
+> select id, k*100 as k from ~p start with k = 10 connect by parent = prior id order by 1
+[{"ID":1,"K":1000},{"ID":2,"K":2000},{"ID":3,"K":3000},{"ID":4,"K":4000},{"ID":5,"K":5000},{"ID":6,"K":6000}]
+
+> select id, k*100 as k from ~p where k < 45 start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+
+> select id, k*100 as k from ~p as h where h.k < 45 start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+
+> select id, k*100 as k from ~p where id < 4 start with id = 1 connect by parent = prior id order by 1
+[{"ID":1,"K":1000},{"ID":2,"K":2000},{"ID":3,"K":3000}]
+
+> select id, k*100 as z from ~p where z < 4500 start with id = 1 connect by parent = prior id order by 1
+[{"ID":1,"Z":1000},{"ID":2,"Z":2000},{"ID":3,"Z":3000},{"ID":4,"Z":4000}]
+
+> select id, name as k from ~p where k = 20 start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+
+> select id, upper(name) as name from ~p where name = 'a' start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'NAME'
+
+> select id, upper(name) as name from ~p where upper(name) = 'A' start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'NAME'
+
+> select id, level as k from ~p where k = 20 start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+
+> select id, 7 as k from ~p where k = 7 start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+
+> select id, sys_connect_by_path(id, '/') as name from ~p where name = 'a' start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'NAME'
+
+> select id, connect_by_root id as k from ~p where k = 20 start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+
+> select id, connect_by_root name from ~p where name = 'a' start with id = 1 connect by parent = prior id order by 1
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, connect_by_root name from ~p start with id = 1 connect by parent = prior id and prior name <> 'a' order by 1
+[{"ID":1,"NAME":"root"},{"ID":2,"NAME":"root"},{"ID":3,"NAME":"root"},{"ID":4,"NAME":"root"},{"ID":5,"NAME":"root"},{"ID":6,"NAME":"root"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, sys_connect_by_path(id, '/') as name from ~p start with id = 1 connect by parent = prior id and prior name <> '/1/2' order by 1
+[{"ID":1,"NAME":"/1"},{"ID":2,"NAME":"/1/2"},{"ID":3,"NAME":"/1/3"},{"ID":5,"NAME":"/1/3/5"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select id, k*100 as k, sys_connect_by_path(k, '/') p from ~p start with id = 1 connect by parent = prior id order by 1
+[{"ID":1,"K":1000,"P":"/10"},{"ID":2,"K":2000,"P":"/10/20"},{"ID":3,"K":3000,"P":"/10/30"},{"ID":4,"K":4000,"P":"/10/20/40"},{"ID":5,"K":5000,"P":"/10/30/50"},{"ID":6,"K":6000,"P":"/10/20/60"}]
+
+> select id, k*100 as k, connect_by_root k r from ~p start with id = 1 connect by parent = prior id order by 1
+[{"ID":1,"K":1000,"R":10},{"ID":2,"K":2000,"R":10},{"ID":3,"K":3000,"R":10},{"ID":4,"K":4000,"R":10},{"ID":5,"K":5000,"R":10},{"ID":6,"K":6000,"R":10}]
+
+> select *, k*100 as k2 from ~p start with id = 1 connect by parent = prior id and prior k2 < 2500 order by 1
+[{"ID":1,"K":10,"K2":1000,"NAME":"root","PARENT":null},{"ID":2,"K":20,"K2":2000,"NAME":"a","PARENT":1},{"ID":3,"K":30,"K2":3000,"NAME":"b","PARENT":1},{"ID":4,"K":40,"K2":4000,"NAME":"c","PARENT":2},{"ID":6,"K":60,"K2":6000,"NAME":"e","PARENT":2}]
+
+> select * exclude k, k*100 as k from ~p start with id = 1 connect by parent = prior id and prior k < 100 order by 1
+[{"ID":1,"K":1000,"NAME":"root","PARENT":null}]
+
+> select id*10 as id from ~p start with id = 1 connect by parent = prior id order by 1
+[{"ID":10}]
+
+> select id, name as k from ~p start with id = 1 connect by parent = prior id and prior k <> 'a' order by 1
+[{"ID":1,"K":"root"},{"ID":2,"K":"a"},{"ID":3,"K":"b"},{"ID":5,"K":"d"}]
+
+> select id, level as k from ~p start with id = 1 connect by parent = prior id and prior k < 2 order by 1
+[{"ID":1,"K":1},{"ID":2,"K":2},{"ID":3,"K":2}]
+
+> select id, upper(name) as name from ~p as h start with id = 1 connect by parent = prior id and prior h.name <> 'A' order by 1
+[{"ID":1,"NAME":"ROOT"},{"ID":2,"NAME":"A"},{"ID":3,"NAME":"B"},{"ID":5,"NAME":"D"}]
+
+> select id, upper(name) as name, level as lv, k*100 as k from ~p start with id = 1 connect by parent = prior id and prior name <> 'A' and prior lv < 3 and prior k < 4000 order by 1
+[{"ID":1,"K":1000,"LV":1,"NAME":"ROOT"},{"ID":2,"K":2000,"LV":2,"NAME":"A"},{"ID":3,"K":3000,"LV":2,"NAME":"B"},{"ID":5,"K":5000,"LV":3,"NAME":"D"}]
+
+> select id, k*100 as k, k + 1 as z from ~p start with id = 1 connect by parent = prior id and prior z < 2500 order by 1
+[{"ID":1,"K":1000,"Z":11},{"ID":2,"K":2000,"Z":21},{"ID":3,"K":3000,"Z":31},{"ID":4,"K":4000,"Z":41},{"ID":5,"K":5000,"Z":51},{"ID":6,"K":6000,"Z":61}]
+
+> select id, k*100 as z from ~p start with z = 1000 connect by parent = prior id order by 1
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'Z'
+
+> select id, k*100 as z from ~p start with id = 1 connect by parent = prior id and z < 4500 order by 1
+ERR 904 42000 SQL compilation error: error line 1 at position 0
+invalid identifier 'Z'
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
+invalid identifier 'P.Z'
+
+> create or replace view ~pv2 as select id, k*100 as k from ~p start with id = 1 connect by parent = prior id and prior k < 100
+ok
+
+> select * from ~pv2
+[{"ID":1,"K":1000}]
+
+> select id, k*100 as k from ~p where k < 45 start with id = 1 connect by parent = prior id union all select id, k from ~p start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+
+> select id, upper(name) as name from ~p where exists (select 1 where name = 'a') start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'NAME'
+
+> select id, k*100 as k from ~p where exists (select 1 from ~g where k < 45) start with id = 1 connect by parent = prior id order by 1
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'K'
+snowmock: ERR SNOWMOCK-0001
+
+> select count(*) as k from ~p where k < 45 start with id = 1 connect by parent = prior id
+[{"K":4}]
+
+> with dp as (select id, parent, k as month from ~p) select id, month + 1 as month from dp where datediff(month, '2020-01-01'::date, '2020-02-01'::date) = 1 and id < 3 start with id = 1 connect by parent = prior id order by 1
+[{"ID":1,"MONTH":11},{"ID":2,"MONTH":21}]
