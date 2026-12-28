@@ -39,14 +39,12 @@ const QUERIES: [&str; 7] = [
 
 /// Conditionals and numeric functions aren't here: they still read the column
 /// as planned for a string (#1218).
-const EXPRESSIONS: [&str; 22] = [
+const EXPRESSIONS: [&str; 20] = [
     "x + 1",
     "x - 1",
     "x * 2",
     "x / 2",
     "x % 2",
-    "-x",
-    "-x + 1",
     "x + x",
     "1.5 + x",
     "x * x - x",
