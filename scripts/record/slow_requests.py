@@ -55,7 +55,14 @@ class Exchanges:
 
     def exchange(self, *args: Any, **kwargs: Any) -> Any:
         sent = time.monotonic() - self.started
-        answer = self.send(*args, **kwargs)
+        try:
+            answer = self.send(*args, **kwargs)
+        except BaseException as e:
+            # An attempt that the connector makes again. The text of the error can
+            # hold a URL, so only its kind is kept.
+            with self.lock:
+                self.rec.write("slow", {"case": self.case, "failed_attempt": type(e).__name__, "sent_after_seconds": round(sent), "failed_after_seconds": round(time.monotonic() - self.started)})
+            raise
         url = urlsplit(kwargs.get("full_url") or "")
         parameters = {k: v if k in SHOWN_PARAMETERS else "" for k, v in parse_qsl(url.query)}
         line: dict[str, Any] = {
@@ -96,16 +103,22 @@ def slow(rec: Any) -> None:
         except Exception as e:  # noqa: BLE001  its text can hold a URL, so only its kind is kept
             rec.write("slow", {"case": name, "driver_error": {"kind": type(e).__name__, "errno": getattr(e, "errno", None)}})
 
+    def rows(cur: Any) -> None:
+        # A real account answers in Arrow, which `KEPT` doesn't have.
+        values = [[str(v) for v in row] for row in cur.fetchall()]
+        with seen.lock:
+            rec.write("slow", {"case": seen.case, "rows": values})
+
     def statement(sql: str) -> None:
         with conn.cursor() as cur:
             cur.execute(sql)
-            cur.fetchall()
+            rows(cur)
 
     def asynchronous() -> None:
         with conn.cursor() as cur:
             cur.execute_async("SELECT SYSTEM$WAIT(50)")
             cur.get_results_from_sfqid(cur.sfqid)
-            cur.fetchall()
+            rows(cur)
 
     def body(sql: str) -> dict[str, Any]:
         return {
