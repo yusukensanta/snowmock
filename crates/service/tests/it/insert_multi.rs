@@ -124,6 +124,29 @@ fn defaults_identities_and_sequences_give_each_row_its_own_value() {
 }
 
 /// Recorded on Snowflake 2026-12-28 (#701).
+/// The rows of a source that is computed come in several batches, which
+/// threads can finish in any order (#1252).
+#[test]
+fn numbers_follow_the_order_of_the_source() {
+    let s = session();
+    s.run("create table src as select seq4() + 1 as n from table(generator(rowcount => 100000))");
+    s.run("create sequence seq order");
+    for (table, column) in [
+        ("t", "id int autoincrement order"),
+        ("u", "id int default seq.nextval"),
+    ] {
+        s.run(&format!("create table {table} ({column}, k int)"));
+        s.run(&format!(
+            "insert all into {table} (k) values (k) select n::int as k from src"
+        ));
+        assert_eq!(
+            s.rows(&format!("select count_if(id <> k) from {table}")),
+            ["0"],
+            "{table}"
+        );
+    }
+}
+
 #[test]
 fn tables_of_one_name_in_two_schemas_have_a_count_each() {
     let s = session();

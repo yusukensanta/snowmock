@@ -38,6 +38,8 @@ What a statement gets: the block starts at the sequence's next value, so one sta
 
 **Order.** A `COPY` runs on one partition of the engine, so its rows take values in the order of the file and it names the first of several bad rows, as Snowflake does with a large file (recorded 2026-12-28, #1190). So does an `INSERT` that takes values, over the order that its source gives; an `INSERT ALL` or `FIRST` and the branches of a `UNION ALL` can still take them out of it.
 
+An `INSERT ALL` or `FIRST` that takes values runs its source on one partition too, so the numbers follow the order of the source (#1252; on Snowflake 100,000 rows of an ordered source got 1 to 100000 in that order, recorded 2026-12-28).
+
 ## Differences
 
 - **A failed `INSERT … VALUES` can take values twice**, because the list runs again to find Snowflake's error ([micro-partitions](micro-partitions.md)). Only a gap remains.
