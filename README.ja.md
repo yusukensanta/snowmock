@@ -206,6 +206,7 @@ cargo run --release -- --log-format pretty
 | `--data-dir` | `SNOWMOCK_DATA_DIR` | なし | データを保存する場所。指定しないと、すべてメモリ上にあり、終了時に失われます |
 | `--log` | `SNOWMOCK_LOG` | `info` | ログのフィルター。たとえば `info,snowmock_sql=debug`。`sqlparser` と `datafusion` は、デバッグの行に、文を秘密ごと出すので、名指ししないかぎり、`warn` 以下にとどまります |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` か `pretty` |
+| `--answer-within` | `SNOWMOCK_ANSWER_WITHIN` | `45` | まだ実行中のステートメントに、この秒数を過ぎると Snowflake と同じく「実行中」と応答します。ドライバーはその後、結果を問い合わせます |
 | `--shutdown-wait` | `SNOWMOCK_SHUTDOWN_WAIT` | `8` | Ctrl-CかSIGTERMのあと、実行中の文が終わるのを待つ秒数。過ぎると、サーバーは、それらを待たずに止まります。1つのテーブルに対する `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`COPY INTO` は、途中で切られても、何も変更しません。一方、スクリプト、複数テーブルへの `INSERT`、ステージへの `COPY INTO`、`REMOVE` や `PURGE = TRUE` によるファイルの削除、データベースの `CLONE` は、途中までで終わることがあります。コンテナランタイムがサーバーを強制終了するまでの時間（`docker stop` では10秒）より、短くしてください |
 | `--max-staged-file-size` | `SNOWMOCK_MAX_STAGED_FILE_SIZE` | `1073741824` | ステージの、圧縮されたCSVかJSONのファイル1つ、またはParquetのファイル1つが、読み取り時に展開してよいバイト数。これを超えるファイルを読む文は、失敗します |
 | `--healthcheck` | | | 動作中のサーバーの `/healthz` を `--port` で確認して、終了します。コンテナのヘルスチェック用です |

@@ -19,9 +19,12 @@ use snowmock_core::SfError;
 use snowmock_protocol::Envelope;
 use snowmock_protocol::login::{LoginQuery, LoginRequest, LoginResponseData};
 use snowmock_protocol::query::{QueryQuery, QueryRequest};
-use snowmock_service::{Credentials, QueryStatus, RequestedContext, Service, Transfer};
+use snowmock_service::{
+    Credentials, QueryError, QueryOutcome, QueryStatus, RequestedContext, Service, Transfer,
+};
 
 use crate::client::{Client, PeerAddress};
+use crate::held::{self, Answer, Held};
 use crate::open::Open;
 use crate::run;
 use crate::wire;
@@ -31,6 +34,7 @@ use crate::wire;
 pub(crate) struct AppState {
     pub(crate) service: Arc<Service>,
     pub(crate) open: Open,
+    pub(crate) held: Held,
 }
 
 fn error_response(client: Client, err: &SfError, query_id: Option<String>) -> Response {
@@ -199,7 +203,35 @@ pub(crate) async fn query(
         parameters: wire::parameter_texts(&sent),
         bytes,
     };
-    let outcome = run::statement(state.service.clone(), open, admitted, request).await;
+    let (query_id, user) = (admitted.query_id().to_string(), admitted.user().to_string());
+    let mut statement = Box::pin(run::statement(
+        state.service.clone(),
+        open,
+        admitted,
+        request,
+    ));
+    let render =
+        move |outcome| response_of(client, &headers, describe_only, always_transfers, outcome);
+    // Its first poll, where it takes its place in its session, is here.
+    if let Ok(outcome) = tokio::time::timeout(state.held.within(), &mut statement).await {
+        return render(outcome);
+    }
+    let running = state.held.add(query_id.clone(), user);
+    tokio::spawn(async move {
+        let response = render(statement.await);
+        running.ended(Answer::of(response).await);
+    });
+    held::in_progress(&query_id)
+}
+
+/// The answer to a query request whose statement ended with `outcome`.
+fn response_of(
+    client: Client,
+    headers: &HeaderMap,
+    describe_only: bool,
+    always_transfers: bool,
+    outcome: Result<QueryOutcome, QueryError>,
+) -> Response {
     match outcome {
         Ok(out) => {
             // Partition pruning, as a query profile would show it (absent when no table was read).
@@ -220,7 +252,7 @@ pub(crate) async fn query(
             let Some(transfer) = transfer else {
                 return Json(Envelope::ok(wire::query_response(&out, client))).into_response();
             };
-            let base = match base_url(&headers) {
+            let base = match base_url(headers) {
                 Ok(base) => base,
                 Err(e) => return error_response(client, &e, Some(out.query_id)),
             };
@@ -340,6 +372,12 @@ pub(crate) async fn query_result(
         Ok(token) => token.to_string(),
         Err(e) => return error_response(client, &e, None),
     };
+    // One that was answered as still running.
+    if let Ok(user) = state.service.user_of(&token)
+        && let Some(answer) = state.held.answer(&id, &user).await
+    {
+        return answer;
+    }
     // It waits while a statement of the session runs.
     match state.service.result_when_free(&token, &id).await {
         Ok(out) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),

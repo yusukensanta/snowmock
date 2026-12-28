@@ -20,11 +20,15 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{LevelFilter, ParseError};
 
+use held::Held;
 use open::Open;
 
 mod client;
 pub mod config;
 mod go_names;
+mod held;
+#[cfg(test)]
+mod held_tests;
 mod open;
 #[cfg(test)]
 mod queue_tests;
@@ -90,7 +94,7 @@ pub(crate) const MAX_STATEMENT_BODY: usize = 64 * 1024 * 1024;
 /// Builds the HTTP router around `service`. Kept separate from [`serve`] so
 /// tests can call it without binding a port.
 pub fn router(service: Arc<Service>) -> Router {
-    router_with(service, Open::default())
+    router_with(service, Open::default(), Held::new(held::ANSWER_WITHIN))
 }
 
 /// Ends the statements that have run past their timeout.
@@ -102,9 +106,19 @@ async fn expire_statements(service: Arc<Service>) {
     }
 }
 
+/// [`router`], which holds a request for `within`.
+#[cfg(test)]
+fn router_answering_within(service: Arc<Service>, within: Duration) -> Router {
+    router_with(service, Open::default(), Held::new(within))
+}
+
 /// [`router`], which counts the statements it runs in `open`.
-fn router_with(service: Arc<Service>, open: Open) -> Router {
-    let state = routes::AppState { service, open };
+fn router_with(service: Arc<Service>, open: Open, held: Held) -> Router {
+    let state = routes::AppState {
+        service,
+        open,
+        held,
+    };
     // Uploads of staged files: as large as the file is, and stored as sent.
     let storage = Router::new()
         .route(
@@ -174,6 +188,7 @@ pub async fn serve(
     data_dir: Option<&std::path::Path>,
     wait: Duration,
     max_staged_file_size: u64,
+    answer_within: Duration,
 ) -> anyhow::Result<()> {
     let storage = match data_dir {
         Some(dir) => {
@@ -190,7 +205,7 @@ pub async fn serve(
     let open = Open::default();
     // Ends with the runtime.
     tokio::spawn(expire_statements(Arc::clone(&service)));
-    let app = router_with(service, open.clone())
+    let app = router_with(service, open.clone(), Held::new(answer_within))
         .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let stopping = Arc::new(Notify::new());
     let signal = {

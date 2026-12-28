@@ -31,12 +31,20 @@ The connectors can fetch a result by its id without running a statement. What th
 
 A driver sends a statement with `asyncExec`, takes its id, asks `GET /monitoring/queries/{id}` until it has ended, and reads the result with `RESULT_SCAN`. `collect_nowait`, `block=False`, `to_pandas_batches` and `to_local_iterator` of Snowpark do that. snowmock runs the statement before it answers the request, so the status is `SUCCESS` or `FAILED_WITH_ERROR` from the first time it is asked, for the statements of the same user; an unknown id has none.
 
+## A statement that takes long
+
+Snowflake holds a request for about 45 seconds. If the statement still runs then, it answers with the code `333333`, the query id and a `getResultUrl`; the driver asks that URL, which answers the same way until the statement has ended, and then with its result ([SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests), and the Go driver's `restful.go`; **the body is not recorded yet**, `scripts/record/driver.py --part slow` does that).
+
+snowmock does the same (`server/src/held.rs`): the statement runs on, and the answer that the request would have had is what `GET /queries/{id}/result` gives when it has ended, for the user who sent it. Without this a driver gets no answer and sends the request again, the Python connector 5 after a minute, and the statement ran once more each time (#1257). `--answer-within` (`SNOWMOCK_ANSWER_WITHIN`) sets the seconds. Aborting and timing out work while the driver asks. The answers of the last 100 such statements are kept, up to 256 MiB; an older one is read as any result by its id.
+
 ## Differences
 
+- **The 45 seconds** and the text of the `333333` answer are snowmock's: neither is recorded.
+- **A request that is sent again**, for example because an answer was lost, still runs its statement again (#1257).
 - **A statement sent asynchronously** has run when the request is answered: it is never `RUNNING`, can't be cancelled, and one that fails raises its error when it is sent, where on Snowflake it raises when the result is read. The status of a statement of a session that was closed is known only while its result is kept, and its error is then `000711`, not the statement's own.
 - **Results over 64 MiB**, and older ones when all are over 256 MiB, can't be read (`SNOWMOCK-0001`; `RESULT_SCAN` of another session's is `000709`). They are lost when the server stops.
 - **The result of a `PUT` or a `GET`** can't be read: the driver makes it, and doesn't send it.
-- **Fetching a result by its id** waits while a statement of the same session runs.
+- **Fetching a result by its id** waits while a statement of the same session runs, unless it is that statement's own and the request was answered before it ended.
 - **Multi-statement requests** aren't supported, so neither is the list of their results at `/queries/{id}/result`.
 - **Another user's query** is `000709` here. What Snowflake answers wasn't recorded.
 - **`$1`, `$2`, …** name columns by their place here as over any table, view, subquery or `VALUES` list, not only over staged files (`staged.rs`, #702; recorded 2026-12-26 and 2026-12-27, over `RESULT_SCAN` and beside `*` too, `positional_columns.txt`): the n-th column of the one source that has one, `002028` where several do, `000904` where none does. A column list after an alias or a CTE's name hides them without a qualifier; a view's doesn't. Over a join with `USING` or `NATURAL` an unqualified one is `SNOWMOCK-0001`, where Snowflake counts the columns that `*` shows, and so is one over a source whose columns snowmock can't list. A quoted `"$1"` in a query with no unquoted `$n` is only the column of that name (Snowflake takes the first column when none has it; snowmock gives `000904`). Snowflake also counts positions in a quoted `"$1"` when another source has a first column (`002028`), which snowmock does only next to an unquoted `$n`.
