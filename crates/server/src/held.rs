@@ -24,7 +24,7 @@ pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(45);
 
 /// The least that a request for a result is held, so that a driver that is told to ask
 /// at once doesn't ask without end.
-const LEAST_HELD: Duration = Duration::from_millis(100);
+pub(crate) const LEAST_HELD: Duration = Duration::from_millis(100);
 
 /// The most answers of ended statements that are kept, and bytes that they may have
 /// together. The latest one is kept whatever it has.
@@ -33,6 +33,8 @@ const MOST_KEPT_BYTES: usize = 256 << 20;
 
 /// The most requests whose `requestId` is remembered, the latest ones.
 const MOST_REMEMBERED: usize = 10_000;
+/// The longest `requestId` that is remembered. Drivers send a UUID.
+const LONGEST_REMEMBERED: usize = 128;
 
 /// What a request is answered with.
 #[derive(Debug)]
@@ -90,6 +92,8 @@ struct Entry {
     /// Whether the answer is to be kept although the request has had it: the statement
     /// failed, or somebody else asked for it.
     keep: bool,
+    /// Whether the request has had it.
+    had: bool,
     /// The bytes of the answer, once the entry is one of those that are kept.
     kept: usize,
 }
@@ -97,17 +101,34 @@ struct Entry {
 #[derive(Debug, Default)]
 struct Entries {
     by_id: HashMap<String, Entry>,
-    /// Those whose answer is kept, the oldest first.
-    ended: VecDeque<String>,
-    bytes: usize,
-    /// The query id of each remembered request, and the requests, the oldest first.
-    seen: HashMap<Request, String>,
+    /// Those whose answer is kept although no request has had it, the oldest first.
+    unread: Kept,
+    /// And those whose answer a request has had, which don't push the others out.
+    read: Kept,
+    /// Each remembered request, and the requests, the oldest first.
+    seen: HashMap<Request, Claim>,
     order: VecDeque<Request>,
+}
+
+/// Answers that are kept.
+#[derive(Debug, Default)]
+struct Kept {
+    ids: VecDeque<String>,
+    bytes: usize,
+}
+
+/// The statement that a remembered request ran.
+#[derive(Debug, Clone)]
+struct Claim {
+    query_id: String,
+    /// Whether the request that made it said that it was sent before. Then the first
+    /// one may still come, without the mark.
+    by_resent: bool,
 }
 
 impl Entries {
     /// Keeps the answer of `id` if nobody waits for it any more, and drops the oldest
-    /// ones past the most that are kept.
+    /// ones of its kind past the most that are kept.
     fn keep(&mut self, id: &str) {
         let Some(entry) = self.by_id.get_mut(id) else {
             return;
@@ -120,19 +141,23 @@ impl Entries {
         let Some(bytes) = bytes else {
             return;
         };
-        if entry.awaited || self.ended.iter().any(|ended| ended == id) {
+        let kept = if entry.had {
+            &mut self.read
+        } else {
+            &mut self.unread
+        };
+        if entry.awaited || kept.ids.iter().any(|kept| kept == id) {
             return;
         }
         entry.kept = bytes;
-        self.ended.push_back(id.to_string());
-        self.bytes += bytes;
-        while self.ended.len() > 1 && (self.ended.len() > MOST_KEPT || self.bytes > MOST_KEPT_BYTES)
-        {
-            let Some(oldest) = self.ended.pop_front() else {
+        kept.ids.push_back(id.to_string());
+        kept.bytes += bytes;
+        while kept.ids.len() > 1 && (kept.ids.len() > MOST_KEPT || kept.bytes > MOST_KEPT_BYTES) {
+            let Some(oldest) = kept.ids.pop_front() else {
                 break;
             };
             if let Some(entry) = self.by_id.remove(&oldest) {
-                self.bytes -= entry.kept;
+                kept.bytes -= entry.kept;
             }
         }
     }
@@ -176,38 +201,48 @@ impl Held {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes that the statement `id` of `user` runs, and remembers its request. The first
-    /// of the two is for the task that runs it, the second for the request that waits.
-    pub(crate) fn add(
-        &self,
-        id: &str,
-        user: String,
-        request: Option<Request>,
-    ) -> (Running, Waiter) {
-        let (answer, receiver) = watch::channel(None);
-        let entry = Entry {
-            user,
-            answer: receiver.clone(),
-            awaited: true,
-            keep: false,
-            kept: 0,
-        };
+    /// Remembers that `request` runs `query_id`, unless it ran a statement before: then
+    /// gives that one's query id, and nothing is to run. `resent`: the request says that
+    /// it was sent before. One that doesn't runs even if its `requestId` was seen,
+    /// except when the one that was seen said so: the two came in the wrong order.
+    pub(crate) fn claim(&self, request: &Request, query_id: &str, resent: bool) -> Option<String> {
+        if request.1.len() > LONGEST_REMEMBERED {
+            return None;
+        }
         let mut entries = self.entries();
-        entries.by_id.insert(id.to_string(), entry);
-        if let Some(request) = request
-            && entries
-                .seen
-                .insert(request.clone(), id.to_string())
-                .is_none()
+        if let Some(claim) = entries.seen.get(request)
+            && (resent || claim.by_resent)
         {
-            entries.order.push_back(request);
+            return Some(claim.query_id.clone());
+        }
+        let claim = Claim {
+            query_id: query_id.to_string(),
+            by_resent: resent,
+        };
+        if entries.seen.insert(request.clone(), claim).is_none() {
+            entries.order.push_back(request.clone());
             if entries.order.len() > MOST_REMEMBERED
                 && let Some(oldest) = entries.order.pop_front()
             {
                 entries.seen.remove(&oldest);
             }
         }
-        drop(entries);
+        None
+    }
+
+    /// Notes that the statement `id` of `user` runs. The first of the two is for the task
+    /// that runs it, the second for the request that waits.
+    pub(crate) fn add(&self, id: &str, user: String) -> (Running, Waiter) {
+        let (answer, receiver) = watch::channel(None);
+        let entry = Entry {
+            user,
+            answer: receiver.clone(),
+            awaited: true,
+            keep: false,
+            had: false,
+            kept: 0,
+        };
+        self.entries().by_id.insert(id.to_string(), entry);
         let running = Running {
             held: self.clone(),
             id: id.to_string(),
@@ -219,11 +254,6 @@ impl Held {
             answer: receiver,
         };
         (running, waiter)
-    }
-
-    /// The query id of the statement that `request` ran, if it is remembered.
-    pub(crate) fn seen(&self, request: &Request) -> Option<String> {
-        self.entries().seen.get(request).cloned()
     }
 
     /// Forgets `request`: what it ran can run again.
@@ -299,11 +329,12 @@ impl Running {
     /// Gives the answer to who waits for it. `failed`: it is to be kept, for a request
     /// that is sent again.
     pub(crate) fn ended(self, answer: Answer, failed: bool) {
-        self.answer.send_replace(Some(Arc::new(answer)));
+        // Marked and sent under one lock: who gets the answer sees the mark.
         let mut entries = self.held.entries();
         if let Some(entry) = entries.by_id.get_mut(&self.id) {
             entry.keep |= failed;
         }
+        self.answer.send_replace(Some(Arc::new(answer)));
         entries.keep(&self.id);
     }
 }
@@ -340,8 +371,12 @@ impl Waiter {
     /// from here on, so the answer isn't kept unless somebody needs it as it is.
     pub(crate) fn delivered(self) {
         let mut entries = self.held.entries();
-        if entries.by_id.get(&self.id).is_some_and(|entry| !entry.keep) {
-            entries.by_id.remove(&self.id);
+        if let Some(entry) = entries.by_id.get_mut(&self.id) {
+            if entry.keep {
+                entry.had = true;
+            } else {
+                entries.by_id.remove(&self.id);
+            }
         }
     }
 }

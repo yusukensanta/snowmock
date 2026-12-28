@@ -197,12 +197,6 @@ pub(crate) async fn query(
         Err(e) => return error_response(client, &e, None),
     };
     let sent_as = query.request_id.clone().map(|id| (session, id));
-    if query.is_resent()
-        && let Some(sent_as) = &sent_as
-        && let Some(query_id) = state.held.seen(sent_as)
-    {
-        return resent(&state, client, token, &query_id, async_exec).await;
-    }
     // Before the statement waits, so that it can be cancelled meanwhile.
     let admitted = match state.service.admit(token, query.request_id.as_deref()) {
         Ok(admitted) => admitted,
@@ -219,13 +213,19 @@ pub(crate) async fn query(
         bytes,
     };
     let (query_id, user) = (admitted.query_id().to_string(), admitted.user().to_string());
+    if let Some(sent_as) = &sent_as
+        && let Some(first) = state.held.claim(sent_as, &query_id, query.is_resent())
+    {
+        drop((admitted, open));
+        return resent(&state, client, token, &first, async_exec).await;
+    }
     let mut statement = Box::pin(run::statement(
         state.service.clone(),
         open,
         admitted,
         request,
     ));
-    let (running, waiter) = state.held.add(&query_id, user, sent_as.clone());
+    let (running, waiter) = state.held.add(&query_id, user);
     // Its first poll, where it takes its place in its session, is here.
     let first = poll_fn(|context| Poll::Ready(statement.as_mut().poll(context))).await;
     // A task of its own: a client that goes away can send the request again.
@@ -284,7 +284,16 @@ async fn resent(
     {
         return answer;
     }
-    match state.service.result_when_free(token, query_id).await {
+    // Another statement of the session can keep the result waiting.
+    let result = state.service.result_when_free(token, query_id);
+    let result = match limit {
+        Some(limit) => match tokio::time::timeout(limit.max(held::LEAST_HELD), result).await {
+            Ok(result) => result,
+            Err(_) => return held::in_progress(query_id),
+        },
+        None => result.await,
+    };
+    match result {
         Ok(out) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
         Err(e) => {
             let failed = matches!(
