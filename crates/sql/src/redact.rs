@@ -27,6 +27,60 @@ pub fn redact_for_log(sql: &str) -> Cow<'_, str> {
     apply(sql, true)
 }
 
+/// What a stage keeps as `ENCRYPTION`, as [`redact`] would have left it: for
+/// what an earlier version stored. `None` when nothing is to be masked.
+#[must_use]
+pub fn redact_encryption(value: &str) -> Option<String> {
+    let kept = if value.starts_with('(') {
+        const HEAD: &str = "CREATE STAGE s ENCRYPTION=";
+        redact(&format!("{HEAD}{value}"))[HEAD.len()..].to_string()
+    } else {
+        HIDDEN.to_string()
+    };
+    (kept != value).then_some(kept)
+}
+
+/// The text an earlier version stored for a task, a pipe or a procedure, masked.
+/// Such a version could write a string back with its quotes no longer doubled,
+/// so each clause is also read on its own, whatever stands around it.
+#[must_use]
+pub fn redact_stored(text: &str) -> String {
+    let mut kept = redact(text).into_owned();
+    let upper = kept.to_ascii_uppercase();
+    if !upper.contains("STAGE") && !upper.contains("COPY") {
+        return kept;
+    }
+    // From the last one, so that the places before it stay as they are.
+    let mut clauses: Vec<usize> = ["CREDENTIALS", "ENCRYPTION"]
+        .iter()
+        .flat_map(|word| upper.match_indices(word).map(|(at, _)| at + word.len()))
+        .collect();
+    clauses.sort_unstable_by(|a, b| b.cmp(a));
+    for after in clauses {
+        let rest = &kept[after..];
+        let Some(list) = rest
+            .trim_start()
+            .strip_prefix('=')
+            .and_then(|r| r.trim_start().strip_prefix('('))
+        else {
+            continue;
+        };
+        let from = kept.len() - list.len();
+        let tokens = tokens(list);
+        let code: Vec<&Token> = tokens.iter().filter(|t| t.kind != Kind::Comment).collect();
+        // Only `key = value`, not a query or an expression in brackets.
+        if code.get(1).is_none_or(|t| &list[t.range.clone()] != "=") {
+            continue;
+        }
+        let mut found = Vec::new();
+        values(list, &code, 0, &mut found);
+        for (range, with) in found.into_iter().rev() {
+            kept.replace_range(from + range.start..from + range.end, with);
+        }
+    }
+    kept
+}
+
 fn apply(sql: &str, everywhere: bool) -> Cow<'_, str> {
     let has = |word: &str| {
         sql.as_bytes()
@@ -466,6 +520,26 @@ mod tests {
             "create stage s encryption=(type='SNOWFLAKE_SSE')",
         ] {
             assert_eq!(redact(sql), sql);
+        }
+    }
+
+    #[test]
+    fn text_that_an_old_version_wrote_back_loses_it_too() {
+        let s = dummy(6);
+        for text in [
+            format!("create procedure p() as 'begin create stage s credentials=(k='{s}'); end'"),
+            format!("begin create stage s credentials=(k='{s}'); end"),
+            format!("execute immediate 'alter stage s set credentials=(aws_token='{s}')'"),
+        ] {
+            let kept = redact_stored(&text);
+            assert!(!kept.contains(&s), "{text} -> {kept}");
+            assert_eq!(redact_stored(&kept), kept);
+        }
+        for text in [
+            "update stage set credentials = (select 'a' from u)",
+            "begin return 'credentials'; end",
+        ] {
+            assert_eq!(redact_stored(text), text);
         }
     }
 

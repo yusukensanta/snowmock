@@ -828,6 +828,14 @@ impl Service {
         // What an older version left in a data directory. Should it fail, the
         // routines stay as they were, which is how they are read without it.
         let _ = upgrade::routines(catalog.as_ref(), clock.now());
+        // Keys that an older version kept are gone before anything can show them.
+        if let Err(error) = upgrade::secrets(catalog.as_ref()) {
+            tracing::warn!(
+                code = %error.code,
+                message = %error.message,
+                "can't remove the keys that an older version may have kept (ADR 0017)"
+            );
+        }
         let temporary = Arc::new(temporary::Sessions::default());
         let sequences = sequences::CatalogSequences {
             catalog: Arc::clone(&catalog),

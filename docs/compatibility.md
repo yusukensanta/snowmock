@@ -304,6 +304,8 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 
 ## Upgrading from v0.14.13
 
+**Keys given to `CREATE STAGE`.** v0.5.0 to v0.17.0 kept a stage's `ENCRYPTION = (MASTER_KEY = …)`, and the text of tasks, pipes and procedures with any credentials in it, in clear in the data directory, and logged statements in full at the debug level. A newer version masks what the data directory holds when it opens it. Change a key that an older version was given, and delete old logs and copies of the directory ([ADR 0017](adr/0017-external-stages-are-definitions.md)).
+
 A newer server starts on a `--data-dir` of v0.14.13 without a migration step. Tried on 2026-12-26 with the released v0.14.13 binary and `main`:
 
 - Kept: tables and their rows, primary and unique keys, column defaults, sequences, warehouses and file formats; streams and stages are still listed.

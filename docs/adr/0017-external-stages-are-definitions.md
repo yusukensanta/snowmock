@@ -26,5 +26,6 @@ An emulator that reached cloud storage would need real keys and a network. A loc
 
 - A statement's text is changed in three kinds of statements only, so that data that looks like such a clause stays as written. A text that reaches a stage's statement another way, such as one put together with `||`, is masked when it runs, but the parts are kept as written.
 - Snowflake masks these values in its query history; what it keeps in the body of a procedure isn't recorded.
-- A catalog written by an earlier version still holds what it was given. Replacing or dropping the stage removes it.
+- v0.5.0 to v0.17.0 masked `CREDENTIALS` of a stage but kept `ENCRYPTION`, its `MASTER_KEY` in clear: in `metadata.sqlite3`, table `objects`, column `properties` of the stage (a dropped or cloned stage too). The column `definition` kept the whole text of a task, pipe or procedure, credentials included. Query history kept no statement text. From v0.6.0 the server's debug log had every statement.
+- Opening such a data directory masks those values and rewrites the file (`VACUUM`), so that no freed page holds them. When that fails (another process holds the file, or the disk is full), the server logs a warning, serves anyway, and tries again at the next start. Logs, copies and backups made before are beyond reach: a key that was given to an earlier version should be changed.
 - A pipe or a task keeps the mask instead of the secret, so it can't use it. snowmock runs neither against cloud storage.
