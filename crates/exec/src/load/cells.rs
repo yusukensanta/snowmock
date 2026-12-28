@@ -140,7 +140,7 @@ impl Columns {
         );
         // Also decimals: whole numbers of a file that Snowflake wrote are those.
         if timestamp && (from.is_integer() || from.is_floating() || from.is_decimal()) {
-            let texts = self.seconds(at, values, to, zone)?;
+            let texts = self.seconds(at, values, to, (zone, logical_types))?;
             return Ok(own_texts(texts, formats.reads()));
         }
         // Not as text: in an hour that the clocks skip, a string is another instant than
@@ -295,7 +295,7 @@ impl Columns {
         at: usize,
         values: &[Option<String>],
         to: SfType,
-        zone: &str,
+        (zone, logical_types): (&str, bool),
     ) -> SfResult<Vec<Option<String>>> {
         let float = self.types[at].is_floating();
         let written = |value: &String| {
@@ -305,9 +305,16 @@ impl Columns {
                 decimal_nanos(value)
             };
             let Some(nanos) = nanos.filter(|n| n.abs() < SECONDS * 1_000_000_000) else {
+                // A timestamp without a zone, as pandas writes one, has
+                // only the newer logical type: without the option it is its number.
+                let hint = if logical_types {
+                    ""
+                } else {
+                    " (if the file has it as a timestamp, set USE_LOGICAL_TYPE = TRUE)"
+                };
                 return Err(SfError::not_supported(format!(
                     "COPY of the number {value} of the Parquet column '{}' into a timestamp \
-                     column, as seconds since 1970",
+                     column, as seconds since 1970{hint}",
                     self.names[at]
                 )));
             };
