@@ -169,6 +169,8 @@ fn every_odd_value_into_every_type_from_parquet() {
     insta::assert_snapshot!(seen);
 }
 
+// One story: each step reads what the ones before it left.
+#[allow(clippy::too_many_lines)]
 #[test]
 fn what_is_around_the_values() {
     let f = Fixture::new();
@@ -287,7 +289,10 @@ fn every_row_takes_a_number_of_its_own() {
     let f = Fixture::new();
     f.run("create sequence seq");
     f.run("create table u (id int autoincrement order, n int default seq.nextval, a int)");
-    let rows: String = (1..=30_000).map(|i| format!("{i}\n")).collect();
+    let mut rows = String::new();
+    for i in 1..=30_000 {
+        writeln!(rows, "{i}").unwrap();
+    }
     f.put(
         "put file:///tmp/r.csv @s/r auto_compress = false",
         "r.csv",
