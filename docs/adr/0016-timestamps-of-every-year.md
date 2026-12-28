@@ -133,7 +133,7 @@ cd clients/python && uv sync --locked
 uv run python ../../scripts/stored-format/try_old_versions.py ../../target/debug/snowmock <old snowmock> …
 ```
 
-v0.17.0 and v0.18.0 gave no wrong value and damaged no table. Where a partition has a far value, a query of that column, `UPDATE`, `DELETE` and `MERGE` fail; `INSERT`, `TRUNCATE`, `DROP`, `CLONE`, adding and dropping a column, `COUNT(*)` and the other columns work. After the new version deleted the far values, everything works.
+v0.17.0, v0.18.0 and v0.19.0 gave no wrong value and damaged no table. Where a partition has a far value, a query of that column, `UPDATE`, `DELETE` and `MERGE` fail; `INSERT`, `TRUNCATE`, `DROP`, `CLONE`, adding and dropping a column, `COUNT(*)` and the other columns work. After the new version deleted the far values, everything works.
 
 ### The main risk
 

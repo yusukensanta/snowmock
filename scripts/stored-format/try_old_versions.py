@@ -6,7 +6,7 @@ can't read, never with a wrong value or a table that it damages. This shows whic
 
     cd clients/python && uv sync --locked
     uv run python ../../scripts/stored-format/try_old_versions.py \\
-        ../../target/debug/snowmock ~/snowmock-v0.18.0/snowmock [more old binaries]
+        ../../target/debug/snowmock ~/snowmock-v0.19.0/snowmock [more old binaries]
 
 1. The new version makes the tables of `TABLES`, each once for every statement of
    `WRITES`, in a directory of which the old version gets a copy.
