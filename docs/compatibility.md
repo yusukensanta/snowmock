@@ -46,7 +46,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 ### Clients and protocol
 
 - At most 10,000 requests, with 1 GB of text and binds, wait to run; one more that would have to wait is refused with `SNOWMOCK-0003`. A statement that waits to change a table that another one changes holds one of 512 threads ([statement limits](internals/statement-limits.md)).
-- A statement that runs for more than 45 seconds is answered as in progress and then asked for, as on Snowflake, but the answer isn't recorded; a request that is sent again still runs again ([query results](internals/query-results.md)).
+- A statement that runs for more than 45 seconds is answered as in progress and then asked for, as on Snowflake, but the answer isn't recorded. A request that is sent again as a retry doesn't run again; where its result wasn't kept it fails with `SNOWMOCK-0005` ([query results](internals/query-results.md)).
 - A statement can be cancelled through the drivers' abort requests, `SYSTEM$CANCEL_QUERY` and its `STATEMENT_TIMEOUT_IN_SECONDS`, but not while it is being planned. An `asyncExec` request is answered only when its statement has ended ([cancel](internals/cancel.md)).
 - Of the REST API (`/api/v2`) only what `snow object create` needs is served; a definition can't set data retention or managed access, and messages and status codes aren't recorded from Snowflake ([REST API](internals/rest-api.md)).
 - No credential is checked: password, OAuth, programmatic access token and key-pair logins are all accepted. Browser SSO and Okta don't work.

@@ -296,3 +296,160 @@ fn a_request_that_asked_not_to_wait_is_not_answered_as_in_progress() {
         assert_eq!(answer["data"]["rowset"], json!([["1"]]), "{answer}");
     });
 }
+
+/// The request `id` as a driver sends it, and then again.
+fn request(id: &str, again: bool) -> String {
+    let mark = if again {
+        "&retryCount=1&retryReason=0"
+    } else {
+        ""
+    };
+    format!("/queries/v1/query-request?requestId={id}{mark}")
+}
+
+impl Server {
+    /// The session with a table, which `rows` counts.
+    async fn with_table(&self) -> String {
+        let token = self.login("alice").await;
+        self.whole(&token, "create database d").await;
+        self.whole(&token, "create table d.public.t (a int)").await;
+        token
+    }
+
+    async fn rows(&self, token: &str) -> Value {
+        let answer = parsed(&self.whole(token, "select count(*) from d.public.t").await);
+        answer["data"]["rowset"][0][0].clone()
+    }
+}
+
+const INSERT: &str = "insert into d.public.t values (1)";
+
+#[test]
+fn a_request_that_is_sent_again_while_it_runs_does_not_run_again() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let held = server.held(&token).await;
+        let url = server.start(&token, INSERT, "r").await;
+        let body = json!({ "sqlText": INSERT });
+        for _ in 0..3 {
+            let answer = server.post(&request("r", true), &token, body.clone()).await;
+            assert_eq!(answer["code"], "333333", "{answer}");
+            assert_eq!(answer["data"]["getResultUrl"], url.as_str());
+        }
+        drop(held);
+        let answer = parsed(&server.result(&url, &token).await);
+        assert_eq!(answer["data"]["rowset"], json!([["1"]]), "{answer}");
+        assert_eq!(server.rows(&token).await, "1");
+    });
+}
+
+#[test]
+fn a_request_that_is_sent_again_after_it_ran_has_the_same_outcome() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let body = json!({ "sqlText": INSERT });
+        let first = server
+            .post(&request("r", false), &token, body.clone())
+            .await;
+        let first = if first["code"] == "333333" {
+            let url = first["data"]["getResultUrl"].as_str().unwrap();
+            parsed(&server.result(url, &token).await)
+        } else {
+            first
+        };
+        let again = server.post(&request("r", true), &token, body.clone()).await;
+        assert_eq!(
+            again["data"]["queryId"], first["data"]["queryId"],
+            "{again}"
+        );
+        assert_eq!(again["data"]["rowset"], json!([["1"]]));
+        assert_eq!(server.rows(&token).await, "1");
+
+        // A failed one too, also when it would succeed by now.
+        let body = json!({"sqlText": "insert into d.public.later values (1)"});
+        let failed = server
+            .post(&request("f", false), &token, body.clone())
+            .await;
+        let url = failed["data"]["getResultUrl"].as_str();
+        let failed = match url {
+            Some(url) => parsed(&server.result(url, &token).await),
+            None => failed,
+        };
+        assert_eq!(failed["success"], false, "{failed}");
+        server
+            .whole(&token, "create table d.public.later (a int)")
+            .await;
+        let again = server.post(&request("f", true), &token, body).await;
+        assert_eq!(again["code"], failed["code"], "{again}");
+        assert_eq!(again["message"], failed["message"]);
+    });
+}
+
+/// Without the mark, and from another session, the same `requestId` is another request.
+#[test]
+fn only_a_request_that_says_it_was_sent_before_is_not_run() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let other = server.login("alice").await;
+        for (token, again) in [(&token, false), (&token, false), (&other, true)] {
+            let answer = parsed(
+                &Server::send(
+                    &server.direct,
+                    Request::post(request("r", again)),
+                    token,
+                    &json!({ "sqlText": INSERT }).to_string(),
+                )
+                .await,
+            );
+            assert_eq!(answer["success"], true, "{answer}");
+        }
+        assert_eq!(server.rows(&token).await, "3");
+    });
+}
+
+#[test]
+fn a_client_that_goes_away_can_send_its_request_again() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let held = server.held(&token).await;
+        let (app, sender) = (server.direct.clone(), token.clone());
+        let body = json!({ "sqlText": INSERT }).to_string();
+        let sent = {
+            let body = body.clone();
+            tokio::spawn(async move {
+                Server::send(&app, Request::post(request("r", false)), &sender, &body).await
+            })
+        };
+        while server.service.running_requests() < 2 {
+            tokio::task::yield_now().await;
+        }
+        sent.abort();
+        assert!(sent.await.unwrap_err().is_cancelled());
+        drop(held);
+        let again = Request::post(request("r", true));
+        let answer = parsed(&Server::send(&server.direct, again, &token, &body).await);
+        assert_eq!(answer["data"]["rowset"], json!([["1"]]), "{answer}");
+        assert_eq!(server.rows(&token).await, "1");
+    });
+}
+
+#[test]
+fn a_result_that_was_too_large_to_keep_is_not_made_again() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let large = "select repeat('x', 1000000) from table(generator(rowcount => 70))";
+        let body = json!({ "sqlText": large }).to_string();
+        let send = async |again| {
+            let request = Request::post(request("r", again));
+            parsed(&Server::send(&server.direct, request, &token, &body).await)
+        };
+        assert_eq!(send(false).await["success"], true);
+        let answer = send(true).await;
+        assert_eq!(answer["code"], "SNOWMOCK-0005", "{answer}");
+    });
+}

@@ -18,6 +18,19 @@ use crate::rowtype::ColumnMeta;
 pub struct QueryQuery {
     /// Client-generated id, reused when the driver retries the same request.
     pub request_id: Option<String>,
+    /// How often the request was sent before, as the Python connector says.
+    pub retry_count: Option<String>,
+    /// `true` on a request of the SQL API that is sent again.
+    pub retry: Option<String>,
+}
+
+impl QueryQuery {
+    /// Whether the client says that it sent this request before.
+    #[must_use]
+    pub fn is_resent(&self) -> bool {
+        let again = |count: &String| count.parse::<u64>().is_ok_and(|count| count > 0);
+        self.retry_count.as_ref().is_some_and(again) || self.retry.as_deref() == Some("true")
+    }
 }
 
 /// One bind variable. Keys of the bindings map are positions as strings (`"1"`, `"2"`, …).
