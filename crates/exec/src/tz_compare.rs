@@ -601,8 +601,19 @@ impl ExprPlanner for Planner {
     }
 }
 
-/// Whether any column or expression of `plan` is a `TIMESTAMP_TZ`.
-fn mentions_tz(plan: &LogicalPlan) -> Result<bool> {
+fn is_like(expr: &Expr, schema: &DFSchema) -> bool {
+    let Expr::Like(like) = expr else {
+        return false;
+    };
+    [&like.expr, &like.pattern].iter().any(|value| {
+        let ty = value.type_of(schema);
+        ty.is_ok_and(|ty| is_ntz_or_ltz(&ty))
+    })
+}
+
+/// Whether any column or expression of `plan` is a `TIMESTAMP_TZ`, or there is a `LIKE` of
+/// another timestamp, which is of its text too.
+fn applies(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         found |= node
@@ -613,7 +624,7 @@ fn mentions_tz(plan: &LogicalPlan) -> Result<bool> {
         let schema = input_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                found |= is_tz(e, &schema);
+                found |= is_tz(e, &schema) || is_like(e, &schema);
                 Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
             })
         })?;
@@ -628,7 +639,7 @@ fn mentions_tz(plan: &LogicalPlan) -> Result<bool> {
 
 /// `plan` with each `TIMESTAMP_TZ` compared by its instant.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if !mentions_tz(&plan)? {
+    if !applies(&plan)? {
         return Ok(plan);
     }
     // `GROUPING` has to find its key again after both are rewritten.

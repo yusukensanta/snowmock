@@ -3,7 +3,7 @@
 //! branch's type, so the branch is converted in the statement's text
 //! ([`snowmock_sql::wrap_first_branches`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::session_state::SessionState;
@@ -43,6 +43,8 @@ pub(crate) struct SetTypes<'a> {
     /// The columns that are converted, by the number of the chain; `None` while
     /// the text is the statement's own.
     columns: Option<BTreeMap<usize, Vec<BranchColumn>>>,
+    /// The set operations that say nothing when they are planned alone.
+    settled: HashSet<String>,
 }
 
 impl<'a> SetTypes<'a> {
@@ -51,6 +53,7 @@ impl<'a> SetTypes<'a> {
             sql,
             text: sql.to_string(),
             columns: None,
+            settled: HashSet::new(),
         }
     }
 
@@ -124,15 +127,23 @@ impl<'a> SetTypes<'a> {
             .unwrap_or_default();
         let mut found = Vec::new();
         for query in queries {
+            if self.settled.contains(&query) {
+                continue;
+            }
             // One that can't be planned alone says nothing.
-            if let Ok((_, plan)) = parsed(ctx, &query).await {
-                match tz_sets::mistyped(&plan) {
-                    Ok(columns) => found.extend(columns),
-                    // Snowflake refuses the set operation itself.
-                    Err(error) => {
-                        *reported = Some(engine_error(&error));
-                        return false;
-                    }
+            let columns = match parsed(ctx, &query).await {
+                Ok((_, plan)) => tz_sets::mistyped(&plan),
+                Err(_) => Ok(Vec::new()),
+            };
+            match columns {
+                Ok(columns) if columns.is_empty() => {
+                    self.settled.insert(query);
+                }
+                Ok(columns) => found.extend(columns),
+                // Snowflake refuses the set operation itself.
+                Err(error) => {
+                    *reported = Some(engine_error(&error));
+                    return false;
                 }
             }
         }

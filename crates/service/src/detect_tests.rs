@@ -769,6 +769,67 @@ fn a_cte_computes_with_the_set_operation_of_another() {
     assert_eq!(rows(&s, &sql).unwrap(), ["10"]);
 }
 
+/// Also where the part that computes with it is its own `ORDER BY`, or a recursive CTE that
+/// it is a part of.
+#[test]
+fn what_computes_with_a_set_operation_can_be_around_it() {
+    let s = session();
+    let m = "m as (select '2024-01-01'::date d, '2024-01-01' s, \
+             '2024-01-02 05:00:00'::timestamp_ntz n, '2024-01-02 05:00:00'::timestamp_ltz l)";
+    let hours = |sql: &str| {
+        let sql = format!("with recursive {m}, {sql}");
+        rows(&s, &sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+    };
+    for (first, second) in [("d", "n"), ("s", "n"), ("d", "l"), ("s", "l")] {
+        let u = format!("select {first} x from m union all select {second} from m");
+        let sql = format!(
+            "o as (select * from ({u} order by hour(x) desc limit 1)) select hour(x) from o"
+        );
+        assert_eq!(hours(&sql), ["5"]);
+        let anchor = format!("select {first} x, 0 i from m union all select {second}, 1 from m");
+        for sql in [
+            format!(
+                "r as ({anchor} union all select dateadd(hour, 1, x), i + 1 from r where i < 2) \
+                 select hour(x) from r order by x"
+            ),
+            format!(
+                "r as (({anchor}) union all select dateadd(hour, 1, x), i + 1 from r \
+                 where i < 2 and hour(x) < 9) select hour(x) from r order by x"
+            ),
+        ] {
+            assert_eq!(hours(&sql), ["0", "1", "2", "5", "6"], "{sql}");
+        }
+        for sql in [
+            format!(
+                "r as (select 0 i, hour(x) h from ({u}) union all select i + 1, h from r \
+                 where i < 1) select h from r where i = 1 order by h"
+            ),
+            format!(
+                "r as (select 0 i, 0 h union all select i + 1, hour(x) from r, ({u}) q \
+                 where i < 1) select h from r where i = 1 order by h"
+            ),
+        ] {
+            assert_eq!(hours(&sql), ["0", "5"], "{sql}");
+        }
+    }
+    // More than 64 set operations.
+    let many: Vec<_> = (0..70)
+        .map(|k| format!("a{k} as (select d x from m union all select n from m)"))
+        .collect();
+    let sql = format!("{} select max(hour(x)) from a69", many.join(", "));
+    assert_eq!(hours(&sql), ["5"]);
+}
+
+/// Recorded 2026-12-27. No `TIMESTAMP_TZ` is in the statement.
+#[test]
+fn like_reads_the_text_of_a_timestamp() {
+    let s = session();
+    let sql = "with m as (select '2024-01-02 03:00:00'::timestamp_ntz n, \
+               '2024-01-02 03:00:00'::timestamp_ltz l) select n like '2024-01-02 %', \
+               l ilike '2024-01-02 %', n not like '2023%', n like any ('2023%', '%03:00%') from m";
+    assert_eq!(rows(&s, sql).unwrap(), ["true|true|true|true"]);
+}
+
 /// The error is that of the statement as far as it could be converted.
 #[test]
 fn a_set_operation_that_is_converted_reports_what_is_left() {
