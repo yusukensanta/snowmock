@@ -20,8 +20,7 @@ use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
 use arrow::array::{
-    Array, ArrayRef, AsArray, Date32Array, Decimal128Array, Int64Array, StringArray,
-    Time64NanosecondArray,
+    Array, ArrayRef, AsArray, Date32Array, Decimal128Array, StringArray, Time64NanosecondArray,
 };
 use arrow::datatypes::{
     DataType, Date32Type, Field, FieldRef, Int64Type, Time64NanosecondType, TimeUnit,
@@ -495,35 +494,43 @@ fn slice_length(length: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         },
         _ => None,
     };
-    let is_whole = |ty: &DataType| ty.is_integer() || matches!(ty, DataType::Decimal128(_, 0));
     let refused = || -> Result<DataFusionError> {
         let ty = type_name(length, schema)?;
-        let message = format!("\ninvalid type [{ty}] for parameter 'slice-length'");
-        Ok(compile_error("001007", "22023", &message))
+        Ok(not_a_length(&ty))
     };
     let Some((value, negative)) = constant else {
         // Its value is checked in each row.
         let ty = length.type_of(schema)?;
-        if !(is_whole(&ty) || ty == DataType::Null) {
+        if !is_length(&ty) {
             return Err(refused()?);
         }
-        return Ok(Some(cast(length, DataType::Int64)));
+        return Ok(Some(length.clone()));
     };
-    if !is_whole(&value.data_type()) {
+    if !is_length(&value.data_type()) {
         return Err(refused()?);
     }
-    let number = value.cast_to(&DataType::Int64)?;
-    let ScalarValue::Int64(Some(number)) = number else {
+    let number = value.cast_to(&DataType::Decimal128(38, 0))?;
+    let ScalarValue::Decimal128(Some(number), ..) = number else {
         return Ok(None);
     };
     let number = if negative { -number } else { number };
     checked_length(number).map(|n| Some(lit(n)))
 }
 
+/// Whether a value of `ty` can be the length of a slice.
+fn is_length(ty: &DataType) -> bool {
+    ty.is_integer() || matches!(ty, DataType::Decimal128(_, 0) | DataType::Null)
+}
+
+fn not_a_length(ty: &str) -> DataFusionError {
+    let message = format!("\ninvalid type [{ty}] for parameter 'slice-length'");
+    compile_error("001007", "22023", &message)
+}
+
 /// `length`, if it is above 0.
-fn checked_length(length: i64) -> Result<i64> {
+fn checked_length(length: i128) -> Result<i64> {
     // Longer slices than any that the calendar has are refused too.
-    if (1..=i64::from(i32::MAX)).contains(&length) {
+    if let Ok(length @ 1..=2_147_483_647) = i64::try_from(length) {
         return Ok(length);
     }
     let message = format!("\ninvalid value [{length}] for parameter 'slice-length'");
@@ -818,7 +825,7 @@ impl Calendar {
                     end: end.as_boolean().value(0),
                     week_start: self.week_start,
                 };
-                slice.of(value, length.as_primitive::<Int64Type>())?
+                slice.of(value, length)?
             }
         })
     }
@@ -1055,7 +1062,9 @@ impl Slice {
         Ok(i128::from(day.ok_or_else(out_of_range)?) * DAY)
     }
 
-    fn of(self, values: &ArrayRef, lengths: &Int64Array) -> Result<ArrayRef> {
+    fn of(self, values: &ArrayRef, lengths: &ArrayRef) -> Result<ArrayRef> {
+        let lengths = arrow::compute::cast(lengths, &DataType::Decimal128(38, 0))?;
+        let lengths = lengths.as_primitive::<arrow::datatypes::Decimal128Type>();
         let cut = walls(values, zone("UTC")?)?
             .into_iter()
             .zip(lengths)
@@ -1138,6 +1147,15 @@ impl ScalarUDFImpl for Calendar {
         let mut scaled = || {
             entries.insert(SCALE.to_string(), "9".to_string());
         };
+        // The planner saw the type of a `CASE` before its branches had one.
+        if self.which == Which::TimeSlice
+            && let Some(length) = args.arg_fields.get(1)
+            && !is_length(length.data_type())
+        {
+            let ty = length.data_type();
+            let ty = crate::sf_type_of(ty).map_or_else(|_| ty.to_string(), |t| t.to_string());
+            return Err(not_a_length(&ty));
+        }
         let ty = match self.which {
             Which::LastDay | Which::NextDay | Which::PreviousDay | Which::DateFromParts => {
                 DataType::Date32
@@ -1245,6 +1263,18 @@ mod tests {
         for (call, code) in [
             ("time_slice(date '2026-05-17', z, 'month')", "001008"),
             ("time_slice(date '2026-05-17', k, 'month')", "001007"),
+            (
+                "time_slice(date '2026-05-17', case when z = 0 then 1 else 1.5 end, 'month')",
+                "001007",
+            ),
+            (
+                "time_slice(date '2026-05-17', -99999999999999999999, 'month')",
+                "001008",
+            ),
+            (
+                "time_slice(date '2026-05-17', z - 99999999999999999999, 'month')",
+                "001008",
+            ),
             ("time_slice(date '2026-05-17', 2, p)", "002150"),
             ("time_slice(date '2026-05-17', 2, 'month', p)", "002150"),
             ("last_day(date '2026-05-17', p)", "002151"),
