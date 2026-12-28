@@ -2213,7 +2213,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_four_periods) | Not supported |
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_period) | Not supported |
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_two_periods) | Not supported |
-| [`ZIPF`](https://docs.snowflake.com/en/sql-reference/functions/zipf) | Not supported |
+| [`ZIPF`](https://docs.snowflake.com/en/sql-reference/functions/zipf) | Emulated |
 | [`[ NOT ] BETWEEN`](https://docs.snowflake.com/en/sql-reference/functions/between) | Works |
 | [`[ NOT ] EQUAL_NULL`](https://docs.snowflake.com/en/sql-reference/functions/equal_null) | Emulated |
 | [`[ NOT ] ILIKE`](https://docs.snowflake.com/en/sql-reference/functions/ilike) | Works |

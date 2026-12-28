@@ -58,7 +58,7 @@ const fn without_distinct(name: &'static str, over: Over) -> Rules {
     }
 }
 
-const ALL: [Rules; 25] = [
+const ALL: [Rules; 26] = [
     rules("HASH_AGG", 1, usize::MAX, Over::Whole),
     rules("BITMAP_CONSTRUCT_AGG", 1, 1, Over::Whole),
     rules("BITMAP_OR_AGG", 1, 1, Over::Whole),
@@ -86,6 +86,7 @@ const ALL: [Rules; 25] = [
     rules("SEQ4", 0, 1, Over::Never),
     rules("SEQ8", 0, 1, Over::Never),
     rules("UNIFORM", 3, 3, Over::Never),
+    rules("ZIPF", 3, 3, Over::Never),
     rules("RANDSTR", 2, 2, Over::Never),
     rules("NORMAL", 2, 3, Over::Never),
     without_distinct("SYSTEM$TYPEOF", Over::Never),

@@ -416,9 +416,10 @@ impl VisitorMut for Normalize<'_> {
 
 /// Whether `expr` reads a sequence or a random number.
 fn changes_each_time(expr: &Expr) -> bool {
-    const RANDOM: [&str; 9] = [
+    const RANDOM: [&str; 10] = [
         "random",
         "uniform",
+        "zipf",
         "randstr",
         "normal",
         "uuid_string",
