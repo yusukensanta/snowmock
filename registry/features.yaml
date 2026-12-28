@@ -1122,7 +1122,7 @@
 - { id: 'fn.sinh', kind: function, name: 'SINH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/sinh', level: L0, measured: same, crate: null }
 - { id: 'fn.skew', kind: function, name: 'SKEW', docs: 'https://docs.snowflake.com/en/sql-reference/functions/skew', level: L2, crate: snowmock-exec, internals_note: docs/internals/aggregates.md }
 - { id: 'fn.soundex', kind: function, name: 'SOUNDEX', docs: 'https://docs.snowflake.com/en/sql-reference/functions/soundex', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.soundex_p123', kind: function, name: 'SOUNDEX_P123', docs: 'https://docs.snowflake.com/en/sql-reference/functions/soundex_p123', level: L0, crate: null }
+- { id: 'fn.soundex_p123', kind: function, name: 'SOUNDEX_P123', docs: 'https://docs.snowflake.com/en/sql-reference/functions/soundex_p123', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.space', kind: function, name: 'SPACE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/space', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.spcs_cancel_job', kind: function, name: '<service_name>!SPCS_CANCEL_JOB', docs: 'https://docs.snowflake.com/en/sql-reference/functions/spcs_cancel_job', level: L0, crate: null }
 - { id: 'fn.spcs_get_events', kind: function, name: '<service_name>!SPCS_GET_EVENTS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/spcs_get_events', level: L0, crate: null }

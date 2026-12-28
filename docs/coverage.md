@@ -1677,7 +1677,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SKEW`](https://docs.snowflake.com/en/sql-reference/functions/skew) | Emulated |
 | [`SKEW (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_skew) | Not supported |
 | [`SOUNDEX`](https://docs.snowflake.com/en/sql-reference/functions/soundex) | Emulated |
-| [`SOUNDEX_P123`](https://docs.snowflake.com/en/sql-reference/functions/soundex_p123) | Not supported |
+| [`SOUNDEX_P123`](https://docs.snowflake.com/en/sql-reference/functions/soundex_p123) | Emulated |
 | [`SOURCE_TARGET_LAG (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_source_target_lag) | Not supported |
 | [`SPACE`](https://docs.snowflake.com/en/sql-reference/functions/space) | Emulated |
 | [`SPECIAL_CHARACTER_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_special_character_count) | Not supported |
