@@ -123,6 +123,45 @@ fn defaults_identities_and_sequences_give_each_row_its_own_value() {
     );
 }
 
+/// Recorded on Snowflake 2026-12-28 (#701).
+#[test]
+fn tables_of_one_name_in_two_schemas_have_a_count_each() {
+    let s = session();
+    s.run("create table public.t (n int)");
+    s.run("create schema other");
+    s.run("create table other.t (n int)");
+    let out = s.run("insert all into d.public.t into d.other.t select 1");
+    assert_eq!(
+        names(&out),
+        [
+            "number of rows inserted into T",
+            "number of rows inserted into T"
+        ]
+    );
+    assert_eq!(cells(&out), ["1|1"]);
+}
+
+/// A column that a clause leaves out takes a value of its sequence or identity
+/// for each row of the query, taken by the clause or not (recorded 2026-12-28,
+/// #701).
+#[test]
+fn a_left_out_default_uses_a_value_for_every_row() {
+    let s = session();
+    s.run("create sequence seq");
+    s.run("create table q (a int, id int default seq.nextval)");
+    s.run("create table r (a int, id int autoincrement)");
+    for table in ["q", "r"] {
+        for _ in 0..2 {
+            s.run(&format!(
+                "insert all when k = 2 then into {table} (a) values (k) \
+                 select column1 k from values (1), (2), (3)"
+            ));
+        }
+        let ids = s.rows(&format!("select a, id from {table} order by id"));
+        assert_eq!(ids, ["2|2", "2|5"], "{table}");
+    }
+}
+
 #[test]
 fn a_rollback_takes_all_tables_back() {
     let s = session();

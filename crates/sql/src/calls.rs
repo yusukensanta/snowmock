@@ -23,9 +23,10 @@ use crate::walk::{Visit, VisitMut, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult, SfType};
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
-    JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visitor, VisitorMut, WildcardAdditionalOptions, With,
+    JoinConstraint, JoinOperator, LambdaFunction, ObjectName, ObjectNamePart, OneOrManyWithParens,
+    OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias,
+    TableAliasColumnDef, TableFactor, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
+    WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -662,6 +663,18 @@ impl FunctionCall {
         let _ = visit_expressions(&expr, |e| {
             if let Some(count) = argument(e).and_then(|at| read.get_mut(at)) {
                 *count += 1;
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        // A lambda reads it once for each element, which Snowflake refuses.
+        let _ = visit_expressions(&expr, |e| {
+            if let Expr::Lambda(lambda) = e {
+                let _ = visit_expressions(&*lambda.body, |e| {
+                    if let Some(count) = argument(e).and_then(|at| read.get_mut(at)) {
+                        *count += 1;
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
             }
             ControlFlow::<()>::Continue(())
         });
@@ -1458,8 +1471,10 @@ impl VisitorMut for Parameters<'_> {
             self.failure = Some(e);
             return ControlFlow::Break(());
         }
-        if matches!(e, Expr::Lambda(_)) {
-            self.failure = Some(SfError::not_supported("a function with a lambda in it"));
+        if let Expr::Lambda(lambda) = e
+            && let Err(e) = variables_apart(lambda, self.names)
+        {
+            self.failure = Some(e);
             return ControlFlow::Break(());
         }
         if let Expr::Identifier(id) = e
@@ -1469,6 +1484,49 @@ impl VisitorMut for Parameters<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// What the variables of a body's lambdas are renamed with.
+const VARIABLE: &str = "__SNOWMOCK_LAMBDA_";
+
+/// Gives the variables of a lambda in a body names of their own, so that no
+/// argument put in the lambda, and no column of the body's tables, is one of
+/// them. A variable named like a parameter keeps what reads it: Snowflake reads
+/// the argument there (recorded 2026-12-28, #827).
+fn variables_apart(lambda: &mut LambdaFunction, parameters: &[String]) -> SfResult<()> {
+    // Before the renaming, so that a variable named like a date part, as `day`,
+    // doesn't rename the part.
+    let mut failure = None;
+    let _ = visit_expressions_mut(&mut *lambda.body, |expr| {
+        if let Err(e) = quote_date_part(expr, parameters, &|_| true) {
+            failure = Some(e);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    let variables = match &mut lambda.params {
+        OneOrManyWithParens::One(variable) => std::slice::from_mut(variable),
+        OneOrManyWithParens::Many(variables) => variables.as_mut_slice(),
+    };
+    for variable in variables {
+        let old = variable.name.value.clone();
+        let new = Ident::with_quote('"', format!("{VARIABLE}{old}"));
+        variable.name = new.clone();
+        if parameters.contains(&old) {
+            continue;
+        }
+        let _ = visit_expressions_mut(&mut *lambda.body, |expr| {
+            if let Expr::Identifier(id) = expr
+                && id.value == old
+            {
+                *id = new.clone();
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    Ok(())
 }
 
 /// Keeps the names of a body apart from those of the statement it is put in.
@@ -1742,6 +1800,17 @@ impl VisitorMut for Apart<'_> {
         let _ = quote_date_part(e, &[], &|name| self.known.contains(name));
         match e {
             Expr::Identifier(_) if argument(e).is_some() => {}
+            // A lambda's variable is no column. Each call has its own, so that
+            // one of a function around it, passed in, isn't taken for it.
+            Expr::Identifier(id) if id.value.starts_with(VARIABLE) => self.rename(id),
+            Expr::Lambda(lambda) => match &mut lambda.params {
+                OneOrManyWithParens::One(variable) => self.rename(&mut variable.name),
+                OneOrManyWithParens::Many(variables) => {
+                    for variable in variables {
+                        self.rename(&mut variable.name);
+                    }
+                }
+            },
             Expr::Identifier(id) => {
                 if self.queries == 0 {
                     self.failure = Some(invalid_identifier(&id.value));

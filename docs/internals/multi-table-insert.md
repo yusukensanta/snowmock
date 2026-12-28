@@ -22,7 +22,6 @@ The query runs once, so a random value or a sequence in it is the same for all t
 
 - A session that reads while the statement commits can see one table's new rows before another's ([transactions](transactions.md): there is no isolation). If the catalog's store itself fails between two tables, those written before stay.
 - A condition that is no boolean is `001044` as on Snowflake, but at position 0 instead of -1, and a number literal of the query is `NUMBER(38,0)` in it.
-- A sequence or `AUTOINCREMENT` value for a column that a clause leaves out is taken for every row of the query, also one that the clause doesn't take, so more values are used up. What Snowflake does isn't recorded.
 - A subquery in a `WHEN` condition works as far as the engine can plan it. Snowflake fails on some with an internal error (`IN (SELECT …)`, recorded).
 - `$1` in a condition or a value is the query's first column, as on Snowflake; in the statement's query it keeps its usual meaning.
 - With `OVERWRITE`, two tables that were made in the same microsecond share one turn. The server's clock makes that practically impossible.
@@ -30,7 +29,7 @@ The query runs once, so a random value or a sequence in it is the same for all t
 
 ## Recorded on Snowflake
 
-Run on 2026-12-26. `crates/service/tests/recorded/insert_multi.txt` holds the statements with their answers, and a test replays them; a `snowmock:` line marks a difference.
+Run on 2026-12-26, later where a point says so. `crates/service/tests/recorded/insert_multi.txt` holds the statements with their answers, and a test replays them; a `snowmock:` line marks a difference.
 
 - The values of a clause are computed for every row of the query, also one that the clause doesn't take: `WHEN k > 0 THEN INTO t VALUES (1 / k)` fails for a row with `k = 0`. An implicit conversion to the column's type happens only for the rows that are written.
 - A value or condition reads the query's columns by their names only: a qualified name, or a column of a table that the query doesn't return, is `000904`. A name that two columns have is `002028`.
@@ -38,10 +37,11 @@ Run on 2026-12-26. `crates/service/tests/recorded/insert_multi.txt` holds the st
 - `INSERT FIRST` without `WHEN` is `001034`, `ELSE` without `WHEN` `001036`, an `INTO` before the first `WHEN` `001033`, a view as a target `001759`.
 - A `VALUES` list is not a query here.
 - An aggregate in a condition or a value is `000979`, which names the query's first column as `"values"` has it, whatever the aggregate reads (2026-12-27). Window functions and aggregates in a subquery are taken. An unknown name in any condition or value is reported before it.
+- A sequence or `AUTOINCREMENT` value is taken for a column that a clause leaves out for every row of the query, also one that the clause doesn't take (2026-12-28; `tests/it/insert_multi.rs`).
+- Two tables of one name, in two schemas, have a result column each, both named `number of rows inserted into T` (2026-12-28; the same file).
 
 ## Not verified against Snowflake
 
-- [ ] The result columns when two tables of one name, in two schemas, are written. snowmock: two columns of one label.
 - [ ] `rowcount` of a driver.
 
 ## Try it
