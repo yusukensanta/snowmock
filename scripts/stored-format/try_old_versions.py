@@ -60,6 +60,24 @@ TABLES = {
     ],
 }
 
+# The same with a `VARIANT` as `n`, which a `VALUES` can't have: the row, and its value.
+FAR = "'9999-12-31 01:02:03.123456789'::timestamp_ntz"
+VARIANTS = {
+    "far in a VARIANT": [
+        {1: "'2024-01-01 01:02:03.123456789'::timestamp_ntz", 2: "'a text'", 3: "null"},
+        {4: FAR, 5: "'2024-02-02'::timestamp_ltz"},
+        {6: "'9999-12-30'::timestamp_ltz", 7: "'0001-01-02 00:00:00 +0100'::timestamp_tz"},
+    ],
+    "far in an array and an object of a VARIANT": [
+        {1: "array_construct('2024-01-01'::timestamp_ntz)", 2: "object_construct('a', 1)"},
+        {4: f"array_construct({FAR}, 1)", 5: f"object_construct('a', {FAR}, 'b', 2)"},
+    ],
+    "far removed again from a VARIANT": [
+        {1: "'2024-01-01'::timestamp_ntz"},
+        {4: FAR, 5: "'2024-02-02'::timestamp_ltz"},
+    ],
+}
+
 READS = [
     "select count(*) from {t}",
     "select i, d, s from {t} order by i",
@@ -76,7 +94,18 @@ READS = [
     "select i from {t} where s = 'a'",
 ]
 
+VARIANT_READS = [
+    "select i, typeof(n) from {t} order by i",
+    "select i, n::varchar from {t} order by i",
+    "select i, n:a, n[0], n[1], n:b from {t} order by i",
+    "select i, as_timestamp_ntz(n) from {t} order by i",
+    "select i from {t} where n:b = 2 or n[1] = 1 order by i",
+    "select i from {t} where n = '2024-01-01 01:02:03.123456789'::timestamp_ntz::variant order by i",
+    "select t.i, f.value from {t} t, lateral flatten(t.n) f order by 1, 2",
+]
+
 ROW = "7, '2025-05-05', '2025-05-05', '2025-05-05 00:00:00 +0100', '2025-05-05', 'new'"
+VARIANT_ROW = ROW.replace("'2025-05-05'", "to_variant('2025-05-05')", 1)
 
 WRITES = {
     "insert": f"insert into {{t}} select {ROW}",
@@ -165,7 +194,7 @@ def rows_of(connection: snowflake.connector.SnowflakeConnection, table: str) -> 
 
 def tables() -> Iterator[tuple[str, str, str]]:
     """The name, the kind and the statement of each table; one is only read."""
-    for k, kind in enumerate(TABLES):
+    for k, kind in enumerate([*TABLES, *VARIANTS]):
         yield f"t{k}", kind, ""
         for w, write in enumerate(WRITES):
             yield f"t{k}_w{w}", kind, write
@@ -173,17 +202,30 @@ def tables() -> Iterator[tuple[str, str, str]]:
 
 def make(connection: snowflake.connector.SnowflakeConnection) -> None:
     for name, kind, _ in tables():
-        connection.cursor().execute(f"create table {name} ({COLUMNS})")
-        for rows in TABLES[kind]:
+        variant = kind in VARIANTS
+        columns = COLUMNS.replace("n timestamp_ntz", "n variant") if variant else COLUMNS
+        connection.cursor().execute(f"create table {name} ({columns})")
+        for rows in TABLES.get(kind, []):
             connection.cursor().execute(f"insert into {name} values {rows}")
-        if kind == "far removed again":
+        for values in VARIANTS.get(kind, []):
+            rows = " union all ".join(
+                f"select {i}, to_variant({value}), '2024-01-01'::timestamp_ltz, "
+                f"'2024-01-01 00:00:00 +0100'::timestamp_tz, '2024-01-01'::date, "
+                f"'{'far' if i in (4, 6, 7) else 'a'}'"
+                for i, value in values.items()
+            )
+            connection.cursor().execute(f"insert into {name} {rows}")
+        if kind.startswith("far removed again"):
             connection.cursor().execute(f"delete from {name} where s = 'far'")
 
 
 def run(connection: snowflake.connector.SnowflakeConnection) -> dict[tuple[str, str], tuple[bool, str]]:
     answers = {}
     for name, kind, write in tables():
-        for sql in [WRITES[write]] if write else READS:
+        reads = READS + VARIANT_READS if kind in VARIANTS else READS
+        for sql in [WRITES[write]] if write else reads:
+            if kind in VARIANTS:
+                sql = sql.replace(ROW, VARIANT_ROW)
             answers[kind, write or sql] = answer(connection, sql.format(t=name))
     return answers
 
@@ -211,7 +253,7 @@ def compare(new: Path, old: Path, scratch: Path) -> bool:
         should = after[name] if ran else before[name]
         same = found[name] == should or not (found[name][0] or should[0])
         state[kind, write] = "" if same else f"  DAMAGED: {found[name][1]} and not {should[1]}"
-    for kind in TABLES:
+    for kind in [*TABLES, *VARIANTS]:
         print(f"\n  {kind}")
         for (of, sql), (ran, text) in got.items():
             if of != kind:

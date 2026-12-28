@@ -7,7 +7,7 @@
 //! only [`super::json::read`] knows ([`Typed::stored`]).
 
 use arrow::array::timezone::Tz;
-use snowmock_core::{SfResult, civil};
+use snowmock_core::civil;
 
 use crate::date_trunc::{instant, local};
 use crate::{as_text, ltz};
@@ -41,25 +41,25 @@ pub enum Typed {
     /// A `TIME`: since midnight.
     Time(i64, Scale),
     /// A `TIMESTAMP_NTZ`: the wall clock since 1970.
-    Ntz(i64, Scale),
+    Ntz(i128, Scale),
     /// A `TIMESTAMP_LTZ`: the instant, and the seconds east of UTC of the
     /// session that made the value, which is how it is printed. Some time zones
     /// had an offset with seconds before 1972.
-    Ltz(i64, i32, Scale),
+    Ltz(i128, i32, Scale),
     /// A `TIMESTAMP_TZ`: the instant and its minutes east of UTC.
-    Tz(i64, i16, Scale),
+    Tz(i128, i16, Scale),
     /// A `BINARY`.
     Binary(Vec<u8>),
 }
 
 /// The wall clock of an instant at an offset in minutes.
-fn at(instant: i64, offset: i16) -> i128 {
-    i128::from(instant) + i128::from(offset) * 60 * SECOND
+fn at(instant: i128, offset: i16) -> i128 {
+    instant + i128::from(offset) * 60 * SECOND
 }
 
 /// The seconds east of UTC of `zone` at an instant.
-pub(crate) fn offset(instant: i64, zone: Tz) -> Option<i32> {
-    let east = local(instant.into(), Some(&zone))? - i128::from(instant);
+pub(crate) fn offset(instant: i128, zone: Tz) -> Option<i32> {
+    let east = local(instant, Some(&zone))? - instant;
     i32::try_from(east / SECOND).ok()
 }
 
@@ -76,11 +76,6 @@ fn zoned(wall: i128, offset: i16) -> String {
 }
 
 impl Typed {
-    /// The nanoseconds of a timestamp as a value here holds them.
-    pub(crate) fn nanos(at: i128) -> SfResult<i64> {
-        i64::try_from(at).map_err(|_| crate::detect::wide_timestamp("in a VARIANT"))
-    }
-
     /// What `TYPEOF` answers.
     #[must_use]
     pub const fn name(&self) -> &'static str {
@@ -111,10 +106,10 @@ impl Typed {
         match self {
             Self::Date(days) => civil::date_text(*days),
             Self::Time(nanos, _) => as_text::time(i128::from(*nanos)),
-            Self::Ntz(wall, _) => as_text::timestamp(i128::from(*wall)),
+            Self::Ntz(wall, _) => as_text::timestamp(*wall),
             Self::Ltz(instant, offset, _) => {
                 let east = i128::from(*offset) * SECOND;
-                ltz::format_ltz(i128::from(*instant) + east, east)
+                ltz::format_ltz(*instant + east, east)
             }
             Self::Tz(instant, offset, _) => {
                 ltz::format_ltz(at(*instant, *offset), i128::from(*offset) * 60 * SECOND)
@@ -176,20 +171,18 @@ impl Typed {
         Some(match (target, self) {
             ("DATE", Self::Date(_)) | ("BINARY", Self::Binary(_)) => self.text(),
             ("TIME", Self::Time(nanos, _)) => civil::time_text(*nanos),
-            ("TIMESTAMP_NTZ", Self::Ntz(wall, _)) => civil::timestamp_text(i128::from(*wall)),
+            ("TIMESTAMP_NTZ", Self::Ntz(wall, _)) => civil::timestamp_text(*wall),
             ("TIMESTAMP_NTZ", Self::Tz(instant, offset, _)) => {
                 civil::timestamp_text(at(*instant, *offset))
             }
             ("TIMESTAMP_NTZ", Self::Ltz(instant, ..)) => {
-                civil::timestamp_text(local(i128::from(*instant), Some(&zone))?)
+                civil::timestamp_text(local(*instant, Some(&zone))?)
             }
             ("TIMESTAMP_LTZ" | "TIMESTAMP_TZ", Self::Ntz(wall, _)) => {
-                let instant = i64::try_from(instant(i128::from(*wall), Some(&zone))?).ok()?;
+                let instant = instant(*wall, Some(&zone))?;
                 return Self::Ltz(instant, 0, Scale::FULL).cast(target, zone);
             }
-            ("TIMESTAMP_LTZ", Self::Ltz(instant, ..) | Self::Tz(instant, ..)) => {
-                zoned(i128::from(*instant), 0)
-            }
+            ("TIMESTAMP_LTZ", Self::Ltz(instant, ..) | Self::Tz(instant, ..)) => zoned(*instant, 0),
             ("TIMESTAMP_TZ", Self::Tz(instant, offset, _)) => zoned(at(*instant, *offset), *offset),
             ("TIMESTAMP_TZ", Self::Ltz(instant, ..)) => {
                 // A `TIMESTAMP_TZ` has whole minutes.
@@ -214,6 +207,9 @@ mod tests {
             Typed::Ntz(-1, Scale(3)),
             Typed::Ltz(1_709_168_523_500_000_000, -28_800, Scale(0)),
             Typed::Tz(1_709_168_523_500_000_000, 330, Scale::FULL),
+            Typed::Ntz(253_402_214_400_000_000_001, Scale::FULL),
+            Typed::Ltz(-62_135_596_800_000_000_000, 0, Scale(3)),
+            Typed::Tz(253_402_214_400_000_000_000, -480, Scale::FULL),
             Typed::Binary(vec![0, 255]),
             Typed::Binary(Vec::new()),
         ] {

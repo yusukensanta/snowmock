@@ -390,7 +390,11 @@ mod tests {
         let functions: HashMap<_, _> = ctx.state().scalar_functions().clone();
         let own = functions
             .iter()
-            .filter(|(name, _)| name.starts_with("snowmock_"));
+            .filter(|(name, _)| name.starts_with("snowmock_"))
+            // These make the key that a value is compared or counted by, which isn't shown.
+            .filter(|(name, _)| {
+                !["snowmock_variant_key", "snowmock_variant_count_key"].contains(&name.as_str())
+            });
         let mut own: Vec<_> = own.collect();
         own.sort_by_key(|(name, _)| *name);
         let stamps = [false, true].map(|ltz| {
