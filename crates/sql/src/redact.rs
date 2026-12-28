@@ -196,7 +196,44 @@ fn written_in_strings(code: &str) -> Vec<(Range<usize>, &'static str)> {
             in_strings(code, comments, left_out, &mut found);
         }
     }
+    statement_strings(code, &mut found);
     found
+}
+
+/// [`written`] in each string that begins with `CREATE` or `ALTER`, whatever
+/// holds a quote before it.
+fn statement_strings(code: &str, found: &mut Vec<(Range<usize>, &'static str)>) {
+    let bytes = code.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let quote = bytes[at];
+        at += 1;
+        if !matches!(quote, b'\'' | b'"' | b'`') {
+            continue;
+        }
+        let rest = bytes[at..].trim_ascii_start();
+        let begins = |word: &[u8]| {
+            rest.get(..word.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(word))
+        };
+        if !(begins(b"create") || begins(b"alter")) {
+            continue;
+        }
+        let mut end = at;
+        while end < bytes.len() && bytes[end] != quote && !(quote != b'`' && bytes[end] == b'\n') {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        let mut end = end.min(bytes.len());
+        while !code.is_char_boundary(end) {
+            end += 1;
+        }
+        found.extend(
+            written(&code[at..end], true)
+                .into_iter()
+                .map(|(value, with)| (at + value.start..at + value.end, with)),
+        );
+        at = end;
+    }
 }
 
 /// One way of reading [`written_in_strings`]: with these comments, and without
@@ -212,6 +249,10 @@ fn in_strings(
     let mut parts: Vec<(usize, Range<usize>)> = Vec::new();
     let mut read = |joined: &mut String, parts: &mut Vec<(usize, Range<usize>)>| {
         for (value, with) in written(joined, true) {
+            // A reading that leaves a quote out can take code for a string.
+            if !left_out.is_empty() && with == HIDDEN_WORD {
+                continue;
+            }
             // One that is put together from two strings stays.
             let part = parts.partition_point(|(at, _)| *at <= value.start);
             if let Some((at, stands)) = part.checked_sub(1).map(|i| &parts[i])
@@ -287,40 +328,73 @@ fn written(text: &str, of_statement: bool) -> Vec<(Range<usize>, &'static str)> 
 }
 
 /// The value of `= '…'` at `from` in a text whose quotes are no longer doubled:
-/// it ends at the next quote. Two quotes there are data inside a string.
+/// it ends at the next quote. Two quotes there are data inside a string, and so
+/// is what `||` joins.
 fn lost_value(text: &str, from: usize) -> Option<(Range<usize>, bool)> {
     let rest = text[from..].trim_start().strip_prefix('=')?.trim_start();
-    let inside = rest.strip_prefix('\'').filter(|r| !r.starts_with('\''))?;
+    let (inside, quote) = match rest.strip_prefix("$$") {
+        Some(inside) => (inside, "$$"),
+        None => (
+            rest.strip_prefix('\'').filter(|r| !r.starts_with('\''))?,
+            "'",
+        ),
+    };
     let start = text.len() - inside.len();
-    Some((start..start + inside.find('\'')?, true))
+    let value = &inside[..inside.find(quote)?];
+    // And a string that ends behind the `=` is followed by the rest of its list.
+    let joined = value.trim_start().starts_with("||")
+        || value.trim_start().starts_with(')')
+        || value.trim_end().ends_with("||");
+    (!joined).then_some((start..start + value.len(), true))
+}
+
+/// The definition of an alert as v0.20.0 stored it, with the quotes in its
+/// action no longer doubled, so that it can't be read as SQL: in an action that
+/// makes or changes something or runs a text, each value in quotes of such a
+/// statement is masked, up to the next quote. Another action holds data.
+#[must_use]
+pub fn redact_stored_alert(text: &str) -> String {
+    let kept = redact_stored(text);
+    let Some(from) = action_that_can_hold_a_secret(&kept) else {
+        return kept;
+    };
+    let found = read_values(&kept[from..], true, lost_value)
+        .into_iter()
+        .map(|(value, with)| (from + value.start..from + value.end, with))
+        .collect();
+    replaced(&kept, found)
+}
+
+/// Where the first action behind a `THEN` begins that is no query and no DML.
+fn action_that_can_hold_a_secret(text: &str) -> Option<usize> {
+    let code: Vec<Token> = tokens(text)
+        .into_iter()
+        .filter(|t| t.kind != Kind::Comment)
+        .collect();
+    let is = |t: &Token, words: &[&str]| {
+        words
+            .iter()
+            .any(|w| text[t.range.clone()].eq_ignore_ascii_case(w))
+    };
+    let found = code.windows(2).find_map(|w| {
+        let acts = is(&w[1], &["ALTER", "CREATE", "EXECUTE", "BEGIN", "DECLARE"]);
+        (is(&w[0], &["THEN"]) && acts).then_some(w[1].range.start)
+    });
+    // A quote that lost its double can leave the `THEN` inside a string.
+    found.or_else(|| {
+        let upper = text.to_ascii_uppercase();
+        upper.match_indices("THEN").find_map(|(at, then)| {
+            let rest = upper[at + then.len()..].trim_start();
+            ["ALTER", "CREATE", "EXECUTE", "BEGIN", "DECLARE"]
+                .iter()
+                .any(|w| rest.starts_with(w))
+                .then_some(at)
+        })
+    })
 }
 
 /// Reads the value behind a key at a place, and whether it stands in quotes.
 type ValueAt = fn(&str, usize) -> Option<(Range<usize>, bool)>;
-
-/// The definition of an alert as v0.20.0 stored it, with the quotes of its
-/// action no longer doubled: masks what stands in an `EXECUTE IMMEDIATE '…'`
-/// there. A string elsewhere is data.
-#[must_use]
-pub fn redact_stored_alert(text: &str) -> String {
-    let kept = redact_stored_program(text, false, true, false);
-    let upper = kept.to_ascii_uppercase();
-    let found = upper
-        .match_indices("IMMEDIATE")
-        .filter(|(at, word)| {
-            upper[..*at].trim_end().ends_with("EXECUTE")
-                && upper[at + word.len()..].trim_start().starts_with('\'')
-        })
-        .take(1)
-        .flat_map(|(at, _)| {
-            let found = read_values(&kept[at..], true, lost_value);
-            found
-                .into_iter()
-                .map(move |(value, with)| (at + value.start..at + value.end, with))
-        })
-        .collect();
-    replaced(&kept, found)
-}
 
 /// [`written`], with values read by `value_at`.
 fn read_values(
@@ -1599,6 +1673,50 @@ mod tests {
             "select \"password=x'".to_string(),
         ] {
             let _ = (redact(&text), redact_for_log(&text));
+        }
+    }
+
+    /// What a fourth look found.
+    #[test]
+    fn a_statement_string_is_found_behind_any_noise() {
+        let s = dummy(19);
+        let sql = format!(
+            "create procedure c() returns string language javascript as $$ // it's\n x = /\"/g; q(\"alter user u set password = '{s}'\") $$"
+        );
+        assert!(!redact(&sql).contains(&s), "{sql}");
+        for text in [
+            "create procedure p() language python as $$\nraise ValueError(\"can't create user\", token=tok, hint=\"don't retry\")\n$$",
+            "create procedure p() language python as $$\nlog(\"it's: alter user\", password=pw) # isn't\n$$",
+            "create procedure p() language javascript as $$ return \"can't create user\" + (password=fallback) + \"isn't\"; $$",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn an_alert_whose_quotes_were_lost() {
+        let s = dummy(20);
+        for text in [
+            format!("if (exists (select 'a'b')) then alter user u set password = '{s}'"),
+            format!(
+                "if (exists (select 1)) then execute /* c */ immediate 'alter user u set password = '{s}''"
+            ),
+            format!(
+                "if (exists (select 1)) then execute immediate ('alter user u set password = '{s}'')"
+            ),
+            format!("if (exists (select 1)) then begin alter user u set password = $${s}$$; end"),
+        ] {
+            let kept = redact_stored_alert(&text);
+            assert!(!kept.contains(&s), "{text} -> {kept}");
+            assert_eq!(redact_stored_alert(&kept), kept);
+        }
+        for text in [
+            "if (exists (select 1)) then execute immediate 'insert into log values ('alter user u set password=' || current_user() || ' soon')'",
+            "if (exists (select 1)) then insert into log values ('o'clock', 'create user x password = hunter')",
+            "if (exists (select 1)) then insert into log values ('to fix: alter user b set password=' || current_user() || ' soon')",
+            "if (exists (select 1)) then insert into log values ('hint: create user x password='), ('second row')",
+        ] {
+            assert_eq!(redact_stored_alert(text), text);
         }
     }
 

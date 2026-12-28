@@ -60,6 +60,17 @@ pub(crate) fn routines(store: &dyn MetadataStore, now: Timestamp) -> SfResult<()
     Ok(())
 }
 
+/// Whether the text of a routine names another language than SQL as a string:
+/// the one right behind `LANGUAGE`.
+fn names_foreign(definition: &str) -> bool {
+    let lower = definition.to_ascii_lowercase();
+    lower.split_once("language").is_some_and(|(_, after)| {
+        let name = after.trim_start().strip_prefix('\'');
+        name.and_then(|name| name.split('\'').next())
+            .is_some_and(is_foreign)
+    })
+}
+
 /// Gives why the data directory's files can still hold what no object holds
 /// any more.
 ///
@@ -86,9 +97,7 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
         let old = routine && !properties.contains_key(routine::PARAMETERS);
         // A language written as a string was kept as none.
         let is_sql = match properties.get(routine::LANGUAGE).map(String::as_str) {
-            Some("") => !definition
-                .as_deref()
-                .is_some_and(|text| text.split('\'').any(is_foreign)),
+            Some("") => !definition.as_deref().is_some_and(names_foreign),
             language => !language.is_some_and(is_foreign),
         };
         // The body of a routine as it was, and as it is masked.
