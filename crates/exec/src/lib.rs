@@ -1429,10 +1429,9 @@ async fn plan(
             continue;
         }
         if let Err(error) = &parsed
-            && marked.is_none()
+            && retyped.untouched()
         {
-            // The one of the statement as it was written.
-            failed.get_or_insert_with(|| engine_error(error));
+            failed = Some(engine_error(error));
             if retyped.after_error(ctx).await {
                 continue;
             }

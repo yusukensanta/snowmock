@@ -54,6 +54,11 @@ impl<'a> SetTypes<'a> {
         }
     }
 
+    /// Whether the text is still the statement's own.
+    pub(crate) fn untouched(&self) -> bool {
+        self.columns.is_none()
+    }
+
     /// Changes the text for the chains of `found`: the first time it only marks
     /// the first branches, so that their numbers can be told. `false` when that
     /// gives nothing new to plan.
@@ -94,11 +99,10 @@ impl<'a> SetTypes<'a> {
     }
 
     /// What reads a set operation can fail for the type of its first branch
-    /// before there is a plan to see that in, so each is planned alone, as far as it
-    /// is converted. Whether there is a new text to plan.
+    /// before there is a plan to see that in, so each is planned alone. Whether
+    /// there is a new text to plan.
     pub(crate) async fn after_error(&mut self, ctx: &SessionContext) -> bool {
-        let known = self.columns.clone().unwrap_or_default();
-        let queries = wrap_first_branches(self.sql, &known)
+        let queries = wrap_first_branches(self.sql, &BTreeMap::new())
             .map(|marked| set_operation_queries(&marked))
             .unwrap_or_default();
         let mut found = Vec::new();
@@ -131,7 +135,7 @@ impl<'a> SetTypes<'a> {
             return Ok(false);
         }
         Err(DataFusionError::External(Box::new(SfError::not_supported(
-            "computing with a set operation whose first branch is not the timestamp that \
+            "computing with a set operation whose first branch is not the TIMESTAMP_TZ that \
              it is and doesn't name its columns",
         ))))
     }
