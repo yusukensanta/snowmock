@@ -143,6 +143,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("character_length", &[]),
     ("char_length", &[]),
     ("charindex", &[2]),
+    ("compress", &[]),
     ("concat", &[]),
     ("concat_ws", &[]),
     ("contains", &[]),

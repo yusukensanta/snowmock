@@ -36,7 +36,9 @@ In a `MERGE` every joined row of the source takes a value for a column that the 
 
 What a statement gets: the block starts at the sequence's next value, so one statement's values are contiguous and a second run continues where the first stopped (1, 6, 11, 16 and then 21, where Snowflake's documentation shows 36). That is within what Snowflake promises and is not a promise of snowmock's: tests of an application should check that values are distinct, not what they are. Rows that a later step of the plan drops (a `WHERE` above the subquery that made them) have used their values, as on Snowflake.
 
-**Order.** A `COPY` runs on one partition of the engine, so its rows take values in the order of the file and it names the first of several bad rows, as Snowflake does with a large file (recorded 2026-12-28, #1190). So does an `INSERT` that takes values, over the order that its source gives; an `INSERT ALL` or `FIRST` and the branches of a `UNION ALL` can still take them out of it.
+**Order.** A `COPY` runs on one partition of the engine, so its rows take values in the order of the file and it names the first of several bad rows, as Snowflake does with a large file (recorded 2026-12-28, #1190). So does an `INSERT` that takes values, over the order that its source gives; the branches of a `UNION ALL` can still take them out of it.
+
+An `INSERT ALL` or `FIRST` that takes values runs its source on one partition too, so the numbers follow the order of the source (#1252; on Snowflake 100,000 rows of an ordered source got 1 to 100000 in that order, recorded 2026-12-28).
 
 ## Differences
 

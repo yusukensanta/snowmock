@@ -1528,6 +1528,8 @@ impl Service {
         // Also when `EXECUTE IMMEDIATE` found the text in a variable.
         let text = text.as_deref().map(|text| self.redacted(text));
         let sql = text.as_deref().unwrap_or(sql);
+        snowmock_sql::check_binary_literals(sql)
+            .map_err(|error| self.failed_early(session, error, mode))?;
         if let Some(snowmock_sql::StatementText::File(location)) =
             snowmock_sql::execute_immediate(sql)
                 .map_err(|error| self.failed_early(session, error, mode))?
@@ -1787,6 +1789,9 @@ impl Service {
             error,
             query_id: Some(query_id.clone()),
         };
+        // Parses the text once more if it has placeholders, so while a large
+        // statement has its turn, and before the compiled one is held (#1227).
+        let bind_count = snowmock_sql::bind_count(sql);
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
         decide_transaction(sql, mode).map_err(with_id)?;
         let (compiled, copy_grants) = match compiled {
@@ -1798,8 +1803,6 @@ impl Service {
             other => (other, snowmock_sql::TableOptions::default()),
         };
         let array_bind_supported = compiled.supports_array_binding();
-        // Parses the text once more, so while a large statement has its turn.
-        let bind_count = snowmock_sql::bind_count(sql);
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
         let kind = StatementKind::of(&compiled);

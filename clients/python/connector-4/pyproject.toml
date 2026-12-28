@@ -18,11 +18,12 @@ dev = [
 package = false
 
 # Not the whole suite: the tests of what this version does in another way
-# than 5.x, which is file transfers, large array binds, errors, cancelling and
-# fetching a result by its id.
+# than 5.x, which is file transfers, large array binds, errors, cancelling,
+# polling and fetching a result by its id.
 [tool.pytest.ini_options]
 testpaths = [
     "../tests/test_cancel.py",
+    "../tests/test_in_progress.py",
     "../tests/test_date_time_binds.py",
     "../tests/test_stage_binds.py",
     "../tests/test_stage_load.py",

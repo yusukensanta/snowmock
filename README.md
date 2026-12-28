@@ -155,18 +155,20 @@ snow object list table -c snowmock --database d --schema s
 | dbt (dbt-core 1.12.8, dbt-snowflake 1.12.6) | Tested in CI with seeds, views, tables, incremental models (microbatch too), snapshots, data and unit tests, `docs generate`, `clone`, `--empty` and `--sample`. `dynamic_table` and Python models are not supported |
 | Snowflake CLI (`snow` 3.36.0) | Tested in CI with `connection`, `sql`, `stage` and `object list`, `describe`, `drop` and `create` ([above](#snowflake-cli)) |
 | SQLAlchemy (snowflake-sqlalchemy 2.1.0, with pandas and Alembic) | Tested in CI with Core and ORM statements, reflection, `MergeInto`, `CopyIntoStorage`, `read_sql`/`to_sql` and a migration |
-| Snowpark for Python (1.60.0) | Tested in CI with DataFrame operations, `save_as_table`, `merge`, `update`, `delete`, `cache_result`, asynchronous queries, reading a stage with a schema, or Parquet, CSV and JSON files with an inferred one, and closing a session. Python UDFs and stored procedures are refused; `to_pandas` differs without Arrow results (#880); the schema of files whose columns differ isn't inferred, so they give one column, with only a warning in the log (#979); other gaps are in #870 |
+| Snowpark for Python (1.60.0) | Tested in CI with DataFrame operations, `save_as_table`, `merge`, `update`, `delete`, `cache_result`, asynchronous queries, reading a stage with a schema, or Parquet, CSV and JSON files with an inferred one, and closing a session. Python UDFs and stored procedures are refused; `to_pandas` differs without Arrow results (#880); the schema of Parquet or CSV files whose columns differ isn't inferred, so they give one column, with only a warning in the log ([note](docs/internals/stages.md)); other gaps are in #870 |
 | Other clients | Not tested |
 | Databases, schemas, tables, views, `CREATE TABLE … AS SELECT`, `LIKE` and `CLONE`, `SHOW`, `DESCRIBE`, `INFORMATION_SCHEMA` | Works, with gaps ([views](docs/internals/views-and-ctas.md), [information schema](docs/internals/information-schema.md)) |
-| Queries (joins, CTEs, window functions, `QUALIFY`, `PIVOT`), `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Works, with gaps ([merge](docs/internals/merge.md), [joins](docs/internals/joins.md)) |
+| Queries (joins, CTEs, window functions, `QUALIFY`, `PIVOT`, `CONNECT BY`), `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Works, with gaps ([merge](docs/internals/merge.md), [joins](docs/internals/joins.md)) |
 | Number types, casts, arithmetic, sequences, `AUTOINCREMENT` | Compared with a real account; [differences](docs/compatibility.md) are listed |
 | `VARIANT`, `OBJECT`, `ARRAY`, `FLATTEN`, `SPLIT_TO_TABLE` | Works, with gaps; bind JSON as text, `PARSE_JSON(?)` ([note](docs/internals/semi-structured.md)) |
 | Internal stages: `PUT`, `GET`, `COPY INTO` in both directions, `write_pandas` | CSV, JSON and Parquet ([note](docs/internals/stages.md)) |
 | SQL functions and procedures, Snowflake Scripting blocks | Work ([scripting](docs/internals/scripting.md)); JavaScript, Python and other languages are stored and can't be called |
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` for one session; other sessions see uncommitted changes |
+| Cancelling and time limits | A driver's cancel, `SYSTEM$CANCEL_QUERY` and `STATEMENT_TIMEOUT_IN_SECONDS` end a statement, but not while it is being planned or once it has started to change something ([note](docs/internals/cancel.md)) |
 | Warehouses, roles, users, grants | Stored and shown; nothing runs on a warehouse and no permission is checked |
 | Streams, tasks, dynamic tables, materialized views, policies | `CREATE` succeeds, but they have no effect and can't be read or run |
-| Time Travel, external stages, geospatial functions | Not yet |
+| External stages (`URL`) | Definitions only: nothing reaches cloud storage, so their files can't be listed, loaded or queried ([decision](docs/adr/0017-external-stages-are-definitions.md)) |
+| Time Travel (`AT`, `BEFORE`), geospatial types and functions (other than `HAVERSINE`) | Not yet; `UNDROP` of a table, schema or database works |
 
 ### When something isn't supported
 
@@ -206,6 +208,7 @@ Each option can be a flag or an environment variable.
 | `--data-dir` | `SNOWMOCK_DATA_DIR` | none | Where to keep data; without it, everything is in memory and lost on exit |
 | `--log` | `SNOWMOCK_LOG` | `info` | Log filter, such as `info,snowmock_sql=debug`. `sqlparser` and `datafusion`, whose debug lines repeat statements with their secrets, stay at `warn` or below unless named |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` or `pretty` |
+| `--answer-within` | `SNOWMOCK_ANSWER_WITHIN` | `45` | Seconds after which a statement that still runs is answered as in progress, as Snowflake does; the driver then asks for its result |
 | `--shutdown-wait` | `SNOWMOCK_SHUTDOWN_WAIT` | `8` | Seconds that open statements have to end on Ctrl-C or SIGTERM. Then the server stops without them. An `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY INTO` on one table that is cut off changed nothing, but a script, an `INSERT` into several tables, `COPY INTO` a stage, the removal of files by `REMOVE` or `PURGE = TRUE`, or a `CLONE` of a database can be half done. Stay below the time after which your container runtime kills the server (10 s for `docker stop`) |
 | `--max-staged-file-size` | `SNOWMOCK_MAX_STAGED_FILE_SIZE` | `1073741824` | Bytes that one compressed CSV or JSON file, or one Parquet file, in a stage may give when it is read; a larger one fails the statement that reads it |
 | `--healthcheck` | | | Asks a running server's `/healthz` on `--port` and exits, for container health checks |

@@ -155,18 +155,20 @@ snow object list table -c snowmock --database d --schema s
 | dbt（dbt-core 1.12.8、dbt-snowflake 1.12.6） | seed、ビュー、テーブル、インクリメンタルモデル（microbatchも）、スナップショット、データテストと単体テスト、`docs generate`、`clone`、`--empty`、`--sample` を、CIでテスト。`dynamic_table` とPythonモデルは、未対応 |
 | Snowflake CLI（`snow` 3.36.0） | `connection`、`sql`、`stage`、`object list`、`describe`、`drop`、`create` を、CIでテスト（[上記](#snowflake-cli)） |
 | SQLAlchemy（snowflake-sqlalchemy 2.1.0。pandasとAlembicも） | CoreとORMの文、リフレクション、`MergeInto`、`CopyIntoStorage`、`read_sql`/`to_sql`、マイグレーションを、CIでテスト |
-| Snowpark for Python（1.60.0） | DataFrameの操作、`save_as_table`、`merge`、`update`、`delete`、`cache_result`、非同期の問い合わせ、スキーマを指定したステージの読み取り、スキーマを推論するParquet・CSV・JSONファイルの読み取り、セッションのクローズを、CIでテスト。PythonのUDFとストアドプロシージャは、断ります。`to_pandas` は、Arrow形式の結果がないため、差があります（#880）。列がファイルごとに異なる場合は、スキーマを推論せず、1列になります。ログに警告が出るだけです（#979）。ほかの不足は、#870にあります |
+| Snowpark for Python（1.60.0） | DataFrameの操作、`save_as_table`、`merge`、`update`、`delete`、`cache_result`、非同期の問い合わせ、スキーマを指定したステージの読み取り、スキーマを推論するParquet・CSV・JSONファイルの読み取り、セッションのクローズを、CIでテスト。PythonのUDFとストアドプロシージャは、断ります。`to_pandas` は、Arrow形式の結果がないため、差があります（#880）。ParquetやCSVで、列がファイルごとに異なる場合は、スキーマを推論せず、1列になります。ログに警告が出るだけです（[ノート](docs/internals/stages.md)）。ほかの不足は、#870にあります |
 | ほかのクライアント | 未テスト |
 | データベース、スキーマ、テーブル、ビュー、`CREATE TABLE … AS SELECT`、`LIKE`、`CLONE`、`SHOW`、`DESCRIBE`、`INFORMATION_SCHEMA` | 動く。不足あり（[ビュー](docs/internals/views-and-ctas.md)、[インフォメーションスキーマ](docs/internals/information-schema.md)） |
-| 問い合わせ（結合、CTE、ウィンドウ関数、`QUALIFY`、`PIVOT`）、`INSERT`、`UPDATE`、`DELETE`、`MERGE` | 動く。不足あり（[MERGE](docs/internals/merge.md)、[結合](docs/internals/joins.md)） |
+| 問い合わせ（結合、CTE、ウィンドウ関数、`QUALIFY`、`PIVOT`、`CONNECT BY`）、`INSERT`、`UPDATE`、`DELETE`、`MERGE` | 動く。不足あり（[MERGE](docs/internals/merge.md)、[結合](docs/internals/joins.md)） |
 | 数値型、キャスト、算術、シーケンス、`AUTOINCREMENT` | 実際のアカウントと比較済み。[違い](docs/compatibility.md)は、一覧にしています |
 | `VARIANT`、`OBJECT`、`ARRAY`、`FLATTEN`、`SPLIT_TO_TABLE` | 動く。不足あり。JSONは、文字列としてバインドし、`PARSE_JSON(?)` で渡します（[ノート](docs/internals/semi-structured.md)） |
 | 内部ステージ: `PUT`、`GET`、両方向の `COPY INTO`、`write_pandas` | CSV、JSON、Parquet（[ノート](docs/internals/stages.md)） |
 | SQLの関数とプロシージャ、Snowflake Scriptingのブロック | 動く（[スクリプト](docs/internals/scripting.md)）。JavaScript、Pythonなど、ほかの言語のものは、保存されるだけで、呼び出せません |
 | トランザクション | 1つのセッションの中の `BEGIN`、`COMMIT`、`ROLLBACK`。ほかのセッションからは、コミット前の変更が見えます |
+| 取り消しと時間制限 | ドライバーの取り消し、`SYSTEM$CANCEL_QUERY`、`STATEMENT_TIMEOUT_IN_SECONDS` で、文を終了できます。ただし、実行計画の作成中と、何かを変更し始めたあとは、終了できません（[ノート](docs/internals/cancel.md)） |
 | ウェアハウス、ロール、ユーザー、付与 | 保存され、表示されます。ウェアハウスの上では何も動かず、権限は確認されません |
 | ストリーム、タスク、動的テーブル、マテリアライズドビュー、ポリシー | `CREATE` は成功しますが、効果はなく、読み取りも実行もできません |
-| Time Travel、外部ステージ、地理空間関数 | 未対応 |
+| 外部ステージ（`URL`） | 定義だけです。クラウドストレージには接続しないので、そのファイルは、一覧も、取り込みも、問い合わせもできません（[決定の記録](docs/adr/0017-external-stages-are-definitions.md)） |
+| Time Travel（`AT`、`BEFORE`）、地理空間の型と関数（`HAVERSINE` 以外） | 未対応。テーブル、スキーマ、データベースの `UNDROP` は動きます |
 
 ### 対応していないものに当たったとき
 
@@ -206,6 +208,7 @@ cargo run --release -- --log-format pretty
 | `--data-dir` | `SNOWMOCK_DATA_DIR` | なし | データを保存する場所。指定しないと、すべてメモリ上にあり、終了時に失われます |
 | `--log` | `SNOWMOCK_LOG` | `info` | ログのフィルター。たとえば `info,snowmock_sql=debug`。`sqlparser` と `datafusion` は、デバッグの行に、文を秘密ごと出すので、名指ししないかぎり、`warn` 以下にとどまります |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` か `pretty` |
+| `--answer-within` | `SNOWMOCK_ANSWER_WITHIN` | `45` | まだ実行中のステートメントに、この秒数を過ぎると Snowflake と同じく「実行中」と応答します。ドライバーはその後、結果を問い合わせます |
 | `--shutdown-wait` | `SNOWMOCK_SHUTDOWN_WAIT` | `8` | Ctrl-CかSIGTERMのあと、実行中の文が終わるのを待つ秒数。過ぎると、サーバーは、それらを待たずに止まります。1つのテーブルに対する `INSERT`、`UPDATE`、`DELETE`、`MERGE`、`COPY INTO` は、途中で切られても、何も変更しません。一方、スクリプト、複数テーブルへの `INSERT`、ステージへの `COPY INTO`、`REMOVE` や `PURGE = TRUE` によるファイルの削除、データベースの `CLONE` は、途中までで終わることがあります。コンテナランタイムがサーバーを強制終了するまでの時間（`docker stop` では10秒）より、短くしてください |
 | `--max-staged-file-size` | `SNOWMOCK_MAX_STAGED_FILE_SIZE` | `1073741824` | ステージの、圧縮されたCSVかJSONのファイル1つ、またはParquetのファイル1つが、読み取り時に展開してよいバイト数。これを超えるファイルを読む文は、失敗します |
 | `--healthcheck` | | | 動作中のサーバーの `/healthz` を `--port` で確認して、終了します。コンテナのヘルスチェック用です |

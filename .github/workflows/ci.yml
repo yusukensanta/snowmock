@@ -348,6 +348,9 @@ jobs:
         working-directory: clients/terraform
         env:
           SNOWMOCK_BIN: ${{ github.workspace }}/bin/snowmock
+          # Every statement that doesn't end at once is asked for by the provider's
+          # Go driver, as after 45 seconds otherwise (#1257).
+          SNOWMOCK_ANSWER_WITHIN: "0"
 
   # The Snowflake CLI (`snow`), unmodified, against snowmock (#878).
   e2e-snowcli:
