@@ -187,11 +187,47 @@ fn one_kind<'a>(
                     (format!("{sign}{digits}"), 1)
                 }
                 Constant::Boolean(b) if booleans => (b.to_string(), 2),
-                Constant::Boolean(_) => return None,
+                // Bytes go to a binary column as they are ([`bytes`]).
+                Constant::Boolean(_) | Constant::Hex(_) => return None,
             };
             (*kind.get_or_insert(this) == this).then_some(Some(text))
         })
         .collect()
+}
+
+/// The values of one column of a `VALUES` list as bytes, if each is `NULL` or
+/// `X'..'` with two digits a byte. The engine reads the rest: an odd number of
+/// digits, which it takes too, and bytes beside another kind.
+fn bytes<'a>(cells: impl Iterator<Item = Constant<'a>>) -> Option<Vec<Value>> {
+    let digit = |d: u8| char::from(d).to_digit(16);
+    cells
+        .map(|cell| match cell {
+            Constant::Null => Some(Value::Null),
+            Constant::Hex(digits) if digits.len() % 2 == 0 => digits
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok())
+                .collect::<Option<Vec<u8>>>()
+                .map(Value::Binary),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The values of one column of the table that [`CatalogExec::held_values`]
+/// holds.
+enum ColumnValues<'a> {
+    Texts(Cow<'a, [Option<String>]>),
+    Bytes(Vec<Value>),
+}
+
+impl ColumnValues<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Texts(texts) => texts.len(),
+            Self::Bytes(values) => values.len(),
+        }
+    }
 }
 
 /// A table of the statement's own that is listed while this lives: the
@@ -803,12 +839,14 @@ impl CatalogExec<'_> {
         if semi_structured {
             return Ok(None);
         }
-        let columns: Vec<Cow<'_, [Option<String>]>> = if let Some(binds) = source.placeholder_row()
-        {
+        let mut columns: Vec<ColumnValues<'_>> = if let Some(binds) = source.placeholder_row() {
             let Some(columns) = self.text_arrays(&binds) else {
                 return Ok(None);
             };
-            columns.into_iter().map(Cow::Borrowed).collect()
+            columns
+                .into_iter()
+                .map(|values| ColumnValues::Texts(Cow::Borrowed(values)))
+                .collect()
         } else {
             // Arrays that no placeholder uses still decide what the list
             // inserts, or that it is refused.
@@ -822,32 +860,49 @@ impl CatalogExec<'_> {
             if rows.iter().any(|row| row.len() != positions.len()) {
                 return Ok(None);
             }
-            let columns: Option<Vec<_>> = positions
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| one_kind(rows.iter().map(|row| row[i]), table.columns[p].ty))
-                .collect();
-            let Some(columns) = columns else {
-                return Ok(None);
-            };
-            columns.into_iter().map(Cow::Owned).collect()
+            let mut columns = Vec::with_capacity(positions.len());
+            for (i, &p) in positions.iter().enumerate() {
+                let cells = rows.iter().map(|row| row[i]);
+                let ty = table.columns[p].ty;
+                let hex = |cell: Constant<'_>| matches!(cell, Constant::Hex(_));
+                let column = if matches!(ty, SfType::Binary { .. }) && cells.clone().any(hex) {
+                    bytes(cells).map(ColumnValues::Bytes)
+                } else {
+                    one_kind(cells, ty).map(|t| ColumnValues::Texts(Cow::Owned(t)))
+                };
+                let Some(column) = column else {
+                    return Ok(None);
+                };
+                columns.push(column);
+            }
+            columns
         };
-        let rows = columns.first().map_or(0, |c| c.len());
+        let count = columns.len();
+        let rows = columns.first().map_or(0, ColumnValues::len);
         if rows == 0 {
             return Ok(None);
         }
-        let held = columns.iter().enumerate().map(|(i, values)| {
+        let held = columns.iter_mut().enumerate().map(|(i, values)| {
+            let (ty, values) = match values {
+                ColumnValues::Texts(texts) => (SfType::TEXT, HeldColumn::Texts(texts)),
+                ColumnValues::Bytes(bytes) => {
+                    let ty = SfType::Binary {
+                        length: MAX_BINARY_LENGTH,
+                    };
+                    (ty, HeldColumn::Values(std::mem::take(bytes)))
+                }
+            };
             let column = ColumnSpec {
                 id: 0,
                 name: format!("$c{i}"),
-                ty: SfType::TEXT,
+                ty,
                 nullable: true,
                 fill: None,
             };
-            (column, HeldColumn::Texts(values))
+            (column, values)
         });
         let held = held.collect();
-        let items: Vec<String> = (0..columns.len()).map(|i| format!("\"$c{i}\"")).collect();
+        let items: Vec<String> = (0..count).map(|i| format!("\"$c{i}\"")).collect();
         let sql = format!("SELECT {} FROM {}", items.join(", "), records_from(None));
         let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
             return Err(SfError::internal("the values of an INSERT are no query"));

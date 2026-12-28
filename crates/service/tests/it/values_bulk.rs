@@ -222,3 +222,70 @@ fn an_insert_of_literal_rows_scans_nothing() {
         assert_eq!(out.scan, None, "{sql}");
     }
 }
+
+/// Binary literals, as a driver writes `bytes`, alone, with each other and
+/// with what else a column can hold, in both input formats.
+#[test]
+fn binary_literals() {
+    let cells = [
+        "NULL", "X''", "X'41'", "X'4142'", "x'6a6B'", "X'ABC'", "X'ZZ'", "'41'", "''", "1",
+    ];
+    let session = Session::new();
+    let mut seen = String::new();
+    for format in ["HEX", "BASE64"] {
+        session.answer(&format!(
+            "alter session set binary_input_format = '{format}'"
+        ));
+        for ty in ["binary", "binary(1)", "varchar", "number", "variant"] {
+            session.answer(&format!("create or replace table t (c {ty})"));
+            for first in cells {
+                for second in cells {
+                    session.answer("truncate table t");
+                    let done =
+                        session.answer(&format!("insert into t values ({first}), ({second})"));
+                    let stored = session.answer("select c::varchar from t");
+                    writeln!(
+                        seen,
+                        "{format} {ty} <- {first}, {second}: {done} => {stored}"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    // The row that is too long, far down.
+    session.answer("create or replace table t (id int, c binary(1) not null)");
+    for bad in ["X'4142'", "NULL"] {
+        let rows: Vec<String> = (0..5000)
+            .map(|i| {
+                let cell = if i == 4000 { bad } else { "X'41'" };
+                format!("({i}, {cell})")
+            })
+            .collect();
+        let done = session.answer(&format!("insert into t values {}", rows.join(", ")));
+        let count = session.answer("select count(*) from t");
+        writeln!(seen, "{bad} in row 4000: {done} => {count}").unwrap();
+    }
+    insta::assert_snapshot!(seen);
+}
+
+/// The bytes are stored as written whatever the output format is, as Snowflake
+/// does (recorded 2026-12-28). The engine's way for a `VALUES` list did not
+/// (#1230).
+#[test]
+fn binary_literals_with_base64_output() {
+    let session = Session::new();
+    session.answer("create table t (c binary)");
+    session.answer("alter session set binary_output_format = 'BASE64'");
+    for cells in ["(X'41')", "(X'000000'), (NULL)"] {
+        session.answer("truncate table t");
+        session.answer(&format!("insert into t values {cells}"));
+        let stored = session.answer("select hex_encode(c) from t where c is not null");
+        let expected = if cells.contains("41") {
+            "\"41\""
+        } else {
+            "\"000000\""
+        };
+        assert_eq!(stored, expected, "{cells}");
+    }
+}
