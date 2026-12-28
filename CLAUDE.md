@@ -65,7 +65,9 @@ refused(storage): a Parquet file in a stage that gives more than 1 GiB when read
 END_COMMIT_OVERRIDE
 ```
 
-Write a note for the user of the last release: what they see, not what the code does. A statement that failed and now runs needs no note. A note forgotten can be added to the body of the merged PR until the release PR is merged; release-please reads it at its next run. Whoever merges checks that the block is there when the PR says an answer changes. Don't write the two marker lines anywhere else in a PR body.
+Write a note for the user of the last release: what they see, not what the code does. A statement that failed and now runs needs no note. A note forgotten can be added to the body of the merged PR until the release PR is merged; release-please reads it at the next push to `main`.
+
+release-please drops notes without an error when the block is malformed, so keep to the form: the title first (with its `!` when it has one; without the title the change itself leaves the changelog and the version may not rise), every note on one line of its own with `type(scope): `, an empty line between them, and nothing else in the block. After the merge, look for the note in the release PR. Whoever merges checks that the block is there when the PR says an answer changes. Don't write the two marker lines anywhere else in a PR body.
 
 ## Where things are
 
