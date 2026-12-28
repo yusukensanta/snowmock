@@ -7,6 +7,11 @@
 //! - A `NUMBER` compared with a `FLOAT` is compared as a `FLOAT` (recorded on
 //!   Snowflake 2026-12-23). The engine would take both to `DECIMAL(30,15)`,
 //!   which fails for a large `FLOAT`.
+//! - A text compared with a `NUMBER` is read exactly: a literal by its own
+//!   digits, any other with five places or those of the number if it has more,
+//!   as `NUMBER(18,s)` beside a literal and `NUMBER(38,s)` beside anything
+//!   else (recorded 2026-12-28, #1237). The engine would round it to the
+//!   number's scale, so `'1.6' = 1 + 1` was true.
 
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
@@ -18,7 +23,9 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Projection, Subquery};
 
+use crate::arith::{self, Operand, operand};
 use crate::ltz::{input_schema, map_named};
+use crate::{comparisons, mixed_texts};
 
 /// Whether values of these types are numbers, some of them fixed-point and
 /// some floating-point.
@@ -45,6 +52,61 @@ pub(crate) fn to_floats(values: &mut [&mut Expr], schema: &DFSchema) -> Result<b
     Ok(true)
 }
 
+/// The places a text that isn't a literal is read with, at least.
+const TEXT_SCALE: u8 = 5;
+/// The digits it is read with beside a number literal, and beside any other.
+const BESIDE_LITERAL: u8 = 18;
+const BESIDE_VALUE: u8 = 38;
+
+/// `values`, which are compared, with each text cast to a number if the others
+/// are fixed-point ones ([`number_for_text`]).
+fn texts_to_numbers(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
+    let mut texts = Vec::new();
+    let (mut scale, mut literals, mut numbers) = (TEXT_SCALE, true, false);
+    for (at, value) in values.iter().enumerate() {
+        let ty = value.type_of(schema)?;
+        if ty.is_string() {
+            texts.push(at);
+        } else if let Some(Operand::Number((_, s))) = operand(value, schema) {
+            numbers = true;
+            scale = scale.max(s);
+            literals &= matches!(value, Expr::Literal(..));
+        } else if ty != DataType::Null {
+            return Ok(false);
+        }
+    }
+    if !numbers || texts.is_empty() {
+        return Ok(false);
+    }
+    for at in texts {
+        if let Some(value) = values.get_mut(at) {
+            let ty = number_for_text(value, scale, literals)?;
+            **value = Expr::Cast(Cast::new(Box::new(std::mem::take(*value)), ty));
+        }
+    }
+    Ok(true)
+}
+
+/// The type `text` is read as beside numbers of up to `scale` places.
+pub(crate) fn number_for_text(text: &Expr, scale: u8, literals: bool) -> Result<DataType> {
+    if let Some(fixed) = mixed_texts::digits(text) {
+        return arith::decimal(fixed);
+    }
+    let precision = if literals && scale == TEXT_SCALE {
+        BESIDE_LITERAL
+    } else {
+        BESIDE_VALUE
+    };
+    // A literal that writes no number fails when it is cast.
+    arith::decimal((precision, scale.min(BESIDE_VALUE - 1)))
+}
+
+/// [`texts_to_numbers`] and then [`to_floats`].
+fn compared(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
+    let numbers = texts_to_numbers(values, schema)?;
+    Ok(to_floats(values, schema)? || numbers)
+}
+
 fn float(expr: &mut Expr) {
     *expr = Expr::Cast(Cast::new(Box::new(std::mem::take(expr)), DataType::Float64));
 }
@@ -57,7 +119,7 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         // A join's keys are pairs of expressions, compared with each other.
         if let LogicalPlan::Join(join) = &mut node.data {
             for (left, right) in &mut join.on {
-                node.transformed |= to_floats(&mut [left, right], &schema)?;
+                node.transformed |= compared(&mut [left, right], &schema)?;
             }
         }
         Ok(node)
@@ -65,35 +127,27 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
-/// [`to_floats`] for the value of an `IN`, `ANY` or `ALL` and the column its
+/// [`compared`] for the value of an `IN`, `ANY` or `ALL` and the column its
 /// subquery gives.
-fn subquery_to_floats(
-    value: &mut Expr,
-    subquery: &mut Subquery,
-    schema: &DFSchema,
-) -> Result<bool> {
+fn subquery_compared(value: &mut Expr, subquery: &mut Subquery, schema: &DFSchema) -> Result<bool> {
     let plan = Arc::clone(&subquery.subquery);
     let mut columns = plan.schema().iter();
     let (Some((qualifier, field)), None) = (columns.next(), columns.next()) else {
         return Ok(false);
     };
-    let ty = value.type_of(schema)?;
-    if !float_meets_number(&[ty.clone(), field.data_type().clone()]) {
-        return Ok(false);
-    }
-    if ty != DataType::Float64 {
-        float(value);
-    }
-    if field.data_type() != &DataType::Float64 {
-        let mut column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        float(&mut column);
-        let column = column.alias_qualified(qualifier.cloned(), field.name());
+    let mut joined = schema.clone();
+    joined.merge(plan.schema());
+    let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+    let mut cast = column.clone();
+    let changed = compared(&mut [value, &mut cast], &joined)?;
+    if cast != column {
+        let cast = cast.alias_qualified(qualifier.cloned(), field.name());
         subquery.subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(
-            vec![column],
+            vec![cast],
             Arc::clone(&plan),
         )?));
     }
-    Ok(true)
+    Ok(changed)
 }
 
 fn coerce(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
@@ -111,9 +165,14 @@ fn coerce(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::BinaryExpr(b)
             if b.op.supports_propagation() && !matches!(b.op, Operator::And | Operator::Or) =>
         {
-            to_floats(&mut [b.left.as_mut(), b.right.as_mut()], schema)?
+            let values = &mut [b.left.as_mut(), b.right.as_mut()];
+            if comparisons::is_comparison(b.op) {
+                compared(values, schema)?
+            } else {
+                to_floats(values, schema)?
+            }
         }
-        Expr::Between(b) => to_floats(
+        Expr::Between(b) => compared(
             &mut [b.expr.as_mut(), b.low.as_mut(), b.high.as_mut()],
             schema,
         )?,
@@ -121,16 +180,16 @@ fn coerce(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             let mut values: Vec<&mut Expr> = std::iter::once(list.expr.as_mut())
                 .chain(&mut list.list)
                 .collect();
-            to_floats(&mut values, schema)?
+            compared(&mut values, schema)?
         }
-        Expr::InSubquery(s) => subquery_to_floats(&mut s.expr, &mut s.subquery, schema)?,
-        Expr::SetComparison(s) => subquery_to_floats(&mut s.expr, &mut s.subquery, schema)?,
+        Expr::InSubquery(s) => subquery_compared(&mut s.expr, &mut s.subquery, schema)?,
+        Expr::SetComparison(s) => subquery_compared(&mut s.expr, &mut s.subquery, schema)?,
         Expr::Case(case) => match &mut case.expr {
             Some(operand) => {
                 let mut values: Vec<&mut Expr> = std::iter::once(operand.as_mut())
                     .chain(case.when_then_expr.iter_mut().map(|(w, _)| w.as_mut()))
                     .collect();
-                to_floats(&mut values, schema)?
+                compared(&mut values, schema)?
             }
             None => false,
         },

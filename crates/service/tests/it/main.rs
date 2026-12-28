@@ -88,6 +88,7 @@ mod task_columns;
 mod tasks;
 mod temporary_views;
 mod text_beside_numbers;
+mod text_compared;
 mod timestamp_tz_columns;
 mod typed_texts;
 mod undrop;
