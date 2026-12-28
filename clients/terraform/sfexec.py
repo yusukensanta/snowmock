@@ -12,17 +12,25 @@ import sys
 import urllib.request
 
 
-def post(port, path, body, token=None):
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=gzip.compress(json.dumps(body).encode()),
-        headers={"Content-Type": "application/json", "Content-Encoding": "gzip", "Accept": "application/json"},
-        method="POST",
-    )
+def send(port, path, token=None, body=None):
+    """Sends `body`, or asks `path` when there is none."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"Accept": "application/json"})
+    if body is not None:
+        req.data = gzip.compress(json.dumps(body).encode())
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Content-Encoding", "gzip")
     if token:
         req.add_header("Authorization", f'Snowflake Token="{token}"')
-    with urllib.request.urlopen(req, timeout=10) as res:
-        out = json.load(res)
+    # Longer than the server holds a request.
+    with urllib.request.urlopen(req, timeout=60) as res:
+        return json.load(res)
+
+
+def post(port, path, body, token=None):
+    out = send(port, path, token, body)
+    # A statement that still runs: its result is asked for.
+    while out.get("code") == "333333":
+        out = send(port, out["data"]["getResultUrl"], token)
     if not out.get("success"):
         sys.exit(f"{path}: {out.get('code')} {out.get('message')}")
     return out["data"]
