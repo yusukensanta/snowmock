@@ -135,6 +135,9 @@ const TEXT: &[(&str, &[usize])] = &[
     ("bitnot", &[]),
     ("bitshiftleft", &[]),
     ("bitshiftright", &[]),
+    ("getbit", &[]),
+    ("bitmap_bucket_number", &[]),
+    ("bitmap_bit_position", &[]),
     ("width_bucket", &[]),
     ("btrim", &[]),
     ("character_length", &[]),
@@ -251,6 +254,10 @@ const FLOAT: &[&str] = &[
 
 /// How the function `name` reads its argument at `place`.
 fn reads(name: &str, place: usize) -> Option<As> {
+    // One argument is a number; of the other only whether it is NULL counts.
+    if let "regr_valx" | "regr_valy" = name {
+        return (place == usize::from(name == "regr_valx")).then_some(As::Float);
+    }
     if FLOAT.contains(&name) {
         return Some(As::Float);
     }
