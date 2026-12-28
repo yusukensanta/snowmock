@@ -9,7 +9,6 @@ use clap::Parser;
 use snowmock_core::stack;
 use snowmock_server::Config;
 use snowmock_server::config::LogFormat;
-use tracing_subscriber::EnvFilter;
 
 /// Minimal HTTP probe so distroless images can run a health check without curl.
 fn healthcheck(port: u16) -> ExitCode {
@@ -34,7 +33,7 @@ fn main() -> anyhow::Result<ExitCode> {
         return Ok(healthcheck(config.port));
     }
 
-    let filter = EnvFilter::try_new(&config.log)?;
+    let filter = snowmock_server::log_filter(&config.log)?;
     match config.log_format {
         LogFormat::Json => tracing_subscriber::fmt()
             .json()
