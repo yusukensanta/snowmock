@@ -8,7 +8,7 @@
 
 `snowmock-service` (`get_ddl.rs`) writes the text from the catalog; `snowmock-sql` (`ddl_text.rs`) has the forms of default expressions and finds a view's query in the stored statement. It covers `TABLE`, `VIEW` (either word finds a table or a view), `SCHEMA`, `DATABASE`, `SEQUENCE`, `FILE_FORMAT`, `FUNCTION`, `PROCEDURE`, `STREAM`, `TASK` and `PIPE`. What isn't of a function, procedure, stream, task or pipe is recorded on 2026-12-26:
 
-- A table has its columns (with `NOT NULL`, `DEFAULT` or `autoincrement`, `COMMENT`), then its unique keys, its primary key and its foreign keys. `CLUSTER BY` is as written, with its `LINEAR` when the statement had one (recorded 2026-12-27; a table of an earlier version is written without it), and a permanent table of a transient schema is `TRANSIENT`. The retention time, change tracking and the comments of keys are not written.
+- A table has its columns (with `NOT NULL`, `DEFAULT` or `autoincrement`, `COMMENT`), then its unique keys, its primary key and its foreign keys (not one whose key or table is gone, recorded 2026-12-28). `CLUSTER BY` is as written, with its `LINEAR` when the statement had one (recorded 2026-12-27; a table of an earlier version is written without it), and a permanent table of a transient schema is `TRANSIENT`. The retention time, change tracking and the comments of keys are not written.
 - A name is quoted when it isn't upper-case letters, digits, `_` and `$`, or is one of the words that Snowflake quotes.
 - A sequence is written without its comment.
 - A schema is its sequences, tables, views, file formats, functions, procedures, streams, pipes and tasks, each by name (temporary tables first, overloads by their argument types), without stages. A database is its schemas. The order is by name also where a foreign key points to a later table, or a task comes after a later one, so such a text fails when run, as Snowflake's order makes it.
@@ -35,7 +35,6 @@ A type that there is no text of is `002030`, a stage too (recorded 2026-12-27): 
 
 - `PRIMARY` and `FOREIGN` are quoted as column names, which the parser here needs (Snowflake's form is not recorded).
 - A value of a file format written as a word without quotes comes back in upper case (`compression = gzip` is `COMPRESSION = GZIP`, `type = json` is `TYPE = JSON`); Snowflake keeps the case.
-- A foreign key whose referenced key was dropped is still written, and the text then fails to run.
 - `GET_DDL` works as an item of a `SELECT` without a table, with constant arguments. It is not available in `SET`, a view or a query over a table.
 - `'ROLE'` is `002030`, and `002043` on Snowflake.
 - Warehouses and the other types are refused (`SNOWMOCK-0001`), and so is a schema or database that holds one (stages aside). So are temporary file formats, options that are not recorded, a quote inside an item of `NULL_IF`, and views other than plain and `SECURE` ones.
@@ -45,7 +44,7 @@ A type that there is no text of is `002030`, a stage too (recorded 2026-12-27): 
 - A task whose body is a block is written without `$$`, as on Snowflake, and the text runs here as a statement of its own, in a scripting block and in a script file (#998, #1039).
 - A function or procedure is refused when the text would leave something out: a language other than SQL, JavaScript and Python, a clause that snowmock keeps no facts of (`IMPORTS`, `SECRETS`, `EXTERNAL_ACCESS_INTEGRATIONS`, `LOG_LEVEL` and the like), an external or data metric function, or a property set later with `ALTER`. One made by an earlier version, whose text can't be read again, is refused too.
 - A string without a length that is written as `VARCHAR(134217728)` in what is returned is written as `VARCHAR`.
-- A default, of a column or an argument, is written in Snowflake's form for literals, calls of functions, operators, casts, `NOT`, the current date and time and `<sequence>.NEXTVAL`. Others stay as written: Snowflake rewrites some (`CASE`, `IFF`, `TO_*`) into forms of its own.
+- A default, of a column or an argument, is written in Snowflake's form for literals, calls of functions, operators, casts, `NOT`, the current date and time and `<sequence>.NEXTVAL`, and for the rewrites recorded on 2026-12-28 (`COALESCE` of up to 32 values, `NVL2` of a number, `TO_*`; `TO_DATE`, `TO_TIME` and `TO_TIMESTAMP` of a string only). Others stay as written, `CASE` among them, which Snowflake writes with functions of its own (`CASE_FLATTENED`). A new table keeps these forms, so `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show them too, as `DESCRIBE` does on Snowflake.
 - Not recorded: the text of a transient database or a database with a comment. A temporary view is written like any view; the text of a schema has it and then the permanent view that it hides, as on Snowflake (recorded 2026-12-27).
 
 ## Try it

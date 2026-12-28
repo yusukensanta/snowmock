@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use snowmock_catalog::constraint::{Constraint, ConstraintKind, SYSTEM_NAME};
+use snowmock_catalog::constraint::{Constraint, ConstraintKind, SYSTEM_NAME, is_alive};
 use snowmock_catalog::model::does_not_exist;
 use snowmock_catalog::object_types::{OBJECT_TYPES, Scope};
 use snowmock_catalog::{CatalogObject, ColumnDef, ObjectKey, Table, TableKind, typed};
@@ -421,9 +421,16 @@ impl CatalogExec<'_> {
             format!(" cluster by {}", &key[listed.map_or(0, str::len)..])
         });
         let mut lines: Vec<String> = table.columns.iter().map(column_ddl).collect();
-        let keys = &table.constraints;
+        // A foreign key goes with what it referred to (recorded). The catalog
+        // keeps it, so that `UNDROP` can bring it back.
+        let mut keys = Vec::with_capacity(table.constraints.len());
+        for key in &table.constraints {
+            if is_alive(self.store, key)? {
+                keys.push(key);
+            }
+        }
         for kind in [0, 1, 2] {
-            for key in keys {
+            for &key in &keys {
                 if rank(key) == kind {
                     lines.push(key_ddl(key));
                 }
