@@ -221,7 +221,10 @@ impl ScalarUDFImpl for Text {
             // A date has one text, which the engine writes otherwise.
             let text = if array.data_type() == &DataType::Date32 {
                 to_text(&array)?
-            } else if let Some(Stamp::Ntz | Stamp::Ltz) = Stamp::of(array.data_type()) {
+            } else if Stamp::of(array.data_type()) == Some(Stamp::Ltz) {
+                // The text has no zone to say which instant it is.
+                return internal_err!("the exact text of a TIMESTAMP_LTZ");
+            } else if Stamp::of(array.data_type()) == Some(Stamp::Ntz) {
                 // The engine's text has every digit.
                 let own = instants::to_engine(instants::values(&array)?.map(Ok), ltz::overflow)?;
                 cast(&own, &DataType::Utf8)?

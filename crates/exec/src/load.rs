@@ -1213,15 +1213,19 @@ pub fn parquet(
     let types = schema
         .fields()
         .iter()
-        .map(|f| f.data_type().clone())
-        .collect();
+        .map(|f| match f.data_type() {
+            // Such as a UUID: 16 bytes are a timestamp to the engine only.
+            DataType::FixedSizeBinary(_) => DataType::Binary,
+            ty => ty.clone(),
+        })
+        .collect::<Vec<_>>();
     let mut rows = 0;
     for batch in batches {
         rows += batch.num_rows();
         for (at, (name, column)) in names.iter().zip(batch.columns()).enumerate() {
             if wanted(name) {
                 values[at].extend(column_text(file, name, column, binary_as_text)?);
-                if instants::is_temporal(column.data_type()) {
+                if instants::is_temporal(&types[at]) {
                     moments[at].push(column.clone());
                 }
             }
