@@ -108,8 +108,12 @@ fn wrap(query: &mut Query) {
 fn counts_in_hierarchy(query: &Query) -> bool {
     let mut queries = Queries::default();
     let _ = Visit::visit(query, &mut queries);
-    // The source, and the `WITH` queries that it reads, by name.
-    let mut names = vec![SOURCE.to_string()];
+    // The source, the subqueries of the condition and the `WITH` queries that
+    // they read, by name.
+    let mut names: Vec<String> = (queries.0.iter())
+        .filter(|(of, _)| of.starts_with(SOURCE))
+        .map(|(of, _)| of.clone())
+        .collect();
     let mut next = 0;
     while let Some(name) = names.get(next).cloned() {
         next += 1;
