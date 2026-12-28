@@ -77,6 +77,7 @@ mod round_scale;
 mod routine_grants;
 mod savepoints;
 mod scripting;
+mod secrets_in_programs;
 mod set_no_rows;
 mod show_functions;
 mod sql_functions;

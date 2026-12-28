@@ -8,7 +8,7 @@
 //! Every implementation must pass the same conformance tests (`tests` module of
 //! this crate), so the two never drift apart.
 
-use snowmock_core::SfResult;
+use snowmock_core::{SfError, SfResult};
 use std::collections::BTreeMap;
 
 use snowmock_core::Timestamp;
@@ -196,13 +196,17 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Gives the properties and the definition of every generic object, the
     /// dropped ones too, to `change`, which says whether it changed them. A
     /// store that keeps files then leaves nothing of the old texts in them.
+    /// Of an object whose properties can't be read, only the definition is
+    /// changed. Gives why old texts can still be in the files, although no
+    /// object holds them any more.
     ///
     /// # Errors
-    /// When the store can't be read or written.
-    fn rewrite_object_texts(&self, change: &mut TextChange<'_>) -> SfResult<()> {
+    /// When the store can't be read or written, so that objects hold them
+    /// still.
+    fn rewrite_object_texts(&self, change: &mut TextChange<'_>) -> SfResult<Option<SfError>> {
         // What is in memory only was made by this version.
         let _ = change;
-        Ok(())
+        Ok(None)
     }
 
     /// Appends partitions to a table (a new table version). Errors with 002003
