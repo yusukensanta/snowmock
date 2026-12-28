@@ -21,7 +21,71 @@ pub(super) fn exists_as(name: &str, kind: &str) -> SfError {
     )
 }
 
+/// The kinds that snowmock keeps as objects and that share their names with
+/// tables and views, as a permanent table does: a temporary table or view
+/// can have the name of one, and the other way round (recorded 2026-12-28).
+pub(super) const LIKE_TABLES: [&str; 3] = ["DYNAMIC TABLE", "EVENT TABLE", "MATERIALIZED VIEW"];
+
 impl CatalogExec<'_> {
+    /// The one of [`LIKE_TABLES`] that has the name `name`, as `001998` names
+    /// it, `but` aside.
+    fn like_table_named(
+        &self,
+        [database, schema, name]: [&str; 3],
+        but: &str,
+    ) -> SfResult<Option<String>> {
+        for kind in LIKE_TABLES.into_iter().filter(|kind| *kind != but) {
+            let key = ObjectKey {
+                kind: kind.to_string(),
+                database: Some(database.to_string()),
+                schema: Some(schema.to_string()),
+                name: name.to_string(),
+                signature: String::new(),
+            };
+            if self.store.object(&key)?.is_some() {
+                return Ok(Some(kind.replace(' ', "_")));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `DROP TABLE` also drops a dynamic or event table (recorded
+    /// 2026-12-28). Returns whether there was one.
+    pub(super) fn drop_as_table(&self, [database, schema, name]: [&str; 3]) -> SfResult<bool> {
+        for kind in ["DYNAMIC TABLE", "EVENT TABLE"] {
+            let key = ObjectKey {
+                kind: kind.to_string(),
+                database: Some(database.to_string()),
+                schema: Some(schema.to_string()),
+                name: name.to_string(),
+                signature: String::new(),
+            };
+            if self.store.drop_object(&key, self.now)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What keeps one of [`LIKE_TABLES`], or a permanent view, from getting
+    /// the name of `key`: a permanent table or view, or one of the others.
+    pub(super) fn name_holder(&self, key: &ObjectKey) -> SfResult<Option<String>> {
+        let (Some(database), Some(schema)) = (&key.database, &key.schema) else {
+            return Ok(None);
+        };
+        let name = [database.as_str(), schema.as_str(), key.name.as_str()];
+        if key.kind != "VIEW" {
+            if self.has_table_of(TableKind::Permanent, (name[0], name[1], name[2]))? {
+                return Ok(Some("TABLE".into()));
+            }
+            let view = views::key(&name.map(str::to_string));
+            if self.store.permanent_object(&view)?.is_some() {
+                return Ok(Some("VIEW".into()));
+            }
+        }
+        self.like_table_named(name, &key.kind)
+    }
+
     /// The columns of `source` when `LIKE` names a view: their types,
     /// nullability and comments come along (recorded 2026-12-26).
     pub(super) fn view_as_source(&self, source: &ObjName) -> SfResult<Option<Vec<ColumnDef>>> {
@@ -42,7 +106,7 @@ impl CatalogExec<'_> {
         }))
     }
 
-    /// A table and a view share their names; only a temporary one hides the
+    /// A table and a view share their names, and so do [`LIKE_TABLES`]; only a temporary one hides the
     /// other (recorded 2026-12-26). So a temporary table can't be made beside a
     /// temporary view, nor a permanent table beside a permanent view.
     pub(crate) fn check_no_view(&self, kind: TableKind, name: [&str; 3]) -> SfResult<()> {
@@ -54,24 +118,35 @@ impl CatalogExec<'_> {
         } else {
             self.store.permanent_object(&key)?
         };
-        match found {
-            Some(_) => Err(exists_as(name[2], "VIEW")),
-            None => Ok(()),
+        if found.is_some() {
+            return Err(exists_as(name[2], "VIEW"));
         }
+        if kind != TableKind::Temporary
+            && let Some(other) = self.like_table_named(name, "")?
+        {
+            return Err(exists_as(name[2], &other));
+        }
+        Ok(())
     }
 
-    /// Whether `object`, renamed, is a view that would take the name of a table.
-    /// A temporary one can't take that of a permanent table either.
+    /// Whether `object`, renamed, would take the name of a table, a view or
+    /// one of [`LIKE_TABLES`]. A temporary view can't take that of a permanent
+    /// table either, but can that of the others.
     pub(super) fn table_has_name_of(&self, object: &CatalogObject) -> SfResult<bool> {
         let key = &object.key;
+        if LIKE_TABLES.contains(&key.kind.as_str()) {
+            return Ok(self.name_holder(key)?.is_some());
+        }
         let (true, Some(database), Some(schema)) = (key.kind == "VIEW", &key.database, &key.schema)
         else {
             return Ok(false);
         };
         let name = (database.as_str(), schema.as_str(), key.name.as_str());
-        Ok(self.has_table_of(TableKind::Permanent, name)?
-            || (is_temporary("VIEW", &object.properties)
-                && self.has_table_of(TableKind::Temporary, name)?))
+        if is_temporary("VIEW", &object.properties) {
+            return Ok(self.has_table_of(TableKind::Permanent, name)?
+                || self.has_table_of(TableKind::Temporary, name)?);
+        }
+        Ok(self.has_table_of(TableKind::Permanent, name)? || self.name_holder(key)?.is_some())
     }
 
     /// As [`Self::check_no_view`] for a rename, which fails in other words.
@@ -115,6 +190,7 @@ impl CatalogExec<'_> {
         if self.is_information_schema(database, schema)?
             || self.store.schema(database, schema)?.is_none()
             || self.has_table_of(beside(temporary), (database, schema, &key.name))?
+            || (!temporary && self.name_holder(&key)?.is_some())
             || (exists && *mode != CreateMode::Replace)
         {
             return Ok(());

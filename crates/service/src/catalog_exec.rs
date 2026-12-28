@@ -1263,6 +1263,13 @@ impl CatalogExec<'_> {
         {
             return Err(view_rules::exists_as(&key.name, "TABLE"));
         }
+        // Also with `OR REPLACE` or `IF NOT EXISTS` (recorded).
+        let like_table = view_rules::LIKE_TABLES.contains(&key.kind.as_str());
+        if (like_table || (key.kind == "VIEW" && !is_temporary("VIEW", &properties)))
+            && let Some(holder) = self.name_holder(&key)?
+        {
+            return Err(view_rules::exists_as(&key.name, &holder));
+        }
         let mut properties = properties;
         self.check_and_name_stage(&key, &mut properties)?;
         if key.kind == "VIEW" {
@@ -1434,6 +1441,10 @@ impl CatalogExec<'_> {
         let key = self.object_key(ty, name, signature, "UNDROP")?;
         if self.store.object(&key)?.is_some() {
             return Err(already_exists(&key.qualified()));
+        }
+        if view_rules::LIKE_TABLES.contains(&key.kind.as_str()) && self.name_holder(&key)?.is_some()
+        {
+            return Err(already_exists(&key.name));
         }
         self.store.undrop_object(&key).map_err(|e| {
             if e.code == "002003" {
@@ -2031,7 +2042,8 @@ impl CatalogExec<'_> {
             }
             DropKind::Table => {
                 let (d, s, t) = self.resolve_table(name, "DROP TABLE")?;
-                (self.store.drop_table(&d, &s, &t, self.now)?, "Table")
+                let dropped = self.store.drop_table(&d, &s, &t, self.now)?;
+                (dropped || self.drop_as_table([&d, &s, &t])?, "Table")
             }
         };
         if kind == DropKind::Table && !existed && self.is_view(name, "DROP TABLE")? {
@@ -2058,9 +2070,17 @@ impl CatalogExec<'_> {
         self.require_stored_schema(&database, &schema)?;
         let full = [database, schema, name];
         let [database, schema, name] = &full;
-        // A table or a view of the name is in the way.
+        // A table, a view or another of their names is in the way.
+        let taken = ObjectKey {
+            kind: "TABLE".into(),
+            database: Some(database.clone()),
+            schema: Some(schema.clone()),
+            name: name.clone(),
+            signature: String::new(),
+        };
         if self.store.table(database, schema, name)?.is_some()
             || crate::views::object(self.store, &full)?.is_some()
+            || self.name_holder(&taken)?.is_some()
         {
             return Err(already_exists(name));
         }
