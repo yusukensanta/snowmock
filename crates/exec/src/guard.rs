@@ -878,12 +878,13 @@ fn is_strict(name: &str) -> bool {
         || FUNCTIONS.iter().any(|f| f.0 == name)
 }
 
-const STRICT: [&str; 42] = [
+const STRICT: [&str; 43] = [
     STAMP_CAST,
     format_funcs::READ,
     format_funcs::TRY_READ,
     timestamp_tz::NAME,
     sign::NAME,
+    crate::opposite::NAME,
     crate::number_format::NAME,
     crate::number_text::FLOAT,
     float_step::CEIL,
@@ -1314,9 +1315,10 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 52] = [
+const PLAIN: [&str; 53] = [
     LISTED,
     sign::NAME,
+    crate::opposite::NAME,
     BETWEEN,
     decode::LET,
     decode::SUBJECT,

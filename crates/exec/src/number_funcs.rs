@@ -381,7 +381,14 @@ fn typed(name: &str, func: &Arc<ScalarUDF>, arg: &Expr, input: Fixed, out: Fixed
     let result = match name {
         PLUS => arg,
         "sign" => signed(arg),
-        _ => Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![arg])),
+        _ => {
+            let arg = if name == "abs" {
+                crate::opposite::checked(arg, &decimal(wide))
+            } else {
+                arg
+            };
+            Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![arg]))
+        }
     };
     Expr::Cast(Cast::new(Box::new(result), decimal(out)))
 }
