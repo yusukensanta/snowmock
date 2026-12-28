@@ -3,7 +3,7 @@
 //! To a `NUMBER` it is 1 or 0, which the engine doesn't cast; `TRY_CAST` of one
 //! is `001065`, and there is no cast to a `FLOAT` (`001007`), which the engine
 //! has (recorded on Snowflake 2026-12-26,
-//! `crates/service/tests/number_conversions.rs`).
+//! `crates/service/tests/it/number_conversions.rs`).
 //!
 //! `LIKE` and `ILIKE` read one as `'true'` or `'false'`.
 

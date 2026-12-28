@@ -35,7 +35,7 @@ fn answer(svc: &Service, token: &str, call: &str) -> String {
 fn as_recorded() {
     let (svc, token) = session();
     let mut wrong = Vec::new();
-    for line in include_str!("parse_ip.txt").lines() {
+    for line in include_str!("../parse_ip.txt").lines() {
         let (call, expected) = line.split_once(" => ").unwrap();
         let got = answer(&svc, &token, call);
         if got != expected {

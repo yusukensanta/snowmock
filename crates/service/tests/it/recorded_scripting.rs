@@ -5,9 +5,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-mod replay;
-
-use replay::replay;
+use crate::replay::{self, replay};
 use snowmock_core::Value;
 use snowmock_service::Bind;
 
@@ -15,48 +13,51 @@ use snowmock_service::Bind;
 fn execute_immediate() {
     replay(
         "execute_immediate",
-        include_str!("recorded_scripting/execute_immediate.txt"),
+        include_str!("../recorded_scripting/execute_immediate.txt"),
     );
 }
 
 #[test]
 fn blocks() {
-    replay("blocks", include_str!("recorded_scripting/blocks.txt"));
+    replay("blocks", include_str!("../recorded_scripting/blocks.txt"));
 }
 
 #[test]
 fn exceptions() {
     replay(
         "exceptions",
-        include_str!("recorded_scripting/exceptions.txt"),
+        include_str!("../recorded_scripting/exceptions.txt"),
     );
 }
 
 #[test]
 fn loops() {
-    replay("loops", include_str!("recorded_scripting/loops.txt"));
+    replay("loops", include_str!("../recorded_scripting/loops.txt"));
 }
 
 #[test]
 fn for_each() {
-    replay("for_each", include_str!("recorded_scripting/for_each.txt"));
+    replay(
+        "for_each",
+        include_str!("../recorded_scripting/for_each.txt"),
+    );
 }
 
 #[test]
 fn cursors() {
-    replay("cursors", include_str!("recorded_scripting/cursors.txt"));
+    replay("cursors", include_str!("../recorded_scripting/cursors.txt"));
 }
 
 #[test]
 fn calls() {
-    replay("calls", include_str!("recorded_scripting/calls.txt"));
+    replay("calls", include_str!("../recorded_scripting/calls.txt"));
 }
 
 #[test]
 fn functions() {
     replay(
         "functions",
-        include_str!("recorded_scripting/functions.txt"),
+        include_str!("../recorded_scripting/functions.txt"),
     );
 }
 

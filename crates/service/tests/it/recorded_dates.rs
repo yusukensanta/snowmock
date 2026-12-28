@@ -168,23 +168,23 @@ fn replay(name: &str, script: &str) {
 
 #[test]
 fn date_add() {
-    replay("date_add", include_str!("recorded_dates/date_add.txt"));
+    replay("date_add", include_str!("../recorded_dates/date_add.txt"));
 }
 
 #[test]
 fn calendar() {
-    replay("calendar", include_str!("recorded_dates/calendar.txt"));
+    replay("calendar", include_str!("../recorded_dates/calendar.txt"));
 }
 
 #[test]
 fn interval() {
-    replay("interval", include_str!("recorded_dates/interval.txt"));
+    replay("interval", include_str!("../recorded_dates/interval.txt"));
 }
 
 /// `DATE_PART`, `EXTRACT` and `DATE_TRUNC`: what they refuse, and a `TIMESTAMP_TZ`.
 #[test]
 fn date_part() {
-    replay("date_part", include_str!("recorded_dates/date_part.txt"));
+    replay("date_part", include_str!("../recorded_dates/date_part.txt"));
 }
 
 /// A `VARIANT` read as a number that is too narrow for it.
@@ -192,7 +192,7 @@ fn date_part() {
 fn variant_number() {
     replay(
         "variant_number",
-        include_str!("recorded_dates/variant_number.txt"),
+        include_str!("../recorded_dates/variant_number.txt"),
     );
 }
 

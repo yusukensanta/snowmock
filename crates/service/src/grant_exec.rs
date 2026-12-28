@@ -1270,7 +1270,7 @@ fn ownership_row(
 pub(crate) fn role_grants(grants: &[Grant]) -> Vec<(&str, &str)> {
     let edges = grants.iter().filter_map(|g| match &g.grantee {
         Grantee::Role(parent) => Some((granted_role(g)?, parent.as_str())),
-        Grantee::User(_) => None,
+        Grantee::User(_) | Grantee::DatabaseRole { .. } => None,
     });
     edges.collect()
 }

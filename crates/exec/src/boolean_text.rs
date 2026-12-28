@@ -1,7 +1,7 @@
 //! A `BOOLEAN` compared with a string (#768).
 //!
 //! The value that decides a comparison says how the other is read (recorded on
-//! Snowflake 2026-12-26, `crates/service/tests/boolean_comparisons.rs`): after
+//! Snowflake 2026-12-26, `crates/service/tests/it/boolean_comparisons.rs`): after
 //! a `BOOLEAN`, a string is one of the words of a boolean (`100037` if it is
 //! none), and after a string, a `BOOLEAN` is its text, so `'abc' = b` is FALSE.
 //! The engine compares neither pair.

@@ -58,7 +58,7 @@ fn check(values: &str, recorded: &str) {
 fn padding_signs_and_overflow() {
     check(
         "(1,0),(2,1),(3,-1),(4,12.345),(5,-12.5),(6,0.5),(7,-0.004),(8,1234567)",
-        include_str!("number_formats_written/signs.txt"),
+        include_str!("../number_formats_written/signs.txt"),
     );
 }
 
@@ -66,7 +66,7 @@ fn padding_signs_and_overflow() {
 fn digits_that_are_required() {
     check(
         "(1,0),(2,5),(3,0.05),(4,-0.05),(5,1000),(6,100.5),(7,-7),(8,0.995),(9,999.995)",
-        include_str!("number_formats_written/digits.txt"),
+        include_str!("../number_formats_written/digits.txt"),
     );
 }
 
@@ -74,7 +74,7 @@ fn digits_that_are_required() {
 fn groups_marks_and_literals() {
     check(
         "(1,0),(2,-5),(3,0.25),(4,-0.0),(5,1234.5),(6,-1000000),(7,-0.001)",
-        include_str!("number_formats_written/marks.txt"),
+        include_str!("../number_formats_written/marks.txt"),
     );
 }
 

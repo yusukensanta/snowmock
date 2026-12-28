@@ -181,7 +181,7 @@ impl MemoryStore {
             .map_err(|_| SfError::internal("metadata store poisoned"))
     }
 
-    /// The role or user `key`, which this store doesn't have, is gone or has
+    /// The role, database role or user `key`, which this store doesn't have, is gone or has
     /// the name `new` now: grants to it go or follow.
     ///
     /// # Errors
@@ -335,7 +335,7 @@ fn grantee_changed<'a>(
     key: &ObjectKey,
     new: Option<&ObjectKey>,
 ) {
-    if !matches!(key.kind.as_str(), grant::ROLE | grant::USER) {
+    if !grant::is_grantee_kind(&key.kind) {
         return;
     }
     for grants in kept {
