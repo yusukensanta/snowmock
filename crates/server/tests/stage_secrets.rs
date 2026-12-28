@@ -112,11 +112,26 @@ async fn a_stages_secrets_are_neither_kept_nor_logged() {
         let res = call(&app, "/queries/v1/query-request", Some(&token), body).await;
         answers.push_str(&res.to_string());
     }
+    // An ordinary statement, for what the engine logs of its own.
+    let literal = format!("literal{:08x}", std::process::id());
+    for sql in [
+        "create table d.public.t (c string)".to_string(),
+        format!("insert into d.public.t values ('{literal}')"),
+        format!("select c from d.public.t where c = '{literal}'"),
+    ] {
+        let body = json!({ "sqlText": sql });
+        let res = call(&app, "/queries/v1/query-request", Some(&token), body).await;
+        assert_eq!(res["success"], true, "{res}");
+    }
     assert!(answers.contains("********"), "{answers}");
     assert!(!answers.contains(s), "{answers}");
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("create stage a"), "{log}");
     assert!(!log.contains(s), "{log}");
+    // A literal of an ordinary statement is in snowmock's own line alone.
+    for line in log.lines().filter(|l| l.contains(&literal)) {
+        assert!(line.contains("snowmock_server::routes"), "{line}");
+    }
     // The variable of `SET` lives in memory only.
     assert!(!holds(&dir, s));
     std::fs::remove_dir_all(&dir).unwrap();

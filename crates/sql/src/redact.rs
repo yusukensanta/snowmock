@@ -646,6 +646,7 @@ mod tests {
         for sql in [
             format!("create user u password = '{s}' must_change_password = true"),
             format!("alter user u set password=$${s}$$"),
+            format!("alter user u set password = ('{s}')"),
             format!("alter user u set password={s}"),
             format!("alter user u set password=\"{s}\""),
             format!("alter user u set password=a!{s}"),
