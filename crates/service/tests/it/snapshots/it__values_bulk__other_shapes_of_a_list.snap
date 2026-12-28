@@ -65,4 +65,4 @@ ERR 100072 22000 DML operation to table D.PUBLIC.T failed on column C with error
 > insert into t (a, c) values (1, 1), (2, 2), (3, 3)
 Number { unscaled: 3, scale: 0 }
 > select count(*), count(distinct id), count(distinct n), min(id) from t
-Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 5, scale: 0 }
+Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }, Number { unscaled: 3, scale: 0 }

@@ -21,7 +21,7 @@ const TYPES: [&str; 9] = [
     "variant",
 ];
 
-const LITERALS: [&str; 18] = [
+const LITERALS: [&str; 22] = [
     "NULL",
     "''",
     "'abc'",
@@ -40,6 +40,12 @@ const LITERALS: [&str; 18] = [
     "'2024-01-31'::date",
     "DEFAULT",
     "-0.0",
+    // At the ends: one that rounds over `NUMBER(10,2)`, the longest numbers
+    // there are and one digit more.
+    "99999999.999",
+    "9999999.999",
+    "99999999999999999999999999999999999999",
+    "123456789012345678901234567890123456789",
 ];
 
 struct Session {

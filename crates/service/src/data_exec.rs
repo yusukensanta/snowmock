@@ -11,6 +11,7 @@
 //! A view in a query is replaced by its own query before the engine sees the
 //! statement (`views.rs`).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use snowmock_catalog::show;
@@ -26,8 +27,8 @@ use snowmock_exec::{
     StatementTime, TableInput, Target, is_far_timestamp, stack_for,
 };
 use snowmock_sql::{
-    BindLiteral, Compiled, ContextFunction, ObjName, SessionCalls, SqlQuery, Stars, VariableRef,
-    is_large, view_comments,
+    BindLiteral, Compiled, Constant, ContextFunction, ObjName, SessionCalls, SqlQuery, Stars,
+    VariableRef, is_large, view_comments,
 };
 use snowmock_storage::PartitionInfo;
 
@@ -135,6 +136,62 @@ fn pivot_order(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Binary(a), Value::Binary(b)) => a.cmp(b),
         _ => Ordering::Equal,
     }
+}
+
+/// The digits before the point, without zeros in front, and after it.
+fn lengths(digits: &str) -> (usize, usize) {
+    let (whole, places) = digits.split_once('.').unwrap_or((digits, ""));
+    (whole.trim_start_matches('0').len(), places.len())
+}
+
+/// Whether a number with `whole` digits before the point goes into a column of
+/// type `ty` whatever its rounding. One that may not is left to the engine,
+/// whose error has the type that the whole list gets.
+fn fits(whole: usize, ty: SfType) -> bool {
+    match ty {
+        SfType::Number { precision, scale } => whole < usize::from(precision.saturating_sub(scale)),
+        SfType::Float => true,
+        _ => false,
+    }
+}
+
+/// The values of one column of a `VALUES` list as texts, if its constants are
+/// of one kind that the column of type `ty` takes one by one: strings,
+/// numbers into a number column, or booleans into a boolean one, with any
+/// `NULL`s. A list of several kinds gets one type from all its cells, which
+/// only the engine works out.
+fn one_kind<'a>(
+    cells: impl Iterator<Item = Constant<'a>>,
+    ty: SfType,
+) -> Option<Vec<Option<String>>> {
+    let booleans = matches!(ty, SfType::Boolean);
+    // Which kind the column has, once a cell that isn't NULL was seen.
+    let mut kind = None;
+    // The longest of the numbers on each side of the point: the list's type of
+    // them has both, and no number type has more than 38 digits.
+    let (mut longest, mut most_places) = (0, 0);
+    cells
+        .map(|cell| {
+            let (text, this) = match cell {
+                Constant::Null => return Some(None),
+                Constant::Text(text) => (text.to_string(), 0),
+                Constant::Number { digits, negative } => {
+                    let (whole, places) = lengths(digits);
+                    (longest, most_places) = (longest.max(whole), most_places.max(places));
+                    if !fits(whole, ty) || longest + most_places > 38 {
+                        return None;
+                    }
+                    // There is no -0.
+                    let zero = digits.bytes().all(|b| matches!(b, b'0' | b'.'));
+                    let sign = if negative && !zero { "-" } else { "" };
+                    (format!("{sign}{digits}"), 1)
+                }
+                Constant::Boolean(b) if booleans => (b.to_string(), 2),
+                Constant::Boolean(_) => return None,
+            };
+            (*kind.get_or_insert(this) == this).then_some(Some(text))
+        })
+        .collect()
 }
 
 /// A table of the statement's own that is listed while this lives: the
@@ -725,44 +782,56 @@ impl CatalogExec<'_> {
         self.with_results(bound)
     }
 
-    /// A bulk `INSERT` of text arrays (#1184) as a query over them: the
-    /// arrays are a table that lives as long as the returned guard. `None`
-    /// where the list is anything else than one row of placeholders, each
-    /// bound to an array of `TEXT`, for columns that aren't semi-structured:
-    /// then a literal is written for every cell, as in [`Self::bound_rows`].
-    fn held_arrays(
+    /// A bulk `INSERT` as a query over its values (#1184, #1192): they are a
+    /// table that lives as long as the returned guard. `None` where the list is
+    /// anything else than one row of placeholders, each bound to an array of
+    /// `TEXT`, or constants of which each column's are of one kind
+    /// ([`one_kind`]), for columns that aren't semi-structured: then the engine
+    /// gets the `VALUES` list.
+    fn held_values(
         &self,
         table: &Table,
         positions: &[usize],
         source: &SqlQuery,
     ) -> SfResult<Option<(SqlQuery, Listed<'_>)>> {
-        let Some(binds) = source.placeholder_row() else {
-            return Ok(None);
-        };
         let semi_structured = positions.iter().any(|&p| {
             matches!(
                 table.columns[p].ty,
                 SfType::Variant | SfType::Object | SfType::Array
             )
         });
-        let lengths: Vec<usize> = self
-            .binds
-            .values()
-            .filter_map(|b| b.array.as_ref().map(Vec::len))
-            .collect();
-        let Some(&rows) = lengths.first() else {
-            return Ok(None);
-        };
-        // What fails for these is left to the path that says how.
-        if semi_structured || rows == 0 || lengths.iter().any(|&n| n != rows) {
+        if semi_structured {
             return Ok(None);
         }
-        let mut held = Vec::with_capacity(binds.len());
-        for (i, position) in binds.iter().enumerate() {
-            let values = self.binds.get(position).filter(|b| b.is_text());
-            let Some(values) = values.and_then(|b| b.array.as_deref()) else {
+        let columns: Vec<Cow<'_, [Option<String>]>> = if let Some(binds) = source.placeholder_row()
+        {
+            let Some(columns) = self.text_arrays(&binds) else {
                 return Ok(None);
             };
+            columns.into_iter().map(Cow::Borrowed).collect()
+        } else {
+            let Some(rows) = source.constant_rows() else {
+                return Ok(None);
+            };
+            // What fails for these is left to the path that says how.
+            if rows.iter().any(|row| row.len() != positions.len()) {
+                return Ok(None);
+            }
+            let columns: Option<Vec<_>> = positions
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| one_kind(rows.iter().map(|row| row[i]), table.columns[p].ty))
+                .collect();
+            let Some(columns) = columns else {
+                return Ok(None);
+            };
+            columns.into_iter().map(Cow::Owned).collect()
+        };
+        let rows = columns.first().map_or(0, |c| c.len());
+        if rows == 0 {
+            return Ok(None);
+        }
+        let held = columns.iter().enumerate().map(|(i, values)| {
             let column = ColumnSpec {
                 id: 0,
                 name: format!("$c{i}"),
@@ -770,12 +839,13 @@ impl CatalogExec<'_> {
                 nullable: true,
                 fill: None,
             };
-            held.push((column, HeldColumn::Texts(values)));
-        }
-        let items: Vec<String> = (0..held.len()).map(|i| format!("\"$c{i}\"")).collect();
+            (column, HeldColumn::Texts(values))
+        });
+        let held = held.collect();
+        let items: Vec<String> = (0..columns.len()).map(|i| format!("\"$c{i}\"")).collect();
         let sql = format!("SELECT {} FROM {}", items.join(", "), records_from(None));
         let Compiled::Query(query) = snowmock_sql::compile(&sql)? else {
-            return Err(SfError::internal("bound arrays are no query"));
+            return Err(SfError::internal("the values of an INSERT are no query"));
         };
         let name = RECORDS.map(str::to_string);
         let held = self.engine.hold_columns(name, held, rows, self.now)?;
@@ -788,6 +858,25 @@ impl CatalogExec<'_> {
                 name,
             },
         )))
+    }
+
+    /// The arrays that the placeholders at `binds` stand for, if all are
+    /// arrays of `TEXT`, and every array of the statement is as long as they
+    /// are.
+    fn text_arrays(&self, binds: &[usize]) -> Option<Vec<&[Option<String>]>> {
+        let arrays = self.binds.values().filter_map(|b| b.array.as_ref());
+        let mut lengths = arrays.map(Vec::len);
+        let rows = lengths.next()?;
+        if lengths.any(|n| n != rows) {
+            return None;
+        }
+        binds
+            .iter()
+            .map(|position| {
+                let bind = self.binds.get(position).filter(|b| b.is_text())?;
+                bind.array.as_deref()
+            })
+            .collect()
     }
 
     /// Fills in an INSERT's placeholders: one row per element when the binds
@@ -1382,7 +1471,7 @@ impl CatalogExec<'_> {
         how: &Rows,
     ) -> SfResult<Output> {
         let positions = column_positions(&found.0, columns)?;
-        let (bound, _arrays) = match self.held_arrays(&found.0, &positions, &source)? {
+        let (bound, _arrays) = match self.held_values(&found.0, &positions, &source)? {
             Some((query, held)) => (query, Some(held)),
             None => (self.bound_rows(&source)?, None),
         };
