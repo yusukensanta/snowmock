@@ -173,3 +173,24 @@ fn drop_table_drops_event_and_dynamic_tables() {
         s.run("create table x (a int)");
     }
 }
+
+#[test]
+fn dropping_one_with_drop_table_commits_like_any_ddl() {
+    let s = Session::new();
+    s.run("create event table x");
+    s.run("begin");
+    s.run("insert into base values (1)");
+    s.run("drop table x");
+    s.run("rollback");
+    let rows = s.0.execute(&s.1, "select a from base").unwrap().rows;
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn a_dropped_temporary_table_comes_back_beside_one_of_them() {
+    let s = Session::new();
+    s.run("create event table x");
+    s.run("create temporary table x (a int)");
+    s.run("drop table x");
+    s.run("undrop table x");
+}

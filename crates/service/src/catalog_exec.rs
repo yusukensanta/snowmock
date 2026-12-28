@@ -1439,6 +1439,8 @@ impl CatalogExec<'_> {
         signature: String,
     ) -> SfResult<Output> {
         let key = self.object_key(ty, name, signature, "UNDROP")?;
+        // No other statement takes the name meanwhile.
+        let _alone = sequence::hold();
         if self.store.object(&key)?.is_some() {
             return Err(already_exists(&key.qualified()));
         }
@@ -2043,7 +2045,11 @@ impl CatalogExec<'_> {
             DropKind::Table => {
                 let (d, s, t) = self.resolve_table(name, "DROP TABLE")?;
                 let dropped = self.store.drop_table(&d, &s, &t, self.now)?;
-                (dropped || self.drop_as_table([&d, &s, &t])?, "Table")
+                let other = match self.dropped_as_table([&d, &s, &t])? {
+                    Some(key) if !dropped => self.store.drop_object(&key, self.now)?,
+                    _ => false,
+                };
+                (dropped || other, "Table")
             }
         };
         if kind == DropKind::Table && !existed && self.is_view(name, "DROP TABLE")? {
@@ -2078,9 +2084,14 @@ impl CatalogExec<'_> {
             name: name.clone(),
             signature: String::new(),
         };
+        // A temporary table that comes back shares its name with the others.
+        let own = self
+            .temporary
+            .dropped_on(self.store, (database, schema, name))?;
+        let temporary = own.is_some() && own == self.store.dropped_on(database, schema, name)?;
         if self.store.table(database, schema, name)?.is_some()
             || crate::views::object(self.store, &full)?.is_some()
-            || self.name_holder(&taken)?.is_some()
+            || (!temporary && self.name_holder(&taken)?.is_some())
         {
             return Err(already_exists(name));
         }

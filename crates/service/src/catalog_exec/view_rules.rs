@@ -49,9 +49,17 @@ impl CatalogExec<'_> {
         Ok(None)
     }
 
-    /// `DROP TABLE` also drops a dynamic or event table (recorded
-    /// 2026-12-28). Returns whether there was one.
-    pub(super) fn drop_as_table(&self, [database, schema, name]: [&str; 3]) -> SfResult<bool> {
+    /// The dynamic or event table that `DROP TABLE` of `name` drops when no
+    /// table has the name (recorded 2026-12-28). None beside a permanent view,
+    /// which an older data directory can have.
+    pub(super) fn dropped_as_table(
+        &self,
+        [database, schema, name]: [&str; 3],
+    ) -> SfResult<Option<ObjectKey>> {
+        let view = views::key(&[database, schema, name].map(str::to_string));
+        if self.store.permanent_object(&view)?.is_some() {
+            return Ok(None);
+        }
         for kind in ["DYNAMIC TABLE", "EVENT TABLE"] {
             let key = ObjectKey {
                 kind: kind.to_string(),
@@ -60,11 +68,11 @@ impl CatalogExec<'_> {
                 name: name.to_string(),
                 signature: String::new(),
             };
-            if self.store.drop_object(&key, self.now)? {
-                return Ok(true);
+            if self.store.object(&key)?.is_some() {
+                return Ok(Some(key));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// What keeps one of [`LIKE_TABLES`], or a permanent view, from getting

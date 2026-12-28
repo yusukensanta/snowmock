@@ -84,8 +84,14 @@ impl CatalogExec<'_> {
                 kind: DropKind::Table,
                 name,
                 if_exists: false,
+            } => {
+                let (database, schema, table) = self.resolve_table(name, "DROP TABLE")?;
+                !self.is_there(name)?
+                    && self
+                        .dropped_as_table([&database, &schema, &table])?
+                        .is_none()
             }
-            | Compiled::AlterTable {
+            Compiled::AlterTable {
                 name,
                 if_exists: false,
                 ..
