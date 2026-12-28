@@ -959,7 +959,7 @@ fn far_timestamps_of_a_file() {
 #[test]
 fn a_timestamp_past_the_calendar_is_refused() {
     let f = Fixture::new();
-    f.run("create table t (w timestamp_ntz)");
+    f.run("create table past (w timestamp_ntz)");
     for (name, at) in [("max", i64::MAX), ("min", -i64::MAX)] {
         let array = TimestampMicrosecondArray::from(vec![at]).with_timezone("UTC");
         let put = format!("put file:///{name} @s/{name}");
@@ -967,7 +967,7 @@ fn a_timestamp_past_the_calendar_is_refused() {
         for sql in [
             format!("select $1:w from @s/{name} (file_format => p)"),
             format!(
-                "copy into t from @s/{name} file_format = (type = parquet) \
+                "copy into past from @s/{name} file_format = (type = parquet) \
                  match_by_column_name = case_insensitive on_error = continue"
             ),
         ] {
