@@ -91,18 +91,16 @@ fn a_statement_that_is_cancelled_before_its_first_change_leaves_nothing() {
             }
             let before = state(&service, &token);
             let id = run(&service, &token, "select current_transaction()").rows;
-            let failed = cancelled(&service, &token, sql, false).expect_err(sql);
+            let failed = cancelled(&service, &token, sql, false).unwrap_err();
             assert_eq!(
                 (failed.error.code.as_str(), failed.error.sqlstate.as_str()),
                 ("000604", "57014"),
                 "{sql}"
             );
             assert_eq!(state(&service, &token), before, "{sql}");
-            // DDL and TRUNCATE end a transaction before they run, as on Snowflake.
-            if !sql.starts_with("create") && !sql.starts_with("truncate") {
-                let now = run(&service, &token, "select current_transaction()").rows;
-                assert_eq!(now, id, "{sql}");
-            }
+            // Also for DDL, which would have committed the transaction.
+            let now = run(&service, &token, "select current_transaction()").rows;
+            assert_eq!(now, id, "{sql}");
             assert_eq!(service.running_requests(), 0);
         }
     }
@@ -190,10 +188,22 @@ fn a_block_keeps_what_ran_before_the_cancel() {
 }
 
 #[test]
-fn a_block_that_loops_stops() {
+fn a_block_that_would_not_end_stops() {
+    let endless = "(select sum(x.s + y.s) \
+                    from (select seq8() s from table(generator(rowcount => 1000000))) x \
+                    cross join (select seq8() s from table(generator(rowcount => 1000000))) y)";
+    for block in [
+        "declare i int default 0; begin loop i := 0; end loop; end".to_string(),
+        format!("begin let x int := {endless}; return x; end"),
+        format!("begin return {endless}; end"),
+    ] {
+        stops(&block);
+    }
+}
+
+fn stops(block: &str) {
     let service = service();
     let token = login(&service);
-    let block = "declare i int default 0; begin loop i := 0; end loop; end";
     let admitted = service.admit(&token, Some("r1")).unwrap();
     std::thread::scope(|scope| {
         let statement = scope.spawn(|| {

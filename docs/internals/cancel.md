@@ -47,7 +47,12 @@ fails with `000604`.
   ([#1201](https://github.com/yusukensanta/snowmock/issues/1201)).
 - Not recorded on Snowflake: what the abort requests answer (snowmock answers success, or
   `000605` with `Identified SQL statement is not currently executing.` when nothing runs), a
-  cancel inside a block, and a cancel of DDL that has already committed the open transaction.
+  cancel inside a block, and a cancel with `AUTOCOMMIT` off: snowmock leaves the transaction
+  that the statement began open, as for a statement that fails.
+- DDL and `TRUNCATE TABLE` in an open transaction commit it before they run, so from then on
+  they can't be cancelled.
+- A cancelled statement can have used up values of a sequence.
+- The body of a function written in Snowflake Scripting is not interrupted.
 
 ## Try it
 

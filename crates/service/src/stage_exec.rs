@@ -3508,6 +3508,11 @@ pub(crate) fn transaction(
                 && crate::autocommit(exec.session_parameters)
                 && exec.changes_nothing(compiled);
             if !kept {
+                // What the open transaction changed can't be undone once it is committed,
+                // so from here on the statement can't be cancelled.
+                if txn.is_open() {
+                    snowmock_core::cancel::commit()?;
+                }
                 txn.commit()?;
             }
             Ok(None)

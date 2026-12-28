@@ -1327,8 +1327,7 @@ impl Service {
     ) -> Result<QueryOutcome, QueryError> {
         let open = self.session(token)?;
         let session = queue::unless_cancelled(&admitted.cancel, queue::lock(&open))
-            .and_then(|locked| locked)
-            .map_err(|error| admitted.failed(error))?;
+            .map_err(|error| admitted.failed(error))??;
         self.run_locked(
             admitted, session, None, sql, binds, staged_at, mode, parameters,
         )
@@ -1517,10 +1516,7 @@ impl Service {
             turn => turn,
         };
         session.statement = context::statement_text(sql).to_string();
-        let cancel = session.running.clone();
         let run = || {
-            // A large statement has a thread of its own.
-            let _current = cancel.enter();
             let done = self
                 .statement(session, sql, binds, mode, turn)
                 .map_err(|mut failed| {
@@ -1665,15 +1661,7 @@ impl Service {
             query_id: Some(query_id.clone()),
         };
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
-        // A transaction is begun or ended as a whole, so decide that before it starts.
-        if mode == Mode::Execute
-            && matches!(
-                snowmock_sql::first_word(sql).as_deref(),
-                Some("BEGIN" | "START" | "COMMIT" | "ROLLBACK")
-            )
-        {
-            snowmock_core::cancel::commit().map_err(with_id)?;
-        }
+        decide_transaction(sql, mode).map_err(with_id)?;
         let (compiled, copy_grants) = match compiled {
             Compiled::CopyGrants(create) => (*create, true),
             other => (other, false),
@@ -1770,6 +1758,20 @@ impl Service {
             transfer,
         })
     }
+}
+
+/// A transaction is begun or ended as a whole, so a cancel is decided before it starts.
+fn decide_transaction(sql: &str, mode: Mode) -> SfResult<()> {
+    let word = snowmock_sql::first_word(sql);
+    if mode == Mode::Execute
+        && matches!(
+            word.as_deref(),
+            Some("BEGIN" | "START" | "COMMIT" | "ROLLBACK")
+        )
+    {
+        snowmock_core::cancel::commit()?;
+    }
+    Ok(())
 }
 
 /// Whether a statement changes rows, which outside a transaction is one of

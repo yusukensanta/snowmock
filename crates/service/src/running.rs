@@ -14,7 +14,8 @@ use crate::{QueryError, Service, new_query_id};
 struct Request {
     user: String,
     session: u64,
-    request_id: Option<String>,
+    /// The client's own name for it.
+    client_name: Option<String>,
     cancel: Cancel,
 }
 
@@ -68,7 +69,7 @@ impl Service {
             Request {
                 user: session.user.clone(),
                 session: session.id,
-                request_id: request_id.map(str::to_string),
+                client_name: request_id.map(str::to_string),
                 cancel: cancel.clone(),
             },
         );
@@ -88,7 +89,7 @@ impl Service {
         let requests = self.running.requests();
         let mut found = false;
         for request in requests.values() {
-            if request.session == session && request.request_id.as_deref() == Some(request_id) {
+            if request.session == session && request.client_name.as_deref() == Some(request_id) {
                 request.cancel.cancel();
                 found = true;
             }

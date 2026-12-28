@@ -159,9 +159,8 @@ impl Service {
     ) -> Result<Queued, QueryError> {
         let cancel = admitted.cancel.clone();
         let got = or_cancelled(&cancel, self.places(&token, bytes, large)).await;
-        let (session, turn, thread) = got
-            .and_then(|got| got)
-            .map_err(|error| admitted.failed(error))?;
+        // Only a cancelled request is a statement that failed, with its id.
+        let (session, turn, thread) = got.map_err(|error| admitted.failed(error))??;
         Ok(Queued {
             admitted,
             session,
