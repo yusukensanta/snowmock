@@ -964,10 +964,10 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BITMAP_AND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and_agg) | Not supported |
 | [`BITMAP_BIT_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bit_position) | Emulated |
 | [`BITMAP_BUCKET_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bucket_number) | Emulated |
-| [`BITMAP_CONSTRUCT_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_construct_agg) | Not supported |
-| [`BITMAP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_count) | Not supported |
+| [`BITMAP_CONSTRUCT_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_construct_agg) | Emulated |
+| [`BITMAP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_count) | Emulated |
 | [`BITMAP_OR`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or) | Not supported |
-| [`BITMAP_OR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or_agg) | Not supported |
+| [`BITMAP_OR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or_agg) | Emulated |
 | [`BITMAP_TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_to_array) | Not supported |
 | [`BITNOT`](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | Emulated |
 | [`BITOR`](https://docs.snowflake.com/en/sql-reference/functions/bitor) | Emulated |

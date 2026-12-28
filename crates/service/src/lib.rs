@@ -496,6 +496,7 @@ impl StatementKind {
             Compiled::UnsetVariables(_) => Self::UnsetVariable,
             Compiled::AlterSession(_) => Self::AlterSession,
             Compiled::DescribeTable(_)
+            | Compiled::DescribeTableStage { .. }
             | Compiled::DescribeContainer { .. }
             | Compiled::DescribeObject { .. } => Self::Describe,
             Compiled::Begin => Self::Begin,

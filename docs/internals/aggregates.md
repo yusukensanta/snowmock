@@ -28,6 +28,7 @@ Everything here was recorded on 2026-12-26. Documentation: [aggregate functions]
 - **Other names** (recorded 2026-12-27, `aggregate_names.txt`): `ARRAYAGG`, `OBJECTAGG`, `APPROXIMATE_COUNT_DISTINCT`, and for the bit aggregates `BITANDAGG`, `BIT_ANDAGG` and `BIT_AND_AGG` beside `BITAND_AGG` (`OR` and `XOR` alike). They work in a window and a `PIVOT` too, and a result column and a message for a window have the name as written. There is no `BOOL_AND_AGG`, `STDEV`, `COUNTIF`, `MINBY` or `ANYVALUE` (`002139`).
 
 All of these, but for the percentile states, were recorded on 2026-12-26 (#652).
+- **`BITMAP_CONSTRUCT_AGG(p)`** sets the bit of each position 0 to 32767 in a `BINARY`; a number is rounded half away from zero and NULLs are left out, so no rows give an empty bitmap. A position of 32768 or more fails with `100039`, a negative one with `100356`. **`BITMAP_OR_AGG`** joins bitmaps and is NULL for none, and **`BITMAP_COUNT`** counts the positions, 0 for NULL. A `BINARY` that isn't a bitmap fails with `100355`. The bytes follow Snowflake's layout, which changes at 5 and at 481 positions (recorded 2026-12-28, #1204).
 
 ## How snowmock does it
 
@@ -50,6 +51,7 @@ A bare `NULL` is summed and averaged as a `NUMBER(18,0)`: `SUM(NULL)` is `NUMBER
 - `APPROX_PERCENTILE_ESTIMATE` checks `p` when it computes, so over no rows a wrong one gives no error.
 - A percentile state keeps every value with the weight 1, so it grows with the rows, and its estimate is the exact percentile (as `PERCENTILE_CONT`). Snowflake merges values when there are many, so its estimate is then approximate and can differ; a state with another weight, such as one made on Snowflake, is `SNOWMOCK-0001`, as is `APPROX_PERCENTILE_COMBINE(DISTINCT …)`.
 - `SKEW` and `KURTOSIS` can differ from Snowflake from the 12th digit on.
+- `BITMAP_CONSTRUCT_AGG` of a `VARIANT` that isn't a number fails with `100038`, on Snowflake `100071`.
 - A `VARIANT` in `BITAND_AGG` and its like counts as a string from a column for the digits, so the result is a `NUMBER(13,0)`, on Snowflake `NUMBER(2,0)`.
 - `SKEW` and `KURTOSIS` of equal floats fail (`100051`). Snowflake fails for some and returns rounding noise for others (six times `0.7`: `0` and `8.8e16`).
 - `APPROX_PERCENTILE` of a NaN is `SNOWMOCK-0001`. Among infinities alone, snowmock gives the infinity where Snowflake can give NaN.
