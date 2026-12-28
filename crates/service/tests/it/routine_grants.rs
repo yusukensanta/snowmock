@@ -166,3 +166,105 @@ fn a_user_takes_privileges() {
     run("revoke select on table d.public.t from user u");
     assert!(!listed("show grants to user u", &columns).contains(&row));
 }
+
+/// Privileges for a database role (issue #433), as recorded on Snowflake,
+/// 2026-12-27.
+#[test]
+fn a_database_role_takes_privileges() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_400_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    let code = |sql: &str| svc.execute(&token, sql).unwrap_err().error.code;
+    let listed = |sql: &str| {
+        let out = run(sql);
+        let at = |name: &str| out.columns.iter().position(|c| c.name == name).unwrap();
+        out.rows
+            .iter()
+            .map(|row| {
+                [
+                    "privilege",
+                    "granted_on",
+                    "name",
+                    "granted_to",
+                    "grantee_name",
+                ]
+                .map(|column| match &row[at(column)] {
+                    Value::Text(text) => text.clone(),
+                    other => format!("{other:?}"),
+                })
+                .join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    for sql in [
+        "create database d",
+        "create database other",
+        "create table d.public.t (a int)",
+        "create table other.public.t (a int)",
+        "create database role d.r",
+    ] {
+        run(sql);
+    }
+    // It holds USAGE on its database from the start.
+    let usage = "USAGE DATABASE D DATABASE_ROLE R";
+    assert_eq!(listed("show grants to database role d.r"), [usage]);
+
+    run("grant select, insert on table d.public.t to database role d.r with grant option");
+    run("use database d");
+    run("grant usage on schema public to database role r");
+    assert_eq!(
+        listed("show grants to database role r"),
+        [
+            usage,
+            "USAGE SCHEMA D.PUBLIC DATABASE_ROLE R",
+            "INSERT TABLE D.PUBLIC.T DATABASE_ROLE R",
+            "SELECT TABLE D.PUBLIC.T DATABASE_ROLE R",
+        ]
+    );
+    let on = listed("show grants on table d.public.t");
+    assert!(
+        on.contains(&"SELECT TABLE D.PUBLIC.T DATABASE_ROLE R".to_string()),
+        "{on:?}"
+    );
+    run("revoke insert on table d.public.t from database role d.r");
+    assert_eq!(listed("show grants to database role d.r").len(), 3);
+    // No account role holds it.
+    run("create role a");
+    assert_eq!(listed("show grants to role a"), Vec::<String>::new());
+
+    assert_eq!(code("show grants to database role d.none"), "002003");
+    assert_eq!(
+        code("grant select on table d.public.t to database role d.none"),
+        "002003"
+    );
+    // Not outside its database.
+    for sql in [
+        "grant select on table other.public.t to database role d.r",
+        "grant usage on database other to database role d.r",
+        "grant create database on account to database role d.r",
+        "grant select on future tables in database d to database role d.r",
+        "grant ownership on table d.public.t to database role d.r",
+        // Also when there is nothing there.
+        "grant select on all views in database other to database role d.r",
+    ] {
+        assert_eq!(code(sql), "SNOWMOCK-0001", "{sql}");
+    }
+    // Snowflake calls it a role here, with its database (recorded).
+    let refused = svc
+        .execute(&token, "grant ownership on table d.public.t to role a")
+        .unwrap_err()
+        .error
+        .message;
+    assert!(refused.contains("to role 'D.R' exists"), "{refused}");
+}

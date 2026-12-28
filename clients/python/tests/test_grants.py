@@ -274,3 +274,19 @@ def test_what_snowmock_cannot_do_is_refused(cur):
         with pytest.raises(ProgrammingError) as err:
             cur.execute(sql)
         assert "SNOWMOCK-0001" in str(err.value) or "not supported" in err.value.msg, sql
+
+
+def test_a_database_role_takes_privileges(connect):
+    cur = connect().cursor()
+    cur.execute("create database py_dbrole")
+    cur.execute("create table py_dbrole.public.t (a int)")
+    cur.execute("create database role py_dbrole.reader")
+    cur.execute("grant select on table py_dbrole.public.t to database role py_dbrole.reader")
+    cur.execute("show grants to database role py_dbrole.reader")
+    at = {d[0]: i for i, d in enumerate(cur.description)}
+    rows = [(r[at["privilege"]], r[at["granted_on"]], r[at["granted_to"]]) for r in cur]
+    assert rows == [
+        ("USAGE", "DATABASE", "DATABASE_ROLE"),
+        ("SELECT", "TABLE", "DATABASE_ROLE"),
+    ]
+    cur.execute("drop database py_dbrole")

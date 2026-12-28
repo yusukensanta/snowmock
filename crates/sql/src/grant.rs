@@ -17,7 +17,7 @@
 //! SHOW FUTURE GRANTS { IN SCHEMA <name> | IN DATABASE <name> | TO ROLE <role> } [LIMIT <n>]
 //! ```
 //!
-//! Everything else Snowflake's grammar has here (database roles, shares,
+//! Everything else Snowflake's grammar has here (grants of a database role, shares,
 //! applications, privileges for users, timed grants of a
 //! role, `INCLUDE HIERARCHY`) is refused as not supported. What a privilege
 //! or a type means is not decided here: the service does that.
@@ -101,6 +101,8 @@ pub enum Who {
     Role(String),
     /// `USER <name>`
     User(String),
+    /// `DATABASE ROLE [<db>.]<name>`
+    DatabaseRole(ObjName),
 }
 
 /// What a `GRANT` or `REVOKE` is about.
@@ -153,6 +155,8 @@ pub enum ShowGrantsOf {
     ToRole(String),
     /// `TO USER <user>`
     ToUser(String),
+    /// `TO DATABASE ROLE [<db>.]<name>`
+    ToDatabaseRole(ObjName),
     /// `OF ROLE <role>`
     OfRole(String),
     /// `SHOW FUTURE GRANTS IN ...`
@@ -331,9 +335,14 @@ fn who(c: &mut Cursor<'_>, revoke: bool, of_role: bool) -> SfResult<Who> {
     if of_role && !matches!(c.word_at(0).as_deref(), Some("ROLE" | "USER")) {
         return Err(syntax("expected ROLE or USER"));
     }
+    // A database role takes privileges; it is no grantee of an account role,
+    // and `TO database` is a role of that name.
+    if !of_role && c.clone().eat(&["DATABASE", "ROLE"]) && !end_of_grantee(c, 2) {
+        c.pos += 2;
+        return Ok(Who::DatabaseRole(name(c, 2)?));
+    }
     for unsupported in [
-        &["DATABASE", "ROLE"][..],
-        &["APPLICATION", "ROLE"],
+        &["APPLICATION", "ROLE"][..],
         &["APPLICATION"],
         &["SHARE"],
         &["SERVICE", "ROLE"],
@@ -387,6 +396,9 @@ fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         ));
     }
     let who = who(c, revoke, false)?;
+    if matches!(who, Who::DatabaseRole(_)) {
+        return Err(SfError::not_supported("GRANT OWNERSHIP to a DATABASE ROLE"));
+    }
     let current = if revoke {
         let _ = c.eat(&["CASCADE"]) || c.eat(&["RESTRICT"]);
         None
@@ -525,6 +537,8 @@ pub(crate) fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 Target::Account => ShowGrantsOf::OnAccount,
                 on => ShowGrantsOf::On(on),
             }
+        } else if c.eat(&["TO", "DATABASE", "ROLE"]) {
+            ShowGrantsOf::ToDatabaseRole(name(c, 2)?)
         } else if c.eat(&["TO", "USER"]) {
             ShowGrantsOf::ToUser(simple_name(c)?)
         } else if c.eat(&["TO"]) {
@@ -921,10 +935,37 @@ mod tests {
     }
 
     #[test]
+    fn a_database_role_is_a_grantee_of_privileges() {
+        let who = |sql: &str| grant(sql).who;
+        assert_eq!(
+            who("grant select on t to database role d.dr"),
+            Who::DatabaseRole(name(&["D", "DR"]))
+        );
+        assert_eq!(
+            who("revoke select on t from database role dr cascade"),
+            Who::DatabaseRole(name(&["DR"]))
+        );
+        // A role of that name.
+        assert_eq!(
+            who("grant select on t to database"),
+            Who::Role("DATABASE".into())
+        );
+        assert_eq!(
+            shown("show grants to database role d.dr").of,
+            ShowGrantsOf::ToDatabaseRole(name(&["D", "DR"]))
+        );
+        assert_eq!(
+            compile("grant role r to database role d.dr")
+                .unwrap_err()
+                .code,
+            "001003"
+        );
+    }
+
+    #[test]
     fn what_is_not_supported_says_so() {
         for sql in [
             "grant database role d.dr to role r",
-            "grant select on t to database role d.dr",
             "grant select on t to share s",
             "grant select on t to user u with grant option",
             "grant select on future tables in schema s to user u",
@@ -932,7 +973,6 @@ mod tests {
             "revoke database role d.dr from role r",
             "show grants to share s",
             "show grants to role r include hierarchy",
-            "show grants to database role d.r",
             "show grants on database role d.r",
             "grant usage on database role d.r to role r",
         ] {

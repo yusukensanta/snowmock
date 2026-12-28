@@ -13,7 +13,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 | Driver protocol, login, query, binds | Works for the official drivers | [sessions](internals/sessions.md) |
 | Databases, schemas, tables, `SHOW`/`DESCRIBE` | Works; some columns have fixed values | [catalog](internals/catalog.md) |
 | Warehouses, roles, users | Stored; no compute and no RBAC | [warehouses-roles-users](internals/warehouses-roles-users.md) |
-| `GRANT`, `REVOKE`, `SHOW GRANTS` | Privileges on objects and roles granted to roles and users are stored and shown; nothing is checked. Status texts, columns, order, errors and what `ALL` means are recorded from Snowflake | [grants](internals/grants.md) |
+| `GRANT`, `REVOKE`, `SHOW GRANTS` | Privileges on objects and roles granted to roles, database roles and users are stored and shown; nothing is checked. Status texts, columns, order, errors and what `ALL` means are recorded from Snowflake | [grants](internals/grants.md) |
 | Other object types (tasks, policies, …) | Stored only (L1) | [generic-objects](internals/generic-objects.md) |
 | Internal stages, `PUT`, `GET`, `LIST`, `REMOVE`, `COPY INTO <table>`, `COPY INTO <location>`, `SELECT … FROM @stage` | Work for CSV, JSON and Parquet with the Python connector; compared with recordings from Snowflake, except `PUT` and `GET` | [stages](internals/stages.md) |
 | `SELECT`, `INSERT` over tables | Works; the engine is DataFusion | [micro-partitions](internals/micro-partitions.md) |
@@ -199,8 +199,9 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Secondary roles are bookkeeping too: `USE SECONDARY ROLES` changes what `CURRENT_SECONDARY_ROLES()` returns, and a list of roles is refused ([warehouses, roles and users](internals/warehouses-roles-users.md)).
 - Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` and the role views of `INFORMATION_SCHEMA` show and nothing else: any role can do anything.
   - `granted_by` is always the current role, and `REVOKE` removes a privilege whoever granted it.
-  - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, database roles, shares, privileges for a user on the account, with a grant option or on future objects (#433), timed grants of a role, `INCLUDE HIERARCHY`, and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
-  - Grants to and of database roles (no statement makes them yet) are stored where v0.17.0 and earlier don't look, so what such a version drops or restores doesn't take them along ([grants](internals/grants.md#differences)).
+  - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, `GRANT DATABASE ROLE` and future grants to a database role, shares, privileges for a user on the account, with a grant option or on future objects (#433), timed grants of a role, `INCLUDE HIERARCHY`, and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
+  - A database role takes privileges inside its database only, and they are shown; it can't be granted to a role yet (#433).
+  - Grants to and of database roles are stored where v0.17.0 and earlier don't look, so what such a version drops or restores doesn't take them along ([grants](internals/grants.md#differences)).
   - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that, except in `APPLICABLE_ROLES` and `ENABLED_ROLES`, which know the grants between them.
   - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
   - Versions up to v0.14.13 lost an object's grants with `UNDROP` (#439). `COPY GRANTS` keeps the grants of a replaced object and takes those of a `LIKE` source (#431) or of a `CLONE` source when it replaces nothing (#566); what it does with future grants follows the documentation, not a recording ([grants](internals/grants.md)). Up to v0.14.13 `CREATE TABLE … COPY GRANTS` was `SNOWMOCK-0001` and a view dropped its grants.
