@@ -28,6 +28,9 @@ use crate::names::ObjName;
 use crate::query::{SqlQuery, column_ref, parts};
 use crate::stage::source::mark;
 use crate::{generic, limits, select};
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::keywords::Keyword;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 /// Stops at a source that is neither a name nor a query.
 struct Computed;
@@ -108,6 +111,59 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
     let columns = columns.into_iter().map(|(name, _)| name).collect();
     compile(columns, &text, |_| Ok(()))
+}
+
+/// Fails for a view's definition whose query is no query in any grammar: one
+/// that doesn't start as a query does, or whose brackets don't pair up. Other
+/// errors can be grammar that only Snowflake knows, so they show when the view
+/// is read.
+///
+/// # Errors
+/// `001003` / `42000`.
+pub fn check_view_start(definition: &str) -> SfResult<()> {
+    // What stands before the query has errors of its own.
+    let Ok((_, text)) = generic::view_parts(definition) else {
+        return Ok(());
+    };
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, &text).tokenize() else {
+        return Ok(());
+    };
+    let unexpected = |found: &str| {
+        Err(SfError::new(
+            "001003",
+            "42000",
+            format!("SQL compilation error:\nsyntax error unexpected '{found}'."),
+        ))
+    };
+    let mut tokens = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)));
+    let mut depth = 0_usize;
+    match tokens.next() {
+        Some(Token::LParen) => depth = 1,
+        Some(Token::Word(word))
+            if word.quote_style.is_none()
+                && matches!(
+                    word.keyword,
+                    Keyword::SELECT | Keyword::WITH | Keyword::VALUES | Keyword::TABLE
+                ) => {}
+        Some(other) => return unexpected(&other.to_string()),
+        None => return unexpected("<EOF>"),
+    }
+    for token in tokens {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => match depth.checked_sub(1) {
+                Some(less) => depth = less,
+                None => return unexpected(")"),
+            },
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        return unexpected("<EOF>");
+    }
+    Ok(())
 }
 
 /// Takes the parentheses off `AS ((query))`: the engine doesn't find the name

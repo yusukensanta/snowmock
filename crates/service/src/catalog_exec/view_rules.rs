@@ -182,6 +182,7 @@ impl CatalogExec<'_> {
         else {
             return Ok(());
         };
+        snowmock_sql::check_view_start(definition)?;
         let key = self.object_key(ty, name, signature.clone(), "CREATE")?;
         let (Some(database), Some(schema)) = (&key.database, &key.schema) else {
             return Ok(());

@@ -406,6 +406,30 @@ mod tests {
         rows(svc, token, sql).remove(0)
     }
 
+    /// Snowflake refuses these when the view is created (recorded 2026-12-28).
+    #[test]
+    fn a_text_that_is_no_query_in_any_grammar_is_refused() {
+        let (svc, token) = shop();
+        for sql in [
+            "create view v as selec 1",
+            "create view v as select 1 from (select 2",
+            "create view v as select 1)",
+            "create view v as insert into orders (id) values (1)",
+            "create view v as",
+        ] {
+            assert_eq!(fails(&svc, &token, sql).code, "001003", "{sql}");
+        }
+        run(
+            &svc,
+            &token,
+            "create view v as ((select 1 as a) union (select 2)) order by 1",
+        );
+        assert_eq!(rows(&svc, &token, "select * from v order by 1"), ["1", "2"]);
+        // What may be grammar that snowmock doesn't know shows when it is read.
+        run(&svc, &token, "create or replace view v as select a from");
+        assert_eq!(fails(&svc, &token, "select * from v").code, "002037");
+    }
+
     #[test]
     fn a_view_is_read_like_its_query() {
         let (svc, token) = shop();
@@ -600,15 +624,6 @@ mod tests {
             "create recursive view r (n) as select 1 union all select n + 1 from r where n < 3",
         );
         assert_eq!(rows(&svc, &token, "select count(*) from r"), ["3"]);
-        run(
-            &svc,
-            &token,
-            "create view not_a_query as insert into orders values (1)",
-        );
-        assert_eq!(
-            fails(&svc, &token, "select * from not_a_query").code,
-            "002037"
-        );
         // Dropped, it is gone.
         run(&svc, &token, "create view gone as select 1 x");
         assert_eq!(rows(&svc, &token, "select x from gone"), ["1"]);
