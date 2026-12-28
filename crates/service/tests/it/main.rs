@@ -86,6 +86,7 @@ mod undrop;
 mod undrop_containers;
 mod union_by_name;
 mod unquoted_blocks;
+mod values_bulk;
 mod values_cells;
 mod variant;
 mod variant_leftovers;

@@ -1,0 +1,174 @@
+//! What an `INSERT` of a `VALUES` list of constants answers. The snapshots were
+//! taken when every such list went through the engine as a `VALUES` list
+//! (#1192), so they hold whatever way is taken today to the same answers and
+//! error texts.
+
+use std::fmt::Write;
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+const TYPES: [&str; 9] = [
+    "number(10,2)",
+    "int",
+    "float",
+    "varchar",
+    "varchar(5)",
+    "boolean",
+    "date",
+    "timestamp_ntz",
+    "variant",
+];
+
+const LITERALS: [&str; 18] = [
+    "NULL",
+    "''",
+    "'abc'",
+    "'1.50'",
+    "1.50",
+    "1",
+    "1.255",
+    "-3",
+    "TRUE",
+    "'true'",
+    "'2024-01-31'",
+    "1e2",
+    "123456789012345678901234567890",
+    "0.000000000000000000000001",
+    "'  7 '",
+    "'2024-01-31'::date",
+    "DEFAULT",
+    "-0.0",
+];
+
+struct Session {
+    svc: Service,
+    token: String,
+}
+
+impl Session {
+    fn new() -> Self {
+        let now = Timestamp::from_micros(1_710_072_000_000_000);
+        let svc = Service::new(Arc::new(VirtualClock::starting_at(now)));
+        let user = Credentials {
+            account: None,
+            user: Some("tester".into()),
+        };
+        let token = svc
+            .login(&user, &RequestedContext::default())
+            .unwrap()
+            .session_token;
+        let session = Self { svc, token };
+        session.answer("create database d");
+        session.answer("alter session set timezone = 'America/Los_Angeles'");
+        session
+    }
+
+    /// What `sql` answers: its rows, or its error.
+    fn answer(&self, sql: &str) -> String {
+        match self.svc.execute(&self.token, sql) {
+            Err(e) => {
+                let e = e.error;
+                let message = e.message.replace('\n', "\\n");
+                format!("ERR {} {} {message}", e.code, e.sqlstate)
+            }
+            Ok(out) => {
+                let cell = |v: &Value| match v {
+                    Value::Text(t) => format!("{t:?}"),
+                    Value::Null => "NULL".into(),
+                    v => format!("{v:?}"),
+                };
+                let rows: Vec<String> = out
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().map(cell).collect::<Vec<_>>().join(", "))
+                    .collect();
+                rows.join(" | ")
+            }
+        }
+    }
+}
+
+/// Every pair of literals, in both orders, as the two rows of one column.
+#[test]
+fn two_rows_of_one_column() {
+    let session = Session::new();
+    let mut seen = String::new();
+    for ty in TYPES {
+        session.answer(&format!("create or replace table t (c {ty})"));
+        for first in LITERALS {
+            for second in LITERALS {
+                session.answer("truncate table t");
+                let done = session.answer(&format!("insert into t values ({first}), ({second})"));
+                let stored = session.answer("select c::varchar from t");
+                writeln!(seen, "{ty} <- {first}, {second}: {done} => {stored}").unwrap();
+            }
+        }
+    }
+    insta::assert_snapshot!(seen);
+}
+
+#[test]
+fn other_shapes_of_a_list() {
+    let session = Session::new();
+    session.answer("create sequence seq start = 100");
+    let mut seen = String::new();
+    let mut step = |sql: &str| {
+        let shown: String = sql.chars().take(120).collect();
+        writeln!(seen, "> {shown}\n{}", session.answer(sql)).unwrap();
+    };
+    step("create or replace table t (a int, b varchar(5), z int default 7)");
+    for sql in [
+        "insert into t values (1, 'a', 2)",
+        "insert into t (b, a) values ('a', 1), ('b', 2)",
+        "insert into t (a, b) values (1, 'a'), (2, 'toolongvalue')",
+        "insert into t (a, b) values (1, 'a'), ('x', 'b'), ('y', 'c')",
+        "insert into t (a) values (NULL), (NULL)",
+        "insert into t values (1, 'a')",
+        "insert into t values (1, 'a', 2), (1, 'a')",
+        "insert into t values (1, 'a'), (1, 'a', 2)",
+        "insert into t (a) values (1, 2), (3, 4)",
+        "insert into t (nope) values (1), (2)",
+        "insert into t (a, a) values (1, 2)",
+        "insert into t (a, b) values (1, 'it''s'), (2, 'é🎉'), (3, '\\n')",
+        "insert into t (a, b) values (+5, $$x$$), (-5, N'y')",
+        "insert into t (a, z) values (1, DEFAULT), (2, 3)",
+        "insert into t (a, b) values (1 + 1, 'a'), (2, upper('b'))",
+        "insert into t (a, b) values (seq.nextval, 'a'), (seq.nextval, 'b')",
+        "insert into t values (1, 'a', 2), (2, 'b', 3) order by 1",
+        "insert overwrite into t (a) values (1), (2)",
+        "select * from t order by a, b, z",
+        "begin",
+        "insert into t (a) values (1), (2), (3)",
+        "rollback",
+        "select count(*) from t",
+    ] {
+        step(sql);
+    }
+    // The bad row far down, and first: the error names it the same way.
+    let rows = |bad: usize| {
+        (1..=5000)
+            .map(|i| {
+                if i == bad {
+                    "('x')".to_string()
+                } else {
+                    format!("({i})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    step(&format!("insert into t (a) values {}", rows(1)));
+    step(&format!("insert into t (a) values {}", rows(5000)));
+    step(&format!("insert into t (a) values {}", rows(0)));
+    step("select count(*), count(distinct a), sum(a) from t");
+    step(
+        "create or replace table t (id int autoincrement, n int default seq.nextval, a int, \
+         b varchar(5) default 'd', c int not null)",
+    );
+    step("insert into t (a, c) values (1, NULL), (2, NULL)");
+    step("insert into t (a, c) values (1, 1), (2, 2), (3, 3)");
+    step("select count(*), count(distinct id), count(distinct n), min(id) from t");
+    insta::assert_snapshot!(seen);
+}
