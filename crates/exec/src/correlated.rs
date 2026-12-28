@@ -1144,7 +1144,11 @@ fn subquery_side(conjunct: &mut Expr) -> Result<Option<&mut Expr>> {
 /// `TRY_CAST`, or a cast between dates, times and timestamps.
 fn never_fails(expr: &Expr, schema: &DFSchema) -> bool {
     match expr {
-        Expr::TryCast(cast) => matches!(*cast.expr, Expr::Column(_)),
+        Expr::TryCast(cast) => {
+            // The text may already be read in the session's zone (#1118).
+            let value = crate::ltz::tried_text(&cast.expr).unwrap_or(&cast.expr);
+            matches!(value, Expr::Column(_))
+        }
         Expr::Cast(cast) => {
             is_temporal(cast.field.data_type())
                 && matches!(&*cast.expr, Expr::Column(c)
