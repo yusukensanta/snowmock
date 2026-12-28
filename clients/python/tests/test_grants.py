@@ -302,5 +302,8 @@ def test_a_database_role_is_granted_to_a_role(connect):
     at = {d[0]: i for i, d in enumerate(cur.description)}
     rows = [(r[at["role"]], r[at["granted_to"]], r[at["grantee_name"]]) for r in cur]
     assert rows == [("PY_DBROLE_OF.READER", "ROLE", "PY_DBROLE_HOLDER")]
+    cur.execute("show database roles in database py_dbrole_of")
+    at = {d[0]: i for i, d in enumerate(cur.description)}
+    assert [(r[at["name"]], r[at["granted_to_roles"]]) for r in cur] == [("READER", 1)]
     cur.execute("drop database py_dbrole_of")
     cur.execute("drop role py_dbrole_holder")

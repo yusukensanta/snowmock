@@ -393,3 +393,81 @@ fn a_database_role_is_granted_to_roles() {
         ["USAGE DATABASE D DATABASE_ROLE S"]
     );
 }
+
+/// `SHOW DATABASE ROLES` (issue #433): its columns and counts as recorded on
+/// Snowflake, 2026-12-27.
+#[test]
+fn show_database_roles_counts_the_grants() {
+    let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_400_000_000_000));
+    let svc = Service::new(Arc::new(clock));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    for sql in [
+        "create database d",
+        "create role a",
+        "create database role d.r comment = 'c'",
+        "create database role d.s",
+        "create database role d.u",
+        "grant database role d.r to database role d.s",
+        "grant database role d.s to role a",
+    ] {
+        run(sql);
+    }
+    let shown = || {
+        let out = run("show database roles in database d");
+        let names: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "created_on",
+                "name",
+                "is_default",
+                "is_current",
+                "is_inherited",
+                "granted_to_roles",
+                "granted_to_database_roles",
+                "granted_database_roles",
+                "owner",
+                "comment",
+                "owner_role_type",
+            ]
+        );
+        out.rows
+            .iter()
+            .map(|row| {
+                let cells = row[1..8].iter().map(|cell| match cell {
+                    Value::Text(text) => text.clone(),
+                    Value::Number { unscaled, .. } => unscaled.to_string(),
+                    other => format!("{other:?}"),
+                });
+                cells.collect::<Vec<_>>().join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(), ["R N N N 0 1 0", "S N N N 1 0 1", "U N N N 0 0 0"]);
+    // The session has what its role holds, directly or through another.
+    run("use role a");
+    assert_eq!(shown(), ["R N N Y 0 1 0", "S N N Y 1 0 1", "U N N N 0 0 0"]);
+    let refused = svc
+        .execute(&token, "show database roles")
+        .unwrap_err()
+        .error;
+    assert_eq!(
+        (refused.code.as_str(), refused.sqlstate.as_str()),
+        ("000004", "0A000")
+    );
+    let missing = svc
+        .execute(&token, "show database roles in database none")
+        .unwrap_err();
+    assert_eq!(missing.error.code, "002003");
+}

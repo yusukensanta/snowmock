@@ -204,7 +204,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Grants are bookkeeping ([grants](internals/grants.md)). `GRANT` and `REVOKE` change what `SHOW GRANTS` and the role views of `INFORMATION_SCHEMA` show and nothing else: any role can do anything.
   - `granted_by` is always the current role, and `REVOKE` removes a privilege whoever granted it.
   - Fail with `SNOWMOCK-0001`: `GRANT OWNERSHIP ON FUTURE …` and of a system role, future grants to a database role, shares, privileges for a user on the account, with a grant option or on future objects (#433), timed grants of a role, `INCLUDE HIERARCHY`, and a `REVOKE` without `CASCADE` of a privilege that was granted on (Snowflake fails too, with an error that isn't recorded).
-  - A database role takes privileges inside its database only, and can be granted to roles and to database roles of its database; `SHOW ROLES` and `SHOW DATABASE ROLES` don't count those grants (#433).
+  - A database role takes privileges inside its database only, and can be granted to roles and to database roles of its database; `SHOW ROLES`, `APPLICABLE_ROLES` and `ENABLED_ROLES` don't count or list those grants (#433).
   - Grants to and of database roles are stored where v0.17.0 and earlier don't look, so what such a version drops or restores doesn't take them along ([grants](internals/grants.md#differences)).
   - The system roles are granted to each other in Snowflake, and hold privileges from the start. snowmock doesn't list that, except in `APPLICABLE_ROLES` and `ENABLED_ROLES`, which know the grants between them.
   - Future grants, and what `ALL` means for a few kinds of object, follow the documentation, not a recording.
