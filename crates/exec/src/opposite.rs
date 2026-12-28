@@ -3,7 +3,8 @@
 //! (recorded 2026-12-28, #631).
 //!
 //! Unary minus is not checked here: the engine refuses it, and a call around
-//! a column would stop `-k > 0` from pruning micro-partitions.
+//! a column would stop `-k > 0` from pruning micro-partitions. Its error gets
+//! Snowflake's code where the engine's errors are read (`engine_error`).
 
 use std::sync::Arc;
 
