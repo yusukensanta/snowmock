@@ -534,3 +534,21 @@ ok
 
 > select id, level, connect_by_root (t.level) from ~t as t start with id = 1 connect by parent = prior id
 [{"CONNECT_BY_ROOT (T.LEVEL)":1,"ID":1,"LEVEL":1},{"CONNECT_BY_ROOT (T.LEVEL)":2,"ID":3,"LEVEL":2},{"CONNECT_BY_ROOT (T.LEVEL)":2,"ID":2,"LEVEL":2},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":5,"LEVEL":3},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":4,"LEVEL":3},{"CONNECT_BY_ROOT (T.LEVEL)":3,"ID":6,"LEVEL":3}]
+
+> create or replace view ~v9 as select max(id) + 1 c from ~t as t start with id = 1 connect by parent = prior id
+ERR 979 42601 SQL compilation error:
+[T.PARENT] is not a valid group by expression
+
+> create or replace view ~v10 as select id from ~t as t connect by parent = id
+ERR 1109 42601 SQL compilation error: error line 1 at position 52
+PRIOR keyword is missing in Connect By statement.
+
+> create or replace view ~v11 as select max(sys_connect_by_path(name, '/')) c from ~t as t start with id = 1 connect by parent = prior id
+ERR 2139 02000 SQL compilation error:
+Unknown function SYS_CONNECT_BY_PATH.
+snowmock: ok
+
+> create or replace view ~v12 as select id from ~t as t start with id = 1 connect by nocycle parent = prior id
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 89 unexpected 'parent'.
+snowmock: ok

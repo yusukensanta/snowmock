@@ -212,6 +212,10 @@ impl CatalogExec<'_> {
             Err(error) if ["000992", "001087", "001100"].contains(&error.code.as_str()) => {
                 return Err(error);
             }
+            // What a query with `CONNECT BY` can't have (recorded 2026-12-28).
+            Err(error) if ["000979", "001109", "001123"].contains(&error.code.as_str()) => {
+                return Err(error);
+            }
             Err(_) => return Ok(()),
         };
         if parsed.has_binds {
