@@ -29,7 +29,7 @@ use snowmock_catalog::object_types::{self, ObjectType};
 use snowmock_catalog::{CatalogObject, CreateMode, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat, ParquetFormat, ParquetRows};
-use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, SessionFormats, Texts};
+use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, Numbers, SessionFormats, Texts};
 use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
     CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
@@ -2854,6 +2854,26 @@ impl CatalogExec<'_> {
         Ok(picked)
     }
 
+    /// [`Self::copy`], which takes no numbers of sequences if it fails.
+    fn copy_taking_nothing_if_it_fails(
+        &mut self,
+        copy: &CopyInto,
+        user: &str,
+        stages: &StageStore,
+    ) -> SfResult<Output> {
+        let numbers = Numbers::default();
+        self.numbers = Some(numbers.clone());
+        let copied = self.copy(copy, user, stages, false);
+        self.numbers = None;
+        if copied.is_err()
+            && let Err(error) = self.engine.give_back(&numbers)
+        {
+            // The COPY's own error is what the client gets.
+            tracing::warn!(%error, "sequence values of a failed COPY stay taken");
+        }
+        copied
+    }
+
     /// `COPY INTO <table>`. `in_formats`: the session's formats are already
     /// those of the file format.
     fn copy(
@@ -3280,6 +3300,7 @@ impl CatalogExec<'_> {
             store: self.store,
             temporary: self.temporary,
             engine: self.engine,
+            numbers: self.numbers.clone(),
             binds,
             context: &mut *self.context,
             facts: self.facts,
@@ -3595,7 +3616,7 @@ pub(crate) fn run(
         (Compiled::CopyInto(mut copy), Mode::Execute) => {
             refuse_bound_format(&copy.options)?;
             copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
-            exec.copy(&copy, user, stages, false)?
+            exec.copy_taking_nothing_if_it_fails(&copy, user, stages)?
         }
         // Describing a COPY must not load anything, and its columns depend
         // on whether it finds files.

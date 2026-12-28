@@ -596,6 +596,7 @@ mod tests {
             week_start,
             week_of_year_policy: 0,
             formats: crate::SessionFormats::default(),
+            numbers: None,
         }
     }
 

@@ -19,7 +19,8 @@
 //!   contiguous, depend on the plan. Snowflake promises neither.
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::Decimal128Array;
 use arrow::datatypes::DataType;
@@ -47,18 +48,109 @@ pub trait Sequences: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// When the sequence or column doesn't exist (any more) or has run out
     /// of values.
-    fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)>;
+    fn take(&self, name: &[String], count: u64) -> SfResult<Handed>;
+
+    /// Puts back what `taken` took, unless others took from the same name
+    /// since. A source that can't keeps the values taken.
+    ///
+    /// # Errors
+    /// When the sequence or column can't be written.
+    fn give_back(&self, _taken: &Taken) -> SfResult<()> {
+        Ok(())
+    }
 }
+
+/// The values that one [`Sequences::take`] handed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handed {
+    /// The first value.
+    pub first: i64,
+    /// The step to the next.
+    pub increment: i64,
+    /// The stored next value and end of the set-aside block before, which only
+    /// the service reads, to give the values back.
+    pub before: (Option<i64>, Option<i64>),
+    /// The source's number for this take, and for the one from the same name
+    /// before it.
+    pub turns: (u64, Option<u64>),
+}
+
+/// One [`Sequences::take`] of a statement.
+#[derive(Debug, Clone)]
+pub struct Taken {
+    /// The name that was taken from.
+    pub name: Vec<String>,
+    /// How many values.
+    pub count: u64,
+    /// What was handed out.
+    pub handed: Handed,
+}
+
+/// The values that a statement takes, in the order in which it takes them, for
+/// one that gives them back when it fails.
+#[derive(Debug, Clone, Default)]
+pub struct Numbers {
+    taken: Arc<Mutex<Vec<Taken>>>,
+    kept: Arc<AtomicBool>,
+}
+
+impl Numbers {
+    /// Says that rows with the values are written: they stay taken, whatever
+    /// the statement does next.
+    pub fn keep(&self) {
+        self.kept.store(true, Ordering::SeqCst);
+    }
+
+    /// What can be given back, the newest take first: nothing once rows are
+    /// written.
+    fn to_give_back(&self) -> Vec<Taken> {
+        if self.kept.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.iter().rev().cloned().collect()
+    }
+}
+
+impl crate::Engine {
+    /// Gives back what a statement that failed took into `numbers`.
+    ///
+    /// # Errors
+    /// The first error of the source, after all takes were tried.
+    pub fn give_back(&self, numbers: &Numbers) -> SfResult<()> {
+        let Some(source) = self.sequences() else {
+            return Ok(());
+        };
+        let mut failed = Ok(());
+        for taken in numbers.to_give_back() {
+            failed = failed.and(source.give_back(&taken));
+        }
+        failed
+    }
+}
+
+impl PartialEq for Numbers {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.taken, &other.taken)
+    }
+}
+
+impl Eq for Numbers {}
 
 /// Registers the function in a statement's session, if the engine has a
 /// `source`. This comes after the session is built, and so after the wrappers
 /// that make a function's result NULL when an argument is: this result
 /// doesn't follow from its arguments.
-pub(crate) fn register(ctx: &SessionContext, source: Option<Arc<dyn Sequences>>) {
+pub(crate) fn register(
+    ctx: &SessionContext,
+    source: Option<Arc<dyn Sequences>>,
+    numbers: Option<Numbers>,
+) {
     crate::per_row::register(ctx);
     if let Some(source) = source {
         ctx.register_udf(ScalarUDF::from(NextVal {
             source,
+            numbers,
             signature: Signature::one_of(
                 vec![
                     TypeSignature::Any(3),
@@ -75,6 +167,7 @@ pub(crate) fn register(ctx: &SessionContext, source: Option<Arc<dyn Sequences>>)
 #[derive(Debug)]
 struct NextVal {
     source: Arc<dyn Sequences>,
+    numbers: Option<Numbers>,
     signature: Signature,
 }
 
@@ -117,10 +210,23 @@ impl ScalarUDFImpl for NextVal {
             name.push(part.to_string());
         }
         let rows = u64::try_from(args.number_rows).unwrap_or(u64::MAX);
-        let (first, step) = self
+        // Held over the take, so that the list has the takes in their order.
+        let mut log = self
+            .numbers
+            .as_ref()
+            .map(|n| n.taken.lock().unwrap_or_else(PoisonError::into_inner));
+        let handed = self
             .source
             .take(&name, rows)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let (first, step) = (handed.first, handed.increment);
+        if let Some(log) = &mut log {
+            log.push(Taken {
+                name,
+                count: rows,
+                handed,
+            });
+        }
         let values = (0..args.number_rows).map(|row| {
             let row = i128::try_from(row).unwrap_or(i128::MAX);
             i128::from(first) + row * i128::from(step)
@@ -151,15 +257,22 @@ mod tests {
     #[derive(Debug, Default)]
     struct OneSequence(Mutex<i64>);
 
+    use super::Handed;
+
     impl Sequences for OneSequence {
-        fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
+        fn take(&self, name: &[String], count: u64) -> SfResult<Handed> {
             if name[2] != "SEQ" {
                 return Err(SfError::new("002003", "02000", "no such sequence"));
             }
             let mut taken = self.0.lock().unwrap();
             let first = 10 + *taken * 5;
             *taken += i64::try_from(count).unwrap();
-            Ok((first, 5))
+            Ok(Handed {
+                first,
+                increment: 5,
+                before: (None, None),
+                turns: (0, None),
+            })
         }
     }
 

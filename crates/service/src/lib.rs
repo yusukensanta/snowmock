@@ -908,6 +908,7 @@ impl Service {
         let sequences = sequences::CatalogSequences {
             catalog: Arc::clone(&catalog),
             temporary: Arc::clone(&temporary),
+            turns: sequences::Turns::default(),
         };
         Self {
             clock,
@@ -1564,6 +1565,7 @@ impl Service {
             store: &store,
             temporary: &session.temporary.tables,
             engine: &self.engine,
+            numbers: None,
             binds,
             context: &mut session.context,
             facts: context::facts!(session),
@@ -1609,6 +1611,7 @@ impl Service {
             store: &store,
             temporary: &session.temporary.tables,
             engine: &self.engine,
+            numbers: None,
             binds,
             context: &mut session.context,
             facts: context::facts!(session),
@@ -1708,6 +1711,7 @@ impl Service {
                     store: &store,
                     temporary: &session.temporary.tables,
                     engine: &self.engine,
+                    numbers: None,
                     binds,
                     context: &mut session.context,
                     facts: context::facts!(session),

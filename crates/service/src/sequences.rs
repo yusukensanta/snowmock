@@ -10,13 +10,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table, sequence};
+use snowmock_catalog::sequence::{self, Before};
+use snowmock_catalog::{ColumnDef, MetadataStore, ObjectKey, Table};
 use snowmock_core::stack::{ORDINARY, on_stack};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 use snowmock_exec::variant::json::{self, Duplicates, Json};
-use snowmock_exec::{Sequences, TableInput};
+use snowmock_exec::{Handed, Sequences, TableInput, Taken};
 use snowmock_sql::{
     EngineExpr, ObjName, Relation, SequenceName, SqlQuery, default_reference,
     default_session_calls, default_with_results, default_with_session, engine_expr,
@@ -43,7 +44,14 @@ fn key(name: &SequenceName) -> ObjectKey {
 pub(crate) struct CatalogSequences {
     pub catalog: Arc<dyn MetadataStore>,
     pub temporary: Arc<Sessions>,
+    pub turns: Turns,
 }
+
+/// The number of the latest take from each name, in memory only: it tells a
+/// sequence that others took from, one that was replaced too, from one that
+/// stands where a statement left it.
+#[derive(Debug, Default)]
+pub(crate) struct Turns(Mutex<(u64, BTreeMap<Vec<String>, u64>)>);
 
 /// `002262`: a DEFAULT of a type that the column doesn't take.
 fn default_type_error(column: &str) -> SfError {
@@ -113,7 +121,7 @@ fn takes_type(column: SfType, default: SfType) -> bool {
 }
 
 impl Sequences for CatalogSequences {
-    fn take(&self, name: &[String], count: u64) -> SfResult<(i64, i64)> {
+    fn take(&self, name: &[String], count: u64) -> SfResult<Handed> {
         // The sequence or column was there when the statement was compiled.
         // One that is gone by now was dropped in between.
         let gone = |kind: &str, name: String| {
@@ -126,10 +134,12 @@ impl Sequences for CatalogSequences {
             )
         };
         let store = self.catalog.as_ref();
-        let block = match name {
+        // Held over the take, so that the turns are in the order of the takes.
+        let mut turns = self.turns.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (block, before) = match name {
             [database, schema, sequence] => {
                 let key = key(&[database.clone(), schema.clone(), sequence.clone()]);
-                sequence::next_values(store, &key, count)?
+                sequence::hand_out(store, &key, count)?
                     .ok_or_else(|| gone("Sequence", key.qualified()))?
             }
             // A column of a table, and its session when that is temporary.
@@ -152,12 +162,77 @@ impl Sequences for CatalogSequences {
                 let store = own
                     .as_deref()
                     .map_or(store, |own| own as &dyn MetadataStore);
-                sequence::next_identity_values(store, at, created_on, column, count)?
-                    .ok_or_else(|| gone("Column", name[..4].join(".")))?
+                let block = sequence::next_identity_values(store, at, created_on, column, count)?
+                    .ok_or_else(|| gone("Column", name[..4].join(".")))?;
+                (block, Before::default())
             }
             _ => return Err(SfError::internal("a sequence name of the wrong length")),
         };
-        Ok((block.first, block.increment))
+        turns.0 += 1;
+        let turn = turns.0;
+        let previous = turns.1.insert(name.to_vec(), turn);
+        Ok(Handed {
+            first: block.first,
+            increment: block.increment,
+            before: (before.next, before.reserved),
+            turns: (turn, previous),
+        })
+    }
+
+    /// Snowflake takes nothing for a `COPY` that fails (recorded 2026-12-28,
+    /// #1186).
+    fn give_back(&self, taken: &Taken) -> SfResult<()> {
+        let Taken {
+            name,
+            count,
+            handed,
+        } = taken;
+        let mut turns = self.turns.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (turn, previous) = handed.turns;
+        if turns.1.get(name) != Some(&turn) {
+            return Ok(());
+        }
+        let block = sequence::Block {
+            first: handed.first,
+            increment: handed.increment,
+        };
+        match name.as_slice() {
+            [database, schema, sequence] => {
+                let key = key(&[database.clone(), schema.clone(), sequence.clone()]);
+                let before = Before {
+                    next: handed.before.0,
+                    reserved: handed.before.1,
+                };
+                sequence::give_back(self.catalog.as_ref(), &key, block, *count, before)?;
+            }
+            [database, schema, table, column, created_on, session @ ..] => {
+                let created_on = created_on
+                    .parse()
+                    .map(Timestamp::from_micros)
+                    .map_err(|_| SfError::internal("a table without a creation time"))?;
+                let own = match session {
+                    [] => None,
+                    [session, ..] => self.temporary.store(session)?,
+                };
+                // A session that ended took its temporary tables with it.
+                if own.is_none() && !session.is_empty() {
+                    return Ok(());
+                }
+                let store = own
+                    .as_deref()
+                    .map_or(self.catalog.as_ref(), |own| own as &dyn MetadataStore);
+                let table = (database.as_str(), schema.as_str(), table.as_str());
+                sequence::give_back_identity_values(
+                    store, table, created_on, column, block, *count,
+                )?;
+            }
+            _ => return Err(SfError::internal("a sequence name of the wrong length")),
+        }
+        match previous {
+            Some(previous) => turns.1.insert(name.clone(), previous),
+            None => turns.1.remove(name),
+        };
+        Ok(())
     }
 }
 
@@ -1203,6 +1278,90 @@ mod tests {
         assert_eq!(all.len(), 120);
         assert_eq!(distinct.len(), 120);
         assert_eq!(distinct, (1..=120).collect());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod give_back_tests {
+    use std::sync::Arc;
+
+    use snowmock_catalog::{
+        CatalogObject, CreateMode, Database, MemoryStore, MetadataStore, ObjectKey, Schema,
+        sequence,
+    };
+    use snowmock_core::Timestamp;
+    use snowmock_exec::{Sequences, Taken};
+
+    use super::{CatalogSequences, Turns};
+
+    /// A sequence that was replaced stands where the old one did after as many
+    /// values, under the same name and creation time.
+    #[test]
+    fn a_replaced_sequence_is_not_put_back() {
+        let store = Arc::new(MemoryStore::default());
+        let created_on = Timestamp::from_micros(1);
+        let database = Database {
+            name: "D".into(),
+            created_on,
+            owner: "R".into(),
+            comment: None,
+            transient: false,
+            retention_days: None,
+        };
+        store.create_database(database, CreateMode::Fail).unwrap();
+        let schema = Schema {
+            database: "D".into(),
+            name: "S".into(),
+            created_on,
+            owner: "R".into(),
+            comment: None,
+            transient: false,
+            retention_days: None,
+        };
+        store.create_schema(schema, CreateMode::Fail).unwrap();
+        let key = ObjectKey {
+            kind: sequence::KIND.into(),
+            database: Some("D".into()),
+            schema: Some("S".into()),
+            name: "SQ".into(),
+            signature: String::new(),
+        };
+        let object = CatalogObject {
+            key: key.clone(),
+            subtype: None,
+            created_on: Timestamp::from_micros(1),
+            owner: "R".into(),
+            comment: None,
+            properties: std::collections::BTreeMap::default(),
+            definition: None,
+        };
+        store
+            .create_object(object.clone(), CreateMode::Fail)
+            .unwrap();
+        let sequences = CatalogSequences {
+            catalog: store.clone(),
+            temporary: Arc::default(),
+            turns: Turns::default(),
+        };
+        let name = ["D", "S", "SQ"].map(String::from).to_vec();
+        let take = || Taken {
+            name: name.clone(),
+            count: 10,
+            handed: sequences.take(&name, 10).unwrap(),
+        };
+        let next = || {
+            let block = sequence::next_values(store.as_ref(), &key, 0);
+            block.unwrap().unwrap().first
+        };
+        let old = take();
+        store.drop_object(&key, Timestamp::from_micros(2)).unwrap();
+        store.create_object(object, CreateMode::Fail).unwrap();
+        let new = take();
+        sequences.give_back(&old).unwrap();
+        assert_eq!(next(), 11);
+        sequences.give_back(&new).unwrap();
+        assert_eq!(next(), 1);
     }
 }
 

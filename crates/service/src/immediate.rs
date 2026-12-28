@@ -113,6 +113,7 @@ impl Service {
             store: &store,
             temporary: &session.temporary.tables,
             engine: &self.engine,
+            numbers: None,
             binds: &BTreeMap::new(),
             context: &mut session.context,
             facts: context::facts!(session),

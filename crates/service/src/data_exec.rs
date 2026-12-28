@@ -989,6 +989,7 @@ impl CatalogExec<'_> {
             week_start: crate::week_start(self.session_parameters),
             week_of_year_policy: crate::week_of_year_policy(self.session_parameters),
             formats: crate::formats(self.session_parameters).for_texts(self.texts),
+            numbers: self.numbers.clone(),
         }
     }
 
@@ -1603,6 +1604,14 @@ impl CatalogExec<'_> {
         )))
     }
 
+    /// Says that rows with the values taken from sequences are written from
+    /// here on.
+    fn keep_numbers(&self) {
+        if let Some(numbers) = &self.numbers {
+            numbers.keep();
+        }
+    }
+
     /// One attempt of [`Self::insert`]; false when the table changed under an
     /// overwrite that reads it. Then nothing was written.
     fn write_rows(
@@ -1685,6 +1694,7 @@ impl CatalogExec<'_> {
         let written = self.if_still_there(target, |name| {
             match how {
                 Rows::Replace => {
+                    self.keep_numbers();
                     let read = read.as_deref();
                     // Rows that are kept can be a COPY's, and the history that
                     // names its files is emptied below.
@@ -1701,6 +1711,7 @@ impl CatalogExec<'_> {
                     {
                         return Ok(true);
                     }
+                    self.keep_numbers();
                     let history = History::Add(loads.clone());
                     self.store
                         .write_table(name, Partitions::Append(parts), history)?;
