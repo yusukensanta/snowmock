@@ -502,3 +502,101 @@ fn a_stage_has_no_text() {
         assert_eq!(err.code, "002003", "{name}: {err}");
     }
 }
+
+/// Recorded on 2026-12-28: a foreign key goes with the key or table that it
+/// referred to, and doesn't come back.
+#[test]
+fn a_foreign_key_goes_with_what_it_referred_to() {
+    let s = session();
+    run(&s, "create table pa (id int primary key, u int unique)");
+    run(
+        &s,
+        "create table ch (a int references pa(id), b int references pa(u))",
+    );
+    let without = "create or replace TABLE CH (\n\tA NUMBER(38,0),\n\tB NUMBER(38,0),\n\tforeign key (B) references D.S.PA(U)\n);";
+    run(&s, "alter table pa drop primary key");
+    check(&s, "'table', 'ch'", without);
+    run(&s, "alter table pa add primary key (id)");
+    check(&s, "'table', 'ch'", without);
+    run(&s, "drop table pa");
+    check(
+        &s,
+        "'table', 'ch'",
+        "create or replace TABLE CH (\n\tA NUMBER(38,0),\n\tB NUMBER(38,0)\n);",
+    );
+}
+
+/// Recorded on 2026-12-28: conversions and conditionals are written as
+/// Snowflake's own forms of them.
+#[test]
+fn defaults_that_snowflake_rewrites() {
+    for (ty, default, want) in [
+        ("int", "iff(1 = 1, 2, 3)", "IFF(1 = 1, 2, 3)"),
+        (
+            "int",
+            "iff(1>0 and 2>1, coalesce(1,2), 3)",
+            "IFF((1 > 0) AND (2 > 1), IFNULL(1, 2), 3)",
+        ),
+        ("int", "decode(1,1,2,3)", "DECODE(1, 1, 2, 3)"),
+        ("int", "coalesce(1,2,3)", "IFNULL(1, IFNULL(2, 3))"),
+        ("int", "nvl2(1,2,3)", "IFF(1 IS NOT NULL, 2, 3)"),
+        (
+            "date",
+            "to_date('2026-01-01')",
+            "CAST('2026-01-01' AS DATE)",
+        ),
+        (
+            "date",
+            "to_date('01/02/2026','MM/DD/YYYY')",
+            "TO_DATE('01/02/2026', 'MM/DD/YYYY')",
+        ),
+        ("time", "to_time('01:02:03')", "CAST('01:02:03' AS TIME(9))"),
+        (
+            "timestamp_ntz",
+            "to_timestamp('2026-01-01')",
+            "CAST('2026-01-01' AS TIMESTAMP_NTZ(9))",
+        ),
+        (
+            "timestamp_ntz",
+            "to_timestamp_ntz('2026-01-01')",
+            "CAST('2026-01-01' AS TIMESTAMP_NTZ(9))",
+        ),
+        ("varchar", "to_char(5)", "CAST(5 AS VARCHAR)"),
+        ("varchar", "to_char(5,'99')", "TO_CHAR(5, '99')"),
+        ("varchar", "to_varchar('x')", "'x'"),
+        (
+            "varchar",
+            "to_char(current_date())",
+            "CAST(CURRENT_DATE() AS VARCHAR)",
+        ),
+        (
+            "number(10,2)",
+            "to_number('5',10,2)",
+            "TO_NUMBER('5', 10, 2)",
+        ),
+        ("number(38,5)", "to_decimal('5')", "TO_NUMBER('5')"),
+        ("float", "to_double('5')", "CAST('5' AS FLOAT)"),
+        ("boolean", "to_boolean('true')", "CAST('true' AS BOOLEAN)"),
+        ("variant", "to_variant(1)", "CAST(1 AS VARIANT)"),
+    ] {
+        let s = session();
+        run(&s, &format!("create table d1 (a {ty} default {default})"));
+        let text = ddl(&s, "'table', 'd1'").unwrap();
+        assert!(
+            text.contains(&format!(" DEFAULT {want}\n")),
+            "{default}:\n{text}"
+        );
+        // The text runs, and a row gets the same value from both.
+        let again = session();
+        run(&again, &text);
+        assert_eq!(ddl(&again, "'table', 'd1'").unwrap(), text, "{default}");
+        // The same value, or the same error.
+        let value = |(service, token): &(Service, String)| {
+            let run = |sql| service.execute(token, sql).map_err(|e| e.error.code);
+            run("insert into d1 values (default)")?;
+            let rows = run("select a::varchar from d1")?;
+            Ok::<_, String>(format!("{:?}", rows.rows))
+        };
+        assert_eq!(value(&again), value(&s), "{default}");
+    }
+}

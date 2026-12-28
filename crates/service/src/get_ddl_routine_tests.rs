@@ -242,3 +242,44 @@ fn a_function_that_is_not_there_or_cant_be_written() {
     let err = ddl(&s, "'function', 'j()'").unwrap_err();
     assert!(err.message.contains("JAVA"), "{err}");
 }
+
+/// Recorded on 2026-12-28: what `ALTER` changed is written like the rest.
+#[test]
+fn what_alter_changed_is_written() {
+    let s = session();
+    run(&s, "create function f2(a int) returns int immutable as 'A'");
+    run(&s, "alter function f2(int) set comment = 'later ''c'''");
+    run(&s, "alter function f2(int) set secure");
+    check(
+        &s,
+        "'function', 'f2(int)'",
+        "CREATE OR REPLACE SECURE FUNCTION \"F2\"(\"A\" NUMBER(38,0))\nRETURNS NUMBER(38,0)\nLANGUAGE SQL\nIMMUTABLE\nCOMMENT='later ''c'''\nAS 'A';",
+    );
+    run(&s, "alter function f2(int) unset secure");
+    run(&s, "alter function f2(int) unset comment");
+    check(
+        &s,
+        "'function', 'f2(int)'",
+        "CREATE OR REPLACE FUNCTION \"F2\"(\"A\" NUMBER(38,0))\nRETURNS NUMBER(38,0)\nLANGUAGE SQL\nIMMUTABLE\nAS 'A';",
+    );
+    run(
+        &s,
+        "create procedure p1(a int) returns int language sql as 'BEGIN RETURN A; END'",
+    );
+    run(&s, "alter procedure p1(int) set comment = 'pc'");
+    run(&s, "alter procedure p1(int) execute as caller");
+    check(
+        &s,
+        "'procedure', 'p1(int)'",
+        "CREATE OR REPLACE PROCEDURE \"P1\"(\"A\" NUMBER(38,0))\nRETURNS NUMBER(38,0)\nLANGUAGE SQL\nCOMMENT='pc'\nEXECUTE AS CALLER\nAS 'BEGIN RETURN A; END';",
+    );
+    run(
+        &s,
+        "create secure procedure p2() returns int language sql comment='x' as 'BEGIN RETURN 1; END'",
+    );
+    check(
+        &s,
+        "'procedure', 'p2()'",
+        "CREATE OR REPLACE SECURE PROCEDURE \"P2\"()\nRETURNS NUMBER(38,0)\nLANGUAGE SQL\nCOMMENT='x'\nEXECUTE AS OWNER\nAS 'BEGIN RETURN 1; END';",
+    );
+}

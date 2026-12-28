@@ -190,13 +190,10 @@ fn operand(expr: &Expr, parent: &BinaryOperator) -> Option<String> {
     })
 }
 
-/// A call of a function by its name, with plain arguments.
+/// A call of a function, under the name and in the form that Snowflake writes
+/// it in (recorded).
 fn call(f: &Function) -> Option<String> {
     let name = f.name.to_string().to_ascii_uppercase();
-    // Snowflake writes these as other functions.
-    if matches!(name.as_str(), "IFF" | "DECODE") || name.starts_with("TO_") {
-        return None;
-    }
     if f.over.is_some() || f.filter.is_some() || name.contains('"') {
         return None;
     }
@@ -212,7 +209,40 @@ fn call(f: &Function) -> Option<String> {
             .collect::<Option<Vec<_>>>()?,
         _ => return None,
     };
-    Some(format!("{name}({})", args.join(", ")))
+    let plain = |name: &str| Some(format!("{name}({})", args.join(", ")));
+    // A conversion with only a value is a cast.
+    let cast = |ty: &str| match args.as_slice() {
+        // Of a string to a string there is nothing left.
+        [value] if ty == "VARCHAR" && value.starts_with('\'') => Some(value.clone()),
+        [value] => Some(format!("CAST({value} AS {ty})")),
+        _ => None,
+    };
+    match (name.as_str(), args.as_slice()) {
+        ("COALESCE", [first @ .., last]) if !first.is_empty() => Some(
+            first
+                .iter()
+                .rev()
+                .fold(last.clone(), |rest, arg| format!("IFNULL({arg}, {rest})")),
+        ),
+        // Only a literal is recorded as what is tested.
+        ("NVL2", [test, then, otherwise]) if test.parse::<f64>().is_ok() => {
+            Some(format!("IFF({test} IS NOT NULL, {then}, {otherwise})"))
+        }
+        ("TO_NUMBER" | "TO_DECIMAL", _) => plain("TO_NUMBER"),
+        ("TO_DATE" | "TO_CHAR", [_, _]) => plain(&name),
+        ("TO_DATE", _) => cast("DATE"),
+        ("TO_CHAR" | "TO_VARCHAR", _) => cast("VARCHAR"),
+        ("TO_TIME", _) => cast("TIME(9)"),
+        ("TO_TIMESTAMP" | "TO_TIMESTAMP_NTZ", _) => cast("TIMESTAMP_NTZ(9)"),
+        ("TO_DOUBLE", _) => cast("FLOAT"),
+        ("TO_BOOLEAN", _) => cast("BOOLEAN"),
+        ("TO_VARIANT", _) => cast("VARIANT"),
+        // The other conversions and `NVL2` of more than a literal aren't
+        // recorded.
+        ("NVL2", _) => None,
+        (other, _) if other.starts_with("TO_") => None,
+        _ => plain(&name),
+    }
 }
 
 /// A number without leading zeros; one with an exponent when it is whole.
