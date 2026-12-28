@@ -268,3 +268,24 @@ fn a_recursive_view_is_read() {
     let unknown = s.outcome("create recursive view bad (n) as select nope");
     assert!(unknown.starts_with("000904 42000"), "{unknown}");
 }
+
+#[test]
+fn what_a_recursive_view_refuses() {
+    let s = Session::new();
+    // A clause after the parentheses isn't lost with them.
+    s.run("create recursive view f (n) as (select 1 union all select n + 1 from f where n < 9) fetch first 2 rows only");
+    let fetch = s.outcome("select * from f");
+    assert!(fetch.starts_with("SNOWMOCK-0001"), "{fetch}");
+    // Recorded 2026-12-28.
+    assert_eq!(
+        s.outcome(
+            "create recursive view c (a, b) as select 1 union all select a + 1 from c where a < 3"
+        ),
+        "001087 42601 SQL compilation error:\nMismatch between number of columns produced by 'C_RECURSIVE_CTE' and the number of aliases specified."
+    );
+    // Refused at CREATE, as the same `WITH RECURSIVE` is.
+    let first = s.outcome(
+        "create recursive view o (n) as select n + 1 from o where n < 3 union all select 1",
+    );
+    assert!(first.starts_with("001100 42601"), "{first}");
+}

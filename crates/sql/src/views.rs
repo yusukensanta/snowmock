@@ -107,7 +107,7 @@ pub fn view_comments(definition: &str) -> SfResult<Vec<Option<String>>> {
 pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
     let (columns, text) = generic::view_parts(definition)?;
     let columns = columns.into_iter().map(|(name, _)| name).collect();
-    compile(columns, &text, |_| {})
+    compile(columns, &text, |_| Ok(()))
 }
 
 /// Takes the parentheses off `AS ((query))`: the engine doesn't find the name
@@ -121,6 +121,7 @@ fn unwrap_cte_body(statement: &mut Statement) {
             && cte.query.with.is_none()
             && cte.query.order_by.is_none()
             && cte.query.limit_clause.is_none()
+            && cte.query.fetch.is_none()
         {
             let inner = inner.clone();
             cte.query = inner;
@@ -138,7 +139,17 @@ pub fn recursive_view_definition(name: &str, definition: &str) -> SfResult<ViewD
     let (columns, text) = generic::view_parts(definition)?;
     let columns: Vec<String> = columns.into_iter().map(|(name, _)| name).collect();
     // What the query itself is checked for, such as an item without a name.
-    let written = compile(columns.clone(), &text, |_| {})?;
+    let written = compile(columns.clone(), &text, |_| Ok(()))?;
+    if !columns.is_empty() && written.query.width().is_some_and(|n| n != columns.len()) {
+        return Err(SfError::new(
+            "001087",
+            "42601",
+            format!(
+                "SQL compilation error:\nMismatch between number of columns produced by \
+                 '{name}_RECURSIVE_CTE' and the number of aliases specified."
+            ),
+        ));
+    }
     let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let name = quoted(name);
     let mut list = columns
@@ -153,14 +164,17 @@ pub fn recursive_view_definition(name: &str, definition: &str) -> SfResult<ViewD
     let whole = format!("WITH RECURSIVE {name} {list} AS (\n{text}\n) SELECT * FROM {name}");
     Ok(ViewDefinition {
         has_unnamed: written.has_unnamed && columns.is_empty(),
-        ..compile(columns, &whole, unwrap_cte_body)?
+        ..compile(columns, &whole, |statement| {
+            unwrap_cte_body(statement);
+            crate::cte_names::check(statement)
+        })?
     })
 }
 
 fn compile(
     columns: Vec<String>,
     text: &str,
-    prepare: impl FnOnce(&mut Statement),
+    prepare: impl FnOnce(&mut Statement) -> SfResult<()>,
 ) -> SfResult<ViewDefinition> {
     if matches!(mark(text)?, Cow::Owned(_)) {
         return Err(SfError::not_supported("a view that reads staged files"));
@@ -170,7 +184,7 @@ fn compile(
         return Err(one_query());
     };
     crate::connect_by::rewrite(&mut statement, text)?;
-    prepare(&mut statement);
+    prepare(&mut statement)?;
     let Statement::Query(query) = statement else {
         return Err(one_query());
     };
@@ -660,6 +674,30 @@ impl VisitorMut for Expand<'_, '_> {
 }
 
 impl SqlQuery {
+    /// The number of columns, where the text says it: the items of the first
+    /// `SELECT`, none of them a `*`.
+    fn width(&self) -> Option<usize> {
+        let mut body = self.query.body.as_ref();
+        loop {
+            match body {
+                SetExpr::Select(select) => {
+                    let items = &select.projection;
+                    return (items.iter())
+                        .all(|item| {
+                            matches!(
+                                item,
+                                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                            )
+                        })
+                        .then_some(items.len());
+                }
+                SetExpr::SetOperation { left, .. } => body = left,
+                SetExpr::Query(query) => body = &query.body,
+                _ => return None,
+            }
+        }
+    }
+
     /// The query with every table reference written as the full name
     /// `resolve` returns for it. No name in it then depends on where the
     /// query is read from, and none can be taken for a CTE.
