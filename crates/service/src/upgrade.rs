@@ -4,7 +4,8 @@
 use snowmock_catalog::{MetadataStore, routine};
 use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{
-    redact, redact_encryption, redact_stored, redact_stored_program, upgraded_routine,
+    is_foreign, redact, redact_encryption, redact_stored, redact_stored_alert,
+    redact_stored_program, upgraded_routine,
 };
 
 /// The types of objects that are functions or procedures.
@@ -83,9 +84,13 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
         let program = routine || ["ALERT", "PIPE", "TASK"].contains(&kind);
         // One of v0.14.13 and earlier: the names of its arguments were not kept.
         let old = routine && !properties.contains_key(routine::PARAMETERS);
-        let is_sql = properties
-            .get(routine::LANGUAGE)
-            .is_none_or(|language| language == "SQL");
+        // A language written as a string was kept as none.
+        let is_sql = match properties.get(routine::LANGUAGE).map(String::as_str) {
+            Some("") => !definition
+                .as_deref()
+                .is_some_and(|text| text.split('\'').any(is_foreign)),
+            language => !language.is_some_and(is_foreign),
+        };
         // The body of a routine as it was, and as it is masked.
         let mut body = None;
         let mut changed = false;
@@ -119,10 +124,8 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
                 _ if routine && properties.contains_key(routine::BODY) => masked(text),
                 // An alert's action can have lost them too, and so can a
                 // routine whose text could not be read.
-                _ if program => {
-                    let lost = old || kind == "ALERT";
-                    redact_stored_program(text, false, true, lost)
-                }
+                _ if kind == "ALERT" => redact_stored_alert(text),
+                _ if program => redact_stored_program(text, false, true, old),
                 _ => masked(text),
             };
             if kept != *text {
@@ -247,7 +250,8 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let texts = || {
             let store = SqliteStore::open(&file).unwrap();
-            ["TASK", "PROCEDURE", "FUNCTION"].map(|kind| store.objects(kind, None, None).unwrap())
+            ["TASK", "PROCEDURE", "FUNCTION", "ALERT"]
+                .map(|kind| store.objects(kind, None, None).unwrap())
         };
         {
             let service = open(&file);
@@ -272,6 +276,12 @@ mod tests {
                  runtime_version = '3.11' packages = ('snowflake-snowpark-python') handler = 'h' \
                  as $$\ndef h(s):\n    s.create(user, token=\"abc\")\n    password = pw\n$$",
                 "create function f() returns string as $$ 'alter user u set password = ''x''' $$",
+                "create alert a if (exists (select 1)) then insert into log values \
+                 ('to fix: alter user b set password=' || current_user() || ' soon')",
+                "create alert b if (exists (select 1)) then insert into log values \
+                 ('hint: create user x password='), ('alter user u set password=''x''')",
+                "create procedure l() returns string language 'javascript' as \
+                 $$ q(\"alter user u set password = 'x'\"); $$",
             ] {
                 service
                     .execute(&token, sql)

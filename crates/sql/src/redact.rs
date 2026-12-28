@@ -185,18 +185,42 @@ impl Head {
 /// [`written`] in each string of a text in another language, on its own: the
 /// statement ends where its string does, so that code after it is not read as
 /// part of it. Strings that only blanks, `+` and brackets part are one.
+///
+/// Where a string begins depends on the language, on its comments and on what
+/// else holds a quote, so the text is read in several ways, and what any of
+/// them finds is masked.
 fn written_in_strings(code: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut found = Vec::new();
-    // The strings that are one, and where each stands in the code.
+    for comments in [&[][..], &["//", "/*"], &["#"]] {
+        for left_out in ["", "'", "\""] {
+            in_strings(code, comments, left_out, &mut found);
+        }
+    }
+    found
+}
+
+/// One way of reading [`written_in_strings`]: with these comments, and without
+/// the strings in `left_out`.
+fn in_strings(
+    code: &str,
+    comments: &[&str],
+    left_out: &str,
+    found: &mut Vec<(Range<usize>, &'static str)>,
+) {
+    // The strings that are one, and where each stands there and in the code.
     let mut joined = String::new();
-    let mut parts: Vec<(usize, usize)> = Vec::new();
-    let mut read = |joined: &mut String, parts: &mut Vec<(usize, usize)>| {
+    let mut parts: Vec<(usize, Range<usize>)> = Vec::new();
+    let mut read = |joined: &mut String, parts: &mut Vec<(usize, Range<usize>)>| {
         for (value, with) in written(joined, true) {
-            // A value stands in one part.
-            if let Some(&(at, from)) = parts.iter().rev().find(|(at, _)| *at <= value.start)
-                && value.end - at <= code.len() - from
+            // One that is put together from two strings stays.
+            let part = parts.partition_point(|(at, _)| *at <= value.start);
+            if let Some((at, stands)) = part.checked_sub(1).map(|i| &parts[i])
+                && value.end - at <= stands.len()
             {
-                found.push((from + value.start - at..from + value.end - at, with));
+                found.push((
+                    stands.start + value.start - at..stands.start + value.end - at,
+                    with,
+                ));
             }
         }
         joined.clear();
@@ -205,18 +229,26 @@ fn written_in_strings(code: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut at = 0;
     // Where the last string ended.
     let mut last = 0;
+    let bytes = code.as_bytes();
     while let Some(c) = code[at..].chars().next() {
-        let Some(quote) = ["\"\"\"", "'''", "\"", "'", "`"]
+        let rest = &code[at..];
+        if let Some(comment) = comments.iter().find(|c| rest.starts_with(**c)) {
+            let close = if *comment == "/*" { "*/" } else { "\n" };
+            at = rest[comment.len()..]
+                .find(close)
+                .map_or(code.len(), |i| at + comment.len() + i + close.len());
+            continue;
+        }
+        let Some(quote) = ["\"\"\"", "\'\'\'", "\"", "\'", "`"]
             .into_iter()
-            .find(|q| code[at..].starts_with(q))
+            .find(|q| rest.starts_with(q) && !(q.len() == 1 && left_out == *q))
         else {
             at += c.len_utf8();
             continue;
         };
         let from = at + quote.len();
         // A quote alone ends with its line.
-        let single = quote == "\"" || quote == "'";
-        let bytes = code.as_bytes();
+        let single = quote == "\"" || quote == "\'";
         let mut end = from;
         while end < bytes.len()
             && !bytes[end..].starts_with(quote.as_bytes())
@@ -224,29 +256,27 @@ fn written_in_strings(code: &str) -> Vec<(Range<usize>, &'static str)> {
         {
             end += if bytes[end] == b'\\' { 2 } else { 1 };
         }
-        let end = end.min(bytes.len());
-        let between = &code[last..at];
-        if !between
+        let mut end = end.min(bytes.len());
+        // An escape can end inside a character of several bytes.
+        while !code.is_char_boundary(end) {
+            end += 1;
+        }
+        if !code[last..at]
             .chars()
             .all(|c| c.is_whitespace() || "+()\\".contains(c))
         {
             read(&mut joined, &mut parts);
         }
-        parts.push((joined.len(), from));
+        parts.push((joined.len(), from..end));
         joined.push_str(&code[from..end]);
-        at = if bytes[end..].starts_with(quote.as_bytes()) {
+        at = if code[end..].starts_with(quote) {
             end + quote.len()
         } else {
             end
         };
-        // An escape can end behind a character of several bytes.
-        while !code.is_char_boundary(at) {
-            at += 1;
-        }
         last = at;
     }
     read(&mut joined, &mut parts);
-    found
 }
 
 /// The values written as `KEY = …` in a text that isn't read as SQL, for a key
@@ -267,6 +297,30 @@ fn lost_value(text: &str, from: usize) -> Option<(Range<usize>, bool)> {
 
 /// Reads the value behind a key at a place, and whether it stands in quotes.
 type ValueAt = fn(&str, usize) -> Option<(Range<usize>, bool)>;
+
+/// The definition of an alert as v0.20.0 stored it, with the quotes of its
+/// action no longer doubled: masks what stands in an `EXECUTE IMMEDIATE '…'`
+/// there. A string elsewhere is data.
+#[must_use]
+pub fn redact_stored_alert(text: &str) -> String {
+    let kept = redact_stored_program(text, false, true, false);
+    let upper = kept.to_ascii_uppercase();
+    let found = upper
+        .match_indices("IMMEDIATE")
+        .filter(|(at, word)| {
+            upper[..*at].trim_end().ends_with("EXECUTE")
+                && upper[at + word.len()..].trim_start().starts_with('\'')
+        })
+        .take(1)
+        .flat_map(|(at, _)| {
+            let found = read_values(&kept[at..], true, lost_value);
+            found
+                .into_iter()
+                .map(move |(value, with)| (at + value.start..at + value.end, with))
+        })
+        .collect();
+    replaced(&kept, found)
+}
 
 /// [`written`], with values read by `value_at`.
 fn read_values(
@@ -374,7 +428,7 @@ fn names_no_secret(key: &str, value: &str) -> bool {
 /// comes from.
 fn is_plain(text: &str, value: &Range<usize>) -> bool {
     let rest = &text[value.end..];
-    !text[value.start..].starts_with([':', '?', '$', '{', '=', '>'])
+    !text[value.start..].starts_with([':', '?', '$', '{', '=', '>', '%'])
         && !rest.starts_with('(')
         && !rest.trim_start().starts_with(['+', '|'])
 }
@@ -383,7 +437,8 @@ fn is_plain(text: &str, value: &Range<usize>) -> bool {
 /// literal.
 fn prefixed_end(text: &str, value: &Range<usize>) -> Option<usize> {
     let rest = text[value.end..].strip_prefix('\'')?;
-    (value.len() == 1).then(|| value.end + 2 + rest.find('\'').unwrap_or(rest.len() - 1))
+    let inside = rest.find('\'').map_or(rest.len(), |i| i + 1);
+    (value.len() == 1).then_some(value.end + 1 + inside)
 }
 
 /// The inside of the quotes of `= '…'` at `from`, however they are written.
@@ -703,6 +758,14 @@ const BEFORE_STAGE: [&str; 7] = [
     "VOLATILE",
 ];
 
+/// Whether `name` is a language of a routine other than SQL.
+#[must_use]
+pub fn is_foreign(name: &str) -> bool {
+    ["JAVASCRIPT", "PYTHON", "JAVA", "SCALA"]
+        .iter()
+        .any(|language| name.eq_ignore_ascii_case(language))
+}
+
 /// What stands before a text in its statement.
 struct Before<'a> {
     words: &'a [String],
@@ -904,8 +967,7 @@ fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)
                     }
                 }
                 head.push(&now);
-                foreign |= words.last().is_some_and(|w| w == "LANGUAGE")
-                    && matches!(&*now, "JAVASCRIPT" | "PYTHON" | "JAVA" | "SCALA");
+                foreign |= words.last().is_some_and(|w| w == "LANGUAGE") && is_foreign(&now);
                 words.push(now);
             }
             Kind::Mark if is(i, ";") => {
@@ -915,6 +977,8 @@ fn scan(text: &str, around: Around, found: &mut Vec<(Range<usize>, &'static str)
                 foreign = false;
             }
             Kind::Text => {
+                foreign |= words.last().is_some_and(|w| w == "LANGUAGE")
+                    && is_foreign(&text[t.range.clone()]);
                 let before = Before {
                     words: &words,
                     assigned: i >= 2 && is(i - 2, ":") && is(i - 1, "="),
@@ -1497,6 +1561,45 @@ mod tests {
             "create or replace local temporary volatile secure recursive task t as alter user u set password='{s}'"
         );
         assert!(!redact(&sql).contains(&s), "{sql}");
+    }
+
+    /// What a third review found.
+    #[test]
+    fn a_quote_in_a_comment_or_a_pattern_hides_nothing() {
+        let s = dummy(18);
+        let js = "create procedure c() returns string language javascript as";
+        for sql in [
+            format!("{js} $$ /* don't */ q(\"alter user u set password = '{s}'\"); $$"),
+            format!("{js} $$ // don't\n q(\"alter user u set password = '{s}'\"); $$"),
+            format!(
+                "{js} $$ x = y.replace(/'/g, ''); q(\"alter user u set password = '{s}'\"); $$"
+            ),
+            format!(
+                "create procedure c() returns string language python as $$ # don't\nq(\"alter user u set password = '{s}'\") $$"
+            ),
+            format!(
+                "create procedure c() returns string language 'javascript' as $$ q(\"alter user u set password = '{s}'\"); $$"
+            ),
+        ] {
+            assert!(!redact(&sql).contains(&s), "{sql}");
+        }
+    }
+
+    #[test]
+    fn odd_values_neither_break_a_text_nor_panic() {
+        let js = "create procedure c() returns string language javascript as";
+        for text in [
+            format!("{js} $$ q(\"alter user u set password='ab\" + \"c'\"); $$"),
+            format!("{js} $$ q(\"alter user u set password = %s\" % pw); $$"),
+        ] {
+            assert_eq!(redact(&text), text);
+        }
+        for text in [
+            format!("{js} $$ q(\"alter user u set password=x'\") $$"),
+            "select \"password=x'".to_string(),
+        ] {
+            let _ = (redact(&text), redact_for_log(&text));
+        }
     }
 
     /// The words of a long statement are read once.
