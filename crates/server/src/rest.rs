@@ -18,6 +18,7 @@ use snowmock_core::{SfError, SfResult, Value as Cell};
 use snowmock_service::{QueryError, QueryOutcome};
 
 use crate::routes::{AppState, session_token};
+use crate::run;
 
 /// A type of object that can be made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,17 +456,19 @@ fn not_found(path: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
-/// Runs one statement on a blocking thread.
+/// Runs one statement.
 async fn run(state: AppState, token: String, sql: String) -> Result<QueryOutcome, QueryError> {
     let open = state.open.statement(&sql);
-    let done = tokio::task::spawn_blocking(move || {
-        let _open = open;
-        state
-            .service
-            .execute_request(&token, &sql, &BTreeMap::new(), None, false, &[])
-    });
-    done.await
-        .unwrap_or_else(|e| Err(SfError::internal(format!("statement task failed: {e}")).into()))
+    let request = run::Request {
+        token,
+        bytes: sql.len(),
+        sql,
+        binds: BTreeMap::new(),
+        staged_at: None,
+        describe_only: false,
+        parameters: Vec::new(),
+    };
+    run::statement(state.service, open, request).await
 }
 
 fn text(cell: &Cell) -> Option<&str> {

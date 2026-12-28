@@ -8,25 +8,29 @@
 //! own, which ends with it, and it waits here for its turn, as long as it takes. While it
 //! waits it is only its text.
 //!
-//! It waits on the thread that brought it, of which the server has 512: when large statements
-//! wait on all of them, short ones wait too.
+//! A statement that is known to be large before it starts waits without a thread
+//! ([`crate::queue`]). One that is only found to be large while it runs waits on its own.
 //!
 //! A plan can take long to evaluate, but it is small, and the engine's threads share the
 //! work. So a turn ends early when the engine has evaluated the plan for a while: a few slow
 //! queries must not stop all other large ones.
 
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The large statements that are planned at once, beside the two of the engine's threads.
 /// More of them are faster, but take more memory where the tables have many columns.
-const LARGE: u64 = 3;
+const LARGE: usize = 3;
 
 /// Gives a number of statements their turn at once, in the order in which they came.
 #[derive(Debug)]
 pub(crate) struct Lane {
-    width: u64,
-    count: Mutex<Count>,
-    left: Condvar,
+    turns: Arc<Semaphore>,
+    /// Those that have a turn or wait for one.
+    present: Arc<AtomicU64>,
 }
 
 impl Default for Lane {
@@ -35,66 +39,73 @@ impl Default for Lane {
     }
 }
 
-/// How many statements came and how many of them left again.
-#[derive(Debug, Default)]
-struct Count {
-    came: u64,
-    left: u64,
-}
-
 impl Lane {
-    fn new(width: u64) -> Self {
+    fn new(width: usize) -> Self {
         Self {
-            width,
-            count: Mutex::default(),
-            left: Condvar::new(),
+            turns: Arc::new(Semaphore::new(width)),
+            present: Arc::default(),
         }
     }
 
-    /// Waits until a statement may be planned.
+    /// Waits, without a thread, until a statement may be planned. A statement that stops
+    /// waiting leaves its place to the next one.
     ///
     /// The caller may hold its session's lock, which no running statement waits for, and
     /// nothing else: one that waits while it holds what a running one needs stops both.
-    pub(crate) fn enter(&self) -> Turn<'_> {
-        let mut count = self.count();
-        let before = count.came;
-        count.came += 1;
-        while before >= count.left + self.width {
-            count = self
-                .left
-                .wait(count)
-                .unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn wait<'a>(&self) -> impl Future<Output = Turn<'a>> + use<'a> {
+        let turns = Arc::clone(&self.turns);
+        let present = Present::new(Arc::clone(&self.present));
+        async move {
+            Turn {
+                // It fails only for a semaphore that is closed, which this one never is.
+                _permit: turns.acquire_owned().await.ok(),
+                _present: present,
+                lane: PhantomData,
+            }
         }
-        Turn(self)
+    }
+
+    /// [`Self::wait`] on the thread of a statement that already runs.
+    pub(crate) fn enter<'a>(&self) -> Turn<'a> {
+        futures::executor::block_on(tokio::task::unconstrained(self.wait()))
     }
 
     /// The statements that wait or have their turn.
     #[cfg(test)]
     pub(crate) fn present(&self) -> u64 {
-        let count = self.count();
-        count.came - count.left
+        self.present.load(Ordering::SeqCst)
     }
+}
 
-    fn count(&self) -> MutexGuard<'_, Count> {
-        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+/// One statement that has a turn or waits for one.
+#[derive(Debug)]
+struct Present(Arc<AtomicU64>);
+
+impl Present {
+    fn new(count: Arc<AtomicU64>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// A statement's place in its lane, until this is dropped.
 #[derive(Debug)]
-pub(crate) struct Turn<'a>(&'a Lane);
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        self.0.count().left += 1;
-        self.0.left.notify_all();
-    }
+pub(crate) struct Turn<'a> {
+    _permit: Option<OwnedSemaphorePermit>,
+    _present: Present,
+    lane: PhantomData<&'a ()>,
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use super::*;
@@ -118,7 +129,7 @@ mod tests {
                     });
                 }
             });
-            assert_eq!(most.into_inner(), width);
+            assert_eq!(most.into_inner(), width as u64);
             assert_eq!(lane.present(), 0);
         }
     }

@@ -26,8 +26,11 @@ mod client;
 pub mod config;
 mod go_names;
 mod open;
+#[cfg(test)]
+mod queue_tests;
 mod rest;
 mod routes;
+mod run;
 mod storage;
 mod wire;
 

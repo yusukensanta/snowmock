@@ -23,6 +23,7 @@ use snowmock_service::{Credentials, QueryStatus, RequestedContext, Service, Tran
 
 use crate::client::{Client, PeerAddress};
 use crate::open::Open;
+use crate::run;
 use crate::wire;
 
 /// Shared state for all handlers.
@@ -160,6 +161,7 @@ pub(crate) async fn query(
         Err(e) => return error_response(client, &e, None),
     };
     // A statement can wait for its turn, with one copy of its text.
+    let bytes = body.len();
     drop(body);
     // Debug level only: statement text can hold (test) credentials. The e2e
     // harnesses turn it on to record what a client really sends. The secrets
@@ -169,47 +171,30 @@ pub(crate) async fn query(
         Ok(b) => b,
         Err(e) => return error_response(client, &e, None),
     };
-    // Statements can read and write table data now, so they run on a blocking
-    // thread instead of holding up the async workers.
-    let service = state.service.clone();
-    let token = token.to_string();
     let sql = req.sql_text;
     let always_transfers = client.always_transfers(&sql);
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
     let describe_only = req.describe_only;
     let sent: Vec<_> = req.parameters.into_iter().collect();
-    let parameters = wire::parameter_texts(&sent);
-    let open = state.open.statement(&sql);
-    let outcome = tokio::task::spawn_blocking(move || {
-        let _open = open;
-        // A describe-only request has no use for staged binds.
-        let staged = req.bind_stage.filter(|_| !describe_only);
-        let binds = if staged.is_some() {
-            std::collections::BTreeMap::new()
-        } else {
-            binds
-        };
-        service.execute_request(
-            &token,
-            &sql,
-            &binds,
-            staged.as_deref(),
-            describe_only,
-            &parameters,
-        )
-    })
-    .await;
-    let outcome = match outcome {
-        Ok(o) => o,
-        Err(e) => {
-            return error_response(
-                client,
-                &snowmock_core::SfError::internal(format!("statement task failed: {e}")),
-                None,
-            );
-        }
+    // A describe-only request has no use for staged binds.
+    let staged_at = req.bind_stage.filter(|_| !describe_only);
+    let binds = if staged_at.is_some() {
+        std::collections::BTreeMap::new()
+    } else {
+        binds
     };
+    let open = state.open.statement(&sql);
+    let request = run::Request {
+        token: token.to_string(),
+        sql,
+        binds,
+        staged_at,
+        describe_only,
+        parameters: wire::parameter_texts(&sent),
+        bytes,
+    };
+    let outcome = run::statement(state.service.clone(), open, request).await;
     match outcome {
         Ok(out) => {
             // Partition pruning, as a query profile would show it (absent when no table was read).
@@ -300,14 +285,9 @@ pub(crate) async fn query_result(
         Err(e) => return error_response(client, &e, None),
     };
     // It waits while a statement of the session runs.
-    let service = state.service.clone();
-    match tokio::task::spawn_blocking(move || service.result(&token, &id)).await {
-        Ok(Ok(out)) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
-        Ok(Err(e)) => error_response(client, &e.error, e.query_id),
-        Err(e) => {
-            let error = SfError::internal(format!("result task failed: {e}"));
-            error_response(client, &error, None)
-        }
+    match state.service.result_when_free(&token, &id).await {
+        Ok(out) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
+        Err(e) => error_response(client, &e.error, e.query_id),
     }
 }
 
@@ -352,9 +332,16 @@ pub(crate) async fn session(
     let service = state.service.clone();
     // Its open transaction is undone.
     let open = state.open.statement("ROLLBACK");
-    let closed = tokio::task::spawn_blocking(move || {
+    // A task of its own: a session that is taken out is also ended when the client gives
+    // the request up.
+    let closed = tokio::spawn(async move {
         let _open = open;
-        service.close(&token)
+        let Some(closing) = service.closing(&token).await? else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || service.end(closing))
+            .await
+            .unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}"))))
     })
     .await;
     match closed.unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}")))) {
