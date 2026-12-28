@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.20.0](https://github.com/yusukensanta/snowmock/compare/v0.19.0...v0.20.0) (2026-12-28)
+
+
+### Features
+
+* **exec:** a VARIANT holds timestamps of every year ([#1185](https://github.com/yusukensanta/snowmock/issues/1185)) ([1d199cc](https://github.com/yusukensanta/snowmock/commit/1d199cc4464332280d09880f526b823164226c69))
+* **exec:** Parquet timestamps of every year, in and out ([#1188](https://github.com/yusukensanta/snowmock/issues/1188)) ([f50f907](https://github.com/yusukensanta/snowmock/commit/f50f907f61b56ec5d5c9246feaf240178bd50e83)), closes [#968](https://github.com/yusukensanta/snowmock/issues/968)
+* **exec:** timestamps of the years 0 to 9999 ([#1173](https://github.com/yusukensanta/snowmock/issues/1173)) ([b86603e](https://github.com/yusukensanta/snowmock/commit/b86603ec8df4811320ed2ccd4bfa223bb129665c))
+
+
+### Bug Fixes
+
+* **sql:** the API_KEY of an API integration is masked ([#1181](https://github.com/yusukensanta/snowmock/issues/1181)) ([e54990c](https://github.com/yusukensanta/snowmock/commit/e54990c9002b6c91cfaa66ddc4c28ffd5a0fd5d9))
+* **storage:** a staged Parquet file has a limit on what it gives ([#1177](https://github.com/yusukensanta/snowmock/issues/1177)) ([10a2360](https://github.com/yusukensanta/snowmock/commit/10a236055a5c437b1b6383cb4e33b1e63fc13074))
+
+
+### Performance Improvements
+
+* **service:** a typed COPY loads its records as a table, not as a VALUES list ([#1191](https://github.com/yusukensanta/snowmock/issues/1191)) ([1f7bf99](https://github.com/yusukensanta/snowmock/commit/1f7bf99672cd48a7c7f9477374aa4cfc5048fb11))
+
 ## [0.19.0](https://github.com/yusukensanta/snowmock/compare/v0.18.0...v0.19.0) (2026-12-28)
 
 
