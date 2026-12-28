@@ -1808,8 +1808,8 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SYSTEM$BLOCK_INTERNAL_STAGES_PUBLIC_ACCESS_WITH_EXCEPTION`](https://docs.snowflake.com/en/sql-reference/functions/system_block_internal_stages_public_access_with_exception) | Not supported |
 | [`SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS`](https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access) | Not supported |
 | [`SYSTEM$BLOCK_SNOWFLAKE_MANAGED_STORAGE_VOLUME_PUBLIC_ACCESS_WITH_EXCEPTION`](https://docs.snowflake.com/en/sql-reference/functions/system_block_snowflake_managed_storage_volume_public_access_with_exception) | Not supported |
-| [`SYSTEM$CANCEL_ALL_QUERIES`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries) | Stored only |
-| [`SYSTEM$CANCEL_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query) | Not supported |
+| [`SYSTEM$CANCEL_ALL_QUERIES`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries) | Emulated |
+| [`SYSTEM$CANCEL_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_query) | Emulated |
 | [`SYSTEM$CANCEL_TASK_GRAPH`](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_task_graph) | Not supported |
 | [`SYSTEM$CAST_MULTI_PARTY_APPROVAL_VOTE`](https://docs.snowflake.com/en/sql-reference/functions/system_cast_multi_party_approval_vote) | Not supported |
 | [`SYSTEM$CATALOG_LINK_STATUS`](https://docs.snowflake.com/en/sql-reference/functions/system_catalog_link_status) | Not supported |
@@ -2213,7 +2213,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_FOUR_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_four_periods) | Not supported |
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_PERIOD (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_period) | Not supported |
 | [`ZERO_PERCENT_CHANGE_PERCENT_LAST_TWO_PERIODS (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_percent_change_percent_last_two_periods) | Not supported |
-| [`ZIPF`](https://docs.snowflake.com/en/sql-reference/functions/zipf) | Not supported |
+| [`ZIPF`](https://docs.snowflake.com/en/sql-reference/functions/zipf) | Emulated |
 | [`[ NOT ] BETWEEN`](https://docs.snowflake.com/en/sql-reference/functions/between) | Works |
 | [`[ NOT ] EQUAL_NULL`](https://docs.snowflake.com/en/sql-reference/functions/equal_null) | Emulated |
 | [`[ NOT ] ILIKE`](https://docs.snowflake.com/en/sql-reference/functions/ilike) | Works |

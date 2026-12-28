@@ -24,6 +24,29 @@ struct Request {
 pub(crate) struct Running(Arc<Mutex<HashMap<String, Request>>>);
 
 impl Running {
+    /// Cancels the statement with this query id. `false` when none runs.
+    pub(crate) fn cancel_query(&self, query_id: &str) -> bool {
+        let requests = self.requests();
+        let request = requests.get(query_id);
+        request.inspect(|r| r.cancel.cancel());
+        request.is_some()
+    }
+
+    /// Whether a request of this session runs or waits.
+    pub(crate) fn has(&self, session: u64) -> bool {
+        self.requests().values().any(|r| r.session == session)
+    }
+
+    /// Cancels the requests of a session, also those that wait, but not the one that asks,
+    /// and says how many they were.
+    pub(crate) fn cancel_session(&self, session: u64, asking: &Cancel) -> usize {
+        let requests = self.requests();
+        let others = requests
+            .values()
+            .filter(|r| r.session == session && !r.cancel.is(asking));
+        others.inspect(|r| r.cancel.cancel()).count()
+    }
+
     fn requests(&self) -> MutexGuard<'_, HashMap<String, Request>> {
         // One insert or removal at a time, so never half changed.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)

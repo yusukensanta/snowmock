@@ -319,14 +319,14 @@ fn what_snowmock_lacks_is_not_caught() {
         for lacks in [
             "execute immediate 'call system$wait(1)'",
             "execute immediate 'begin await all; end'",
-            "select zipf(1, 10, 1)",
-            "let d := zipf(1, 10, 1)",
+            "select to_geography('x')",
+            "let d := to_geography('x')",
         ] {
             let sql = format!(
                 "begin {lacks}; return 1; exception when statement_error or expression_error {how} then return 2; when other {how} then return 3; end"
             );
             let code = fails(&svc, &token, &sql).code;
-            let expected = if lacks.contains("zipf") {
+            let expected = if lacks.contains("to_geography") {
                 "002139"
             } else {
                 "SNOWMOCK-0001"

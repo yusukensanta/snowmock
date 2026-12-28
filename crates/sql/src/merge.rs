@@ -389,8 +389,8 @@ pub(crate) fn is_volatile(tree: &impl Visit) -> bool {
 }
 
 /// Whether another expression of the same `SELECT` list can compute a part of the
-/// statement again: a `SEQn` counts the same rows there, and `UNIFORM`, `RANDSTR` and
-/// `NORMAL` depend only on their seed.
+/// statement again: a `SEQn` counts the same rows there, and `UNIFORM`, `RANDSTR`,
+/// `NORMAL` and `ZIPF` depend only on their seed.
 pub(crate) fn repeats_in_a_row(tree: &impl Visit) -> bool {
     !calls_one_of(
         tree,
@@ -399,7 +399,6 @@ pub(crate) fn repeats_in_a_row(tree: &impl Visit) -> bool {
             "RAND",
             "UUID",
             "UUID_STRING",
-            "ZIPF",
             "SNOWMOCK_CHANGING_BLOCK_FUNCTION",
         ],
     )
