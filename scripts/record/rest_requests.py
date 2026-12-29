@@ -5,16 +5,19 @@ page a list, and what `createMode` and `ifExists` answer.
 The requests carry the session token of the connection; it is not written, and
 neither is the host. Of an answer only its status, the headers in `HEADERS` and
 the fields in `KEPT` are written, with ids replaced. A field that isn't in the
-list is named, and its value is not written.
+list is named, and its value is not written. An owner that is not a role every
+account has, or one the driver hides, is written as `<ROLE>`, and a list keeps
+only the databases made here.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import urllib.error
-import urllib.request
+import sys
 from typing import Any
+
+from arrow_results import Lost
 
 # The fields of a database, of a status and of an error.
 KEPT = frozenset((
@@ -35,50 +38,62 @@ def without_ids(text: str) -> str:
     return ID.sub("<id>", ORIGIN.sub("", text))
 
 
-def kept(value: Any) -> Any:
+def kept(value: Any, roles: frozenset[str]) -> Any:
+    """`value` as it is written; `roles` are the owners that may be named."""
     if isinstance(value, list):
-        return [kept(v) for v in value]
+        return [kept(v, roles) for v in value]
     if isinstance(value, dict):
-        return {k: kept(v) if k in KEPT else "<not kept>" for k, v in value.items()}
+        out = {k: kept(v, roles) if k in KEPT else "<not kept>" for k, v in value.items()}
+        owner = value.get("owner")
+        if owner and str(owner).upper() not in roles:
+            out["owner"] = "<ROLE>"
+        return out
     return without_ids(value) if isinstance(value, str) else value
 
 
-def call(conn: Any, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Sends one request and returns what of the answer is written."""
-    request = urllib.request.Request(
-        f"{conn._protocol}://{conn.host}:{conn.port}/api/v2/{path}",
-        data=None if body is None else json.dumps(body).encode(),
-        method=method,
-        headers={
-            "Authorization": f'Snowflake Token="{conn.rest.token}"',
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=120) as answer:
-            status, headers, raw = answer.status, answer.headers, answer.read()
-    except urllib.error.HTTPError as e:
-        status, headers, raw = e.code, e.headers, e.read()
+def call(conn: Any, method: str, path: str, body: dict[str, Any] | None, roles: frozenset[str], mine: str) -> dict[str, Any]:
+    """Sends one request and returns what of the answer is written. Of a list,
+    only what has a name that begins with `mine`."""
+    url = f"{conn._protocol}://{conn.host}:{conn.port}/api/v2/{path}"
+    headers = {
+        "Authorization": f'Snowflake Token="{conn.rest.token}"',
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    # As the connector sends its own, so that its proxy and certificate
+    # settings apply. A redirect would take the token along.
+    with conn.rest.use_requests_session(url) as session:
+        answer = session.request(
+            method, url=url, headers=headers, timeout=120, allow_redirects=False,
+            data=None if body is None else json.dumps(body),
+        )  # fmt: skip
     line: dict[str, Any] = {
-        "status": status,
-        "headers": {name: without_ids(headers[name]) for name in HEADERS if headers.get(name)},
+        "status": answer.status_code,
+        "headers": {name: without_ids(answer.headers[name]) for name in HEADERS if answer.headers.get(name)},
     }
     try:
-        line["body"] = kept(json.loads(raw))
+        read = json.loads(answer.content)
     except ValueError:
         # Not JSON: a page of a proxy, say, which can name anything.
-        line["body_length"] = len(raw)
+        line["body_length"] = len(answer.content)
+        return line
+    if isinstance(read, list):
+        read = [v for v in read if str(v.get("name", "")).strip('"').upper().startswith(mine)]
+    line["body"] = kept(read, roles)
     return line
 
 
-def rest(rec: Any, db: str) -> None:
+def rest(rec: Any, db: str, system_roles: set[str]) -> None:
     """The requests about databases. `db` names the two that are made and dropped."""
     a, b, missing = f"{db}_REST1", f"{db}_REST2", f"{db}_REST3"
     for number, name in enumerate((a, b, missing), 1):
         rec.hide(name, f"REC_REST{number}")
     rec.hide(f"{db}_REST", "REC_REST")
     mine = f"like={db}_REST%25"
+    # The roles that may be named: those of every account, and the connection's,
+    # which the driver replaces.
+    roles = frozenset((*system_roles, *(name.upper() for name, shown in rec.names.items() if shown.startswith("ROLE_"))))
+    failed = 0
     requests: list[tuple[str, str, dict[str, Any] | None]] = [
         ("POST", "databases", {"name": a, "comment": "recorded"}),
         ("POST", "databases?kind=transient", {"name": b}),
@@ -101,8 +116,13 @@ def rest(rec: Any, db: str) -> None:
     for method, path, body in requests:
         line: dict[str, Any] = {"method": method, "path": path, "sent": body}
         try:
-            line.update(call(rec.conn, method, path, body))
+            line.update(call(rec.conn, method, path, body, roles, f"{db}_REST"))
         except OSError as e:
             # Its text can hold the host, so only its kind is kept.
             line["failed"] = type(e).__name__
+            failed += 1
         rec.write("rest", line)
+    if failed:
+        # The recording is not complete, and the driver has to say so.
+        print(f"{failed} of {len(requests)} requests got no answer", file=sys.stderr)
+        raise Lost("the REST API did not answer")

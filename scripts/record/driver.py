@@ -593,7 +593,7 @@ def main() -> int:
         parts: dict[str, Callable[[Recorder], None]] = {
             "arrow": arrow,
             "slow": slow,
-            "rest": lambda rec: rest(rec, db),
+            "rest": lambda rec: rest(rec, db, SYSTEM_ROLES),
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
             "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,
