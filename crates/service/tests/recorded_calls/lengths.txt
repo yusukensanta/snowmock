@@ -1,0 +1,24 @@
+LPAD(u, n - 254) => ["ab","-",""] VARCHAR(134217728)[LOB]
+LPAD(u, 200 - n, 'x') => ["","-",""] VARCHAR(134217728)[LOB]
+RPAD(u, n - 254) => ["ab","-",""] VARCHAR(134217728)[LOB]
+RPAD('abc', 226 - n, 'xy') => ["","-","ab"] VARCHAR(134217728)[LOB]
+LPAD(b, 226 - n, x'00') => ["","-","0000"] BINARY[LOB]
+SPACE(n - 254) => ["  ","-",""] VARCHAR(134217728)[LOB]
+REPEAT(u, n - 254) => ["abab","-",""] VARCHAR(134217728)[LOB]
+LEFT('abc', LENGTH(NULL)) => ["-","-","-"] VARCHAR(3)[LOB]
+RIGHT('abc', LENGTH(NULL) + 1) => ["-","-","-"] VARCHAR(3)[LOB]
+SUBSTR('abc', LENGTH(NULL)) => ["-","-","-"] VARCHAR(3)[LOB]
+SUBSTR('abc', 2, LENGTH(NULL)) => ["-","-","-"] VARCHAR(3)[LOB]
+LPAD(u, LENGTH(NULL)) => ["-","-","-"] VARCHAR(134217728)[LOB]
+SPACE(LENGTH(NULL)) => ["-","-","-"] VARCHAR(134217728)[LOB]
+REPEAT(u, LENGTH(NULL)) => ["-","-","-"] VARCHAR(134217728)[LOB]
+ROUND(2.5, LENGTH(NULL)) => ["-","-","-"] NUMBER(18,1)[SB1]
+SPLIT_PART('a,b', ',', LENGTH(NULL)) => ["-","-","-"] VARCHAR(3)[LOB]
+CHR(LENGTH(NULL)) => ["-","-","-"] VARCHAR(1)[LOB]
+DATEADD(DAY, LENGTH(NULL), d) => ["-","-","-"] DATE[SB4]
+d - LENGTH(NULL) => ["-","-","-"] DATE[SB4]
+ABS(LENGTH(NULL)) => ["-","-","-"] NUMBER(18,0)[SB1]
+snowmock: ["-","-","-"] NUMBER(38,0)
+REPEAT() => ERR 938 22023 SQL compilation error: error line 1 at position 8\nnot enough arguments for function [REPEAT()], expected 2, got 0
+REPEAT('a') => ERR 938 22023 SQL compilation error: error line 1 at position 8\nnot enough arguments for function [REPEAT('a')], expected 2, got 1
+REPEAT('a', 2, 3) => ERR 939 22023 SQL compilation error: error line 1 at position 8\ntoo many arguments for function [REPEAT('a', 2, 3)] expected 2, got 3

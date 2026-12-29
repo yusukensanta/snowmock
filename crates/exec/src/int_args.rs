@@ -69,6 +69,7 @@ use std::sync::Arc;
 use crate::args::Texts;
 use crate::byte_funcs;
 use crate::cast::numeric_not_recognized;
+use crate::week::arity_error;
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, StringBuilder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -295,10 +296,11 @@ pub(crate) fn constant_value(expr: &Expr) -> Option<ScalarValue> {
         Expr::Literal(..) => expr.clone(),
         _ if expr.column_refs().is_empty() => {
             // Anything that doesn't fold (a bind, a failing cast) is left to
-            // run with the query.
-            ExprSimplifier::new(SimplifyContext::default())
-                .simplify(expr.clone())
-                .ok()?
+            // run with the query. The engine's functions expect arguments of
+            // their own types: `LENGTH` panics on a NULL without one.
+            let simplifier = ExprSimplifier::new(SimplifyContext::default());
+            let typed = simplifier.coerce(expr.clone(), &DFSchema::empty()).ok()?;
+            simplifier.simplify(typed).ok()?
         }
         _ => return None,
     };
@@ -324,6 +326,9 @@ impl ExprPlanner for Planner {
             // `TRUNC`, before it is converted for the engine.
             let raw_scale = expr.args.get(1).cloned();
             match name.as_str() {
+                "repeat" if expr.args.len() != 2 => {
+                    return Err(arity_error("REPEAT", 2, expr.args.len()));
+                }
                 "split_part" => check_split_part_index(&expr.args)?,
                 "round" | "trunc" => check_scale(raw_scale.as_ref())?,
                 _ => {}
