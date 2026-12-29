@@ -13,6 +13,7 @@ use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::Compiled;
 
 use crate::Column;
+use crate::as_resource_stage;
 use crate::as_resource_table;
 use crate::as_resource_view;
 use crate::catalog_exec::{CatalogExec, Output};
@@ -27,6 +28,7 @@ enum Of {
     Schema,
     Table,
     View,
+    Stage,
 }
 
 /// One object of the rows of a `SHOW`.
@@ -66,7 +68,7 @@ pub(crate) fn string(text: &str) -> String {
 /// A name as the API writes it: in quotes when it has not the shape of an
 /// identifier, with the quotes in it as they are. Lower case alone needs none
 /// (recorded 2026-12-28).
-fn name(text: &str) -> String {
+pub(crate) fn name(text: &str) -> String {
     let mut chars = text.chars();
     let plain = chars
         .next()
@@ -166,7 +168,7 @@ fn container(row: &Row<'_>, of_a_schema: bool) -> Vec<(&'static str, String)> {
 }
 
 impl CatalogExec<'_> {
-    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS`: the rows of `shown`,
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS | STAGES`: the rows of `shown`,
     /// that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
         let of = match shown {
@@ -174,6 +176,7 @@ impl CatalogExec<'_> {
             Compiled::ShowSchemas { .. } => Of::Schema,
             Compiled::ShowTables { .. } => Of::Table,
             Compiled::ShowObjects { ty, .. } if ty.name == "VIEW" => Of::View,
+            Compiled::ShowObjects { ty, .. } if ty.name == "STAGE" => Of::Stage,
             _ => return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind")),
         };
         let listed = self.run(shown)?;
@@ -181,6 +184,7 @@ impl CatalogExec<'_> {
         // The tables of each schema that a row names, as the `SHOW` read them.
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
+        let mut stages = BTreeMap::new();
         for values in &listed.rows {
             let row = Row {
                 columns: &listed.columns,
@@ -230,6 +234,23 @@ impl CatalogExec<'_> {
                         continue;
                     }
                     as_resource_view::view(&row, found)?
+                }
+                Of::Stage => {
+                    let (database, schema) = (row.text("database_name"), row.text("schema_name"));
+                    let within = match stages.entry((database.to_string(), schema.to_string())) {
+                        Entry::Occupied(within) => within.into_mut(),
+                        Entry::Vacant(within) => within.insert(self.store.objects(
+                            "STAGE",
+                            Some(database),
+                            Some(schema),
+                        )?),
+                    };
+                    let name = row.text("name");
+                    // Gone since the `SHOW`.
+                    let Some(found) = within.iter().find(|s| s.key.name == name) else {
+                        continue;
+                    };
+                    as_resource_stage::stage(&row, found)
                 }
             };
             rows.push(vec![Value::Text(text)]);

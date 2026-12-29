@@ -8,6 +8,7 @@
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
 mod as_resource;
+mod as_resource_stage;
 mod as_resource_table;
 mod as_resource_view;
 #[cfg(test)]
