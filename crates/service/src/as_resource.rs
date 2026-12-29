@@ -7,12 +7,14 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use snowmock_catalog::constraint::is_alive;
+use snowmock_catalog::information_schema;
 use snowmock_core::civil::timestamp_text;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::Compiled;
 
 use crate::Column;
 use crate::as_resource_table;
+use crate::as_resource_view;
 use crate::catalog_exec::{CatalogExec, Output};
 
 /// The one column.
@@ -24,6 +26,7 @@ enum Of {
     Database,
     Schema,
     Table,
+    View,
 }
 
 /// One object of the rows of a `SHOW`.
@@ -87,6 +90,15 @@ pub(crate) fn time(value: Option<&Value>) -> String {
         "{}.{fraction:0<3.3}+00:00",
         seconds.replace(' ', "T")
     ))
+}
+
+/// A string, or `null` for none.
+pub(crate) fn optional(text: Option<&str>) -> String {
+    text.map_or_else(|| "null".to_string(), string)
+}
+
+pub(crate) fn list(values: impl Iterator<Item = String>) -> String {
+    format!("[{}]", values.collect::<Vec<_>>().join(","))
 }
 
 /// A JSON object of these fields, in their order.
@@ -154,19 +166,21 @@ fn container(row: &Row<'_>, of_a_schema: bool) -> Vec<(&'static str, String)> {
 }
 
 impl CatalogExec<'_> {
-    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES`: the rows of `shown`,
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS`: the rows of `shown`,
     /// that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
         let of = match shown {
             Compiled::ShowDatabases(_) => Of::Database,
             Compiled::ShowSchemas { .. } => Of::Schema,
             Compiled::ShowTables { .. } => Of::Table,
+            Compiled::ShowObjects { ty, .. } if ty.name == "VIEW" => Of::View,
             _ => return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind")),
         };
         let listed = self.run(shown)?;
         let mut rows = Vec::with_capacity(listed.rows.len());
         // The tables of each schema that a row names, as the `SHOW` read them.
         let mut tables = BTreeMap::new();
+        let mut views = BTreeMap::new();
         for values in &listed.rows {
             let row = Row {
                 columns: &listed.columns,
@@ -198,6 +212,24 @@ impl CatalogExec<'_> {
                     }
                     found.constraints = keys;
                     as_resource_table::table(&row, &found)
+                }
+                Of::View => {
+                    let (database, schema) = (row.text("database_name"), row.text("schema_name"));
+                    let within = match views.entry((database.to_string(), schema.to_string())) {
+                        Entry::Occupied(within) => within.into_mut(),
+                        Entry::Vacant(within) => within.insert(self.store.objects(
+                            "VIEW",
+                            Some(database),
+                            Some(schema),
+                        )?),
+                    };
+                    let name = row.text("name");
+                    let found = within.iter().find(|v| v.key.name == name);
+                    // Gone since the `SHOW`, unless it is one that no statement made.
+                    if found.is_none() && schema != information_schema::SCHEMA {
+                        continue;
+                    }
+                    as_resource_view::view(&row, found)?
                 }
             };
             rows.push(vec![Value::Text(text)]);

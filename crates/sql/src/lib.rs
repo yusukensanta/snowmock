@@ -172,7 +172,7 @@ pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
 pub use views::{
     Stars, ViewDefinition, check_view_start, recursive_view_definition, view_comments,
-    view_definition,
+    view_definition, view_query,
 };
 
 /// A context function: its value comes from the session, not the data.
@@ -806,7 +806,7 @@ pub enum Compiled {
     /// `SHOW TERSE ...` for databases, schemas, tables, views and objects:
     /// five columns of what the statement without `TERSE` shows.
     ShowTerse(Box<Compiled>),
-    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES`: what the `SHOW` lists, each as
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS`: what the `SHOW` lists, each as
     /// the JSON object of the REST API (#1214).
     ShowAsResource(Box<Compiled>),
     /// `DESCRIBE TABLE name`

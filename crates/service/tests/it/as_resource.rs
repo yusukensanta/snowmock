@@ -321,6 +321,97 @@ fn a_clustering_key_with_linear_written_is_its_parts() {
 }
 
 #[test]
+fn views_have_the_recorded_fields() {
+    let (svc, token) = session();
+    for sql in [
+        "create database rec_db",
+        "create schema rest1214_views",
+        "CREATE VIEW REC_DB.REST1214_VIEWS.A AS SELECT 1 AS ID, 'x' AS NAME, CAST(1.5 AS NUMBER(10,2)) AS N",
+        r#"CREATE SECURE VIEW REC_DB.REST1214_VIEWS."mixed Case" (I COMMENT 'it''s', "low") comment = 'the b' AS SELECT 1, CURRENT_DATE"#,
+        "CREATE RECURSIVE VIEW REC_DB.REST1214_VIEWS.R (N) AS SELECT 1 UNION ALL SELECT N + 1 FROM R WHERE N < 3",
+        "create table t (i int)",
+        "create or replace view REC_DB.REST1214_VIEWS.V copy grants as select * from REC_DB.REST1214_VIEWS.T;",
+        // A view keeps its columns when what it reads is gone.
+        "drop table t",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource views in schema rec_db.rest1214_views",
+    );
+    let recorded: Vec<Map<String, Json>> = include_str!("../recorded_resources/views.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(got.len(), recorded.len());
+    for (mut got, mut recorded) in got.into_iter().zip(recorded) {
+        assert!(recorded.remove("data_metric_schedule").is_some());
+        for field in ["created_on", "owner"] {
+            assert!(
+                got.remove(field).is_some() && recorded.remove(field).is_some(),
+                "{field}"
+            );
+        }
+        // A whole number that the query writes is as wide as it is on Snowflake,
+        // and of the widest type here.
+        for column in recorded["columns"].as_array_mut().unwrap() {
+            if column["datatype"] == "NUMBER(1,0)" {
+                column["datatype"] = "NUMBER(38,0)".into();
+            }
+        }
+        assert_eq!(got, recorded);
+    }
+}
+
+/// `SHOW VIEWS` lists the views of `INFORMATION_SCHEMA` too.
+#[test]
+fn a_view_of_information_schema_has_no_statement() {
+    let (svc, token) = session();
+    svc.execute(&token, "create database d").unwrap();
+    let sql = "show as resource views like 'enabled_roles' in schema d.information_schema";
+    let got = resources(&svc, &token, sql);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0]["query"], "");
+    assert_eq!(got[0]["select_query"], Json::Null);
+    assert_eq!(got[0]["created_on"], Json::Null);
+    assert_eq!(got[0]["columns"][0]["name"], "ROLE_NAME");
+}
+
+/// A view can be made whose clauses before `AS` snowmock can't read; `SHOW
+/// VIEWS` lists it, and so does this, without the query on its own.
+#[test]
+fn a_view_that_cannot_be_read_does_not_stop_the_others() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create view good as select 1 a",
+        "create view bad (a) change_tracking = true as select 1",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource views in schema d.public");
+    let selected: Vec<_> = got
+        .iter()
+        .map(|v| (&v["name"], &v["select_query"]))
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            (&"BAD".into(), &Json::Null),
+            (&"GOOD".into(), &"select 1 a".into())
+        ]
+    );
+    assert!(
+        got[0]["query"]
+            .as_str()
+            .unwrap()
+            .contains("change_tracking")
+    );
+}
+
+#[test]
 fn what_is_not_served_is_refused() {
     let (svc, token) = session();
     for (sql, code) in [

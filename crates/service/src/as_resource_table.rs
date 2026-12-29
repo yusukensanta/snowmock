@@ -6,16 +6,7 @@
 use snowmock_catalog::constraint::{Constraint, ConstraintKind};
 use snowmock_catalog::{ColumnDef, Table, sequence};
 
-use crate::as_resource::{Row, object, string, time};
-
-/// A string, or `null` for none.
-fn optional(text: Option<&str>) -> String {
-    text.map_or_else(|| "null".to_string(), string)
-}
-
-fn list(values: impl Iterator<Item = String>) -> String {
-    format!("[{}]", values.collect::<Vec<_>>().join(","))
-}
+use crate::as_resource::{Row, list, object, optional, string, time};
 
 fn column(column: &ColumnDef) -> String {
     let identity = column.identity;

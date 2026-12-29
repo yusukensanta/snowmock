@@ -1,9 +1,9 @@
-//! Listing, reading and dropping databases, schemas and tables. Each request is
+//! Listing, reading and dropping databases, schemas, tables and views. Each request is
 //! one statement in the session of the token: `SHOW AS RESOURCE …` or `DROP …`.
 //! Creating one is [`crate::rest::post`].
 //!
 //! `above` is what a collection is in: nothing for the databases, a database
-//! for its schemas, a database and a schema for their tables.
+//! for its schemas, a database and a schema for their tables and views.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use snowmock_core::{SfError, SfResult};
 
-use crate::rest::{Resource, failure, invalid, literal, not_found, resource, run, text};
+use crate::rest::{Kind, Resource, failure, invalid, literal, not_found, resource, run, text};
 use crate::routes::{AppState, session_token};
 
 /// The parameters of a request, as the query string has them.
@@ -29,28 +29,24 @@ fn flag(name: &str, value: &str) -> SfResult<bool> {
 }
 
 /// `SHOW AS RESOURCE …`, with the clauses before and after its `IN`.
-fn show(above: &[String], like: &str, rest: &str) -> String {
-    match above {
-        [] => format!("SHOW AS RESOURCE DATABASES{like}{rest}"),
-        [database] => format!("SHOW AS RESOURCE SCHEMAS{like} IN DATABASE {database}{rest}"),
-        _ => format!(
-            "SHOW AS RESOURCE TABLES{like} IN SCHEMA {}{rest}",
-            above.join(".")
-        ),
-    }
+fn show(kind: Kind, above: &[String], like: &str, rest: &str) -> String {
+    let what = kind.keyword();
+    let within = match above {
+        [] => String::new(),
+        [database] => format!(" IN DATABASE {database}"),
+        _ => format!(" IN SCHEMA {}", above.join(".")),
+    };
+    format!("SHOW AS RESOURCE {what}S{like}{within}{rest}")
 }
 
-/// The keyword and the name of the object that `names` lead to.
-fn kind_of(names: &[String]) -> &'static str {
-    match names.len() {
-        1 => "Database",
-        2 => "Schema",
-        _ => "Table",
-    }
+/// What an object of `kind` is called in a message.
+fn called(kind: Kind) -> String {
+    let keyword = kind.keyword();
+    format!("{}{}", &keyword[..1], keyword[1..].to_ascii_lowercase())
 }
 
 /// The `SHOW` for a listing with these parameters.
-fn listing(above: &[String], mut parameters: Parameters) -> SfResult<String> {
+fn listing(kind: Kind, above: &[String], mut parameters: Parameters) -> SfResult<String> {
     let mut pattern = String::new();
     let mut sql = String::new();
     // What `true` would add: what was dropped, and of a table what depends on it.
@@ -81,7 +77,7 @@ fn listing(above: &[String], mut parameters: Parameters) -> SfResult<String> {
         }
     }
     match parameters.keys().next() {
-        None => Ok(show(above, &pattern, &sql)),
+        None => Ok(show(kind, above, &pattern, &sql)),
         Some(name) => Err(SfError::not_supported(format!("the parameter {name}"))),
     }
 }
@@ -104,10 +100,11 @@ fn answer(body: String) -> Response {
 pub(crate) async fn list(
     state: AppState,
     token: String,
+    kind: Kind,
     above: &[String],
     parameters: Parameters,
 ) -> Response {
-    let sql = match listing(above, parameters) {
+    let sql = match listing(kind, above, parameters) {
         Ok(sql) => sql,
         Err(e) => return failure(&e, None),
     };
@@ -118,7 +115,12 @@ pub(crate) async fn list(
 }
 
 /// `GET` of one object; the last of `names`, identifiers as SQL writes them.
-pub(crate) async fn fetch(state: AppState, token: String, names: &[String]) -> Response {
+pub(crate) async fn fetch(
+    state: AppState,
+    token: String,
+    kind: Kind,
+    names: &[String],
+) -> Response {
     let Some((name, above)) = names.split_last() else {
         return failure(&SfError::internal("a path without a name"), None);
     };
@@ -132,7 +134,7 @@ pub(crate) async fn fetch(state: AppState, token: String, names: &[String]) -> R
     // Names are listed in order, so the name itself is the first with it as
     // its prefix.
     let first = format!(" STARTS WITH {} LIMIT 1", literal(&wanted));
-    let sql = show(above, "", &first);
+    let sql = show(kind, above, "", &first);
     let listed = match objects(state, token, sql).await {
         Ok(listed) => listed,
         Err(response) => return response,
@@ -146,7 +148,7 @@ pub(crate) async fn fetch(state: AppState, token: String, names: &[String]) -> R
     if let Some(object) = listed.into_iter().next().filter(is_wanted) {
         answer(object)
     } else {
-        let what = kind_of(names);
+        let what = called(kind);
         let message = format!("SQL compilation error:\n{what} '{wanted}' does not exist.");
         failure(&SfError::new("002003", "02000", message), None)
     }
@@ -168,7 +170,7 @@ fn drop_statement(object: (&str, &str), mut parameters: Parameters) -> SfResult<
     }
 }
 
-/// `DELETE /api/v2/…`: drops a database, a schema or a table.
+/// `DELETE /api/v2/…`: drops a database, a schema, a table or a view.
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -179,11 +181,10 @@ pub(crate) async fn delete(
         Ok(token) => token.to_string(),
         Err(e) => return failure(&e, None),
     };
-    let Some(Resource::One(names)) = resource(&path) else {
+    let Some(Resource::One(kind, names)) = resource(&path) else {
         return not_found(&path);
     };
-    let keyword = kind_of(&names).to_ascii_uppercase();
-    let sql = match drop_statement((&keyword, &names.join(".")), parameters) {
+    let sql = match drop_statement((kind.keyword(), &names.join(".")), parameters) {
         Ok(sql) => sql,
         Err(e) => return failure(&e, None),
     };
@@ -210,16 +211,24 @@ mod tests {
     fn a_listing_is_one_show_statement() {
         let asked = parameters(&[("like", "a'%"), ("startsWith", "A"), ("fromName", "AB")]);
         assert_eq!(
-            listing(&[], asked).unwrap(),
+            listing(Kind::Database, &[], asked).unwrap(),
             "SHOW AS RESOURCE DATABASES LIKE 'a''%' STARTS WITH 'A' LIMIT 10000 FROM 'AB'"
         );
         let asked = parameters(&[("like", "p%"), ("showLimit", "1")]);
         assert_eq!(
-            listing(&["d".to_string()], asked).unwrap(),
+            listing(Kind::Schema, &["d".to_string()], asked).unwrap(),
             "SHOW AS RESOURCE SCHEMAS LIKE 'p%' IN DATABASE d LIMIT 1"
         );
+        let above = ["d".to_string(), "s".to_string()];
+        assert_eq!(
+            listing(Kind::View, &above, parameters(&[])).unwrap(),
+            "SHOW AS RESOURCE VIEWS IN SCHEMA d.s"
+        );
         for refused in [("history", "True"), ("showLimit", "1 x"), ("other", "1")] {
-            assert!(listing(&[], parameters(&[refused])).is_err(), "{refused:?}");
+            assert!(
+                listing(Kind::Database, &[], parameters(&[refused])).is_err(),
+                "{refused:?}"
+            );
         }
     }
 

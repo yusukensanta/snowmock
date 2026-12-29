@@ -1911,10 +1911,10 @@ fn show_as_resource(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     // could be this form once more, one compile inside the other without end.
     if !matches!(
         c.word_at(2).as_deref(),
-        Some("DATABASES" | "SCHEMAS" | "TABLES")
+        Some("DATABASES" | "SCHEMAS" | "TABLES" | "VIEWS")
     ) {
         return Some(Err(SfError::not_supported(
-            "SHOW AS RESOURCE of anything but DATABASES, SCHEMAS and TABLES",
+            "SHOW AS RESOURCE of anything but DATABASES, SCHEMAS, TABLES and VIEWS",
         )));
     }
     let mut rest = c.text.to_string();

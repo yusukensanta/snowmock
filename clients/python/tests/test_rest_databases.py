@@ -1,4 +1,4 @@
-"""The REST API of databases, schemas and tables through `snowflake.core`, the official Python client."""
+"""The REST API of databases, schemas, tables and views through `snowflake.core`, the official Python client."""
 
 import pytest
 from snowflake.core import CreateMode, Root
@@ -6,6 +6,7 @@ from snowflake.core.database import Database
 from snowflake.core.exceptions import ConflictError, NotFoundError
 from snowflake.core.schema import Schema
 from snowflake.core.table import PrimaryKey, Table, TableColumn
+from snowflake.core.view import View, ViewColumn
 
 
 @pytest.fixture
@@ -131,3 +132,29 @@ def test_a_table_with_a_name_in_quotes(databases):
     assert names(tables.iter()) == ["mixed Case"]
     assert tables['"mixed Case"'].fetch().name == "mixed Case"
     tables['"mixed Case"'].drop()
+
+
+def test_views(databases):
+    databases.create(Database(name="rest_v"))
+    views = databases["rest_v"].schemas["public"].views
+    columns = [ViewColumn(name="n", comment="it's")]
+    views.create(View(name="a", columns=columns, query="select 1", comment="c", secure=True))
+    views.create(View(name="b", columns=[ViewColumn(name="m")], query="select 2"))
+
+    fetched = views["a"].fetch()
+    assert (fetched.name, fetched.database_name, fetched.schema_name) == ("A", "REST_V", "PUBLIC")
+    assert (fetched.secure, fetched.comment, fetched.kind) == (True, "c", "PERMANENT")
+    assert [(c.name, c.comment) for c in fetched.columns] == [("N", "it's")]
+    assert fetched.query.startswith("CREATE SECURE VIEW") and fetched.query.endswith("AS select 1")
+    assert names(views.iter()) == ["A", "B"]
+    assert names(views.iter(like="b")) == ["B"]
+
+    with pytest.raises(ConflictError):
+        views.create(View(name="a", columns=columns, query="select 3"))
+    views.create(View(name="a", columns=columns, query="select 3"), mode=CreateMode.or_replace)
+    views["a"].drop()
+    with pytest.raises(NotFoundError):
+        views["a"].fetch()
+    with pytest.raises(NotFoundError):
+        views["a"].drop()
+    views["a"].drop(if_exists=True)
