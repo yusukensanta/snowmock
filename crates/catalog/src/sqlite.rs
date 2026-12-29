@@ -1,9 +1,10 @@
 //! SQLite-backed metadata store, used when the server has a data directory.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::thread::{self, ThreadId};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
@@ -345,6 +346,10 @@ struct StoredColumn {
     added_to_rows: bool,
 }
 
+fn poisoned() -> SfError {
+    SfError::internal("metadata store poisoned")
+}
+
 fn sql_err(e: &rusqlite::Error) -> SfError {
     SfError::internal(format!("metadata store: {e}"))
 }
@@ -353,6 +358,107 @@ fn sql_err(e: &rusqlite::Error) -> SfError {
 #[derive(Debug)]
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    /// The thread that is inside [`MetadataStore::atomically`].
+    owner: Mutex<Option<ThreadId>>,
+    /// Told when `owner` is `None` again.
+    freed: Condvar,
+    #[cfg(feature = "test-util")]
+    hooks: Hooks,
+}
+
+/// What a test does in the middle of a statement, and what it can see of it.
+#[cfg(feature = "test-util")]
+#[derive(Default)]
+struct Hooks {
+    /// The changes left until [`SqliteStore::at_change`] runs its function.
+    at: Mutex<Option<(u64, Hook)>>,
+    /// The calls that wait for another thread's `atomically`.
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "test-util")]
+type Hook = Box<dyn FnOnce() -> SfResult<()> + Send>;
+
+#[cfg(feature = "test-util")]
+impl std::fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hooks")
+    }
+}
+
+/// What one method changes, kept wholly or not at all: a savepoint, so that
+/// it also works inside the transaction of [`MetadataStore::atomically`].
+/// Outside one, a savepoint is a transaction of its own.
+struct Transaction<'c> {
+    conn: &'c Connection,
+    /// Whether it is a transaction of its own, so that `RELEASE` commits.
+    outermost: bool,
+    open: bool,
+}
+
+impl<'c> Transaction<'c> {
+    fn begin(conn: &'c Connection) -> rusqlite::Result<Self> {
+        let outermost = conn.is_autocommit();
+        conn.execute_batch("SAVEPOINT step")?;
+        Ok(Self {
+            conn,
+            outermost,
+            open: true,
+        })
+    }
+
+    fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch("RELEASE step")?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Transaction<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        // `ROLLBACK TO` leaves the savepoint open, and releasing the
+        // outermost one commits, which fails again when the commit did: only
+        // `ROLLBACK` ends the transaction then.
+        let undo = if self.outermost {
+            "ROLLBACK"
+        } else {
+            "ROLLBACK TO step; RELEASE step"
+        };
+        // It fails when SQLite has rolled everything back by itself.
+        if self.open
+            && !self.conn.is_autocommit()
+            && let Err(e) = self.conn.execute_batch(undo)
+        {
+            tracing::warn!("metadata store: {e}");
+        }
+    }
+}
+
+/// The store while one thread is inside `atomically`. Dropping it rolls back
+/// what isn't committed and lets the other threads in.
+struct Alone<'a>(&'a SqliteStore);
+
+impl Drop for Alone<'_> {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.0.conn.lock()
+            && !conn.is_autocommit()
+            && let Err(e) = conn.execute_batch("ROLLBACK")
+        {
+            tracing::warn!("metadata store: {e}");
+        }
+        if let Ok(mut owner) = self.0.owner.lock() {
+            *owner = None;
+            self.0.freed.notify_all();
+        }
+    }
 }
 
 impl SqliteStore {
@@ -451,13 +557,77 @@ impl SqliteStore {
         warn_of_unknown_grantees(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            owner: Mutex::new(None),
+            freed: Condvar::new(),
+            #[cfg(feature = "test-util")]
+            hooks: Hooks::default(),
         })
     }
 
+    /// Runs `run` before the `nth` change of the store from now on, the
+    /// first being 1, and fails that change when `run` does: a test cuts a
+    /// statement there, or looks at what others see meanwhile.
+    ///
+    /// # Errors
+    /// When an earlier function panicked.
+    #[cfg(feature = "test-util")]
+    pub fn at_change(
+        &self,
+        nth: u64,
+        run: impl FnOnce() -> SfResult<()> + Send + 'static,
+    ) -> SfResult<()> {
+        *self.hooks.at.lock().map_err(|_| poisoned())? = Some((nth, Box::new(run)));
+        Ok(())
+    }
+
+    /// The number of calls that wait for another thread's `atomically`.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.hooks.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Starts one method's changes.
+    fn begin<'c>(&self, conn: &'c Connection) -> SfResult<Transaction<'c>> {
+        #[cfg(feature = "test-util")]
+        {
+            let mut at = self.hooks.at.lock().map_err(|_| poisoned())?;
+            if let Some((left, _)) = at.as_mut() {
+                *left = left.saturating_sub(1);
+            }
+            if let Some((_, run)) = at.take_if(|(left, _)| *left == 0) {
+                drop(at);
+                run()?;
+            }
+        }
+        Transaction::begin(conn).map_err(|e| sql_err(&e))
+    }
+
+    /// The connection, once no other thread is inside `atomically`.
     fn conn(&self) -> SfResult<std::sync::MutexGuard<'_, Connection>> {
-        self.conn
-            .lock()
-            .map_err(|_| SfError::internal("metadata store poisoned"))
+        // Held until the connection is, so that no `atomically` starts between.
+        let _owner = self.free()?;
+        self.conn.lock().map_err(|_| poisoned())
+    }
+
+    /// Waits until no other thread is inside `atomically`.
+    fn free(&self) -> SfResult<std::sync::MutexGuard<'_, Option<ThreadId>>> {
+        let me = thread::current().id();
+        let owner = self.owner.lock().map_err(|_| poisoned())?;
+        let other = |o: &mut Option<ThreadId>| o.is_some_and(|o| o != me);
+        #[cfg(feature = "test-util")]
+        let owner = {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut owner = owner;
+            if other(&mut owner) {
+                self.hooks.waiting.fetch_add(1, SeqCst);
+                let freed = self.freed.wait_while(owner, other);
+                self.hooks.waiting.fetch_sub(1, SeqCst);
+                owner = freed.map_err(|_| poisoned())?;
+            }
+            owner
+        };
+        self.freed.wait_while(owner, other).map_err(|_| poisoned())
     }
 }
 
@@ -1445,9 +1615,34 @@ fn reassign_all(tx: &Transaction<'_>, from: &str, to: &str) -> SfResult<()> {
 }
 
 impl MetadataStore for SqliteStore {
+    fn keeps_all_or_nothing(&self) -> bool {
+        true
+    }
+
+    fn atomically(&self, work: &mut dyn FnMut() -> SfResult<()>) -> SfResult<()> {
+        let mut owner = self.free()?;
+        if owner.is_some() {
+            // Inside one already: the outer one keeps or drops all.
+            drop(owner);
+            return work();
+        }
+        self.conn
+            .lock()
+            .map_err(|_| poisoned())?
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| sql_err(&e))?;
+        *owner = Some(thread::current().id());
+        drop(owner);
+        let _alone = Alone(self);
+        work()?;
+        self.conn()?
+            .execute_batch("COMMIT")
+            .map_err(|e| sql_err(&e))
+    }
+
     fn rewrite_object_texts(&self, change: &mut TextChange<'_>) -> SfResult<Option<SfError>> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let mut changed = Vec::new();
         {
             let mut read = tx
@@ -1489,8 +1684,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let found = exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&db.name])?;
         let outcome = decide(found, mode, &db.name)?;
         match outcome {
@@ -1520,16 +1715,16 @@ impl MetadataStore for SqliteStore {
     }
 
     fn drop_database(&self, name: &str) -> SfResult<bool> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let existed = hide(&tx, name, None)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(existed)
     }
 
     fn undrop_database(&self, name: &str) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&name])? {
             return Err(already_exists(name));
         }
@@ -1538,8 +1733,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if !exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&database])? {
             return Err(does_not_exist("Database", database));
         }
@@ -1579,8 +1774,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if !exists(
             &tx,
             "SELECT 1 FROM databases WHERE name = ?1",
@@ -1660,8 +1855,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let existed = hide(&tx, database, Some(name))?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(existed)
@@ -1694,8 +1889,8 @@ impl MetadataStore for SqliteStore {
 
     fn create_table(&self, mut table: Table, mode: CreateMode) -> SfResult<Created> {
         table.assign_column_ids();
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if !exists(
             &tx,
             "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
@@ -1736,8 +1931,8 @@ impl MetadataStore for SqliteStore {
         name: &str,
         at: Timestamp,
     ) -> SfResult<bool> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let existed = set_aside_table(&tx, [database, schema, name], at)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(existed)
@@ -1754,8 +1949,8 @@ impl MetadataStore for SqliteStore {
         created_on: Timestamp,
         amend: &mut dyn FnMut(&mut DroppedVersion),
     ) -> SfResult<bool> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         // The kept version of a table, or else a table that is out of sight
         // with its schema or database.
         let kept: Option<i64> = tx
@@ -1776,8 +1971,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if !exists(
             &tx,
             "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
@@ -1851,8 +2046,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         for from in ["tables", "dropped_tables"] {
             // Each row with its place, which a name is not among dropped ones.
             let raws: Vec<(RawTable, i64)> = tx
@@ -1884,8 +2079,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn follow_renamed(&self, renamed: &Renamed) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let raws: Vec<RawTable> = tx
             .prepare(&format!("SELECT {TABLE_COLUMNS} FROM tables"))
             .and_then(|mut stmt| stmt.query_map([], row_table).and_then(Iterator::collect))
@@ -1923,8 +2118,8 @@ impl MetadataStore for SqliteStore {
 
     fn update_table(&self, old: (&str, &str, &str), mut table: Table) -> SfResult<()> {
         table.assign_column_ids();
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let (db, sc, name) = old;
         if !exists(
             &tx,
@@ -1993,8 +2188,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn create_object(&self, object: CatalogObject, mode: CreateMode) -> SfResult<Created> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         check_parent(&tx, &object.key)?;
         let found = live_object(&tx, &object.key)?.is_some();
         let outcome = decide(found, mode, &object.key.qualified())?;
@@ -2042,16 +2237,16 @@ impl MetadataStore for SqliteStore {
     }
 
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let existed = drop_live(&tx, key, at)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(existed)
     }
 
     fn undrop_object(&self, key: &ObjectKey) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if live_object(&tx, key)?.is_some() {
             return Err(already_exists(&key.qualified()));
         }
@@ -2076,8 +2271,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn update_object(&self, old: &ObjectKey, object: CatalogObject) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         check_parent(&tx, &object.key)?;
         if live_object(&tx, old)?.is_none() {
             return Err(does_not_exist("Object", &old.qualified()));
@@ -2099,8 +2294,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
         insert_partitions(&tx, table, parts)?;
         tx.commit().map_err(|e| sql_err(&e))
@@ -2112,8 +2307,8 @@ impl MetadataStore for SqliteStore {
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
     ) -> SfResult<bool> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
         if !swap_partitions(&tx, table, expected, parts)? {
             return Ok(false);
@@ -2129,8 +2324,8 @@ impl MetadataStore for SqliteStore {
         history: History,
     ) -> SfResult<bool> {
         let (db, sc, name) = table;
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
         match partitions {
             Partitions::Append(parts) => insert_partitions(&tx, table, parts)?,
@@ -2163,8 +2358,8 @@ impl MetadataStore for SqliteStore {
 
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
         let (db, sc, name) = table;
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if !exists(
             &tx,
             "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
@@ -2178,8 +2373,8 @@ impl MetadataStore for SqliteStore {
 
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
         let (db, sc, name) = table;
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         if !exists(
             &tx,
             "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
@@ -2201,30 +2396,30 @@ impl MetadataStore for SqliteStore {
     }
 
     fn set_grants_on(&self, key: &ObjectKey, grants: Vec<Grant>) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         change_grants(&tx, |g| grant::set_on(g, key, grants))?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
     fn grant(&self, grants: Vec<Grant>) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         change_grants(&tx, |g| grant::add_all(g, grants))?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
     fn revoke(&self, revokes: &[Revoke]) -> SfResult<Vec<usize>> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let changed = change_grants(&tx, |g| grant::remove_all(g, revokes))?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(changed)
     }
 
     fn transfer(&self, transfers: &[NewOwner]) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         let mut old_owners = Vec::with_capacity(transfers.len());
         for t in transfers {
             let old = set_owner(&tx, &t.key, &t.owner)?;
@@ -2239,8 +2434,8 @@ impl MetadataStore for SqliteStore {
     }
 
     fn reassign(&self, from: &str, to: &str) -> SfResult<()> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction().map_err(|e| sql_err(&e))?;
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
         reassign_all(&tx, from, to)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
@@ -2251,7 +2446,7 @@ impl MetadataStore for SqliteStore {
 }
 
 /// `002003` unless `table` exists.
-fn require_table(tx: &rusqlite::Transaction<'_>, table: (&str, &str, &str)) -> SfResult<()> {
+fn require_table(tx: &Transaction<'_>, table: (&str, &str, &str)) -> SfResult<()> {
     let (db, sc, name) = table;
     if exists(
         tx,
@@ -2267,7 +2462,7 @@ fn require_table(tx: &rusqlite::Transaction<'_>, table: (&str, &str, &str)) -> S
 /// Puts `parts` in the place of `table`'s partitions; false, with nothing
 /// done, when `expected` isn't what it has.
 fn swap_partitions(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Transaction<'_>,
     table: (&str, &str, &str),
     expected: Option<&[String]>,
     parts: Vec<PartitionMeta>,
@@ -2298,10 +2493,7 @@ fn swap_partitions(
 }
 
 /// Empties `table`'s load history.
-fn delete_loads(
-    tx: &rusqlite::Transaction<'_>,
-    (db, sc, name): (&str, &str, &str),
-) -> SfResult<()> {
+fn delete_loads(tx: &Transaction<'_>, (db, sc, name): (&str, &str, &str)) -> SfResult<()> {
     tx.execute(
         "DELETE FROM loads WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
         params![db, sc, name],
@@ -2312,7 +2504,7 @@ fn delete_loads(
 
 /// Adds `files` to `table`'s load history.
 fn insert_loads(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Transaction<'_>,
     (db, sc, name): (&str, &str, &str),
     files: Vec<LoadedFile>,
 ) -> SfResult<()> {
@@ -2337,7 +2529,7 @@ fn insert_loads(
 
 /// Appends `parts` to `table`'s partitions.
 fn insert_partitions(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Transaction<'_>,
     table: (&str, &str, &str),
     parts: Vec<PartitionMeta>,
 ) -> SfResult<()> {
@@ -2367,6 +2559,91 @@ fn insert_partitions(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    fn databases(store: &SqliteStore) -> Vec<String> {
+        store
+            .databases()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
+    }
+
+    fn database(name: &str) -> Database {
+        Database {
+            name: name.into(),
+            created_on: Timestamp::from_micros(0),
+            owner: "R".into(),
+            comment: None,
+            transient: false,
+            retention_days: None,
+        }
+    }
+
+    /// A reader of the file keeps a commit from happening. The store is as
+    /// before then, and writes again once the reader has gone.
+    #[test]
+    fn a_failed_commit_ends_its_transaction() {
+        let dir = std::env::temp_dir().join(format!("snowmock-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("metadata.sqlite3");
+        let store = SqliteStore::open(&file).unwrap();
+        store
+            .conn()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let reader = Connection::open(&file).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM databases")
+            .unwrap();
+        store
+            .create_database(database("A"), CreateMode::Fail)
+            .unwrap_err();
+        store
+            .atomically(&mut || {
+                store.create_database(database("B"), CreateMode::Fail)?;
+                Ok(())
+            })
+            .unwrap_err();
+        reader.execute_batch("COMMIT").unwrap();
+        store
+            .create_database(database("C"), CreateMode::Fail)
+            .unwrap();
+        store.atomically(&mut || Ok(())).unwrap();
+        assert_eq!(databases(&SqliteStore::open(&file).unwrap()), ["C"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomically_keeps_all_or_nothing() {
+        let dir = std::env::temp_dir().join(format!("snowmock-atomically-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("metadata.sqlite3");
+        let store = SqliteStore::open(&file).unwrap();
+        let failed = store.atomically(&mut || {
+            store.create_database(database("A"), CreateMode::Fail)?;
+            // One that fails inside leaves the others of the work to it.
+            store.create_database(database("A"), CreateMode::Fail)?;
+            Ok(())
+        });
+        assert_eq!(failed.unwrap_err().code, "002002");
+        assert_eq!(databases(&store), [""; 0]);
+        store
+            .atomically(&mut || {
+                // As when the process ends here: the file doesn't have it.
+                store.create_database(database("B"), CreateMode::Fail)?;
+                let other = Connection::open(&file).unwrap();
+                assert!(!exists(&other, "SELECT 1 FROM databases", &[])?);
+                store.atomically(&mut || {
+                    store.create_database(database("C"), CreateMode::Fail)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(databases(&SqliteStore::open(&file).unwrap()), ["B", "C"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     #[test]

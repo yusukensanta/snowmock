@@ -38,6 +38,34 @@ pub struct DroppedVersion {
 
 /// Storage for catalog objects. Names passed in are canonical.
 pub trait MetadataStore: Send + Sync + std::fmt::Debug {
+    /// Runs `work`, and keeps what it changes through this store wholly or
+    /// not at all: not when it fails, and not when the process ends in the
+    /// middle. Calls of other threads wait until it is done, so none reads a
+    /// part. `work` must call the store from the thread that called this, and
+    /// must not wait for another thread that does.
+    ///
+    /// The default only runs `work`, for a store that doesn't outlive the
+    /// process. A failure there leaves what was changed before it.
+    ///
+    /// # Errors
+    /// Those of `work`, and when the changes can't be kept.
+    fn atomically(&self, work: &mut dyn FnMut() -> SfResult<()>) -> SfResult<()> {
+        work()
+    }
+
+    /// Whether [`Self::atomically`] takes back what a failed `work` changed.
+    fn keeps_all_or_nothing(&self) -> bool {
+        false
+    }
+
+    /// Stores grants on objects that are not temporary, as [`Self::grant`],
+    /// without a look at a session's temporary objects. A clone uses it
+    /// inside [`Self::atomically`]: what has become of those can't be told
+    /// before the changes are kept.
+    fn grant_permanent(&self, grants: Vec<Grant>) -> SfResult<()> {
+        self.grant(grants)
+    }
+
     /// Creates a database. Errors with 002002 if it exists and `mode` is [`CreateMode::Fail`].
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created>;
     /// Drops a database and everything in it. Returns whether it existed. It

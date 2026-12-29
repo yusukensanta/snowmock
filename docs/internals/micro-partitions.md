@@ -65,9 +65,10 @@ On Ctrl-C and SIGTERM the server takes no more requests and waits for the open s
 
 An `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY INTO <table>` or `CREATE TABLE … AS` that is cut off has changed nothing in its table. It writes its partition files first, each under a new name, and then lists them in the metadata store in one SQLite transaction, with the load history of a `COPY` (#1092). Until that is committed no table has them. 198 of these statements but `MERGE` and `COPY`, cut off at random moments, left each table as it was before the statement or as it is after it (2026-12-27, #342); 66 of them had written files already. The data directory could be read each time.
 
-Statements that write in several steps can be half done, as after `kill -9` (#1070, #1071):
+An `INSERT` into several tables and a `CLONE` of a database or schema change many objects, also in one SQLite transaction (`MetadataStore::atomically`, #1071): when the server ends before it is committed, no table has a row of the `INSERT`, and no part of the clone is there. When a change of the store fails, the same holds, and a session's open transaction is as it was before the statement. Without a data directory nothing outlives the server, and a failure part-way would leave what was changed before it. The store has one connection, so while such a transaction is written every other call of the store waits for it. It holds no file writes: the partitions are written before it, and a clone shares the source's files. A statement that reads several tables reads each at its own moment, so it can find one table before the commit and another after it. Temporary tables are in memory; a multi-table `INSERT` writes them after the transaction.
 
-- An `INSERT` into several tables commits each table by itself, and a `CLONE` of a database or schema each object.
+Statements that write in several steps can be half done, as after `kill -9` (#1070):
+
 - `COPY INTO <table>` with `PURGE = TRUE` removes the files after the rows are committed, and `REMOVE` one file after the other. Files that are left are in the load history, so the same `COPY` doesn't purge them again.
 - `COPY INTO <location>` stores one file after the other, and a `PUT` over an existing file its bytes before their size and digest.
 - Each statement of a script or procedure is committed by itself. The same holds for an open transaction: it is lost when the server stops, and what it changed stays ([transactions](transactions.md)).
