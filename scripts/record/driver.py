@@ -8,8 +8,9 @@
 """Records what record.py can't: PUT and GET, which only a driver can run,
 values bound with a type of their own, the parameters that the server sends to a
 driver, grants between roles, which need roles (#407), results as they are on
-the wire, in Arrow (#880, arrow_results.py), and what a driver is told about a
-slow statement and a request that is sent again (#1257, slow_requests.py).
+the wire, in Arrow (#880, arrow_results.py), what a driver is told about a slow
+statement and a request that is sent again (#1257, slow_requests.py), and what
+the REST API answers (#1214, rest_requests.py).
 
 Prints one JSON line per statement. Everything it creates has a random name and
 is dropped at the end. See README.md in this directory.
@@ -32,6 +33,7 @@ from typing import Any
 import snowflake.connector
 from arrow_results import Lost, arrow
 from record import Interrupted, check_warehouse, connect, scalar
+from rest_requests import rest
 from slow_requests import slow
 from snowflake.connector.network import SnowflakeRestful
 
@@ -517,7 +519,7 @@ def grants(rec: Recorder, db: str, first: str) -> None:
 
 
 # `arrow` first: a part that loses the server ends the run.
-PARTS = ("arrow", "slow", "stages", "session", "binds", "typed-binds", "staged-binds", "grants")
+PARTS = ("arrow", "slow", "stages", "session", "binds", "typed-binds", "staged-binds", "rest", "grants")
 
 
 def main() -> int:
@@ -579,9 +581,12 @@ def main() -> int:
         (None if first.upper() in SYSTEM_ROLES else first, "ROLE_FIRST"),
         (db, "REC"),
         *((f"{db}_{r}", f"ROLE_{r}") for r in "ABC"),
+        (f"{db}_REST", "REC_REST"),
     ]
     chosen = args.part or list(PARTS)
     undo = [f"USE ROLE {quoted(first)}", f"DROP DATABASE IF EXISTS {db}"]
+    if "rest" in chosen:
+        undo.append(f"DROP DATABASE IF EXISTS {db}_REST")
     if "grants" in chosen:
         undo += [f"DROP ROLE IF EXISTS {db}_{r}" for r in "ABC"]
     print("If this is cut off, these statements clean up:", *(f"  {s};" for s in undo), sep="\n")
@@ -594,6 +599,7 @@ def main() -> int:
             "binds": binds,
             "typed-binds": typed_binds,
             "staged-binds": staged_binds,
+            "rest": lambda rec: rest(rec, db, f"{db}_REST"),
             "grants": lambda rec: grants(rec, db, quoted(first)),
         }
         complete = lost = False

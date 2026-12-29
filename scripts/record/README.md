@@ -135,8 +135,8 @@ Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
 first, and again if they fail. The role of the connection must be allowed to
 create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
 `record.py` does. `--part arrow`, `--part slow`, `--part stages`, `--part session`,
-`--part binds`, `--part typed-binds`, `--part staged-binds` and `--part grants` record one part alone; only the last creates
-roles. The part `session` connects a second time, so a login in the browser is
+`--part binds`, `--part typed-binds`, `--part staged-binds`, `--part rest` and `--part grants` record one part alone; only the last creates
+roles, and only `rest` a second database. The part `session` connects a second time, so a login in the browser is
 asked for twice.
 
 The answer to a `PUT` holds temporary credentials and an encryption key. Of
@@ -159,6 +159,28 @@ Snowflake holds a request, run at once and asynchronously, and to a request
 that is sent again with the same `requestId`, while it runs and after (#1257).
 Of an answer only the fields in `KEPT` of `slow_requests.py` are written, with
 query ids replaced, and of a URL only its path and the names of its parameters.
+
+### The REST API
+
+The `rest` part (`--part rest` runs it alone, in about two minutes) sends about
+150 requests to `/api/v2`, as the package `snowflake.core` and `snow object
+create` do, with the session token of the connection (#1214): databases,
+schemas, tables, views and stages are listed, read, made, altered and dropped,
+also in ways that fail, and one table is made by a query of 60 seconds. It
+writes the status, the names of the headers and the answer of each request, and
+goes on when one gets no answer. After 15 minutes it leaves out the rest.
+
+It makes a second database, `SNOWMOCK_RECORD_…_REST`, dropped at the end too. Of
+the account's own objects it writes nothing: databases are listed with a filter
+for the names of the run, tables of the account only counted, and a warehouse and a
+role asked for under a name that isn't there. The text of a field or header
+that `SHOWN` and `HEADERS` of `rest_requests.py` don't name is written as its
+length. A message is free text: the known names, hosts, e-mail and IP addresses
+are replaced in it, but **read the messages that the script prints at the end of
+the part before you commit the file**.
+
+snowmock serves only a part of the API
+([REST API](../../docs/internals/rest-api.md)), so with `--host` many answers are errors.
 
 ### Arrow results
 
