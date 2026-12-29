@@ -22,3 +22,7 @@ snowmock: ["-","-","-"] NUMBER(38,0)
 REPEAT() => ERR 938 22023 SQL compilation error: error line 1 at position 8\nnot enough arguments for function [REPEAT()], expected 2, got 0
 REPEAT('a') => ERR 938 22023 SQL compilation error: error line 1 at position 8\nnot enough arguments for function [REPEAT('a')], expected 2, got 1
 REPEAT('a', 2, 3) => ERR 939 22023 SQL compilation error: error line 1 at position 8\ntoo many arguments for function [REPEAT('a', 2, 3)] expected 2, got 3
+SUBSTR('abcd', SQRT(4)) => ["bcd","bcd","bcd"] VARCHAR(4)[LOB]
+LEFT('abcd', LENGTH(x'0102')) => ["ab","ab","ab"] VARCHAR(4)[LOB]
+IFF(FALSE, LPAD('a', GREATEST(1, 3000000000.5)), 'x') => ["x","x","x"] VARCHAR(134217728)[LOB]
+snowmock: ["x","x","x"] VARCHAR(16777216)
