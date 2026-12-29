@@ -127,3 +127,82 @@ fn a_percentile_is_a_constant() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// Of a `FLOAT`, as recorded on Snowflake 2026-12-29. The engine's own answer to the
+/// first is 0.0999995.
+#[test]
+#[allow(clippy::float_cmp)]
+fn of_floats() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let (inf, nan) = (Some(f64::INFINITY), Some(f64::NAN));
+    let mut wrong = String::new();
+    for (call, values, expected) in [
+        ("(0.3) # x", "(-1),(0),(0.5),(1.5),(2.5)", Some(0.1)),
+        (
+            "(0.3) # x",
+            "(0.5),(null),(-1),(0)",
+            Some(-0.399_999_999_999_999_9),
+        ),
+        (
+            "(0.3) # x desc",
+            "(-1),(0),(0.5)",
+            Some(0.199_999_999_999_999_96),
+        ),
+        ("(0.123456789) # x", "(-1),(0),(0.5)", Some(-0.753_086_422)),
+        (
+            "(0.123456789) # x desc",
+            "(-1),(0),(0.5),(1.5),(2.5)",
+            Some(2.006_172_844),
+        ),
+        (
+            "(0.123456789) # x",
+            "(1e300),(-1e300)",
+            Some(-7.530_864_22e299),
+        ),
+        ("(0) # x", "(1e300),(-1e300)", Some(-1e300)),
+        ("(1) # x", "(1e300),(-1e300)", Some(1e300)),
+        ("(0.5) # x", "(7)", Some(7.0)),
+        ("(0.5) # x", "(null)", None),
+        ("(0.3) # x", "(1),('inf'::float)", inf),
+        ("(0) # x", "(1),('inf'::float)", Some(1.0)),
+        ("(0.3) # x", "('inf'::float),('inf'::float)", inf),
+        ("(0.3) # x", "('-inf'::float),('inf'::float)", nan),
+        ("(0.5) # x", "('nan'::float),(1),(2)", Some(2.0)),
+        ("(0.3) # x desc", "('nan'::float),(1),(2)", nan),
+        ("(0.3) # x) over (", "(1),(3)", Some(1.6)),
+        ("(0.3) # x desc) over (", "(1),(3)", Some(2.4)),
+    ] {
+        let call = call.replace('#', "within group (order by");
+        let sql = format!(
+            "select percentile_cont{call}) from (select column1::float x from values {values}) \
+             limit 1"
+        );
+        let got = match svc.execute(&token, &sql) {
+            Ok(out) => match &out.rows[0][0] {
+                Value::Float(v) => Ok(Some(*v)),
+                Value::Null => Ok(None),
+                other => Err(format!("{other:?}")),
+            },
+            Err(e) => Err(e.error.message),
+        };
+        let same =
+            |a: f64, b: f64| a == b || a.is_nan() && b.is_nan() || (a - b).abs() < 1e-15 * b.abs();
+        let right = match (&got, expected) {
+            (Ok(Some(got)), Some(expected)) => same(*got, expected),
+            (Ok(None), None) => true,
+            _ => false,
+        };
+        if !right {
+            wrong = format!("{wrong}\n{sql}\n  expected {expected:?}\n  got      {got:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}

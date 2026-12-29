@@ -1,5 +1,5 @@
-//! `PERCENTILE_CONT` over fixed-point numbers and strings, and `MEDIAN` of
-//! strings (recorded on Snowflake 2026-12-26, #569).
+//! `PERCENTILE_CONT` over numbers and strings, and `MEDIAN` of strings (recorded
+//! on Snowflake 2026-12-26, #569).
 //!
 //! - Of a `NUMBER(p,s)` it has the type of its `MEDIAN`, and is exact, rounded
 //!   half away from zero. The engine keeps the argument's type, so it cut the
@@ -12,14 +12,15 @@
 //!   and each value is then read as a `NUMBER(9,0)`; the result is a
 //!   `NUMBER(12,3)`, NULL where it needs a `null`.
 //!
-//! Other types go to the engine.
+//! Of a `FLOAT` it is computed in doubles ([`Floats`], recorded 2026-12-29). The
+//! engine keeps six digits of the part between two values.
 
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::cast;
 use arrow::compute::kernels::cast_utils::parse_decimal;
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, i256};
 use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::percentile_cont::percentile_cont_udaf;
@@ -108,10 +109,18 @@ impl AggregateUDFImpl for PercentileCont {
             return Err(failed("100050", "22023", message));
         }
         let ty = args.expr_fields[0].data_type();
+        let descending = args.order_bys.first().is_some_and(|o| o.options.descending);
+        if *ty == DataType::Float64 {
+            return Ok(Box::new(Floats {
+                values: Vec::new(),
+                percentile,
+                descending,
+                distinct: args.is_distinct,
+            }));
+        }
         if !exact(ty) {
             return self.engine.accumulator(args);
         }
-        let descending = args.order_bys.first().is_some_and(|o| o.options.descending);
         let result = self.return_type(std::slice::from_ref(ty))?;
         let values = Ordered::new(ty, &result, percentile, descending, args.is_distinct)?;
         Ok(Box::new(
@@ -121,7 +130,7 @@ impl AggregateUDFImpl for PercentileCont {
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let ty = args.input_fields[0].data_type();
-        if !exact(ty) {
+        if !exact(ty) && *ty != DataType::Float64 {
             return self.engine.state_fields(args);
         }
         Ok(vec![state_field(args.name, ty)])
@@ -187,6 +196,99 @@ pub(crate) fn state_field(name: &str, ty: &DataType) -> FieldRef {
         DataType::List(values),
         true,
     ))
+}
+
+/// The `FLOAT`s of a group, to take one percentile of.
+#[derive(Debug)]
+struct Floats {
+    values: Vec<f64>,
+    percentile: f64,
+    descending: bool,
+    distinct: bool,
+}
+
+impl Floats {
+    /// Between the values below and above the place, by how near it is to each.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_sign_loss, clippy::float_cmp)]
+    fn percentile(&self) -> Option<f64> {
+        let mut values = self.values.clone();
+        // Snowflake's one NaN is above every number, whatever its sign.
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(a.is_nan().cmp(&b.is_nan())));
+        if self.distinct {
+            values.dedup_by(|a, b| a == b || a.is_nan() && b.is_nan());
+        }
+        if self.descending {
+            values.reverse();
+        }
+        let last = values.len().checked_sub(1)?;
+        let place = self.percentile * last as f64;
+        let below = (place.floor() as usize).min(last);
+        let (low, high) = (values[below], values[(below + 1).min(last)]);
+        let rest = place.floor() + 1.0 - place;
+        // An infinity has no part of its own.
+        Some(if rest == 1.0 || low == high {
+            low
+        } else {
+            low * rest + high * (1.0 - rest)
+        })
+    }
+}
+
+impl Accumulator for Floats {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if let Some(array) = values.first() {
+            let array = cast(array, &DataType::Float64)?;
+            let floats = array.as_primitive::<Float64Type>();
+            self.values.extend(floats.iter().flatten());
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if let Some(array) = values.first() {
+            let array = cast(array, &DataType::Float64)?;
+            for gone in array.as_primitive::<Float64Type>().iter().flatten() {
+                let same = |v: &f64| v.to_bits() == gone.to_bits();
+                if let Some(at) = self.values.iter().position(same) {
+                    self.values.swap_remove(at);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(ScalarValue::Float64(self.percentile()))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.values.capacity() * size_of::<f64>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values: Vec<_> = self
+            .values
+            .iter()
+            .map(|v| ScalarValue::Float64(Some(*v)))
+            .collect();
+        let list = ScalarValue::new_list_nullable(&values, &DataType::Float64);
+        Ok(vec![ScalarValue::List(list)])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let Some(lists) = states.first() else {
+            return Ok(());
+        };
+        for list in lists.as_list::<i32>().iter().flatten() {
+            self.update_batch(&[list])?;
+        }
+        Ok(())
+    }
 }
 
 /// The values of a group, to take one percentile of.
