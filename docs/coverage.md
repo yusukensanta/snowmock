@@ -611,6 +611,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW APPLICATIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-applications) | Stored only |
 | [`SHOW ARTIFACT REPOSITORIES`](https://docs.snowflake.com/en/sql-reference/sql/show-artifact-repositories) | Stored only |
 | [`SHOW ARTIFACTS`](https://docs.snowflake.com/en/sql-reference/sql/show-artifacts) | Not supported |
+| [`SHOW AS RESOURCE`](https://docs.snowflake.com/en/developer-guide/snowflake-rest-api/snowflake-rest-api) | Emulated |
 | [`SHOW AUTHENTICATION POLICIES`](https://docs.snowflake.com/en/sql-reference/sql/show-authentication-policies) | Stored only |
 | [`SHOW AVAILABLE LISTINGS`](https://docs.snowflake.com/en/sql-reference/sql/show-available-listings) | Not supported |
 | [`SHOW AVAILABLE OFFERS`](https://docs.snowflake.com/en/sql-reference/sql/show-available-offers) | Not supported |
@@ -1815,7 +1816,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SYSTEM$CATALOG_LINK_STATUS`](https://docs.snowflake.com/en/sql-reference/functions/system_catalog_link_status) | Not supported |
 | [`SYSTEM$CKE_HASH_FUNCTION`](https://docs.snowflake.com/en/sql-reference/functions/system_cke_hash_function) | Not supported |
 | [`SYSTEM$CLEANUP_DATABASE_ROLE_GRANTS`](https://docs.snowflake.com/en/sql-reference/functions/system_cleanup_database_role_grants) | Not supported |
-| [`SYSTEM$CLIENT_VERSION_INFO`](https://docs.snowflake.com/en/sql-reference/functions/system_client_version_info) | Not supported |
+| [`SYSTEM$CLIENT_VERSION_INFO`](https://docs.snowflake.com/en/sql-reference/functions/system_client_version_info) | Emulated |
 | [`SYSTEM$CLIENT_VULNERABILITY_INFO`](https://docs.snowflake.com/en/sql-reference/functions/system_client_vulnerability_info) | Not supported |
 | [`SYSTEM$CLUSTERING_DEPTH`](https://docs.snowflake.com/en/sql-reference/functions/system_clustering_depth) | Not supported |
 | [`SYSTEM$CLUSTERING_INFORMATION`](https://docs.snowflake.com/en/sql-reference/functions/system_clustering_information) | Not supported |

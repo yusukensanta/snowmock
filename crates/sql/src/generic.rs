@@ -1878,6 +1878,27 @@ fn show_columns(c: &mut Cursor<'_>) -> SfResult<Compiled> {
     Ok(Compiled::ShowColumns { within, filter })
 }
 
+/// `SHOW AS RESOURCE <objects> …` is the `SHOW` without those two words, which
+/// are blanked so that an error still names its place in the text.
+fn show_as_resource(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if c.word_at(1).as_deref() != Some("RESOURCE") {
+        return None;
+    }
+    let mut rest = c.text.to_string();
+    for _ in 0..2 {
+        let span = c.idx.get(c.pos).map(|&i| c.spans[i])?;
+        let (from, to) = (offset(c.text, span.start), offset(c.text, span.end));
+        rest.replace_range(from..to, &" ".repeat(to - from));
+        c.pos += 1;
+    }
+    Some(crate::compile(&rest).and_then(|shown| match shown {
+        Compiled::ShowDatabases(_) => Ok(Compiled::ShowAsResource(Box::new(shown))),
+        _ => Err(SfError::not_supported(
+            "SHOW AS RESOURCE of anything but DATABASES",
+        )),
+    }))
+}
+
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     let terse = c.eat(&["TERSE"]);
     if c.eat(&["COLUMNS"]) {
@@ -2148,6 +2169,15 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
         "DROP" => drop(&mut c),
         "UNDROP" => undrop(&mut c),
         "DESCRIBE" | "DESC" => describe(&mut c),
+        "SHOW" if c.word_at(0).as_deref() == Some("AS") => show_as_resource(&mut c),
+        // Snowflake has no `TERSE` here (recorded 2026-12-28).
+        "SHOW"
+            if c.word_at(0).as_deref() == Some("TERSE")
+                && c.word_at(1).as_deref() == Some("AS") =>
+        {
+            c.pos += 1;
+            Some(Err(c.unexpected()))
+        }
         "SHOW" => grant::show(&mut c).or_else(|| show(&mut c)),
         "GRANT" => Some(grant::compile(&mut c, false)),
         "REVOKE" => Some(grant::compile(&mut c, true)),
