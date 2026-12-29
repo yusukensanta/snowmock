@@ -1,10 +1,11 @@
-"""The REST API of databases and schemas through `snowflake.core`, the official Python client."""
+"""The REST API of databases, schemas and tables through `snowflake.core`, the official Python client."""
 
 import pytest
 from snowflake.core import CreateMode, Root
 from snowflake.core.database import Database
 from snowflake.core.exceptions import ConflictError, NotFoundError
 from snowflake.core.schema import Schema
+from snowflake.core.table import PrimaryKey, Table, TableColumn
 
 
 @pytest.fixture
@@ -84,3 +85,49 @@ def test_schemas(databases):
     schemas["a"].drop(if_exists=True)
     with pytest.raises(NotFoundError):
         databases["rest_none"].schemas["a"].fetch()
+
+
+def test_tables(databases, conn):
+    databases.create(Database(name="rest_t"))
+    schema = databases["rest_t"].schemas["public"]
+    columns = [
+        TableColumn(name="id", datatype="int", nullable=False),
+        TableColumn(name="name", datatype="varchar(20)", default="'x'", comment="it's"),
+    ]
+    tables = schema.tables
+    tables.create(Table(name="a", columns=columns, constraints=[PrimaryKey(column_names=["id"])], comment="c"))
+    tables.create(Table(name="b", columns=columns, cluster_by=["id"], kind="TRANSIENT"))
+    conn.cursor().execute("insert into rest_t.public.a (id) values (1), (2)")
+
+    fetched = tables["a"].fetch()
+    assert (fetched.name, fetched.database_name, fetched.schema_name) == ("A", "REST_T", "PUBLIC")
+    assert (fetched.rows, fetched.comment, fetched.kind) == (2, "c", "PERMANENT")
+    assert [(c.name, c.datatype, c.nullable, c.default) for c in fetched.columns] == [
+        ("ID", "NUMBER(38,0)", False, None),
+        ("NAME", "VARCHAR(20)", True, "'x'"),
+    ]
+    assert fetched.constraints[0].column_names == ["ID"]
+    assert names(tables.iter()) == ["A", "B"]
+    assert names(tables.iter(like="b")) == ["B"]
+    assert tables["b"].fetch().cluster_by == ["ID"]
+
+    with pytest.raises(ConflictError):
+        tables.create(Table(name="a", columns=columns))
+    tables.create(Table(name="a", columns=columns), mode=CreateMode.or_replace)
+    assert tables["a"].fetch().rows == 0
+    tables["a"].drop()
+    with pytest.raises(NotFoundError):
+        tables["a"].fetch()
+    with pytest.raises(NotFoundError):
+        tables["a"].drop()
+    tables["a"].drop(if_exists=True)
+
+
+def test_a_table_with_a_name_in_quotes(databases):
+    databases.create(Database(name="rest_q"))
+    tables = databases["rest_q"].schemas["public"].tables
+    tables.create(Table(name='"mixed Case"', columns=[TableColumn(name="i", datatype="int")]))
+    # Unlike a database's or a schema's, it is listed without quotes.
+    assert names(tables.iter()) == ["mixed Case"]
+    assert tables['"mixed Case"'].fetch().name == "mixed Case"
+    tables['"mixed Case"'].drop()

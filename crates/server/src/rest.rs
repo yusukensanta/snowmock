@@ -1,6 +1,6 @@
 //! The REST API (`/api/v2`, `docs/internals/rest-api.md`): a `GET` of a
-//! collection, and a `POST` of a definition as JSON. Databases and schemas have more,
-//! in [`rest_containers`]. Each `POST` is one `CREATE`
+//! collection, and a `POST` of a definition as JSON. Databases, schemas and tables
+//! have more, in [`rest_objects`]. Each `POST` is one `CREATE`
 //! statement in the session of the token, so it does what the SQL does.
 //!
 //! A field that snowmock doesn't turn into SQL is refused, not dropped.
@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use snowmock_core::{SfError, SfResult, Value as Cell};
 use snowmock_service::{QueryError, QueryOutcome};
 
-use crate::rest_containers;
+use crate::rest_objects;
 use crate::routes::{AppState, session_token};
 use crate::run;
 
@@ -75,10 +75,9 @@ impl Kind {
 pub(crate) enum Resource {
     /// The objects of a type, below the names of a database and a schema.
     Collection(Kind, Vec<String>),
-    /// One database.
-    Database(String),
-    /// One schema of a database.
-    Schema(String, String),
+    /// One object that can be read and dropped: its database, then its schema,
+    /// then the table, as far as the path goes.
+    One(Vec<String>),
 }
 
 /// Whether `name` is one identifier as SQL writes it, so it can go into a
@@ -94,17 +93,23 @@ fn is_identifier(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
+/// The one object of these names.
+fn one(names: &[&&str]) -> Option<Resource> {
+    let names = names
+        .iter()
+        .map(|n| is_identifier(n).then(|| (**n).to_string()));
+    names.collect::<Option<_>>().map(Resource::One)
+}
+
 pub(crate) fn resource(path: &str) -> Option<Resource> {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     let (plural, above): (&str, Vec<&str>) = match parts.as_slice() {
         [plural] => (plural, vec![]),
-        ["databases", database] => {
-            return is_identifier(database).then(|| Resource::Database((*database).to_string()));
-        }
+        ["databases", database] => return one(&[database]),
         ["databases", database, plural] => (plural, vec![database]),
-        ["databases", database, "schemas", schema] => {
-            return (is_identifier(database) && is_identifier(schema))
-                .then(|| Resource::Schema((*database).to_string(), (*schema).to_string()));
+        ["databases", database, "schemas", schema] => return one(&[database, schema]),
+        ["databases", database, "schemas", schema, "tables", table] => {
+            return one(&[database, schema, table]);
         }
         ["databases", database, "schemas", schema, plural] => (plural, vec![database, schema]),
         _ => return None,
@@ -507,11 +512,12 @@ fn names(out: &QueryOutcome) -> Vec<String> {
     cells.map(str::to_string).collect()
 }
 
-/// `GET /api/v2/…`: databases and schemas, or the names in another collection. The CLI asks this to learn which URL makes an object of a type.
+/// `GET /api/v2/…`: databases, schemas and tables, or the names in another
+/// collection. The CLI asks this to learn which URL makes an object of a type.
 pub(crate) async fn get(
     State(state): State<AppState>,
     Path(path): Path<String>,
-    Query(parameters): Query<rest_containers::Parameters>,
+    Query(parameters): Query<rest_objects::Parameters>,
     headers: HeaderMap,
 ) -> Response {
     let token = match session_token(&headers) {
@@ -519,17 +525,9 @@ pub(crate) async fn get(
         Err(e) => return failure(&e, None),
     };
     let (kind, above) = match resource(&path) {
-        Some(Resource::Database(name)) => {
-            return rest_containers::fetch(state, token, None, &name).await;
-        }
-        Some(Resource::Schema(database, name)) => {
-            return rest_containers::fetch(state, token, Some(&database), &name).await;
-        }
-        Some(Resource::Collection(Kind::Database, _)) => {
-            return rest_containers::list(state, token, None, parameters).await;
-        }
-        Some(Resource::Collection(Kind::Schema, above)) => {
-            return rest_containers::list(state, token, above.first(), parameters).await;
+        Some(Resource::One(names)) => return rest_objects::fetch(state, token, &names).await,
+        Some(Resource::Collection(Kind::Database | Kind::Schema | Kind::Table, above)) => {
+            return rest_objects::list(state, token, &above, parameters).await;
         }
         Some(Resource::Collection(kind, above)) => (kind, above),
         None => return not_found(&path),
@@ -552,6 +550,9 @@ pub(crate) struct CreateQuery {
     #[serde(rename = "createMode")]
     create_mode: Option<String>,
     kind: Option<String>,
+    /// `snowflake.core` sends `False` with every table.
+    #[serde(rename = "copyGrants")]
+    copy_grants: Option<String>,
 }
 
 /// `POST /api/v2/…`: makes the object that the body defines.
@@ -569,6 +570,12 @@ pub(crate) async fn post(
     let Some(Resource::Collection(kind, above)) = resource(&path) else {
         return not_found(&path);
     };
+    if query
+        .copy_grants
+        .is_some_and(|c| !c.eq_ignore_ascii_case("false"))
+    {
+        return failure(&SfError::not_supported("copyGrants"), None);
+    }
     let sql = serde_json::from_slice(&body)
         .map_err(invalid)
         .and_then(|definition| {

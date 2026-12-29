@@ -806,7 +806,7 @@ pub enum Compiled {
     /// `SHOW TERSE ...` for databases, schemas, tables, views and objects:
     /// five columns of what the statement without `TERSE` shows.
     ShowTerse(Box<Compiled>),
-    /// `SHOW AS RESOURCE DATABASES | SCHEMAS`: what the `SHOW` lists, each as
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES`: what the `SHOW` lists, each as
     /// the JSON object of the REST API (#1214).
     ShowAsResource(Box<Compiled>),
     /// `DESCRIBE TABLE name`

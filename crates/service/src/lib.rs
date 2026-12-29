@@ -8,6 +8,7 @@
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
 mod as_resource;
+mod as_resource_table;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
