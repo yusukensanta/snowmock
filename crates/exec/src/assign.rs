@@ -91,12 +91,27 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
 
 /// `001010`: a `CREATE TABLE … AS SELECT` has it for every column that doesn't
 /// take the query's type, the other statements for a time in a timestamp.
-fn incompatible(to: SfType, from: SfType) -> SfError {
+fn incompatible(to: SfType, from: impl std::fmt::Display) -> SfError {
     SfError::new(
         "001010",
         "42846",
         format!("SQL compilation error:\nincompatible types: [{from}] and [{to}]"),
     )
+}
+
+/// How Snowflake's errors name the type of one timestamp minus another.
+const DIFFERENCE: &str = "INTERVAL DAY(9) TO SECOND(9)";
+
+/// The error for the difference of two timestamps, which no column takes, if `field` is one
+/// (recorded 2026-12-29, #1281).
+fn check_difference(column: &ColumnSpec, field: &Field) -> SfResult<()> {
+    if !matches!(field.data_type(), DataType::Duration(_)) {
+        return Ok(());
+    }
+    Err(match column.ty {
+        SfType::Varchar { .. } => incompatible(column.ty, DIFFERENCE),
+        _ => variant::mismatch(&column.name, column.ty, DIFFERENCE),
+    })
 }
 
 /// Whether `column` takes values of type `from`: `Err` with Snowflake's error
@@ -136,7 +151,8 @@ pub(crate) fn check_types<'a>(
         if field.data_type().is_null() {
             continue;
         }
-        // A type that snowmock has no name for is left to the conversion.
+        check_difference(column, field)?;
+        // Another type that snowmock has no name for is left to the conversion.
         let Ok(ty) = sf_type_of(field.data_type()) else {
             continue;
         };
@@ -157,6 +173,7 @@ pub(crate) fn check_defined<'a>(
         if constants.contains(&at) && variant::Kind::of_sf(column.ty).is_some() {
             continue;
         }
+        check_difference(column, field)?;
         let Ok(ty) = sf_type_of(field.data_type()) else {
             continue;
         };

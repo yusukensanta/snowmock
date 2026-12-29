@@ -10,7 +10,9 @@
 //! - that there is no cast to a `NUMBER`, a `FLOAT`, a `BOOLEAN` or a `BINARY`
 //!   ([`check_casts`]), which is `001007` (recorded 2026-12-27);
 //! - that nothing takes one for a `BINARY`, or a `BINARY` for one ([`Rule`]). The engine casts bytes of a fixed
-//!   size to one by itself, and a function for bytes would answer for them.
+//!   size to one by itself, and a function for bytes would answer for them;
+//! - that the difference of two timestamps is no text and no number. The engine has a form
+//!   of its own for both, and Snowflake another (recorded 2026-12-28 and 2026-12-29, #1281).
 
 use std::sync::Arc;
 
@@ -354,6 +356,11 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
             let to = field.data_type();
             let bytes = to.is_bytes() || matches!(to, DataType::FixedSizeBinary(_));
             let from = expr.type_of(schema)?;
+            // A date plus a number of days is planned with one as an interval.
+            if is_difference(&from) && !is_difference(to) && !matches!(to, DataType::Interval(_)) {
+                let to = sf_type_of(to).map_or_else(|_| to.to_string(), |ty| ty.to_string());
+                return refused(format!("the difference of two timestamps as {to}"));
+            }
             if bytes && from != *to && Stamp::of(&from).is_some() && Stamp::of(to).is_none() {
                 return refused("a timestamp in place of a BINARY".into());
             }
@@ -377,6 +384,19 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
         }
         _ => return Ok(()),
     };
+    for arg in args {
+        if is_difference(&arg.type_of(schema)?)
+            && !COUNTS.contains(&name)
+            && !is_difference(&expr.type_of(schema)?)
+        {
+            let what = "the difference of two timestamps";
+            return refused(match name.strip_prefix("snowmock_") {
+                Some("cast_varchar") => format!("{what} as VARCHAR"),
+                Some("cast_binary") => format!("{what} as BINARY"),
+                own => format!("{} of {what}", own.unwrap_or(name).to_uppercase()),
+            });
+        }
+    }
     if name.starts_with("snowmock_") || TAKES.contains(&name) {
         return Ok(());
     }
@@ -390,6 +410,23 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
     }
     Ok(())
 }
+
+/// Whether `ty` is what the engine makes of one timestamp minus another.
+fn is_difference(ty: &DataType) -> bool {
+    matches!(ty, DataType::Duration(_))
+}
+
+/// The functions that only compare or count the differences of two timestamps, beside
+/// those that give one back.
+const COUNTS: [&str; 7] = [
+    "approx_count_distinct",
+    "conditional_change_event",
+    "count",
+    "hash",
+    "hash_agg",
+    "named_struct",
+    "struct",
+];
 
 /// The functions that take a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ` as it is, beside those with
 /// a name of snowmock's own. The engine compares, groups and gives back the bytes, and the

@@ -659,6 +659,103 @@ fn differences_that_are_not_compared() {
     }
 }
 
+/// A difference of two timestamps is no text and no number here (#1281). The engine gives
+/// `PT97445.6S` or `1 days 3 hours …`, and nanoseconds. Snowflake gives `+1 03:04:05.600000000`
+/// for a cast to text and the seconds for one to `NUMBER(20, 3)`, `97445.600`, and refuses
+/// the difference where a function reads text (recorded 2026-12-28 and 2026-12-29).
+#[test]
+fn a_difference_is_no_text_and_no_number() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table t (a timestamp_ntz, b timestamp_ltz, v varchar, n number)",
+        "insert into t (a, b) values ('2024-01-02 03:04:05.6', '2024-01-01')",
+        "create view w as select (a - b)::varchar q from t",
+    ] {
+        column(&svc, &token, sql);
+    }
+    for sql in [
+        "select ('2024-01-02 03:04:05.6'::timestamp - '2024-01-01'::timestamp)::varchar",
+        "select try_cast(a - b as varchar) from t",
+        "select cast(a - b as varchar(5)) from t",
+        "select to_varchar(a - b) from t",
+        "select to_char(a - b) from t",
+        "select (a - b)::number(20, 3) from t",
+        "select (a - b)::float from t",
+        "select (a - b) || 'x' from t",
+        "select concat(a - b, 'x') from t",
+        "select concat_ws(',', a - b, 'x') from t",
+        "select length(a - b) from t",
+        "select left(a - b, 2) from t",
+        "select nvl(a - b, 'x') from t",
+        "select md5(a - b) from t",
+        "select base64_encode(a - b) from t",
+        "select hex_encode(a - b) from t",
+        "select insert('abc', 1, 1, a - b) from t",
+        "select repeat('a', a - b) from t",
+        "select listagg(a - b, ',') from t",
+        "select max(a - b)::varchar from t",
+        "select max(a - b) over ()::varchar from t",
+        "select q::varchar from (select a - b q from t)",
+        "with q as (select a - b q from t) select q || '' from q",
+        "select 1 from t where (a - b)::varchar > ''",
+        "select 1 from t order by (a - b)::varchar",
+        "select 1 from t group by (a - b)::varchar",
+        "create table made as select (a - b)::varchar q from t",
+        "select * from w",
+    ] {
+        let error = svc.execute(&token, sql).err().map(|e| e.error);
+        let error = error.unwrap_or_else(|| panic!("{sql} runs"));
+        assert_eq!(error.code, "SNOWMOCK-0001", "{sql}: {error}");
+        assert!(
+            error.message.contains("the difference of two timestamps"),
+            "{sql}: {error}"
+        );
+    }
+    // No column takes it, with the errors that Snowflake has for this (recorded 2026-12-29).
+    let text = "incompatible types: [INTERVAL DAY(9) TO SECOND(9)] and [VARCHAR(16777216)]";
+    let number = "Expression type does not match column data type, expecting NUMBER(38,0) but got \
+                  INTERVAL DAY(9) TO SECOND(9) for column N";
+    for (sql, code, message) in [
+        ("insert into t (v) select a - b from t", "001010", text),
+        ("insert into t (n) select a - b from t", "002023", number),
+        ("update t set v = a - b", "001010", text),
+        (
+            "merge into t using (select a - b q from t) s on false when not matched then \
+             insert (v) values (s.q)",
+            "001010",
+            text,
+        ),
+    ] {
+        let error = svc.execute(&token, sql).err().unwrap().error;
+        assert_eq!(error.code, code, "{sql}: {error}");
+        assert_eq!(
+            error.message,
+            format!("SQL compilation error:\n{message}"),
+            "{sql}"
+        );
+    }
+    // What gives no text or number of it goes on.
+    for (sql, want) in [
+        ("select count(a - b)::varchar from t", "1"),
+        ("select count(distinct a - b)::varchar from t", "1"),
+        ("select (a - b = a - b)::varchar from t", "true"),
+        ("select (a - b is null)::varchar from t", "false"),
+        (
+            "select ('2024-01-01'::timestamp + max(a - b))::varchar from t",
+            "2024-01-02 03:04:05.600",
+        ),
+        (
+            "select ('2024-01-01'::timestamp + nvl(a - b, a - b))::varchar from t",
+            "2024-01-02 03:04:05.600",
+        ),
+        ("select (a::date - b::date)::varchar from t", "1"),
+        ("select rank() over (order by a - b)::varchar from t", "1"),
+    ] {
+        assert_eq!(column(&svc, &token, sql), [want], "{sql}");
+    }
+}
+
 /// A `RANGE` window of days and times over timestamps that the engine's own
 /// can't hold (recorded 2026-12-28, #1193).
 #[test]
