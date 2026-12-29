@@ -593,8 +593,8 @@ fn redact_clauses(text: &str) -> Option<String> {
         found.retain(|(range, with)| {
             let value = &list[range.clone()];
             value != with.as_bytes()
-                && !value.windows(2).any(|w| w == b"||")
-                && !value.windows(3).any(|w| w == b" + ")
+                && find_in(value, b"||").is_none()
+                && find_in(value, b" + ").is_none()
         });
         let end = found.last().map_or(0, |(range, _)| range.end);
         walk.keep(end);
@@ -897,18 +897,13 @@ fn next_token(
         range,
         quoted: false,
     };
-    let find = |from: usize, mark: &[u8]| {
-        text[from..]
-            .windows(mark.len())
-            .position(|w| w == mark)
-            .map(|i| from + i)
-    };
+    let find = |from: usize, mark: &[u8]| find_in(&text[from..], mark).map(|i| from + i);
     // `find`, without the end that is known not to hold the mark.
     let find_end = |from: usize, mark: &[u8], without: &mut usize| {
         let until = (text.len() - (*without).min(text.len()) + mark.len() - 1).min(text.len());
         let found = text
             .get(from..until)
-            .and_then(|t| t.windows(mark.len()).position(|w| w == mark))
+            .and_then(|t| find_in(t, mark))
             .map(|i| from + i);
         if found.is_none() {
             *without = (*without).max(text.len().saturating_sub(from));
@@ -962,6 +957,33 @@ fn next_token(
         (token(Kind::Mark, at..end), end)
     };
     Some((found, at, end))
+}
+
+/// Where `mark`, which is not empty, first stands in `text`.
+///
+/// A comment or a value can be long and is searched once for each clause that
+/// reads it, so blocks without the first two bytes of `mark` are passed over
+/// at once: with no branch for each byte, the compiler compares many together.
+fn find_in(text: &[u8], mark: &[u8]) -> Option<usize> {
+    const BLOCK: usize = 32;
+    let (&first, second) = (mark.first()?, mark.get(1).copied());
+    let mut at = 0;
+    while let Some(here) = text[at..].first_chunk::<BLOCK>()
+        && let Some(next) = text[at + 1..].first_chunk::<BLOCK>()
+    {
+        let mut hit = false;
+        for (&a, &b) in here.iter().zip(next) {
+            hit |= (a == first) & second.is_none_or(|second| b == second);
+        }
+        if hit {
+            break;
+        }
+        at += BLOCK;
+    }
+    text[at..]
+        .windows(mark.len())
+        .position(|w| w == mark)
+        .map(|i| at + i)
 }
 
 /// The character that `text` begins with; `text` begins at one.
@@ -2160,6 +2182,36 @@ mod tests {
             let kept = redact(&sql);
             assert!(kept.starts_with(head), "{unit}");
             assert!(!kept.contains("k=1 ") && !kept.contains("k='v'"), "{unit}");
+        }
+    }
+
+    #[test]
+    fn a_mark_is_found_wherever_it_stands() {
+        for mark in ["\n", "*/", "$$", "||", " + "] {
+            // Across and at the ends of the blocks that are read at once.
+            for before in 0..100 {
+                for after in 0..40 {
+                    // Its first byte alone, and its first two, are not the mark.
+                    let near = if mark.len() == 1 {
+                        "x"
+                    } else {
+                        &mark[..mark.len() - 1]
+                    };
+                    let mut text = near.repeat(before);
+                    text.truncate(before);
+                    text.push_str(mark);
+                    text.push_str(&"x".repeat(after));
+                    let wanted = text.find(mark);
+                    assert_eq!(
+                        find_in(text.as_bytes(), mark.as_bytes()),
+                        wanted,
+                        "{text:?}"
+                    );
+                    let cut = &text.as_bytes()[..before];
+                    let found = text[..before].find(mark);
+                    assert_eq!(find_in(cut, mark.as_bytes()), found, "{text:?}");
+                }
+            }
         }
     }
 
