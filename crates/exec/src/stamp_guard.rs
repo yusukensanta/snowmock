@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use arrow::array::Decimal128Array;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -356,12 +356,18 @@ const GIVES_BACK: [&str; 9] = [
     "nvl",
 ];
 
+/// Whether `ty` is that of a difference of two timestamps. The engine counts in seconds
+/// for a date and a number, which is read as what it is.
+pub(crate) fn is_difference(ty: &DataType) -> bool {
+    matches!(ty, DataType::Duration(TimeUnit::Nanosecond))
+}
+
 /// snowmock has no interval type, so the difference of two timestamps is the
 /// engine's own, which no result can have and which reads as something else
 /// than on Snowflake (#1281).
 fn refused_difference(ty: &DataType) -> Result<()> {
     Err(DataFusionError::External(Box::new(SfError::not_supported(
-        &format!("result type {ty}"),
+        format!("result type {ty}"),
     ))))
 }
 
@@ -376,7 +382,7 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
             let to = field.data_type();
             let bytes = to.is_bytes() || matches!(to, DataType::FixedSizeBinary(_));
             let from = expr.type_of(schema)?;
-            if matches!(from, DataType::Duration(_)) && from != *to {
+            if is_difference(&from) && from != *to {
                 return refused_difference(&from);
             }
             if bytes && from != *to && Stamp::of(&from).is_some() && Stamp::of(to).is_none() {
@@ -407,7 +413,7 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
     if !GIVES_BACK.contains(&name) {
         for arg in args {
             let ty = arg.type_of(schema)?;
-            if matches!(ty, DataType::Duration(_)) {
+            if is_difference(&ty) {
                 return refused_difference(&ty);
             }
         }

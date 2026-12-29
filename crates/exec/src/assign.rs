@@ -138,7 +138,7 @@ pub(crate) fn check_types<'a>(
         }
         // A column can't hold the difference of two timestamps, which the engine
         // would write as its own text or number (#1281).
-        if matches!(field.data_type(), DataType::Duration(_)) {
+        if crate::stamp_guard::is_difference(field.data_type()) {
             return Err(SfError::not_supported(format!(
                 "result type {}",
                 field.data_type()
