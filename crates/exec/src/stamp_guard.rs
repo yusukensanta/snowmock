@@ -343,17 +343,34 @@ impl AnalyzerRule for Rule {
     }
 }
 
-/// The functions that give an argument back as it is, or only count it.
-const GIVES_BACK: [&str; 9] = [
+/// The functions that give an argument back as it is, or only compare, order or count
+/// it: `named_struct` and `struct` hold the rows that are compared, and
+/// `snowmock_nullable` and `snowmock_width` pass a value on.
+const GIVES_BACK: [&str; 24] = [
+    "any_value",
+    "approx_count_distinct",
     "coalesce",
+    "conditional_change_event",
     "count",
     "first_value",
+    "greatest",
+    "nvl",
     "lag",
     "last_value",
     "lead",
+    "least",
     "max",
+    "max_by",
     "min",
-    "nvl",
+    "min_by",
+    "mode",
+    "named_struct",
+    "nth_value",
+    "nullif",
+    "nvl2",
+    "snowmock_nullable",
+    "snowmock_width",
+    "struct",
 ];
 
 /// Whether `ty` is that of a difference of two timestamps. The engine counts in seconds
@@ -411,7 +428,14 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
     // A function gives back a difference of timestamps at most; one that reads
     // it would read the engine's text or its nanoseconds.
     if !GIVES_BACK.contains(&name) {
-        for arg in args {
+        // A `LISTAGG` writes its first two arguments and only orders by those
+        // behind its third.
+        let read = if name == "snowmock_listagg" {
+            args.get(..2).unwrap_or(args)
+        } else {
+            args
+        };
+        for arg in read {
             let ty = arg.type_of(schema)?;
             if is_difference(&ty) {
                 return refused_difference(&ty);

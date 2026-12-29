@@ -998,3 +998,70 @@ fn a_difference_of_timestamps_is_read_as_nothing_else() {
         ["2"]
     );
 }
+
+/// What only compares, orders or counts a difference of two timestamps, or gives it
+/// back to what does, works as before (#1281).
+#[test]
+fn a_difference_of_timestamps_still_orders_and_counts() {
+    let (svc, token) = session();
+    column(&svc, &token, "create database d");
+    column(&svc, &token, "use schema d.public");
+    column(
+        &svc,
+        &token,
+        "create table t (a timestamp_ntz, b timestamp_ntz, n int)",
+    );
+    column(
+        &svc,
+        &token,
+        "insert into t values ('2024-01-02', '2024-01-01', 1), ('2024-01-04', '2024-01-01', 2)",
+    );
+    for (sql, expected) in [
+        ("select max_by(n, a - b)::varchar from t", "2"),
+        ("select min_by(n, a - b)::varchar from t", "1"),
+        (
+            "select listagg(n) within group (order by a - b desc) from t",
+            "21",
+        ),
+        ("select count(distinct a - b, n)::varchar from t", "2"),
+        (
+            "select count(*)::varchar from t where (a - b, n) in (select a - b, n from t)",
+            "2",
+        ),
+        ("select approx_count_distinct(a - b)::varchar from t", "2"),
+        (
+            "select max(c)::varchar from (select conditional_change_event(a - b) over (order by n) c from t)",
+            "1",
+        ),
+        ("select nvl2(a - b, 'y', 'n') from t where n = 1", "y"),
+        (
+            "select (nullif(a - b, a - b) is null)::varchar from t where n = 1",
+            "true",
+        ),
+        (
+            "select (greatest(a - b, a - b) = (a - b))::varchar from t where n = 1",
+            "true",
+        ),
+        (
+            "select (least(a - b, a - b) = (a - b))::varchar from t where n = 1",
+            "true",
+        ),
+        (
+            "select (ifnull(a - b, a - b) = (a - b))::varchar from t where n = 1",
+            "true",
+        ),
+        (
+            "select max(c)::varchar from (select coalesce(lag(a - b) over (order by n), a - b) = (a - b) c from t)",
+            "true",
+        ),
+        ("select (any_value(a - b) is null)::varchar from t", "false"),
+        ("select (mode(a - b) is null)::varchar from t", "false"),
+        (
+            "select max(c)::varchar from (select nth_value(a - b, 1) over (order by n) = (a - b) c from t)",
+            "true",
+        ),
+        ("select ('2024-01-03'::date - 1)::varchar", "2024-01-02"),
+    ] {
+        assert_eq!(column(&svc, &token, sql), [expected], "{sql}");
+    }
+}
