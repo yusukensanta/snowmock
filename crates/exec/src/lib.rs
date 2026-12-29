@@ -170,6 +170,7 @@ mod wide_files;
 mod widen;
 mod width_bucket;
 mod widths;
+mod window_sorts;
 mod zero_funcs;
 
 use crate::instants::Stamp;
@@ -1034,6 +1035,8 @@ fn optimizer_rules(time_zone: &str) -> Vec<Arc<dyn OptimizerRule + Send + Sync>>
     let mut rules = unique_keys::optimizer_rules(grand_totals::optimizer_rules(rules));
     // After the engine has dropped from its projections what nothing reads.
     rules.push(Arc::new(variant::unread::LeaveOutUnread));
+    // Last, after every rule that can change the key of a window.
+    rules.push(Arc::new(window_sorts::Rule));
     // Before the engine takes a `BETWEEN` apart, or moves a condition before its guard.
     rules.insert(0, Arc::new(lazy::KeepBetween));
     rules.insert(1, Arc::new(chains::KeepChains));
