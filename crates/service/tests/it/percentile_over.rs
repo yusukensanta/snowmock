@@ -145,7 +145,11 @@ fn of_floats() {
     let (inf, nan) = (Some(f64::INFINITY), Some(f64::NAN));
     let mut wrong = String::new();
     for (call, values, expected) in [
-        ("(0.3) # x", "(-1),(0),(0.5),(1.5),(2.5)", Some(0.1)),
+        (
+            "(0.3) # x",
+            "(-1),(0),(0.5),(1.5),(2.5)",
+            Some(0.099_999_999_999_999_98),
+        ),
         (
             "(0.3) # x",
             "(0.5),(null),(-1),(0)",
@@ -202,6 +206,22 @@ fn of_floats() {
         };
         if !right {
             wrong = format!("{wrong}\n{sql}\n  expected {expected:?}\n  got      {got:?}");
+        }
+    }
+    // The percentile of each group is a constant, not a column (recorded 2026-12-29).
+    for values in ["x::float x", "x"] {
+        for over in ["", " over (partition by g)"] {
+            let sql = format!(
+                "select percentile_cont(p) within group (order by x){over} from (select {values}, \
+                 column2::float p, 1 g from (select column1 x, column2 from values (1, 0.3), \
+                 (2, 0.4)))"
+            );
+            let error = svc.execute(&token, &sql).err().unwrap().error;
+            assert_eq!(error.code, "001015", "{sql}: {error}");
+            assert!(
+                error.message.ends_with("needs to be constant, found 'P'"),
+                "{error}"
+            );
         }
     }
     assert!(wrong.is_empty(), "{wrong}");

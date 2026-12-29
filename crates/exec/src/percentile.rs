@@ -15,9 +15,11 @@
 //! Of a `FLOAT` it is computed in doubles ([`Floats`], recorded 2026-12-29). The
 //! engine keeps six digits of the part between two values.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray};
+use arrow::array::{Array, ArrayRef, AsArray, Float64Array, ListArray};
+use arrow::buffer::OffsetBuffer;
 use arrow::compute::cast;
 use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, i256};
@@ -28,10 +30,11 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
 };
-use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_expr::expressions::Column;
 use snowmock_core::SfError;
 
 use crate::median;
+use crate::summaries::literal;
 use crate::variant::VARIANT_TEXT;
 use crate::variant::json::{self, Json, Number};
 
@@ -96,10 +99,19 @@ impl AggregateUDFImpl for PercentileCont {
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let literal = args.exprs.get(1).and_then(|e| e.downcast_ref::<Literal>());
-        let percentile = match literal.map(Literal::value) {
-            Some(ScalarValue::Float64(Some(p))) => *p,
-            _ => return self.engine.accumulator(args),
+        let share = args.exprs.get(1);
+        let Some(ScalarValue::Float64(Some(percentile))) = share.and_then(literal) else {
+            // `snowmock-sql` refuses what is written as anything but a constant. This is
+            // a column (recorded on Snowflake 2026-12-29).
+            let shown = share.map_or_else(String::new, |e| match e.downcast_ref::<Column>() {
+                Some(column) => column.name().to_string(),
+                None => e.to_string(),
+            });
+            let message = format!(
+                "SQL compilation error:\nargument 1 to function PERCENTILE_CONT needs to be \
+                 constant, found '{shown}'"
+            );
+            return Err(failed("001015", "22023", message));
         };
         if !(0.0..=1.0).contains(&percentile) {
             let message = format!(
@@ -208,24 +220,33 @@ struct Floats {
 }
 
 impl Floats {
+    /// Snowflake's one NaN is above every number, whatever its sign.
+    fn order(descending: bool) -> impl Fn(&f64, &f64) -> Ordering {
+        move |a, b| {
+            let order = a
+                .partial_cmp(b)
+                .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()));
+            if descending { order.reverse() } else { order }
+        }
+    }
+
     /// Between the values below and above the place, by how near it is to each.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     #[allow(clippy::cast_sign_loss, clippy::float_cmp)]
     fn percentile(&self) -> Option<f64> {
+        let order = Self::order(self.descending);
         let mut values = self.values.clone();
-        // Snowflake's one NaN is above every number, whatever its sign.
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(a.is_nan().cmp(&b.is_nan())));
         if self.distinct {
-            values.dedup_by(|a, b| a == b || a.is_nan() && b.is_nan());
-        }
-        if self.descending {
-            values.reverse();
+            values.sort_unstable_by(&order);
+            values.dedup_by(|a, b| order(a, b).is_eq());
         }
         let last = values.len().checked_sub(1)?;
         let place = self.percentile * last as f64;
         let below = (place.floor() as usize).min(last);
-        let (low, high) = (values[below], values[(below + 1).min(last)]);
         let rest = place.floor() + 1.0 - place;
+        let (_, low, above) = values.select_nth_unstable_by(below, &order);
+        let low = *low;
+        let high = above.iter().copied().min_by(&order).unwrap_or(low);
         // An infinity has no part of its own.
         Some(if rest == 1.0 || low == high {
             low
@@ -240,7 +261,11 @@ impl Accumulator for Floats {
         if let Some(array) = values.first() {
             let array = cast(array, &DataType::Float64)?;
             let floats = array.as_primitive::<Float64Type>();
-            self.values.extend(floats.iter().flatten());
+            if floats.null_count() == 0 {
+                self.values.extend_from_slice(floats.values());
+            } else {
+                self.values.extend(floats.iter().flatten());
+            }
         }
         Ok(())
     }
@@ -271,13 +296,11 @@ impl Accumulator for Floats {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let values: Vec<_> = self
-            .values
-            .iter()
-            .map(|v| ScalarValue::Float64(Some(*v)))
-            .collect();
-        let list = ScalarValue::new_list_nullable(&values, &DataType::Float64);
-        Ok(vec![ScalarValue::List(list)])
+        let values = Float64Array::from(std::mem::take(&mut self.values));
+        let field = Arc::new(Field::new_list_field(DataType::Float64, true));
+        let offsets = OffsetBuffer::from_lengths([values.len()]);
+        let list = ListArray::new(field, offsets, Arc::new(values), None);
+        Ok(vec![ScalarValue::List(Arc::new(list))])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -411,7 +434,7 @@ impl Ordered {
             return Ok((self.sorted_variants()?, 0));
         }
         let mut values = self.values.clone();
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
         if self.distinct {
             values.dedup();
         }
