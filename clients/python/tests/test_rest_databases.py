@@ -1,9 +1,10 @@
-"""The REST API of databases through `snowflake.core`, the official Python client."""
+"""The REST API of databases and schemas through `snowflake.core`, the official Python client."""
 
 import pytest
 from snowflake.core import CreateMode, Root
 from snowflake.core.database import Database
 from snowflake.core.exceptions import ConflictError, NotFoundError
+from snowflake.core.schema import Schema
 
 
 @pytest.fixture
@@ -59,3 +60,27 @@ def test_what_is_there_or_missing(databases):
     with pytest.raises(NotFoundError):
         databases["rest_none"].drop()
     databases["rest_none"].drop(if_exists=True)
+
+
+def test_schemas(databases):
+    databases.create(Database(name="rest_s"))
+    schemas = databases["rest_s"].schemas
+    schemas.create(Schema(name="a", comment="it's"))
+    schemas.create(Schema(name="b", kind="TRANSIENT"))
+
+    fetched = schemas["a"].fetch()
+    assert (fetched.name, fetched.database_name, fetched.comment) == ("A", "REST_S", "it's")
+    assert (fetched.kind, fetched.managed_access) == ("PERMANENT", False)
+    assert names(schemas.iter()) == ["A", "B", "INFORMATION_SCHEMA", "PUBLIC"]
+    assert names(schemas.iter(like="b")) == ["B"]
+
+    with pytest.raises(ConflictError):
+        schemas.create(Schema(name="a"))
+    schemas["a"].drop()
+    with pytest.raises(NotFoundError):
+        schemas["a"].fetch()
+    with pytest.raises(NotFoundError):
+        schemas["a"].drop()
+    schemas["a"].drop(if_exists=True)
+    with pytest.raises(NotFoundError):
+        databases["rest_none"].schemas["a"].fetch()
