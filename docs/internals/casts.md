@@ -254,6 +254,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 
 ## Differences
 
+- **A precision or scale that no `NUMBER` has** in a written type is refused as on Snowflake: `001811` for a precision over 38, `001812` for a negative scale or one over 38 and `000922` for a scale over the precision (recorded 2026-12-29, #1303). `NUMBER(p, -1)` in a cast is still a syntax error (`001003`) here. snowmock takes a scale of 38, which Snowflake refuses (`001812`), since the engine works such a scale out itself. `DECIMAL(0,0)`, which Snowflake takes until a value doesn't fit, is refused. Up to v0.20.0 a cast to `DECIMAL(38,-1)` ran with wrong values.
 - A string literal in a subquery or `VALUES` is compared with a number as a column is (`1 IN (SELECT '1.000001')` is true); Snowflake reads it by its digits.
 - `COALESCE`, `NVL`, `NVL2`, `CASE`, `IFF`, `GREATEST` and `LEAST` over a `VALUES` column of constants are still `VARCHAR(16777216)`: they are typed before the list has its length (#291). `LOWER` of such a column has the column's length, so a `CREATE TABLE … AS SELECT LOWER(…)` of a value that grows (`'İ'`) is `100078`; what Snowflake does there isn't recorded.
 - **A path into a stored column** (above): where Snowflake's exemption from the length check ends was recorded for the shapes named there only.
