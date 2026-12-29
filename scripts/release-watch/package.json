@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "description": "Files an issue for each new Snowflake server release, behavior change and driver release.",
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
     "node": ">=24.12"
   },

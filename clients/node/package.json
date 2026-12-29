@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "description": "End-to-end tests: the unmodified official Snowflake Node.js driver against a running snowmock.",
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.31.0",
   "scripts": {
     "test": "vitest run"
   },
