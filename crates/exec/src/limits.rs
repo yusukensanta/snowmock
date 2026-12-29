@@ -22,6 +22,9 @@
 //! again as far as it can go. A plan without such a merge isn't touched. In one that has it,
 //! any sort with a limit of the same size is treated alike, and one over a join can then
 //! hold all its rows.
+//!
+//! An aggregate that keeps the first groups also takes memory for as many as the limit says,
+//! so it is told only of a limit up to [`MOST_FIRST_GROUPS`] (#1302).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -44,6 +47,11 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::union::UnionExec;
 
 use arrow::compute::SortOptions;
+
+/// The most groups that an aggregate is told to keep first. Each of its streams, one for a
+/// partition, takes memory for all of them, about 200 bytes each, before it reads a row, so
+/// a larger limit is left to the sort. A statement can have many such aggregates.
+const MOST_FIRST_GROUPS: usize = 10_000;
 
 /// See the module's documentation.
 #[derive(Debug)]
@@ -181,7 +189,7 @@ struct Top {
 /// The sort `plan` by one column, with its limit and the position of the column.
 fn top_of(plan: &Arc<dyn ExecutionPlan>) -> Option<(&SortExec, Top, usize)> {
     let sort = plan.downcast_ref::<SortExec>()?;
-    let limit = sort.fetch()?;
+    let limit = sort.fetch().filter(|limit| *limit <= MOST_FIRST_GROUPS)?;
     let [by] = sort.expr().as_ref() else {
         return None;
     };
@@ -301,6 +309,18 @@ mod tests {
         displayable(plan.as_ref()).indent(false).to_string()
     }
 
+    async fn rows(sql: &str) -> usize {
+        let ctx = crate::tests::empty_context();
+        let plan = crate::plan(&ctx, sql, &crate::tests::utc(), &[])
+            .await
+            .unwrap();
+        let batches = plan.collect().await.unwrap();
+        batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum()
+    }
+
     /// Both aggregates, the partial one and the final one, forget groups.
     #[tokio::test]
     async fn a_grouping_below_a_limit_keeps_the_first_groups() {
@@ -335,6 +355,26 @@ mod tests {
         ] {
             let plan = plan(&sql).await;
             assert_eq!(plan.matches("lim=[").count(), limited, "{sql}\n{plan}");
+        }
+    }
+
+    /// An aggregate that keeps the first groups takes memory for as many as the limit says,
+    /// before it reads a row: a large limit ended the process (#1302).
+    #[tokio::test]
+    async fn a_large_limit_takes_no_memory_for_the_groups_it_names() {
+        let most = super::MOST_FIRST_GROUPS;
+        for (limit, offset, limited) in [
+            (most, 0, 2),
+            (most + 1, 0, 0),
+            (most, 1, 0),
+            (2_147_483_647, 0, 0),
+            (usize::MAX / 2, usize::MAX / 2, 0),
+        ] {
+            let sql =
+                format!("select distinct id from {T} order by id limit {limit} offset {offset}");
+            let plan = plan(&sql).await;
+            assert_eq!(plan.matches("lim=[").count(), limited, "{sql}\n{plan}");
+            assert_eq!(rows(&sql).await, 3usize.saturating_sub(offset), "{sql}");
         }
     }
 
