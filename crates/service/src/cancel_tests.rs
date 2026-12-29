@@ -407,3 +407,23 @@ fn the_timeout_of_one_request_ends_with_it() {
     );
     assert_eq!(timeout.rows[0][1], Value::Text("172800".into()));
 }
+
+/// It reads the statement before its turn, on a thread of the server's, whose stack a
+/// long statement is too much for.
+#[test]
+fn a_long_statement_is_read_for_a_cancel_on_a_small_stack() {
+    let service = service();
+    let token = login(&service);
+    let long = "select system$cancel_query('x'), 1".to_string() + &" + 1".repeat(900);
+    let longer = "select 1".to_string() + &" union all select 1".repeat(990) + " -- system$cancel";
+    std::thread::scope(|scope| {
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        let read = small.spawn_scoped(scope, || {
+            for sql in [&long, &longer] {
+                let mut admitted = service.admit(&token, None).unwrap();
+                service.cancel_ahead(&token, &mut admitted, sql);
+            }
+        });
+        read.unwrap().join().unwrap();
+    });
+}

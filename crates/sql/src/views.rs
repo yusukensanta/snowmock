@@ -248,6 +248,7 @@ fn compile(
     crate::ignored::check(&query)?;
     crate::qualify::check(&query, text)?;
     crate::check_functions(&query)?;
+    crate::window_frames::check(&query, text)?;
     select::reject_sign_stacks(&query)?;
     Ok(ViewDefinition {
         columns,

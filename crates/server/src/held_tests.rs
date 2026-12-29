@@ -275,25 +275,155 @@ fn the_result_of_a_session_that_is_closed_is_not_given() {
     });
 }
 
-/// Its driver wouldn't ask for the result (#1201).
+/// The answer of an `asyncExec` request that didn't wait for `sql` (#1201), and the
+/// statement's query id.
+async fn detached(server: &Server, token: &str, uri: &str, sql: &str) -> String {
+    let answer = server
+        .post(uri, token, json!({"sqlText": sql, "asyncExec": true}))
+        .await;
+    assert_eq!(answer["code"], "333334", "{sql}: {answer}");
+    assert_eq!(answer["success"], true);
+    let id = answer["data"]["queryId"].as_str().unwrap().to_string();
+    assert_eq!(
+        answer["data"]["getResultUrl"],
+        format!("/queries/{id}/result")
+    );
+    id
+}
+
+/// What `GET /monitoring/queries/{id}` says of the statement, once it has ended.
+async fn ended(server: &Server, token: &str, id: &str) -> Value {
+    loop {
+        let url = format!("/monitoring/queries/{id}");
+        let answer = parsed(&server.get(&url, token).await);
+        let query = answer["data"]["queries"][0].clone();
+        // One that never ran has no status for an instant.
+        if query["status"] != "RUNNING" && !query.is_null() {
+            return query;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 #[test]
-fn a_request_that_asked_not_to_wait_is_not_answered_as_in_progress() {
+fn an_asynchronous_statement_is_answered_before_it_runs() {
     run(async {
         let server = Server::new();
         let token = server.login("alice").await;
         let held = server.held(&token).await;
-        let (app, sender) = (server.app.clone(), token.clone());
-        let sent = tokio::spawn(async move {
-            let request = Request::post("/queries/v1/query-request");
-            let body = json!({"sqlText": "select 1", "asyncExec": true}).to_string();
-            Server::send(&app, request, &sender, &body).await
-        });
-        while server.service.running_requests() < 2 {
-            tokio::task::yield_now().await;
-        }
+        let uri = "/queries/v1/query-request";
+        let id = detached(&server, &token, uri, "select 1").await;
+        let url = format!("/monitoring/queries/{id}");
+        let status = parsed(&server.get(&url, &token).await);
+        assert_eq!(status["data"]["queries"][0]["status"], "RUNNING");
+        // It is nobody else's to ask about.
+        let other = server.login("bob").await;
+        let status = parsed(&server.get(&url, &other).await);
+        assert_eq!(status["data"]["queries"], json!([]));
         drop(held);
-        let answer = parsed(&sent.await.unwrap());
-        assert_eq!(answer["data"]["rowset"], json!([["1"]]), "{answer}");
+        assert_eq!(ended(&server, &token, &id).await["status"], "SUCCESS");
+        let result = server
+            .result(&format!("/queries/{id}/result"), &token)
+            .await;
+        assert_eq!(parsed(&result)["data"]["rowset"], json!([["1"]]));
+    });
+}
+
+#[test]
+fn an_asynchronous_statement_fails_when_its_status_is_read() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let id = detached(&server, &token, "/queries/v1/query-request", "select 1/0").await;
+        let status = ended(&server, &token, &id).await;
+        assert_eq!(status["status"], "FAILED_WITH_ERROR", "{status}");
+        assert_eq!(status["errorCode"], "100051");
+    });
+}
+
+/// Also one that never ran has a status, so that its driver doesn't ask forever.
+#[test]
+fn an_asynchronous_statement_cancelled_while_it_waits_has_failed() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let held = server.held(&token).await;
+        let id = detached(&server, &token, "/queries/v1/query-request", "select 1").await;
+        assert!(server.service.abort_query(&token, &id).unwrap());
+        let status = ended(&server, &token, &id).await;
+        assert_eq!(status["errorCode"], "000604", "{status}");
+        drop(held);
+    });
+}
+
+#[test]
+fn an_asynchronous_request_that_is_sent_again_runs_once() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        server.whole(&token, "create database d").await;
+        server
+            .whole(&token, "create table d.public.t (a int)")
+            .await;
+        let held = server.held(&token).await;
+        let sql = "insert into d.public.t values (1)";
+        let first = detached(&server, &token, &request("r1", false), sql).await;
+        let second = detached(&server, &token, &request("r1", true), sql).await;
+        assert_eq!(first, second);
+        drop(held);
+        ended(&server, &token, &first).await;
+        let count = server
+            .whole(&token, "select count(*) from d.public.t")
+            .await;
+        assert_eq!(parsed(&count)["data"]["rowset"], json!([["1"]]));
+    });
+}
+
+/// Its client didn't wait for it, so it doesn't wait to log out either.
+#[test]
+fn a_logout_does_not_wait_for_an_asynchronous_statement() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let other = server.login("alice").await;
+        let held = server.held(&token).await;
+        let id = detached(&server, &token, "/queries/v1/query-request", "select 1").await;
+        let closed = server.post("/session?delete=true", &token, json!({})).await;
+        assert_eq!(closed["success"], true, "{closed}");
+        drop(held);
+        assert_eq!(ended(&server, &other, &id).await["status"], "SUCCESS");
+    });
+}
+
+/// A cancel on the same session doesn't wait for what it is to cancel.
+#[test]
+fn a_session_cancels_its_own_asynchronous_statement() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let uri = "/queries/v1/query-request";
+        for cancel in ["query", "all"] {
+            let held = server.held(&token).await;
+            let id = detached(&server, &token, uri, "select 1").await;
+            let sql = if cancel == "query" {
+                format!("select system$cancel_query('{id}')")
+            } else {
+                let (session, _) = server.service.identify(&token).unwrap();
+                format!("select system$cancel_all_queries({session})")
+            };
+            // Sent while the session is held: it cancels before its turn.
+            let sent = server.start(&token, &sql, cancel).await;
+            assert_eq!(ended(&server, &token, &id).await["errorCode"], "000604");
+            drop(held);
+            let answer = parsed(&server.result(&sent, &token).await);
+            let said = if cancel == "query" {
+                format!("query [{id}] terminated.")
+            } else {
+                // The statement, and the request that holds the session here.
+                "2 cancelled.".to_string()
+            };
+            assert_eq!(answer["data"]["rowset"], json!([[said]]), "{answer}");
+        }
     });
 }
 

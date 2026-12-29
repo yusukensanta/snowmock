@@ -69,7 +69,7 @@ impl Open {
 }
 
 /// The first word of `sql` after comments and brackets, `?` if there is none.
-fn first_word(mut sql: &str) -> &str {
+pub(crate) fn first_word(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
         let after = if sql.starts_with("--") || sql.starts_with("//") {

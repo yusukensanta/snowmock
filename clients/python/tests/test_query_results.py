@@ -1,7 +1,8 @@
 """LAST_QUERY_ID and RESULT_SCAN with the ids that the driver has."""
 
 import pytest
-from snowflake.connector.errors import ProgrammingError
+from snowflake.connector.errors import DatabaseError, ProgrammingError
+from test_cancel import ENDLESS
 
 
 def test_a_result_is_read_again_by_its_id(conn):
@@ -51,9 +52,59 @@ def test_an_unknown_result_is_not_found(conn):
 def test_an_asynchronous_query(conn):
     cur = conn.cursor()
     query_id = cur.execute_async("select 2 as two")["queryId"]
-    assert not conn.is_still_running(conn.get_query_status(query_id))
     cur.get_results_from_sfqid(query_id)
     assert cur.fetchall() == [(2,)]
+    assert not conn.is_still_running(conn.get_query_status(query_id))
+
+
+def test_an_asynchronous_query_runs_after_its_answer(conn, connect):
+    """It can be watched and cancelled from another session meanwhile (#1201)."""
+    cur = conn.cursor()
+    query_id = cur.execute_async(ENDLESS)["queryId"]
+    assert conn.is_still_running(conn.get_query_status(query_id))
+    other = connect().cursor()
+    other.execute(f"select system$cancel_query('{query_id}')")
+    with pytest.raises(DatabaseError) as cancelled:
+        cur.get_results_from_sfqid(query_id)
+        cur.fetchall()
+    assert cancelled.value.errno == 604
+
+
+def test_an_asynchronous_query_is_cancelled_by_its_own_session(conn):
+    """As Snowpark's ``AsyncJob.cancel()`` does it."""
+    cur = conn.cursor()
+    query_id = cur.execute_async(ENDLESS)["queryId"]
+    said = conn.cursor().execute(f"select system$cancel_query('{query_id}')")
+    assert said.fetchone() == (f"query [{query_id}] terminated.",)
+    assert conn.is_an_error(conn.get_query_status(query_id))
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["select 1/0 from table(p())", "execute immediate $$ begin return 1/0; end $$"],
+)
+def test_an_asynchronous_id_is_the_whole_statements(conn, sql):
+    cur = conn.cursor()
+    cur.execute("create database if not exists async_ids")
+    cur.execute("use schema async_ids.public")
+    cur.execute(
+        "create or replace temporary procedure p() returns table (a int) language sql"
+        " as $$ declare r resultset default (select 1 as a); begin return table(r); end $$"
+    )
+    query_id = cur.execute_async(sql)["queryId"]
+    with pytest.raises(DatabaseError):
+        cur.get_results_from_sfqid(query_id)
+        cur.fetchall()
+    assert conn.is_an_error(conn.get_query_status(query_id))
+
+
+def test_an_asynchronous_query_fails_when_it_is_read(conn):
+    cur = conn.cursor()
+    query_id = cur.execute_async("select 1/0")["queryId"]
+    with pytest.raises(DatabaseError) as failed:
+        cur.get_results_from_sfqid(query_id)
+        cur.fetchall()
+    assert failed.value.errno == 100051
 
 
 def test_a_failed_statement_has_no_result(conn):
