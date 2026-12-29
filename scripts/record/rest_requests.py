@@ -19,12 +19,12 @@ from typing import Any
 
 from arrow_results import Lost
 
-# The fields of a database, of a status and of an error.
+# The fields of a database, of a schema, of a status and of an error.
 KEPT = frozenset((
     "created_on", "name", "kind", "is_default", "is_current", "origin", "owner", "comment", "options",
     "retention_time", "dropped_on", "budget", "owner_role_type", "data_retention_time_in_days",
     "default_ddl_collation", "log_level", "max_data_extension_time_in_days", "suspend_task_after_num_failures",
-    "trace_level", "status", "message", "code", "error_code", "sqlstate", "request_id",
+    "trace_level", "database_name", "managed_access", "pipe_execution_paused", "status", "message", "code", "error_code", "sqlstate", "request_id",
 ))  # fmt: skip
 
 HEADERS = ("Content-Type", "Link", "Location")
@@ -84,10 +84,14 @@ def call(conn: Any, method: str, path: str, body: dict[str, Any] | None, roles: 
 
 
 def rest(rec: Any, db: str, system_roles: set[str]) -> None:
-    """The requests about databases. `db` names the two that are made and dropped."""
+    """The requests about databases and schemas. `db` is the run's database, in
+    which two schemas are made; its name begins that of two more databases."""
     a, b, missing = f"{db}_REST1", f"{db}_REST2", f"{db}_REST3"
     for number, name in enumerate((a, b, missing), 1):
         rec.hide(name, f"REC_REST{number}")
+    schemas = f"databases/{db}/schemas"
+    for number, name in enumerate((a, b, missing), 1):
+        rec.hide(f"{name}_S", f"REC_S{number}")
     rec.hide(f"{db}_REST", "REC_REST")
     mine = f"like={db}_REST%25"
     # The roles that may be named: those of every account, and the connection's,
@@ -112,6 +116,17 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
         ("DELETE", f"databases/{missing}?ifExists=true", None),
         ("DELETE", f"databases/{a}", None),
         ("DELETE", f"databases/{b}?restrict=true", None),
+        ("POST", schemas, {"name": f"{a}_S", "comment": "recorded"}),
+        ("POST", f"{schemas}?kind=transient", {"name": f"{b}_S"}),
+        ("POST", schemas, {"name": f"{a}_S"}),
+        ("GET", f"{schemas}/{a}_S", None),
+        ("GET", f"{schemas}/{missing}_S", None),
+        ("GET", f"{schemas}?{mine}&showLimit=1", None),
+        ("GET", f"databases/{missing}/schemas", None),
+        ("DELETE", f"{schemas}/{missing}_S", None),
+        ("DELETE", f"{schemas}/{missing}_S?ifExists=true", None),
+        ("DELETE", f"{schemas}/{a}_S", None),
+        ("DELETE", f"{schemas}/{b}_S?restrict=true", None),
     ]
     for method, path, body in requests:
         line: dict[str, Any] = {"method": method, "path": path, "sent": body}
