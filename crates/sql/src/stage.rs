@@ -1031,6 +1031,7 @@ fn copy_item(s: &mut Scanner<'_>) -> SfResult<(CopyItem, bool)> {
             if let Some(more) = more {
                 let expr = limits::unnamed_item(&text)?;
                 if let Ok(parsed) = limits::parse_expr(&expr) {
+                    crate::types::check_numbers(&parsed)?;
                     // `*` would stand for whatever snowmock has read of the files.
                     if crate::star::is_in(&parsed) {
                         return Err(SfError::not_supported(

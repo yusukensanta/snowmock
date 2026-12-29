@@ -246,6 +246,7 @@ fn compile(
     };
     // A clause that the engine would drop is refused in a view's query too (#354).
     crate::ignored::check(&query)?;
+    crate::types::check_numbers(&query)?;
     crate::qualify::check(&query, text)?;
     crate::check_functions(&query)?;
     crate::window_frames::check(&query, text)?;

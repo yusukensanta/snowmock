@@ -216,6 +216,10 @@ impl CatalogExec<'_> {
             Err(error) if ["000979", "001109", "001123"].contains(&error.code.as_str()) => {
                 return Err(error);
             }
+            // A type that there isn't (#1303).
+            Err(error) if ["001811", "001812", "000922"].contains(&error.code.as_str()) => {
+                return Err(error);
+            }
             Err(_) => return Ok(()),
         };
         if parsed.has_binds {
