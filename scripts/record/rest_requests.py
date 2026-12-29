@@ -24,7 +24,7 @@ KEPT = frozenset((
     "created_on", "name", "kind", "is_default", "is_current", "origin", "owner", "comment", "options",
     "retention_time", "dropped_on", "budget", "owner_role_type", "data_retention_time_in_days",
     "default_ddl_collation", "log_level", "max_data_extension_time_in_days", "suspend_task_after_num_failures",
-    "trace_level", "database_name", "managed_access", "pipe_execution_paused", "object_visibility", "status", "message", "code", "error_code", "sqlstate", "request_id",
+    "trace_level", "database_name", "managed_access", "pipe_execution_paused", "status", "message", "code", "error_code", "sqlstate", "request_id",
 ))  # fmt: skip
 
 HEADERS = ("Content-Type", "Link", "Location")
