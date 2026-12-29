@@ -168,6 +168,158 @@ fn schemas_have_the_recorded_fields() {
     }
 }
 
+/// What only the account could say: when, whose, how large as stored, and the
+/// names that it gave to constraints.
+fn without_own(mut table: Map<String, Json>) -> Map<String, Json> {
+    for field in ["created_on", "owner", "bytes"] {
+        assert!(table.remove(field).is_some(), "{field}");
+    }
+    let constraints = table.get_mut("constraints").and_then(Json::as_array_mut);
+    for constraint in constraints.into_iter().flatten() {
+        let name = constraint["name"].as_str().unwrap();
+        if name.starts_with("SYS_CONSTRAINT_") {
+            constraint["name"] = "SYS_CONSTRAINT_".into();
+        }
+    }
+    table
+}
+
+#[test]
+fn tables_have_the_recorded_fields() {
+    let (svc, token) = session();
+    for sql in [
+        "create database rec_db",
+        "create schema rest1214_tables",
+        "create sequence s",
+        r#"create table a (id number(10,0) not null primary key,
+            name varchar(20) default 'x' comment 'it''s', n int autoincrement start 5 increment 2,
+            "low" timestamp_ntz, u varchar unique) comment = 'the a'"#,
+        r#"create transient table "mixed Case" (i int, j float, k boolean, l date, m variant,
+            constraint pk primary key (i, j)) cluster by (I, J) change_tracking = true
+            data_retention_time_in_days = 0"#,
+        "insert into a (id) values (1), (2)",
+        "create table c (x number(10,0) references a(id), y int default s.nextval, b binary,
+            t time(3), tz timestamp_tz, o object, r array, v varchar(5)) cluster by (SUBSTR(V, 1, 2))",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource tables in schema rec_db.rest1214_tables",
+    );
+    let recorded: Vec<Map<String, Json>> = include_str!("../recorded_resources/tables.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(got.len(), recorded.len());
+    for (got, mut recorded) in got.into_iter().zip(recorded) {
+        for field in [
+            "max_data_extension_time_in_days",
+            "default_ddl_collation",
+            "data_metric_schedule",
+        ] {
+            assert!(
+                recorded.remove(field).is_some() && !got.contains_key(field),
+                "{field}"
+            );
+        }
+        // A collation is not kept.
+        if recorded["name"] == "C" {
+            recorded["columns"][7]["collate"] = Json::Null;
+        }
+        assert_eq!(without_own(got), without_own(recorded));
+    }
+}
+
+/// A session's temporary table is kept apart from the others, and the views of
+/// `INFORMATION_SCHEMA` are no tables.
+#[test]
+fn a_temporary_table_is_listed_and_information_schema_has_none() {
+    let (svc, token) = session();
+    for sql in ["create database d", "create temporary table t (i int)"] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource tables");
+    assert_eq!(
+        (&got[0]["name"], &got[0]["kind"]),
+        (&"T".into(), &"TEMPORARY".into())
+    );
+    let none = resources(
+        &svc,
+        &token,
+        "show as resource tables in schema d.information_schema",
+    );
+    assert_eq!(none.len(), 0);
+    for sql in [
+        "show as resource tables in database d",
+        "show as resource tables in account",
+    ] {
+        assert_eq!(resources(&svc, &token, sql).len(), 1, "{sql}");
+    }
+}
+
+fn tables(svc: &Service, token: &str, statements: &[&str]) -> Vec<Map<String, Json>> {
+    for sql in statements {
+        svc.execute(token, sql).unwrap();
+    }
+    resources(svc, token, "show as resource tables")
+}
+
+/// `SHOW TABLES` still lists the table that a view of the same name hides.
+#[test]
+fn a_table_behind_a_temporary_view_is_listed() {
+    let (svc, token) = session();
+    let got = tables(
+        &svc,
+        &token,
+        &[
+            "create database d",
+            "create table t (i int)",
+            "create temporary view t as select 1 x",
+        ],
+    );
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0]["columns"][0]["name"], "I");
+}
+
+/// A foreign key whose table was dropped or made again is no key any more.
+#[test]
+fn a_foreign_key_without_its_table_is_not_listed() {
+    let (svc, token) = session();
+    let got = tables(
+        &svc,
+        &token,
+        &[
+            "create database d",
+            "create table p (id int primary key)",
+            "create table c (x int references p (id))",
+            "drop table p",
+        ],
+    );
+    assert_eq!(got[0]["constraints"], Json::Null);
+}
+
+#[test]
+fn a_clustering_key_with_linear_written_is_its_parts() {
+    let (svc, token) = session();
+    let got = tables(
+        &svc,
+        &token,
+        &[
+            "create database d",
+            "create table l (a int, b int) cluster by linear(a, b)",
+            "create table m (a int, b int) cluster by LINEAR (a, b)",
+            r#"create table n ("a" int, a int) cluster by (A)"#,
+        ],
+    );
+    for table in &got[..2] {
+        assert_eq!(table["cluster_by"], serde_json::json!(["A", "B"]));
+        assert_eq!(table["cluster_by_raw"], "(a, b)");
+    }
+    assert_eq!(got[2]["cluster_by"], serde_json::json!(["A"]));
+}
+
 #[test]
 fn what_is_not_served_is_refused() {
     let (svc, token) = session();

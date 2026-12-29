@@ -33,7 +33,7 @@ mod open;
 #[cfg(test)]
 mod queue_tests;
 mod rest;
-mod rest_containers;
+mod rest_objects;
 mod routes;
 mod run;
 mod storage;
@@ -146,9 +146,7 @@ fn router_with(service: Arc<Service>, open: Open, held: Held) -> Router {
         .route("/telemetry/send", post(routes::telemetry))
         .route(
             "/api/v2/{*path}",
-            get(rest::get)
-                .post(rest::post)
-                .delete(rest_containers::delete),
+            get(rest::get).post(rest::post).delete(rest_objects::delete),
         )
         .with_state(state)
         // Drivers gzip every request body.

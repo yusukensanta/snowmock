@@ -3,29 +3,51 @@
 //! too. The fields are Snowflake's, in its order; one that snowmock keeps
 //! nothing for is left out.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use snowmock_catalog::constraint::is_alive;
 use snowmock_core::civil::timestamp_text;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::Compiled;
 
 use crate::Column;
+use crate::as_resource_table;
 use crate::catalog_exec::{CatalogExec, Output};
 
 /// The one column.
 const COLUMN: &str = "As Resource";
 
+/// What the rows of a `SHOW` are of.
+#[derive(Clone, Copy)]
+enum Of {
+    Database,
+    Schema,
+    Table,
+}
+
 /// One object of the rows of a `SHOW`.
-struct Row<'a> {
+pub(crate) struct Row<'a> {
     columns: &'a [Column],
     values: &'a [Value],
 }
 
 impl Row<'_> {
-    fn value(&self, column: &str) -> Option<&Value> {
+    pub(crate) fn value(&self, column: &str) -> Option<&Value> {
         let at = self.columns.iter().position(|c| c.name == column)?;
         self.values.get(at)
     }
 
-    fn text(&self, column: &str) -> &str {
+    /// A number as JSON has it; 0 for none.
+    pub(crate) fn number(&self, column: &str) -> String {
+        match self.value(column) {
+            Some(Value::Number { unscaled, .. }) => unscaled.to_string(),
+            Some(Value::Text(text)) => text.parse::<u64>().unwrap_or_default().to_string(),
+            _ => "0".to_string(),
+        }
+    }
+
+    pub(crate) fn text(&self, column: &str) -> &str {
         match self.value(column) {
             Some(Value::Text(text)) => text,
             _ => "",
@@ -34,7 +56,7 @@ impl Row<'_> {
 }
 
 /// A JSON string.
-fn string(text: &str) -> String {
+pub(crate) fn string(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
@@ -55,7 +77,7 @@ fn name(text: &str) -> String {
 }
 
 /// `2026-12-28T20:45:29.320+00:00`, from a time to the nanosecond.
-fn time(value: Option<&Value>) -> String {
+pub(crate) fn time(value: Option<&Value>) -> String {
     let Some(Value::TimestampLtz(nanos)) = value else {
         return "null".to_string();
     };
@@ -65,6 +87,15 @@ fn time(value: Option<&Value>) -> String {
         "{}.{fraction:0<3.3}+00:00",
         seconds.replace(' ', "T")
     ))
+}
+
+/// A JSON object of these fields, in their order.
+pub(crate) fn object(fields: Vec<(&str, String)>) -> String {
+    let fields: Vec<String> = fields
+        .into_iter()
+        .map(|(name, value)| format!("{}:{value}", string(name)))
+        .collect();
+    format!("{{{}}}", fields.join(","))
 }
 
 /// The object of a row of `SHOW DATABASES`, or with `of_a_schema` of
@@ -123,29 +154,54 @@ fn container(row: &Row<'_>, of_a_schema: bool) -> Vec<(&'static str, String)> {
 }
 
 impl CatalogExec<'_> {
-    /// `SHOW AS RESOURCE DATABASES | SCHEMAS`: the rows of `shown`, that `SHOW`.
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES`: the rows of `shown`,
+    /// that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
-        let of_a_schema = match shown {
-            Compiled::ShowDatabases(_) => false,
-            Compiled::ShowSchemas { .. } => true,
+        let of = match shown {
+            Compiled::ShowDatabases(_) => Of::Database,
+            Compiled::ShowSchemas { .. } => Of::Schema,
+            Compiled::ShowTables { .. } => Of::Table,
             _ => return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind")),
         };
         let listed = self.run(shown)?;
-        let rows = listed
-            .rows
-            .iter()
-            .map(|values| {
-                let row = Row {
-                    columns: &listed.columns,
-                    values,
-                };
-                let fields: Vec<String> = container(&row, of_a_schema)
-                    .into_iter()
-                    .map(|(name, value)| format!("{}:{value}", string(name)))
-                    .collect();
-                vec![Value::Text(format!("{{{}}}", fields.join(",")))]
-            })
-            .collect();
+        let mut rows = Vec::with_capacity(listed.rows.len());
+        // The tables of each schema that a row names, as the `SHOW` read them.
+        let mut tables = BTreeMap::new();
+        for values in &listed.rows {
+            let row = Row {
+                columns: &listed.columns,
+                values,
+            };
+            let text = match of {
+                Of::Database => object(container(&row, false)),
+                Of::Schema => object(container(&row, true)),
+                Of::Table => {
+                    let (database, schema) = (row.text("database_name"), row.text("schema_name"));
+                    let within = match tables.entry((database.to_string(), schema.to_string())) {
+                        Entry::Occupied(within) => within.into_mut(),
+                        Entry::Vacant(within) => {
+                            within.insert(self.store.tables(Some(database), Some(schema))?)
+                        }
+                    };
+                    // Another session may have dropped it since the `SHOW`.
+                    let name = row.text("name");
+                    let Some(found) = within.iter().find(|t| t.name == name) else {
+                        continue;
+                    };
+                    let mut found = found.clone();
+                    let mut keys = Vec::new();
+                    for key in std::mem::take(&mut found.constraints) {
+                        // One whose table is gone is no key any more.
+                        if is_alive(self.store, &key)? {
+                            keys.push(key);
+                        }
+                    }
+                    found.constraints = keys;
+                    as_resource_table::table(&row, &found)
+                }
+            };
+            rows.push(vec![Value::Text(text)]);
+        }
         Ok(Output {
             columns: vec![Column {
                 name: COLUMN.to_string(),
