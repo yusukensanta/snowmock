@@ -209,11 +209,11 @@ fn of_floats() {
         }
     }
     // The percentile of each group is a constant, not a column (recorded 2026-12-29).
-    for values in ["x::float x", "x"] {
+    for values in ["x::float x, column2::float p", "x, column2 p"] {
         for over in ["", " over (partition by g)"] {
             let sql = format!(
                 "select percentile_cont(p) within group (order by x){over} from (select {values}, \
-                 column2::float p, 1 g from (select column1 x, column2 from values (1, 0.3), \
+                 1 g from (select column1 x, column2 from values (1, 0.3), \
                  (2, 0.4)))"
             );
             let error = svc.execute(&token, &sql).err().unwrap().error;

@@ -30,7 +30,8 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
 };
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{CastExpr, Column};
 use snowmock_core::SfError;
 
 use crate::median;
@@ -57,6 +58,17 @@ pub(crate) const TEXT_TYPE: DataType = DataType::Decimal128(12, 3);
 
 fn failed(code: &str, state: &str, message: String) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::new(code, state, message)))
+}
+
+/// How an error shows `expr`: a column by its name, also one that is cast.
+fn shown(expr: &Arc<dyn PhysicalExpr>) -> String {
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        return column.name().to_string();
+    }
+    match expr.downcast_ref::<CastExpr>() {
+        Some(cast) => shown(cast.expr()),
+        None => expr.to_string(),
+    }
 }
 
 /// Whether [`Ordered`] takes values of type `ty`.
@@ -103,10 +115,7 @@ impl AggregateUDFImpl for PercentileCont {
         let Some(ScalarValue::Float64(Some(percentile))) = share.and_then(literal) else {
             // `snowmock-sql` refuses what is written as anything but a constant. This is
             // a column (recorded on Snowflake 2026-12-29).
-            let shown = share.map_or_else(String::new, |e| match e.downcast_ref::<Column>() {
-                Some(column) => column.name().to_string(),
-                None => e.to_string(),
-            });
+            let shown = share.map_or_else(String::new, shown);
             let message = format!(
                 "SQL compilation error:\nargument 1 to function PERCENTILE_CONT needs to be \
                  constant, found '{shown}'"
