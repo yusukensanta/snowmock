@@ -905,3 +905,33 @@ fn frames_that_the_engine_can_not_compute() {
     let error = svc.execute(&token, "select f()").err().unwrap().error;
     assert_ne!(error.code, "000013", "{}", error.message);
 }
+
+/// Two offsets of months to one side are compared with each other, so that the
+/// months that both have count alike (#1283).
+#[test]
+fn frames_of_months_whose_start_is_never_behind_their_end() {
+    let (svc, token) = session();
+    column(&svc, &token, "create database d");
+    column(&svc, &token, "use schema d.public");
+    column(&svc, &token, "create table t (d date)");
+    column(
+        &svc,
+        &token,
+        "insert into t select dateadd(day, seq4(), '2023-01-01'::date) from \
+         table(generator(rowcount => 800))",
+    );
+    for frame in [
+        "interval '13 months' preceding and interval '12 months' preceding",
+        "interval '1 year' preceding and interval '11 months' preceding",
+        "interval '1 month 1 day' preceding and interval '1 month' preceding",
+        "interval '12 months' preceding and interval '365 days' preceding",
+        "interval '2 months' preceding and interval '59 days' preceding",
+        "interval '11 months' following and interval '12 months' following",
+        "interval '365 days' following and interval '1 year' following",
+        "interval '1 year -365 days' preceding and current row",
+    ] {
+        let sql = format!("select count(*) over (order by d range between {frame}) from t");
+        let done = svc.execute(&token, &sql);
+        assert!(done.is_ok(), "{frame}: {:?}", done.err().map(|e| e.error));
+    }
+}

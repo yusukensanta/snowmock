@@ -49,19 +49,37 @@ impl OptimizerRule for Rule {
 
 const DAY: i128 = 86_400_000_000_000;
 
-/// The shortest and the longest that an offset can be, in nanoseconds: a month
-/// has 28 to 31 days. `None` for one that is no interval or count.
-fn lengths(value: &ScalarValue) -> Option<(i128, i128)> {
+/// An offset as its months and the nanoseconds of the rest. `None` for one that
+/// is no interval or count.
+fn parts(value: &ScalarValue) -> Option<(i128, i128)> {
     match value {
-        ScalarValue::Decimal128(Some(nanos), _, _) => Some((*nanos, *nanos)),
+        ScalarValue::Decimal128(Some(nanos), _, _) => Some((0, *nanos)),
         ScalarValue::IntervalMonthDayNano(Some(interval)) => {
             let rest = i128::from(interval.days) * DAY + i128::from(interval.nanoseconds);
-            let months = i128::from(interval.months) * DAY;
-            let (a, b) = (months * 28, months * 31);
-            Some((a.min(b) + rest, a.max(b) + rest))
+            Some((i128::from(interval.months), rest))
         }
         _ => None,
     }
+}
+
+/// The fewest and the most days that `months` months in a row can have.
+fn days(months: i128) -> (i128, i128) {
+    const FEWEST: [i128; 12] = [0, 28, 59, 89, 120, 150, 181, 212, 242, 273, 303, 334];
+    const MOST: [i128; 12] = [0, 31, 62, 92, 123, 153, 184, 215, 245, 276, 306, 337];
+    let count = months.abs();
+    let (years, left) = (count / 12, usize::try_from(count % 12).unwrap_or(0));
+    let (fewest, most) = (years * 365 + FEWEST[left], years * 366 + MOST[left]);
+    if months < 0 {
+        (-most, -fewest)
+    } else {
+        (fewest, most)
+    }
+}
+
+/// The shortest and the longest that an offset can be, in nanoseconds.
+fn span((months, rest): (i128, i128)) -> (i128, i128) {
+    let (fewest, most) = days(months);
+    (fewest * DAY + rest, most * DAY + rest)
 }
 
 /// Fails for a frame that the engine can't compute.
@@ -71,13 +89,14 @@ fn check(frame: &WindowFrame) -> Result<()> {
         return Ok(());
     }
     let offset = |bound: &WindowFrameBound| match bound {
-        Preceding(v) | Following(v) => lengths(v),
+        Preceding(v) | Following(v) => parts(v),
         CurrentRow => None,
     };
     let refused = |error| Err(DataFusionError::External(Box::new(error)));
     for (shortest, longest) in [offset(&frame.start_bound), offset(&frame.end_bound)]
         .into_iter()
         .flatten()
+        .map(span)
     {
         if longest < 0 {
             return refused(SfError::new(
@@ -93,18 +112,14 @@ fn check(frame: &WindowFrame) -> Result<()> {
             ));
         }
     }
-    // Two offsets to the same side: the start has to be the farther one before
-    // the row, and the nearer one after it, in every month.
-    let behind = match (&frame.start_bound, &frame.end_bound) {
-        (Preceding(start), Preceding(end)) => lengths(start)
-            .zip(lengths(end))
-            .is_some_and(|(start, end)| start != end && start.0 < end.1),
-        (Following(start), Following(end)) => lengths(start)
-            .zip(lengths(end))
-            .is_some_and(|(start, end)| start != end && start.1 > end.0),
-        _ => false,
+    // Two offsets to the same side: what parts them can't be below zero in any
+    // month. The months that both have are the same ones.
+    let apart = match (&frame.start_bound, &frame.end_bound) {
+        (Preceding(start), Preceding(end)) => parts(start).zip(parts(end)),
+        (Following(start), Following(end)) => parts(end).zip(parts(start)),
+        _ => None,
     };
-    if behind {
+    if apart.is_some_and(|(far, near)| span((far.0 - near.0, far.1 - near.1)).0 < 0) {
         return refused(SfError::not_supported(
             "a RANGE frame whose start can be behind its end",
         ));

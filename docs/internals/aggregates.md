@@ -67,7 +67,7 @@ A bare `NULL` is summed and averaged as a `NUMBER(18,0)`: `SUM(NULL)` is `NUMBER
 
 - **`RATIO_TO_REPORT` of a string** fails, as `SUM` of a string does in snowmock. Snowflake reads both as a `FLOAT`.
 - **`HASH` and `HASH_AGG`** give other values than Snowflake, which doesn't publish its algorithm (ADR 0018): `HASH(1)` is `-5806783875256254102` here and `-4730168494964875235` there. Which values are equal hashes matches what was recorded, apart from a `FLOAT` beside a decimal number of 16 or more digits (`HASH(1e0/3) = HASH(0.3333333333333333)` is true here, false on Snowflake) and values with a collation, which snowmock doesn't have.
-- **An interval offset below zero** in a `RANGE` frame is `010055` when the statement is compiled, also over no rows, as on Snowflake (recorded 2026-12-28, #1283). A view with one is created and fails when it is read, where Snowflake refuses `CREATE VIEW`. A negative offset of less than a microsecond is `010055` too (Snowflake: `010056`), and a frame whose start is behind its end is `SNOWMOCK-0001` (Snowflake: `010055`).
+- **An interval offset below zero** in a `RANGE` frame is `010055` when the statement is compiled, also over no rows, as on Snowflake (recorded 2026-12-28, #1283). A view with one is created and fails when it is read, where Snowflake refuses `CREATE VIEW`. A negative offset of less than a microsecond is `010055` too (Snowflake: `010056`), and a frame whose start is behind its end is `SNOWMOCK-0001` (Snowflake: `010055`). A frame of months beside days is `SNOWMOCK-0001` too when its start is behind its end, or its offset below zero, in some months only (not recorded).
 
 ## Try it
 
