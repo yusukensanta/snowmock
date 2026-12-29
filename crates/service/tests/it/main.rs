@@ -52,6 +52,7 @@ mod long_chains;
 mod long_values;
 mod merge;
 mod nan;
+mod nested_set_types;
 mod number_conversions;
 mod number_formats;
 mod number_formats_written;
