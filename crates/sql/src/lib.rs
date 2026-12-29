@@ -1281,6 +1281,20 @@ mod tests {
         }
     }
 
+    /// The words were taken out one pair at a time, a compile for each, so a
+    /// long row of them ran out of stack and memory.
+    #[test]
+    fn as_resource_repeated_is_refused_without_recursing() {
+        let sql = format!("show {}databases", "as resource ".repeat(500));
+        let thread = std::thread::Builder::new().stack_size(512 * 1024);
+        let code = thread
+            .spawn(move || compile(&sql).unwrap_err().code)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(code, "SNOWMOCK-0001");
+    }
+
     #[test]
     fn a_temporary_routine_in_python_is_refused() {
         for kind in ["function", "procedure"] {

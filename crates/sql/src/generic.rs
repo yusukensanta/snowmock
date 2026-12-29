@@ -1884,6 +1884,13 @@ fn show_as_resource(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if c.word_at(1).as_deref() != Some("RESOURCE") {
         return None;
     }
+    // Looked at before the text is compiled again: with anything else here it
+    // could be this form once more, one compile inside the other without end.
+    if c.word_at(2).as_deref() != Some("DATABASES") {
+        return Some(Err(SfError::not_supported(
+            "SHOW AS RESOURCE of anything but DATABASES",
+        )));
+    }
     let mut rest = c.text.to_string();
     for _ in 0..2 {
         let span = c.idx.get(c.pos).map(|&i| c.spans[i])?;
@@ -1891,12 +1898,7 @@ fn show_as_resource(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         rest.replace_range(from..to, &" ".repeat(to - from));
         c.pos += 1;
     }
-    Some(crate::compile(&rest).and_then(|shown| match shown {
-        Compiled::ShowDatabases(_) => Ok(Compiled::ShowAsResource(Box::new(shown))),
-        _ => Err(SfError::not_supported(
-            "SHOW AS RESOURCE of anything but DATABASES",
-        )),
-    }))
+    Some(crate::compile(&rest).map(|shown| Compiled::ShowAsResource(Box::new(shown))))
 }
 
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
