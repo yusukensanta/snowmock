@@ -669,7 +669,7 @@ fn a_difference_is_no_text_and_no_number() {
     for sql in [
         "create database d",
         "create table t (a timestamp_ntz, b timestamp_ltz, v varchar, n number)",
-        "insert into t (a, b) values ('2024-01-02 03:04:05.6', '2024-01-01')",
+        "insert into t (a, b, v) values ('2024-01-02 03:04:05.6', '2024-01-01', 'x')",
         "create view w as select (a - b)::varchar q from t",
     ] {
         column(&svc, &token, sql);
@@ -694,6 +694,8 @@ fn a_difference_is_no_text_and_no_number() {
         "select insert('abc', 1, 1, a - b) from t",
         "select repeat('a', a - b) from t",
         "select listagg(a - b, ',') from t",
+        "select listagg(a - b, ',') within group (order by v) from t",
+        "select max_by(a - b, v)::varchar from t",
         "select max(a - b)::varchar from t",
         "select max(a - b) over ()::varchar from t",
         "select q::varchar from (select a - b q from t)",
@@ -751,6 +753,13 @@ fn a_difference_is_no_text_and_no_number() {
         ),
         ("select (a::date - b::date)::varchar from t", "1"),
         ("select rank() over (order by a - b)::varchar from t", "1"),
+        // It is only asked for NULL, or a key to order by.
+        ("select nvl2(a - b, 1, 2)::varchar from t", "1"),
+        ("select max_by(v, a - b) || min_by(v, a - b) from t", "xx"),
+        (
+            "select listagg(v, ',') within group (order by a - b desc) from t",
+            "x",
+        ),
     ] {
         assert_eq!(column(&svc, &token, sql), [want], "{sql}");
     }

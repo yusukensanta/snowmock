@@ -384,9 +384,10 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
         }
         _ => return Ok(()),
     };
-    for arg in args {
+    for (at, arg) in args.iter().enumerate() {
         if is_difference(&arg.type_of(schema)?)
             && !COUNTS.contains(&name)
+            && !only_looked_at(name, at)
             && !is_difference(&expr.type_of(schema)?)
         {
             let what = "the difference of two timestamps";
@@ -414,6 +415,16 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
 /// Whether `ty` is what the engine makes of one timestamp minus another.
 fn is_difference(ty: &DataType) -> bool {
     matches!(ty, DataType::Duration(_))
+}
+
+/// Whether the function `name` only orders by its argument `at`, or asks whether it is NULL.
+fn only_looked_at(name: &str, at: usize) -> bool {
+    match name.strip_prefix("snowmock_").unwrap_or(name) {
+        "nvl2" => at == 0,
+        // The keys of a `WITHIN GROUP` follow what `LISTAGG` joins.
+        "max_by" | "min_by" | "listagg" => at > 0,
+        _ => false,
+    }
 }
 
 /// The functions that only compare or count the differences of two timestamps, beside

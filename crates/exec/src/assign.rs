@@ -173,7 +173,6 @@ pub(crate) fn check_defined<'a>(
         if constants.contains(&at) && variant::Kind::of_sf(column.ty).is_some() {
             continue;
         }
-        check_difference(column, field)?;
         let Ok(ty) = sf_type_of(field.data_type()) else {
             continue;
         };
