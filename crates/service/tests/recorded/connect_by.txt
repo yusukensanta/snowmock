@@ -725,7 +725,6 @@ invalid identifier 'LEVEL'
 
 > select id, level from ~t start with id = 1 connect by upper(parent) = upper(prior id) and length(prior name) > 0 order by id
 [{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, level from ~t start with id = 1 connect by parent = case when prior id > 0 then prior id end and id::varchar <> '3' and iff(id = 4, false, true) order by id
 [{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":6,"LEVEL":3}]
