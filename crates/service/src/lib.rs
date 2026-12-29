@@ -230,6 +230,8 @@ pub enum QueryStatus {
     Succeeded,
     /// It failed, with this error.
     Failed(SfError),
+    /// It runs, or waits to run.
+    Running,
 }
 
 /// A session and what is known of it without waiting for its statement.
@@ -1106,8 +1108,31 @@ impl Service {
                 }));
             }
         }
+        // It notes how it ended before it leaves this list.
+        if self.running.is_of(&id.to_string(), &open.user) {
+            return Ok(Some(QueryStatus::Running));
+        }
         // That of a session which is closed, while its result is kept.
         Ok(self.results.status(id, &open.user, self.clock.now()))
+    }
+
+    /// Notes that the statement `id` of the session `token` failed with `error`,
+    /// if nothing is known of how it ended: one that never ran, because it was
+    /// cancelled while it waited or because too many waited. A client that
+    /// didn't wait for its answer asks for its status.
+    pub fn failed_unrun(&self, token: &str, id: &str, error: &SfError) {
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return;
+        };
+        // A session that is gone is asked about by nobody.
+        let Ok(open) = self.session(token) else {
+            return;
+        };
+        let statuses = open.statuses.lock();
+        statuses
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id)
+            .or_insert_with(|| Some(error.clone()));
     }
 
     /// The result of the earlier statement `id`, for a client that fetches it
@@ -1145,7 +1170,7 @@ impl Service {
             .rows(Some(id), now)
             // Another session's statement that ran, with no result kept.
             .map_err(|error| match status {
-                Some(_) if error.code == "000709" => failed(SfError::not_supported(format!(
+                Some(QueryStatus::Succeeded) if error.code == "000709" => failed(SfError::not_supported(format!(
                     "the result of query {id}, which was too large or too old to keep, or a file transfer's,"
                 ))),
                 _ => failed(error),

@@ -62,6 +62,23 @@ impl Answer {
 
 /// The answer that says that the statement still runs, and where its answer will be.
 pub(crate) fn in_progress(query_id: &str) -> Response {
+    not_ended(
+        query_id,
+        "333333",
+        "The statement still runs; ask getResultUrl for its result.",
+    )
+}
+
+/// The answer to a request that asked not to wait for its statement.
+pub(crate) fn detached(query_id: &str) -> Response {
+    not_ended(
+        query_id,
+        "333334",
+        "The statement runs on its own; ask for its status and its result by its id.",
+    )
+}
+
+fn not_ended(query_id: &str, code: &str, message: &str) -> Response {
     let data = json!({
         "queryId": query_id,
         "getResultUrl": format!("/queries/{query_id}/result"),
@@ -70,8 +87,8 @@ pub(crate) fn in_progress(query_id: &str) -> Response {
     });
     Json(Envelope {
         data: Some(data),
-        code: Some("333333".to_string()),
-        message: Some("The statement still runs; ask getResultUrl for its result.".to_string()),
+        code: Some(code.to_string()),
+        message: Some(message.to_string()),
         success: true,
     })
     .into_response()
@@ -365,6 +382,15 @@ impl Waiter {
         limit: Option<Duration>,
     ) -> Result<Option<Response>, Elapsed> {
         wait(self.answer.clone(), limit).await
+    }
+
+    /// The request was answered without its statement's answer, and won't get it:
+    /// it is kept as one that may be asked for again, apart from those that a
+    /// request still waits to be given.
+    pub(crate) fn detach(self) {
+        if let Some(entry) = self.held.entries().by_id.get_mut(&self.id) {
+            entry.had = true;
+        }
     }
 
     /// The request is answered with what its statement gave. A result is found by its id

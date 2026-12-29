@@ -83,9 +83,6 @@ fails with `000604`.
 - A function whose body is a block can't call either function (`SNOWMOCK-0001`).
 - A lost connection never cancels, also with `ABORT_DETACHED_QUERY = TRUE`
   ([#1200](https://github.com/yusukensanta/snowmock/issues/1200)).
-- An `asyncExec` request is answered when its statement has ended, so its driver learns the
-  query id too late to abort it
-  ([#1201](https://github.com/yusukensanta/snowmock/issues/1201)).
 - Not recorded on Snowflake: what the abort requests answer (snowmock answers success, or
   `000605` with `Identified SQL statement is not currently executing.` when nothing runs), a
   cancel inside a block, and a cancel with `AUTOCOMMIT` off: snowmock leaves the transaction

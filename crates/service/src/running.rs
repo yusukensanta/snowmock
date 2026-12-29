@@ -37,6 +37,13 @@ impl Running {
         request.is_some()
     }
 
+    /// Whether the statement with this query id is one of `user` that runs or waits.
+    pub(crate) fn is_of(&self, query_id: &str, user: &str) -> bool {
+        self.requests()
+            .get(query_id)
+            .is_some_and(|r| r.user == user)
+    }
+
     /// Whether a request of this session runs or waits.
     pub(crate) fn has(&self, session: u64) -> bool {
         self.requests().values().any(|r| r.session == session)

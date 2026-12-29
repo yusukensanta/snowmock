@@ -506,7 +506,7 @@ mod tests {
                 &app,
                 "/queries/v1/query-request",
                 Some(&token),
-                Some(json!({"sqlText": sql, "asyncExec": true})),
+                Some(json!({"sqlText": sql})),
             )
             .await;
             ids.push(res["data"]["queryId"].as_str().unwrap().to_string());
