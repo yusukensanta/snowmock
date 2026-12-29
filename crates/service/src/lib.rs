@@ -7,6 +7,7 @@
 //! Like Snowflake's cloud services layer, the service runs metadata-only work
 //! itself; queries that need data will be handed to a warehouse from M2 on.
 
+mod as_resource;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
@@ -534,6 +535,7 @@ impl StatementKind {
             | Compiled::ShowColumns { .. }
             | Compiled::ShowKeys { .. }
             | Compiled::ShowTerse(_)
+            | Compiled::ShowAsResource(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowVariables(_)
             | Compiled::ShowGrants(_)

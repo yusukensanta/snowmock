@@ -1,6 +1,6 @@
-//! The part of the REST API (`/api/v2`) that `snow object create` uses
-//! (`docs/internals/rest-api.md`): a `GET` to find where objects of a type are
-//! made, and a `POST` of the definition as JSON. Each `POST` is one `CREATE`
+//! The REST API (`/api/v2`, `docs/internals/rest-api.md`): a `GET` of a
+//! collection, and a `POST` of a definition as JSON. Databases have more, in
+//! [`rest_databases`]. Each `POST` is one `CREATE`
 //! statement in the session of the token, so it does what the SQL does.
 //!
 //! A field that snowmock doesn't turn into SQL is refused, not dropped.
@@ -17,12 +17,13 @@ use serde_json::{Map, Value, json};
 use snowmock_core::{SfError, SfResult, Value as Cell};
 use snowmock_service::{QueryError, QueryOutcome};
 
+use crate::rest_databases;
 use crate::routes::{AppState, session_token};
 use crate::run;
 
 /// A type of object that can be made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Database,
     Warehouse,
     Role,
@@ -71,7 +72,7 @@ impl Kind {
 
 /// What a path below `/api/v2/` names.
 #[derive(Debug, PartialEq, Eq)]
-enum Resource {
+pub(crate) enum Resource {
     /// The objects of a type, below the names of a database and a schema.
     Collection(Kind, Vec<String>),
     /// One database.
@@ -91,7 +92,7 @@ fn is_identifier(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-fn resource(path: &str) -> Option<Resource> {
+pub(crate) fn resource(path: &str) -> Option<Resource> {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     let (plural, above): (&str, Vec<&str>) = match parts.as_slice() {
         [plural] => (plural, vec![]),
@@ -111,12 +112,12 @@ fn resource(path: &str) -> Option<Resource> {
 }
 
 /// What is wrong with a definition.
-fn invalid(what: impl std::fmt::Display) -> SfError {
+pub(crate) fn invalid(what: impl std::fmt::Display) -> SfError {
     SfError::new("001003", "42000", format!("Invalid definition: {what}"))
 }
 
 /// A string literal.
-fn literal(text: &str) -> String {
+pub(crate) fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
 }
 
@@ -431,7 +432,7 @@ fn listing(kind: Kind, above: &[String]) -> String {
 }
 
 /// An error as the REST API answers it.
-fn failure(error: &SfError, query_id: Option<&str>) -> Response {
+pub(crate) fn failure(error: &SfError, query_id: Option<&str>) -> Response {
     let status = match error.code.as_str() {
         "002002" => StatusCode::CONFLICT,
         "002003" | "002043" => StatusCode::NOT_FOUND,
@@ -450,14 +451,18 @@ fn failure(error: &SfError, query_id: Option<&str>) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn not_found(path: &str) -> Response {
+pub(crate) fn not_found(path: &str) -> Response {
     let error = SfError::not_supported(format!("the REST resource /api/v2/{path}"));
     let body = json!({"message": error.message, "code": error.code, "error_code": error.code});
     (StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
 /// Runs one statement.
-async fn run(state: AppState, token: String, sql: String) -> Result<QueryOutcome, QueryError> {
+pub(crate) async fn run(
+    state: AppState,
+    token: String,
+    sql: String,
+) -> Result<QueryOutcome, QueryError> {
     let admitted = state.service.admit(&token, None)?;
     let open = state.open.statement(&sql);
     let request = run::Request {
@@ -472,7 +477,7 @@ async fn run(state: AppState, token: String, sql: String) -> Result<QueryOutcome
     run::statement(state.service, open, admitted, request).await
 }
 
-fn text(cell: &Cell) -> Option<&str> {
+pub(crate) fn text(cell: &Cell) -> Option<&str> {
     match cell {
         Cell::Text(text) => Some(text),
         _ => None,
@@ -490,46 +495,35 @@ fn names(out: &QueryOutcome) -> Vec<String> {
     cells.map(str::to_string).collect()
 }
 
-/// `GET /api/v2/…`: the names in a collection, or one database. The CLI asks
-/// this to learn which URL makes an object of a type.
+/// `GET /api/v2/…`: a database, the databases, or the names in another
+/// collection. The CLI asks this to learn which URL makes an object of a type.
 pub(crate) async fn get(
     State(state): State<AppState>,
     Path(path): Path<String>,
+    Query(parameters): Query<rest_databases::Parameters>,
     headers: HeaderMap,
 ) -> Response {
     let token = match session_token(&headers) {
         Ok(token) => token.to_string(),
         Err(e) => return failure(&e, None),
     };
-    let Some(resource) = resource(&path) else {
-        return not_found(&path);
+    let (kind, above) = match resource(&path) {
+        Some(Resource::Database(name)) => return rest_databases::fetch(state, token, &name).await,
+        Some(Resource::Collection(Kind::Database, _)) => {
+            return rest_databases::list(state, token, parameters).await;
+        }
+        Some(Resource::Collection(kind, above)) => (kind, above),
+        None => return not_found(&path),
     };
-    let (sql, database) = match &resource {
-        Resource::Collection(kind, above) => (listing(*kind, above), None),
-        Resource::Database(name) => (listing(Kind::Database, &[]), Some(name)),
-    };
-    let out = match run(state, token, sql).await {
+    let out = match run(state, token, listing(kind, &above)).await {
         Ok(out) => out,
         Err(e) => return failure(&e.error, e.query_id.as_deref()),
     };
-    let listed = names(&out);
-    let Some(database) = database else {
-        let objects: Vec<Value> = listed.iter().map(|name| json!({"name": name})).collect();
-        return Json(objects).into_response();
-    };
-    let wanted = match database.strip_prefix('"') {
-        Some(quoted) => quoted
-            .strip_suffix('"')
-            .unwrap_or(quoted)
-            .replace("\"\"", "\""),
-        None => database.to_ascii_uppercase(),
-    };
-    if listed.contains(&wanted) {
-        Json(json!({"name": wanted})).into_response()
-    } else {
-        let message = format!("SQL compilation error:\nDatabase '{wanted}' does not exist.");
-        failure(&SfError::new("002003", "02000", message), None)
-    }
+    let objects: Vec<Value> = names(&out)
+        .iter()
+        .map(|name| json!({"name": name}))
+        .collect();
+    Json(objects).into_response()
 }
 
 /// The query string of a `POST`.

@@ -8,6 +8,7 @@ mod aggregates;
 mod alias_columns;
 mod alter_column;
 mod alter_views;
+mod as_resource;
 mod atomic;
 mod boolean_comparisons;
 mod boolean_words;

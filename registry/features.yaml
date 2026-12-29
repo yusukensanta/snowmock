@@ -121,6 +121,13 @@
   crate: snowmock-service
   internals_note: docs/internals/catalog.md
 
+- id: sql.show_as_resource
+  kind: command
+  docs: https://docs.snowflake.com/en/developer-guide/snowflake-rest-api/snowflake-rest-api
+  level: L2
+  crate: snowmock-service
+  internals_note: docs/internals/rest-api.md
+
 - id: sql.show_schemas
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/show-schemas
@@ -1249,7 +1256,7 @@
 - { id: 'fn.system_catalog_link_status', kind: function, name: 'SYSTEM$CATALOG_LINK_STATUS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_catalog_link_status', level: L0, crate: null }
 - { id: 'fn.system_cke_hash_function', kind: function, name: 'SYSTEM$CKE_HASH_FUNCTION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cke_hash_function', level: L0, crate: null }
 - { id: 'fn.system_cleanup_database_role_grants', kind: function, name: 'SYSTEM$CLEANUP_DATABASE_ROLE_GRANTS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_cleanup_database_role_grants', level: L0, crate: null }
-- { id: 'fn.system_client_version_info', kind: function, name: 'SYSTEM$CLIENT_VERSION_INFO', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_client_version_info', level: L0, crate: null }
+- { id: 'fn.system_client_version_info', kind: function, name: 'SYSTEM$CLIENT_VERSION_INFO', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_client_version_info', level: L2, crate: snowmock-service, internals_note: docs/internals/rest-api.md }
 - { id: 'fn.system_client_vulnerability_info', kind: function, name: 'SYSTEM$CLIENT_VULNERABILITY_INFO', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_client_vulnerability_info', level: L0, crate: null }
 - { id: 'fn.system_clustering_depth', kind: function, name: 'SYSTEM$CLUSTERING_DEPTH', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_clustering_depth', level: L0, crate: null }
 - { id: 'fn.system_clustering_information', kind: function, name: 'SYSTEM$CLUSTERING_INFORMATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_clustering_information', level: L0, crate: null }

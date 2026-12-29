@@ -33,6 +33,7 @@ mod open;
 #[cfg(test)]
 mod queue_tests;
 mod rest;
+mod rest_databases;
 mod routes;
 mod run;
 mod storage;
@@ -143,7 +144,12 @@ fn router_with(service: Arc<Service>, open: Open, held: Held) -> Router {
         .route("/session/heartbeat", post(routes::heartbeat))
         .route("/session", post(routes::session))
         .route("/telemetry/send", post(routes::telemetry))
-        .route("/api/v2/{*path}", get(rest::get).post(rest::post))
+        .route(
+            "/api/v2/{*path}",
+            get(rest::get)
+                .post(rest::post)
+                .delete(rest_databases::delete),
+        )
         .with_state(state)
         // Drivers gzip every request body.
         .layer(RequestDecompressionLayer::new())

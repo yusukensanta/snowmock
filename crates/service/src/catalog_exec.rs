@@ -596,6 +596,7 @@ impl CatalogExec<'_> {
             | Compiled::ShowColumns { .. }
             | Compiled::ShowKeys { .. }
             | Compiled::ShowTerse(_)
+            | Compiled::ShowAsResource(_)
             | Compiled::ShowParameters { .. }
             | Compiled::ShowObjects { .. }
             | Compiled::DescribeTable(_)
@@ -692,6 +693,7 @@ impl CatalogExec<'_> {
             Compiled::ShowColumns { within, filter } => self.show_columns(within, &filter),
             Compiled::ShowKeys { keys, within } => self.show_keys(keys, within),
             Compiled::ShowTerse(shown) => self.show_terse(*shown),
+            Compiled::ShowAsResource(shown) => self.show_as_resource(*shown),
             Compiled::ShowParameters { scope, filter } => self.show_parameters(scope, &filter),
             Compiled::Query(query) => self.run_query(query),
             Compiled::Insert {

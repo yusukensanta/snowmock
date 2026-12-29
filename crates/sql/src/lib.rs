@@ -220,6 +220,8 @@ pub enum ContextFunction {
     RoleType,
     /// `INVOKER_ROLE()`
     InvokerRole,
+    /// `SYSTEM$CLIENT_VERSION_INFO()`: what `snowflake.core` asks first.
+    ClientVersionInfo,
 }
 
 impl ContextFunction {
@@ -262,6 +264,7 @@ impl ContextFunction {
             "CURRENT_SCHEMAS" => Self::Schemas,
             "CURRENT_ROLE_TYPE" => Self::RoleType,
             "INVOKER_ROLE" => Self::InvokerRole,
+            "SYSTEM$CLIENT_VERSION_INFO" => Self::ClientVersionInfo,
             _ => return None,
         })
     }
@@ -803,6 +806,9 @@ pub enum Compiled {
     /// `SHOW TERSE ...` for databases, schemas, tables, views and objects:
     /// five columns of what the statement without `TERSE` shows.
     ShowTerse(Box<Compiled>),
+    /// `SHOW AS RESOURCE DATABASES`: what `SHOW DATABASES` lists, each as the
+    /// JSON object of the REST API (#1214).
+    ShowAsResource(Box<Compiled>),
     /// `DESCRIBE TABLE name`
     DescribeTable(ObjName),
     /// `DESCRIBE TABLE | VIEW name TYPE = STAGE`
@@ -1275,6 +1281,20 @@ mod tests {
             Ok(other) => panic!("{sql}: not a constant select: {other:?}"),
             Err(e) => panic!("{sql}: {e}"),
         }
+    }
+
+    /// The words were taken out one pair at a time, a compile for each, so a
+    /// long row of them ran out of stack and memory.
+    #[test]
+    fn as_resource_repeated_is_refused_without_recursing() {
+        let sql = format!("show {}databases", "as resource ".repeat(500));
+        let thread = std::thread::Builder::new().stack_size(512 * 1024);
+        let code = thread
+            .spawn(move || compile(&sql).unwrap_err().code)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(code, "SNOWMOCK-0001");
     }
 
     #[test]

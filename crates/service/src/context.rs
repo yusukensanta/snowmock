@@ -30,6 +30,7 @@ pub(crate) fn has_long_type(f: ContextFunction) -> bool {
             | F::Schemas
             | F::RoleType
             | F::InvokerRole
+            | F::ClientVersionInfo
     )
 }
 
@@ -106,6 +107,8 @@ pub(crate) fn value(
         ContextFunction::Transaction => id(s.txn.current()),
         ContextFunction::LastTransaction => id(s.txn.last()),
         ContextFunction::RoleType => text("ROLE"),
+        // No client is named, so every version of each counts as supported.
+        ContextFunction::ClientVersionInfo => text("[]"),
         ContextFunction::AvailableRoles => {
             let mut granted = grant_exec::roles_of(catalog, &context.user)?;
             granted.push(context.role.clone());
