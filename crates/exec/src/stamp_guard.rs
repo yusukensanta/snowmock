@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use arrow::array::Decimal128Array;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -343,6 +343,51 @@ impl AnalyzerRule for Rule {
     }
 }
 
+/// The functions that give an argument back as it is, or only compare, order or count
+/// it: `named_struct` and `struct` hold the rows that are compared, and
+/// `snowmock_nullable` and `snowmock_width` pass a value on.
+const GIVES_BACK: [&str; 24] = [
+    "any_value",
+    "approx_count_distinct",
+    "coalesce",
+    "conditional_change_event",
+    "count",
+    "first_value",
+    "greatest",
+    "nvl",
+    "lag",
+    "last_value",
+    "lead",
+    "least",
+    "max",
+    "max_by",
+    "min",
+    "min_by",
+    "mode",
+    "named_struct",
+    "nth_value",
+    "nullif",
+    "nvl2",
+    "snowmock_nullable",
+    "snowmock_width",
+    "struct",
+];
+
+/// Whether `ty` is that of a difference of two timestamps. The engine counts in seconds
+/// for a date and a number, which is read as what it is.
+pub(crate) fn is_difference(ty: &DataType) -> bool {
+    matches!(ty, DataType::Duration(TimeUnit::Nanosecond))
+}
+
+/// snowmock has no interval type, so the difference of two timestamps is the
+/// engine's own, which no result can have and which reads as something else
+/// than on Snowflake (#1281).
+fn refused_difference(ty: &DataType) -> Result<()> {
+    Err(DataFusionError::External(Box::new(SfError::not_supported(
+        format!("result type {ty}"),
+    ))))
+}
+
 fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
     let refused = |what: String| {
         Err(DataFusionError::External(Box::new(SfError::not_supported(
@@ -354,6 +399,9 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
             let to = field.data_type();
             let bytes = to.is_bytes() || matches!(to, DataType::FixedSizeBinary(_));
             let from = expr.type_of(schema)?;
+            if is_difference(&from) && from != *to {
+                return refused_difference(&from);
+            }
             if bytes && from != *to && Stamp::of(&from).is_some() && Stamp::of(to).is_none() {
                 return refused("a timestamp in place of a BINARY".into());
             }
@@ -377,6 +425,23 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
         }
         _ => return Ok(()),
     };
+    // A function gives back a difference of timestamps at most; one that reads
+    // it would read the engine's text or its nanoseconds.
+    if !GIVES_BACK.contains(&name) {
+        // A `LISTAGG` writes its first two arguments and only orders by those
+        // behind its third.
+        let read = if name == "snowmock_listagg" {
+            args.get(..2).unwrap_or(args)
+        } else {
+            args
+        };
+        for arg in read {
+            let ty = arg.type_of(schema)?;
+            if is_difference(&ty) {
+                return refused_difference(&ty);
+            }
+        }
+    }
     if name.starts_with("snowmock_") || TAKES.contains(&name) {
         return Ok(());
     }
