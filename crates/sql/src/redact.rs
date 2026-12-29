@@ -8,6 +8,7 @@
 //! parse has to lose its secrets too, since errors and logs repeat it.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::generic::{MODIFIERS, is_secret};
@@ -538,7 +539,7 @@ fn quoted_after(text: &str, from: usize) -> Option<Range<usize>> {
         return Some(start + 2..start + 2 + end);
     }
     if rest.starts_with('\'') {
-        let end = closing(text, start, b'\'', true);
+        let end = closing(text.as_bytes(), start, b'\'', true);
         return (end < text.len()).then_some(start + 1..end);
     }
     let inside = rest.strip_prefix("$$")?;
@@ -550,48 +551,232 @@ fn quoted_after(text: &str, from: usize) -> Option<Range<usize>> {
 /// that speaks of a stage or a `COPY`, in whatever it stands: a string of SQL or
 /// of another language. A value that is put together from parts stays. `None`
 /// when nothing is to be masked.
+///
+/// Each clause is read from its own place on, from the last one to the first,
+/// so that one sees what is masked behind it. A reading stops reading where it
+/// meets one made before (`Seen`): a text of many lists that don't end would
+/// otherwise be read to its end once for each.
 fn redact_clauses(text: &str) -> Option<String> {
     let upper = text.to_ascii_uppercase();
     if !upper.contains("STAGE") && !upper.contains("COPY") {
         return None;
     }
-    // From the last one, so that the places before it stay as they are.
     let mut clauses: Vec<usize> = ["CREDENTIALS", "ENCRYPTION"]
         .iter()
         .flat_map(|word| upper.match_indices(word).map(|(at, _)| at + word.len()))
         .collect();
     clauses.sort_unstable_by(|a, b| b.cmp(a));
-    let mut kept = text.to_string();
+    let mut kept = Tail::new(text);
+    let mut seen = Seen::default();
+    let mut unclosed = Unclosed::default();
+    let mut changed = false;
     for after in clauses {
-        let rest = &kept[after..];
-        let Some(list) = rest
-            .trim_start()
-            .strip_prefix('=')
-            .and_then(|r| r.trim_start().strip_prefix('('))
+        kept.reach(after);
+        let rest = kept.bytes();
+        let Some(list) = trim_start(rest)
+            .strip_prefix(b"=")
+            .and_then(|r| trim_start(r).strip_prefix(b"("))
         else {
             continue;
         };
-        let from = kept.len() - list.len();
-        let tokens = tokens(list);
-        let code: Vec<&Token> = tokens.iter().filter(|t| t.kind != Kind::Comment).collect();
+        let from = rest.len() - list.len();
+        let mut code = Lexed::new(list, &mut unclosed);
         // Only `key = value`, not a query or an expression in brackets.
-        if code.get(1).is_none_or(|t| &list[t.range.clone()] != "=") {
+        if code.get(1).is_none_or(|t| &list[t.range] != b"=") {
             continue;
         }
         let mut found = Vec::new();
-        values(list, &code, 0, &mut found);
-        let found: Vec<(Range<usize>, &str)> = found
-            .into_iter()
-            .filter(|(range, _)| {
-                let value = &list[range.clone()];
-                !value.contains("||") && !value.contains(" + ")
-            })
-            .collect();
-        for (range, with) in found.into_iter().rev() {
-            kept.replace_range(from + range.start..from + range.end, with);
+        let mut walk = Walk::new(&mut seen, list.len());
+        values(list, &mut code, 0, &mut found, &mut walk);
+        found.retain(|(range, with)| {
+            let value = &list[range.clone()];
+            value != with.as_bytes()
+                && !value.windows(2).any(|w| w == b"||")
+                && !value.windows(3).any(|w| w == b" + ")
+        });
+        let end = found.last().map_or(0, |(range, _)| range.end);
+        walk.keep(end);
+        if found.is_empty() {
+            continue;
+        }
+        changed = true;
+        unclosed.keep(list.len() - end);
+        let mut masked = Vec::with_capacity(end);
+        let mut done = 0;
+        for (range, with) in found {
+            masked.extend_from_slice(&list[done..range.start]);
+            masked.extend_from_slice(with.as_bytes());
+            done = range.end;
+        }
+        kept.replace(from, from + end, &masked);
+    }
+    if !changed {
+        return None;
+    }
+    kept.reach(0);
+    // Only whole values give way to other text.
+    Some(String::from_utf8_lossy(kept.bytes()).into_owned())
+}
+
+/// The end of a text, as far as it has been asked for, which can be changed
+/// near its start at the cost of the change alone.
+struct Tail<'a> {
+    text: &'a str,
+    /// What of `text` is not yet in `buf`.
+    left: usize,
+    /// Holds the end from `start` on.
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl<'a> Tail<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            left: text.len(),
+            buf: vec![0; text.len()],
+            start: text.len(),
         }
     }
-    (kept != text).then_some(kept)
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+
+    /// Takes in the text from `at` on.
+    fn reach(&mut self, at: usize) {
+        if at < self.left {
+            self.prepend(&self.text.as_bytes()[at..self.left]);
+            self.left = at;
+        }
+    }
+
+    fn prepend(&mut self, bytes: &[u8]) {
+        if bytes.len() > self.start {
+            let room = self.buf.len() + bytes.len();
+            let mut buf = vec![0; room];
+            buf.extend_from_slice(&self.buf[self.start..]);
+            self.start = room;
+            self.buf = buf;
+        }
+        self.start -= bytes.len();
+        self.buf[self.start..self.start + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Puts `with` where `from..to` of [`Tail::bytes`] stands.
+    fn replace(&mut self, from: usize, to: usize, with: &[u8]) {
+        let head = self.buf[self.start..self.start + from].to_vec();
+        self.start += to;
+        self.prepend(with);
+        self.prepend(&head);
+    }
+}
+
+/// How long an end of the text is known to hold no end of a comment, so that
+/// comments that stay open are not each searched to the end of the text.
+/// Masking adds neither mark.
+#[derive(Default)]
+struct Unclosed {
+    block: usize,
+    line: usize,
+}
+
+impl Unclosed {
+    /// Holds on to what stands in the last `untouched` bytes alone: masking
+    /// moves and shortens what is before them.
+    fn keep(&mut self, untouched: usize) {
+        self.block = self.block.min(untouched);
+        self.line = self.line.min(untouched);
+    }
+}
+
+/// What a reading of a list met at a place where no value was awaited: where the
+/// list of that depth ends. The places count from the end of the text, which
+/// masking in front of them leaves as they are.
+#[derive(Default)]
+struct Seen(BTreeMap<usize, Exit>);
+
+#[derive(Clone, Copy)]
+enum Exit {
+    /// At a `;` or the end of the text, whatever the depth.
+    Stop,
+    /// Behind a `)`, with what was awaited there.
+    Close {
+        behind: usize,
+        value: bool,
+        kind: bool,
+    },
+}
+
+/// One reading, against what [`Seen`] holds.
+struct Walk<'a> {
+    seen: Option<&'a mut Seen>,
+    len: usize,
+    /// The places met whose list has not ended, and their depth.
+    open: Vec<(usize, usize)>,
+    met: Vec<(usize, Exit)>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(seen: &'a mut Seen, len: usize) -> Self {
+        Self {
+            seen: Some(seen),
+            len,
+            open: Vec::new(),
+            met: Vec::new(),
+        }
+    }
+
+    /// For a reading that is made once.
+    fn once() -> Self {
+        Self {
+            seen: None,
+            len: 0,
+            open: Vec::new(),
+            met: Vec::new(),
+        }
+    }
+
+    /// Takes a place where no value is awaited, and gives how its list ends
+    /// when a reading before knows it.
+    fn at(&mut self, begin: usize, depth: usize) -> Option<Exit> {
+        let seen = self.seen.as_deref()?;
+        let left = self.len - begin;
+        let known = seen.0.get(&left).copied();
+        self.open.push((left, depth));
+        known
+    }
+
+    /// The list of `depth` has ended so.
+    fn closed(&mut self, depth: usize, exit: Exit) {
+        while let Some(&(left, of)) = self.open.last()
+            && of >= depth
+        {
+            self.open.pop();
+            self.met.push((left, exit));
+        }
+    }
+
+    fn stopped(&mut self) {
+        self.closed(0, Exit::Stop);
+    }
+
+    /// Keeps what was met behind `masked`, where the text is changed; what
+    /// stands before that moves.
+    fn keep(mut self, masked: usize) {
+        let Some(seen) = self.seen.take() else {
+            return;
+        };
+        let left = self.len - masked;
+        if masked > 0 {
+            seen.0.split_off(&left);
+        }
+        seen.0.extend(
+            self.met
+                .drain(..)
+                .filter(|(at, _)| *at < left || masked == 0),
+        );
+    }
 }
 
 /// Which text is read, and so which secrets are masked in it.
@@ -689,59 +874,186 @@ struct Token {
 }
 
 fn tokens(text: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut unclosed = Unclosed::default();
+    while let Some((token, _, end)) = next_token(text.as_bytes(), at, &mut unclosed) {
+        out.push(token);
+        at = end;
+    }
+    out
+}
+
+/// The first token from `at` on, where it begins and where it ends.
+fn next_token(
+    text: &[u8],
+    mut at: usize,
+    unclosed: &mut Unclosed,
+) -> Option<(Token, usize, usize)> {
     let token = |kind, range| Token {
         kind,
         range,
         quoted: false,
     };
-    let find = |from: usize, mark: &str| text[from..].find(mark).map(|i| from + i);
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(c) = text[at..].chars().next() {
-        let rest = &text[at..];
-        if c.is_whitespace() {
-            at += c.len_utf8();
-        } else if rest.starts_with("--") || rest.starts_with("//") {
-            let end = find(at, "\n").unwrap_or(text.len());
-            out.push(token(Kind::Comment, at + 2..end));
-            at = end;
-        } else if rest.starts_with("/*") {
-            let end = find(at + 2, "*/");
-            out.push(token(Kind::Comment, at + 2..end.unwrap_or(text.len())));
-            at = end.map_or(text.len(), |e| e + 2);
-        } else if rest.starts_with("$$") {
-            let end = find(at + 2, "$$");
-            out.push(token(Kind::Text, at + 2..end.unwrap_or(text.len())));
-            at = end.map_or(text.len(), |e| e + 2);
-        } else if c == '\'' {
-            let end = closing(text, at, b'\'', true);
-            out.push(Token {
-                kind: Kind::Text,
-                range: at + 1..end,
-                quoted: true,
-            });
-            at = (end + 1).min(text.len());
-        } else if c == '"' {
-            // A quoted name, so that a quote inside it opens nothing.
-            let end = (closing(text, at, b'"', false) + 1).min(text.len());
-            out.push(token(Kind::Word, at..end));
-            at = end;
-        } else if is_word(c) {
-            let end = rest.find(|c| !is_word(c)).map_or(text.len(), |i| at + i);
-            out.push(token(Kind::Word, at..end));
-            at = end;
+    let find = |from: usize, mark: &[u8]| {
+        text[from..]
+            .windows(mark.len())
+            .position(|w| w == mark)
+            .map(|i| from + i)
+    };
+    // `find`, without the end that is known not to hold the mark.
+    let find_end = |from: usize, mark: &[u8], without: &mut usize| {
+        let until = (text.len() - (*without).min(text.len()) + mark.len() - 1).min(text.len());
+        let found = text
+            .get(from..until)
+            .and_then(|t| t.windows(mark.len()).position(|w| w == mark))
+            .map(|i| from + i);
+        if found.is_none() {
+            *without = (*without).max(text.len().saturating_sub(from));
+        }
+        found
+    };
+    let mut c = first_char(&text[at..])?;
+    while c.is_whitespace() {
+        at += c.len_utf8();
+        c = first_char(&text[at..])?;
+    }
+    let rest = &text[at..];
+    let (found, end) = if rest.starts_with(b"--") || rest.starts_with(b"//") {
+        let end = find_end(at, b"\n", &mut unclosed.line).unwrap_or(text.len());
+        (token(Kind::Comment, at + 2..end), end)
+    } else if rest.starts_with(b"/*") || rest.starts_with(b"$$") {
+        let (kind, mark): (_, &[u8]) = if c == '/' {
+            (Kind::Comment, b"*/")
         } else {
-            out.push(token(Kind::Mark, at..at + c.len_utf8()));
-            at += c.len_utf8();
+            (Kind::Text, b"$$")
+        };
+        let end = if c == '/' {
+            find_end(at + 2, mark, &mut unclosed.block)
+        } else {
+            find(at + 2, mark)
+        };
+        (
+            token(kind, at + 2..end.unwrap_or(text.len())),
+            end.map_or(text.len(), |e| e + 2),
+        )
+    } else if c == '\'' {
+        let end = closing(text, at, b'\'', true);
+        let found = Token {
+            kind: Kind::Text,
+            range: at + 1..end,
+            quoted: true,
+        };
+        (found, (end + 1).min(text.len()))
+    } else if c == '"' {
+        // A quoted name, so that a quote inside it opens nothing.
+        let end = (closing(text, at, b'"', false) + 1).min(text.len());
+        (token(Kind::Word, at..end), end)
+    } else if is_word(c) {
+        let mut end = at + c.len_utf8();
+        while let Some(c) = first_char(&text[end..]).filter(|c| is_word(*c)) {
+            end += c.len_utf8();
+        }
+        (token(Kind::Word, at..end), end)
+    } else {
+        let end = at + c.len_utf8();
+        (token(Kind::Mark, at..end), end)
+    };
+    Some((found, at, end))
+}
+
+/// The character that `text` begins with; `text` begins at one.
+fn first_char(text: &[u8]) -> Option<char> {
+    let &first = text.first()?;
+    if first.is_ascii() {
+        return Some(char::from(first));
+    }
+    let head = &text[..text.len().min(4)];
+    let chunk = head.utf8_chunks().next()?;
+    Some(
+        chunk
+            .valid()
+            .chars()
+            .next()
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    )
+}
+
+fn trim_start(mut text: &[u8]) -> &[u8] {
+    while let Some(c) = first_char(text).filter(|c| c.is_whitespace()) {
+        text = &text[c.len_utf8()..];
+    }
+    text
+}
+
+/// The tokens that are no comment, by their number.
+trait Code {
+    fn get(&mut self, i: usize) -> Option<Token>;
+    /// Where token `i`, which has been got, begins.
+    fn begin(&self, i: usize) -> usize;
+    /// Counts from the first token behind `at`.
+    fn jump(&mut self, at: usize);
+}
+
+/// Tokens read before.
+impl Code for &[&Token] {
+    fn get(&mut self, i: usize) -> Option<Token> {
+        <[_]>::get(self, i).map(|t| (*t).clone())
+    }
+
+    fn begin(&self, i: usize) -> usize {
+        self[i].range.start
+    }
+
+    fn jump(&mut self, _: usize) {
+        unreachable!("only a reading that is seen again jumps")
+    }
+}
+
+/// Tokens read as they are asked for.
+struct Lexed<'a> {
+    text: &'a [u8],
+    at: usize,
+    read: Vec<(Token, usize)>,
+    unclosed: &'a mut Unclosed,
+}
+
+impl<'a> Lexed<'a> {
+    fn new(text: &'a [u8], unclosed: &'a mut Unclosed) -> Self {
+        Self {
+            unclosed,
+            text,
+            at: 0,
+            read: Vec::new(),
         }
     }
-    out
+}
+
+impl Code for Lexed<'_> {
+    fn get(&mut self, i: usize) -> Option<Token> {
+        while self.read.len() <= i {
+            let (token, begin, end) = next_token(self.text, self.at, self.unclosed)?;
+            self.at = end;
+            if token.kind != Kind::Comment {
+                self.read.push((token, begin));
+            }
+        }
+        Some(self.read[i].0.clone())
+    }
+
+    fn begin(&self, i: usize) -> usize {
+        self.read[i].1
+    }
+
+    fn jump(&mut self, at: usize) {
+        self.at = at;
+        self.read.clear();
+    }
 }
 
 /// Where the quote that opens at `from` is closed, or the end of the text. The
 /// quote twice stands for itself, and so does one after a `\` if `escapes`.
-fn closing(text: &str, from: usize, quote: u8, escapes: bool) -> usize {
-    let bytes = text.as_bytes();
+fn closing(bytes: &[u8], from: usize, quote: u8, escapes: bool) -> usize {
     let mut end = from + 1;
     while end < bytes.len() {
         if escapes && bytes[end] == b'\\' {
@@ -754,7 +1066,7 @@ fn closing(text: &str, from: usize, quote: u8, escapes: bool) -> usize {
             return end;
         }
     }
-    text.len()
+    bytes.len()
 }
 
 fn is_word(c: char) -> bool {
@@ -945,7 +1257,9 @@ fn value_of(
         at += 1;
     }
     if is(at, "(") {
-        return Some(values(text, code, at + 1, found));
+        let mut read = code;
+        let mut once = Walk::once();
+        return Some(values(text.as_bytes(), &mut read, at + 1, found, &mut once));
     }
     let value = code.get(at)?;
     if value.kind == Kind::Text {
@@ -977,7 +1291,8 @@ fn value_of(
         && !is(at + 1, "(")
         && !is(at + 1, "|");
     if plain || key.secret && ![")", ",", ";"].iter().any(|m| is(at, m)) {
-        let (value, last) = bare(text, code, at);
+        let mut read = code;
+        let (value, last) = bare(text.as_bytes(), &mut read, at);
         found.push((value, HIDDEN_WORD));
         return Some(last + 1);
     }
@@ -1125,36 +1440,81 @@ fn read_nested(
 /// Masks the values of the list that starts at `from`, and gives the index
 /// after its `)`.
 fn values(
-    text: &str,
-    code: &[&Token],
+    text: &[u8],
+    code: &mut impl Code,
     from: usize,
     found: &mut Vec<(Range<usize>, &'static str)>,
+    walk: &mut Walk,
 ) -> usize {
     let mark = |t: &Token| (t.kind == Kind::Mark).then(|| &text[t.range.clone()]);
     let mut depth = 0;
-    let mut key = String::new();
     // Whether an `=` came, so that what follows is a value, whatever it holds.
     let mut value = false;
+    // Whether the key of that `=` is `TYPE`.
+    let mut kind = false;
     let mut i = from;
-    while i < code.len() {
-        let t = code[i];
-        match mark(t) {
-            Some("(") => depth += 1,
-            Some(")") if depth == 0 => return i + 1,
-            Some(")") => depth -= 1,
+    while let Some(t) = code.get(i) {
+        if !value {
+            match walk.at(code.begin(i), depth) {
+                Some(Exit::Close {
+                    behind,
+                    value: v,
+                    kind: k,
+                }) => {
+                    let at = walk.len - behind;
+                    walk.closed(
+                        depth,
+                        Exit::Close {
+                            behind,
+                            value: v,
+                            kind: k,
+                        },
+                    );
+                    code.jump(at);
+                    i = 0;
+                    if depth == 0 {
+                        return i;
+                    }
+                    (depth, value, kind) = (depth - 1, v, k);
+                    continue;
+                }
+                Some(Exit::Stop) => break,
+                None => {}
+            }
+        }
+        match mark(&t) {
+            Some(b"(") => depth += 1,
+            Some(b")") => {
+                let behind = walk.len.saturating_sub(t.range.end);
+                walk.closed(
+                    depth,
+                    Exit::Close {
+                        behind,
+                        value,
+                        kind,
+                    },
+                );
+                if depth == 0 {
+                    return i + 1;
+                }
+                depth -= 1;
+            }
             // The list was never closed: the next statement is not part of it.
-            Some(";") => return i,
-            Some(",") => value = false,
+            Some(b";") => {
+                walk.stopped();
+                return i;
+            }
+            Some(b",") => value = false,
             _ if t.kind != Kind::Text
                 && !value
-                && code.get(i + 1).is_some_and(|n| mark(n) == Some("=")) =>
+                && code.get(i + 1).is_some_and(|n| mark(&n) == Some(b"=")) =>
             {
-                key = text[t.range.clone()].to_ascii_uppercase();
+                kind = text[t.range.clone()].eq_ignore_ascii_case(b"TYPE");
                 value = true;
                 i += 1;
             }
-            _ if value && key == "TYPE" => {
-                key.clear();
+            _ if value && kind => {
+                kind = false;
                 value = false;
             }
             _ if t.kind == Kind::Text => {
@@ -1173,23 +1533,28 @@ fn values(
         }
         i += 1;
     }
+    walk.stopped();
     i
 }
 
 /// A value without quotes, which starts at `from` and goes on to a space, a
 /// comma or a `)`: its range and the index of its last token.
-fn bare(text: &str, code: &[&Token], from: usize) -> (Range<usize>, usize) {
-    let mut end = code[from].range.end;
+fn bare(text: &[u8], code: &mut impl Code, from: usize) -> (Range<usize>, usize) {
+    let Some(first) = code.get(from) else {
+        return (text.len()..text.len(), from);
+    };
+    let mut end = first.range.end;
     let mut last = from;
     while let Some(next) = code.get(last + 1) {
-        let ends = next.kind == Kind::Mark && matches!(&text[next.range.clone()], ")" | "," | ";");
+        let ends =
+            next.kind == Kind::Mark && matches!(&text[next.range.clone()], b")" | b"," | b";");
         if next.range.start != end || ends {
             break;
         }
         end = next.range.end;
         last += 1;
     }
-    (code[from].range.start..end, last)
+    (first.range.start..end, last)
 }
 
 #[cfg(test)]
@@ -1729,6 +2094,70 @@ mod tests {
         ] {
             let sql = format!("{head}{}", word.repeat(100_000));
             assert_eq!(redact(&sql), sql);
+        }
+    }
+
+    /// What v0.20.0 makes of lists that nest, don't end, or stand in strings
+    /// and comments, byte for byte: one reading stops where it meets another,
+    /// and that must change nothing.
+    #[test]
+    fn lists_that_meet_are_masked_as_before() {
+        for (text, kept) in [
+            (
+                "create task t as select stage credentials=(k='v' credentials=(k=1 x",
+                "create task t as select stage credentials=(k='********' credentials=(MASKED MASKED",
+            ),
+            (
+                "create task t as select stage credentials=(k=1 credentials=(k=2 )) , k='v' ; k=3",
+                "create task t as select stage credentials=(k=MASKED credentials=(MASKED )) , k='v' ; k=3",
+            ),
+            (
+                "create task t as select stage credentials=( credentials=( k='v' ) encryption=(type=a b",
+                "create task t as select stage credentials=( credentials=( MASKED'********' ) encryption=(MASKED MASKED",
+            ),
+            (
+                "create task t as select stage credentials=(k=credentials=(k=credentials=(k=(a b",
+                "create task t as select stage credentials=(k=MASKED MASKED",
+            ),
+            (
+                "create task t as select stage credentials=(k=/* credentials=(k='v' -- credentials=(k=a b",
+                "create task t as select stage credentials=(k=/* credentials=(k='********' -- credentials=(k=MASKED MASKED",
+            ),
+            // The masking of a later list ends a comment that was open before.
+            (
+                "stage credentials=(k=/**/credentials=(k='credentials=(/*credentials=(k=a b",
+                "stage credentials=(k=/**/MASKED'********",
+            ),
+            (
+                "create stage s credentials=(k='v' encryption=(type='T' m=\u{a0}w)) x=(y)",
+                "create stage s credentials=(k='********' encryption=(MASKED'********' m=\u{a0}MASKED)) x=(y)",
+            ),
+            (
+                "copy into t encryption = (k=a||b c=d + e f=$$g$$ h=\"i\")",
+                "copy into t encryption = (k=MASKED c=MASKED + MASKED f=$$********$$ h=MASKED)",
+            ),
+        ] {
+            assert_eq!(redact_stored(text), kept, "{text}");
+        }
+    }
+
+    /// A text of 1 MB with a list at every few bytes, which took minutes when
+    /// each list was read to the end of the text.
+    #[test]
+    fn many_lists_are_read_in_one_pass() {
+        let head = "create task t as select stage ";
+        for unit in [
+            "credentials=(k='v') ",
+            "credentials=( ",
+            "credentials=(k=1 ",
+            "credentials=(/* ",
+            "credentials=(-- ",
+            "credentials=(k='",
+        ] {
+            let sql = format!("{head}{}", unit.repeat(1_000_000 / unit.len()));
+            let kept = redact(&sql);
+            assert!(kept.starts_with(head), "{unit}");
+            assert!(!kept.contains("k=1 ") && !kept.contains("k='v'"), "{unit}");
         }
     }
 
