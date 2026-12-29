@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::common::{ScalarValue, internal_err};
 use datafusion::error::Result;
 use datafusion::execution::FunctionRegistry;
@@ -183,9 +183,10 @@ pub(crate) fn again(
     }
     let mut columns = mixes(plan)?;
     columns.extend(
-        number_targets(plan, true)?
+        number_targets(plan, &HashMap::new())?
             .into_iter()
-            .map(|(column, ..)| column),
+            .filter(|target| target.texts)
+            .map(|target| target.column),
     );
     columns.sort_unstable();
     columns.dedup();
@@ -248,27 +249,73 @@ fn mixed_columns(branches: &[&LogicalPlan]) -> Vec<usize> {
         .collect()
 }
 
-/// The number columns of `plan`'s set operations, those with `texts` only if
-/// asked so: the place, the numbers of the marks it comes from, and the type.
-fn number_targets(plan: &LogicalPlan, texts: bool) -> Result<Vec<(usize, Vec<i64>, DataType)>> {
+/// A number column of a set operation.
+struct NumberColumn {
+    /// Its place.
+    column: usize,
+    /// The numbers of the marks it comes from.
+    marks: Vec<i64>,
+    ty: DataType,
+    /// Whether it has a text in a branch.
+    texts: bool,
+    /// Whether a set operation under it has a number column whose marks have
+    /// no type yet.
+    waits: bool,
+}
+
+/// The number columns of `plan`'s set operations, the inner ones before those
+/// around them. `typed` are the marks that have a type.
+fn number_targets(plan: &LogicalPlan, typed: &HashMap<i64, DataType>) -> Result<Vec<NumberColumn>> {
     // A chain gives its type together.
     let plan = set_numbers::flatten(plan.clone())?;
-    let mut found = Vec::new();
-    plan.apply_with_subqueries(|node| {
+    let mut columns = Columns {
+        typed,
+        under: vec![false],
+        found: Vec::new(),
+    };
+    plan.visit_with_subqueries(&mut columns)?;
+    Ok(columns.found)
+}
+
+/// Collects [`number_targets`] in one pass.
+struct Columns<'a> {
+    typed: &'a HashMap<i64, DataType>,
+    /// For each node on the way down, whether a mark under it has no type.
+    under: Vec<bool>,
+    found: Vec<NumberColumn>,
+}
+
+impl<'n> TreeNodeVisitor<'n> for Columns<'_> {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, _: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
+        self.under.push(false);
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn f_up(&mut self, node: &'n LogicalPlan) -> Result<TreeNodeRecursion> {
+        let waits = self.under.pop().unwrap_or_default();
+        let mut untyped = waits;
         let branches = branches(node);
-        for (i, ty, has_texts) in set_numbers::number_columns(&branches)? {
-            if texts && !has_texts {
-                continue;
-            }
-            let mut numbers = Vec::new();
+        for (column, ty, texts) in set_numbers::number_columns(&branches)? {
+            let mut marks = Vec::new();
             for branch in &branches {
-                numbers_of(branch, i, &mut numbers);
+                numbers_of(branch, column, &mut marks);
             }
-            found.push((i, numbers, ty));
+            untyped |= marks.iter().any(|mark| !self.typed.contains_key(mark));
+            self.found.push(NumberColumn {
+                column,
+                marks,
+                ty,
+                texts,
+                waits,
+            });
+        }
+        if let Some(parent) = self.under.last_mut() {
+            *parent |= untyped;
         }
         Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(found)
+    }
 }
 
 /// Gives each marked column of `plan` that stands in a column of a set operation
@@ -288,16 +335,18 @@ fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
         Ok(TreeNodeRecursion::Continue)
     })?;
     // The inner ones first: a set operation around one of them is typed from
-    // its result, the next time.
+    // its result, the next time. Around a subquery or CTE it has marks of its
+    // own, so it waits until those under it are typed (#1305). A `FLOAT` one
+    // need not wait: nothing under it can make it another type.
     // Only the cells of columns that needed marks have numbers: one of them that
     // has no text any more, around a column just typed, is typed too.
-    let mut texts = number_targets(plan, false)?;
-    texts.reverse();
     let function = ctx.udf(SET_CELL)?;
     let Some(cell) = function.inner().downcast_ref::<SetCell>() else {
         return internal_err!("{SET_CELL} is another function");
     };
     let mut types = cell.types()?;
+    let mut texts = number_targets(plan, &types)?;
+    texts.retain(|target| !target.waits || target.ty.is_floating());
     let mut new = HashSet::new();
     // The first type of a mark stays: each turn has to add something.
     let mut add = |numbers: Vec<i64>, ty: &DataType, new: &mut HashSet<i64>| {
@@ -311,9 +360,9 @@ fn learn(ctx: &SessionContext, plan: &LogicalPlan) -> Result<bool> {
     for (_, numbers, ty) in found {
         add(numbers, &ty, &mut new);
     }
-    for (_, numbers, ty) in texts {
-        if !numbers.iter().any(|number| new.contains(number)) {
-            add(numbers, &ty, &mut new);
+    for target in texts {
+        if !target.marks.iter().any(|mark| new.contains(mark)) {
+            add(target.marks, &target.ty, &mut new);
         }
     }
     Ok(!new.is_empty())
