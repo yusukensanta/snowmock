@@ -8,8 +8,9 @@
 """Records what record.py can't: PUT and GET, which only a driver can run,
 values bound with a type of their own, the parameters that the server sends to a
 driver, grants between roles, which need roles (#407), results as they are on
-the wire, in Arrow (#880, arrow_results.py), and what a driver is told about a
-slow statement and a request that is sent again (#1257, slow_requests.py).
+the wire, in Arrow (#880, arrow_results.py), what a driver is told about a slow
+statement and a request that is sent again (#1257, slow_requests.py), and what
+the REST API answers (#1214, rest_requests.py).
 
 Prints one JSON line per statement. Everything it creates has a random name and
 is dropped at the end. See README.md in this directory.
@@ -32,6 +33,7 @@ from typing import Any
 import snowflake.connector
 from arrow_results import Lost, arrow
 from record import Interrupted, check_warehouse, connect, scalar
+from rest_requests import rest
 from slow_requests import slow
 from snowflake.connector.network import SnowflakeRestful
 
@@ -517,7 +519,7 @@ def grants(rec: Recorder, db: str, first: str) -> None:
 
 
 # `arrow` first: a part that loses the server ends the run.
-PARTS = ("arrow", "slow", "stages", "session", "binds", "typed-binds", "staged-binds", "grants")
+PARTS = ("arrow", "slow", "stages", "session", "binds", "typed-binds", "staged-binds", "grants", "rest")
 
 
 def main() -> int:
@@ -584,11 +586,14 @@ def main() -> int:
     undo = [f"USE ROLE {quoted(first)}", f"DROP DATABASE IF EXISTS {db}"]
     if "grants" in chosen:
         undo += [f"DROP ROLE IF EXISTS {db}_{r}" for r in "ABC"]
+    if "rest" in chosen:
+        undo += [f"DROP DATABASE IF EXISTS {db}_REST{n}" for n in (1, 2)]
     print("If this is cut off, these statements clean up:", *(f"  {s};" for s in undo), sep="\n")
     with tempfile.TemporaryDirectory() as tmp, path.open("x", encoding="utf-8") as out:
         parts: dict[str, Callable[[Recorder], None]] = {
             "arrow": arrow,
             "slow": slow,
+            "rest": lambda rec: rest(rec, db),
             "stages": lambda rec: stages(rec, Path(tmp).resolve()),
             "session": lambda rec: session(rec, db, login, lambda: connect(args, **limits)),
             "binds": binds,

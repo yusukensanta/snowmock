@@ -135,7 +135,7 @@ Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
 first, and again if they fail. The role of the connection must be allowed to
 create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
 `record.py` does. `--part arrow`, `--part slow`, `--part stages`, `--part session`,
-`--part binds`, `--part typed-binds`, `--part staged-binds` and `--part grants` record one part alone; only the last creates
+`--part binds`, `--part typed-binds`, `--part staged-binds`, `--part grants` and `--part rest` record one part alone; only `grants` creates
 roles. The part `session` connects a second time, so a login in the browser is
 asked for twice.
 
@@ -159,6 +159,14 @@ Snowflake holds a request, run at once and asynchronously, and to a request
 that is sent again with the same `requestId`, while it runs and after (#1257).
 Of an answer only the fields in `KEPT` of `slow_requests.py` are written, with
 query ids replaced, and of a URL only its path and the names of its parameters.
+
+### The REST API
+
+The `rest` part (`--part rest` runs it alone, with no role to create) sends
+requests about databases to `/api/v2` with the session token and writes, of each
+answer, the status, the headers that page a list and the fields in `KEPT` of
+`rest_requests.py`, with ids and the host taken out (#1214). It creates two more
+databases named after the first and drops them.
 
 ### Arrow results
 
