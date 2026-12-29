@@ -555,7 +555,9 @@ fn quoted_after(text: &str, from: usize) -> Option<Range<usize>> {
 /// Each clause is read from its own place on, from the last one to the first,
 /// so that one sees what is masked behind it. A reading stops reading where it
 /// meets one made before (`Seen`): a text of many lists that don't end would
-/// otherwise be read to its end once for each.
+/// otherwise be read to its end once for each. A text made for it can still
+/// take quadratic time: lists that each mask something far behind them, or
+/// values joined with `||`, which stay and are read again.
 fn redact_clauses(text: &str) -> Option<String> {
     let upper = text.to_ascii_uppercase();
     if !upper.contains("STAGE") && !upper.contains("COPY") {
@@ -2141,10 +2143,10 @@ mod tests {
         }
     }
 
-    /// A text of 1 MB with a list at every few bytes, which took minutes when
-    /// each list was read to the end of the text.
+    /// A text of 1 MB with a list at every few bytes, in shapes that took
+    /// minutes when each list was read to the end of the text.
     #[test]
-    fn many_lists_are_read_in_one_pass() {
+    fn a_long_text_of_many_lists_is_read_in_seconds() {
         let head = "create task t as select stage ";
         for unit in [
             "credentials=(k='v') ",
