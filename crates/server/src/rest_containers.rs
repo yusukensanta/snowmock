@@ -1,6 +1,9 @@
-//! `/api/v2/databases`: listing, reading and dropping databases. Each request
-//! is one statement in the session of the token: `SHOW AS RESOURCE DATABASES`
-//! or `DROP DATABASE`. Creating one is [`crate::rest::post`].
+//! Listing, reading and dropping databases and their schemas. Each request is
+//! one statement in the session of the token: `SHOW AS RESOURCE …` or `DROP …`.
+//! Creating one is [`crate::rest::post`].
+//!
+//! `database` is the database whose schemas are asked for, or `None` for the
+//! databases themselves.
 
 use std::collections::BTreeMap;
 
@@ -25,16 +28,25 @@ fn flag(name: &str, value: &str) -> SfResult<bool> {
         .map_err(|_| invalid(format!("{name} is not true or false")))
 }
 
+/// `SHOW AS RESOURCE …`, with the clauses before and after its `IN`.
+fn show(database: Option<&String>, like: &str, rest: &str) -> String {
+    match database {
+        None => format!("SHOW AS RESOURCE DATABASES{like}{rest}"),
+        Some(database) => format!("SHOW AS RESOURCE SCHEMAS{like} IN DATABASE {database}{rest}"),
+    }
+}
+
 /// The `SHOW` for a listing with these parameters.
-fn listing(mut parameters: Parameters) -> SfResult<String> {
-    let mut sql = "SHOW AS RESOURCE DATABASES".to_string();
+fn listing(database: Option<&String>, mut parameters: Parameters) -> SfResult<String> {
+    let mut pattern = String::new();
+    let mut sql = String::new();
     if let Some(history) = parameters.remove("history")
         && flag("history", &history)?
     {
-        return Err(SfError::not_supported("the history of databases"));
+        return Err(SfError::not_supported("the history of what was dropped"));
     }
     if let Some(like) = parameters.remove("like") {
-        sql = format!("{sql} LIKE {}", literal(&like));
+        pattern = format!(" LIKE {}", literal(&like));
     }
     if let Some(prefix) = parameters.remove("startsWith") {
         sql = format!("{sql} STARTS WITH {}", literal(&prefix));
@@ -53,7 +65,7 @@ fn listing(mut parameters: Parameters) -> SfResult<String> {
         }
     }
     match parameters.keys().next() {
-        None => Ok(sql),
+        None => Ok(show(database, &pattern, &sql)),
         Some(name) => Err(SfError::not_supported(format!("the parameter {name}"))),
     }
 }
@@ -72,9 +84,14 @@ fn answer(body: String) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-/// `GET /api/v2/databases`.
-pub(crate) async fn list(state: AppState, token: String, parameters: Parameters) -> Response {
-    let sql = match listing(parameters) {
+/// `GET /api/v2/databases` and `GET /api/v2/databases/{database}/schemas`.
+pub(crate) async fn list(
+    state: AppState,
+    token: String,
+    database: Option<&String>,
+    parameters: Parameters,
+) -> Response {
+    let sql = match listing(database, parameters) {
         Ok(sql) => sql,
         Err(e) => return failure(&e, None),
     };
@@ -84,8 +101,13 @@ pub(crate) async fn list(state: AppState, token: String, parameters: Parameters)
     }
 }
 
-/// `GET /api/v2/databases/{name}`; `name` is an identifier as SQL writes it.
-pub(crate) async fn fetch(state: AppState, token: String, name: &str) -> Response {
+/// `GET` of one database or schema; `name` is an identifier as SQL writes it.
+pub(crate) async fn fetch(
+    state: AppState,
+    token: String,
+    database: Option<&String>,
+    name: &str,
+) -> Response {
     let wanted = match name.strip_prefix('"') {
         Some(quoted) => quoted
             .strip_suffix('"')
@@ -95,10 +117,8 @@ pub(crate) async fn fetch(state: AppState, token: String, name: &str) -> Respons
     };
     // Names are listed in order, so the name itself is the first with it as
     // its prefix.
-    let sql = format!(
-        "SHOW AS RESOURCE DATABASES STARTS WITH {} LIMIT 1",
-        literal(&wanted)
-    );
+    let first = format!(" STARTS WITH {} LIMIT 1", literal(&wanted));
+    let sql = show(database, "", &first);
     let listed = match objects(state, token, sql).await {
         Ok(listed) => listed,
         Err(response) => return response,
@@ -112,13 +132,18 @@ pub(crate) async fn fetch(state: AppState, token: String, name: &str) -> Respons
     if let Some(object) = listed.into_iter().next().filter(named) {
         answer(object)
     } else {
-        let message = format!("SQL compilation error:\nDatabase '{wanted}' does not exist.");
+        let what = if database.is_some() {
+            "Schema"
+        } else {
+            "Database"
+        };
+        let message = format!("SQL compilation error:\n{what} '{wanted}' does not exist.");
         failure(&SfError::new("002003", "02000", message), None)
     }
 }
 
-/// The `DROP` for `DELETE /api/v2/databases/{name}`.
-fn drop_statement(name: &str, mut parameters: Parameters) -> SfResult<String> {
+/// The `DROP` of a database or a schema; `object` is its keyword and name.
+fn drop_statement(object: (&str, &str), mut parameters: Parameters) -> SfResult<String> {
     let mut given = |key: &str| {
         parameters
             .remove(key)
@@ -126,13 +151,14 @@ fn drop_statement(name: &str, mut parameters: Parameters) -> SfResult<String> {
     };
     let if_exists = if given("ifExists")? { "IF EXISTS " } else { "" };
     let restrict = if given("restrict")? { " RESTRICT" } else { "" };
+    let (keyword, name) = object;
     match parameters.keys().next() {
-        None => Ok(format!("DROP DATABASE {if_exists}{name}{restrict}")),
+        None => Ok(format!("DROP {keyword} {if_exists}{name}{restrict}")),
         Some(name) => Err(SfError::not_supported(format!("the parameter {name}"))),
     }
 }
 
-/// `DELETE /api/v2/…`: drops a database.
+/// `DELETE /api/v2/…`: drops a database or a schema.
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -143,10 +169,12 @@ pub(crate) async fn delete(
         Ok(token) => token.to_string(),
         Err(e) => return failure(&e, None),
     };
-    let Some(Resource::Database(name)) = resource(&path) else {
-        return not_found(&path);
+    let (keyword, name) = match resource(&path) {
+        Some(Resource::Database(name)) => ("DATABASE", name),
+        Some(Resource::Schema(database, name)) => ("SCHEMA", format!("{database}.{name}")),
+        _ => return not_found(&path),
     };
-    let sql = match drop_statement(&name, parameters) {
+    let sql = match drop_statement((keyword, &name), parameters) {
         Ok(sql) => sql,
         Err(e) => return failure(&e, None),
     };
@@ -173,11 +201,19 @@ mod tests {
     fn a_listing_is_one_show_statement() {
         let asked = parameters(&[("like", "a'%"), ("startsWith", "A"), ("fromName", "AB")]);
         assert_eq!(
-            listing(asked).unwrap(),
+            listing(None, asked).unwrap(),
             "SHOW AS RESOURCE DATABASES LIKE 'a''%' STARTS WITH 'A' LIMIT 10000 FROM 'AB'"
         );
+        let asked = parameters(&[("like", "p%"), ("showLimit", "1")]);
+        assert_eq!(
+            listing(Some(&"d".to_string()), asked).unwrap(),
+            "SHOW AS RESOURCE SCHEMAS LIKE 'p%' IN DATABASE d LIMIT 1"
+        );
         for refused in [("history", "True"), ("showLimit", "1 x"), ("other", "1")] {
-            assert!(listing(parameters(&[refused])).is_err(), "{refused:?}");
+            assert!(
+                listing(None, parameters(&[refused])).is_err(),
+                "{refused:?}"
+            );
         }
     }
 
@@ -185,9 +221,9 @@ mod tests {
     fn a_drop_takes_if_exists_and_restrict() {
         let asked = parameters(&[("ifExists", "True"), ("restrict", "False")]);
         assert_eq!(
-            drop_statement("d", asked).unwrap(),
+            drop_statement(("DATABASE", "d"), asked).unwrap(),
             "DROP DATABASE IF EXISTS d"
         );
-        assert!(drop_statement("d", parameters(&[("ifExists", "x")])).is_err());
+        assert!(drop_statement(("SCHEMA", "d.s"), parameters(&[("ifExists", "x")])).is_err());
     }
 }

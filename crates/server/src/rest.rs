@@ -1,6 +1,6 @@
 //! The REST API (`/api/v2`, `docs/internals/rest-api.md`): a `GET` of a
-//! collection, and a `POST` of a definition as JSON. Databases have more, in
-//! [`rest_databases`]. Each `POST` is one `CREATE`
+//! collection, and a `POST` of a definition as JSON. Databases and schemas have more,
+//! in [`rest_containers`]. Each `POST` is one `CREATE`
 //! statement in the session of the token, so it does what the SQL does.
 //!
 //! A field that snowmock doesn't turn into SQL is refused, not dropped.
@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use snowmock_core::{SfError, SfResult, Value as Cell};
 use snowmock_service::{QueryError, QueryOutcome};
 
-use crate::rest_databases;
+use crate::rest_containers;
 use crate::routes::{AppState, session_token};
 use crate::run;
 
@@ -77,6 +77,8 @@ pub(crate) enum Resource {
     Collection(Kind, Vec<String>),
     /// One database.
     Database(String),
+    /// One schema of a database.
+    Schema(String, String),
 }
 
 /// Whether `name` is one identifier as SQL writes it, so it can go into a
@@ -100,6 +102,10 @@ pub(crate) fn resource(path: &str) -> Option<Resource> {
             return is_identifier(database).then(|| Resource::Database((*database).to_string()));
         }
         ["databases", database, plural] => (plural, vec![database]),
+        ["databases", database, "schemas", schema] => {
+            return (is_identifier(database) && is_identifier(schema))
+                .then(|| Resource::Schema((*database).to_string(), (*schema).to_string()));
+        }
         ["databases", database, "schemas", schema, plural] => (plural, vec![database, schema]),
         _ => return None,
     };
@@ -396,9 +402,15 @@ fn statement(
                 }
             }
         }
-        // The data retention and managed access of a database or a schema are
-        // refused: the SQL doesn't keep them.
-        Kind::Database | Kind::Schema | Kind::Role | Kind::Stage => {}
+        Kind::Schema => {
+            // Managed access isn't kept, so only its absence can be asked for.
+            if fields.flag("managed_access")? == Some(true) {
+                return Err(SfError::not_supported("a schema with managed access"));
+            }
+        }
+        // The data retention of a database or a schema is refused: the SQL
+        // doesn't keep it.
+        Kind::Database | Kind::Role | Kind::Stage => {}
     }
     if let Some(comment) = fields.text("comment")? {
         let _ = write!(after, " COMMENT = {}", literal(&comment));
@@ -495,12 +507,11 @@ fn names(out: &QueryOutcome) -> Vec<String> {
     cells.map(str::to_string).collect()
 }
 
-/// `GET /api/v2/…`: a database, the databases, or the names in another
-/// collection. The CLI asks this to learn which URL makes an object of a type.
+/// `GET /api/v2/…`: databases and schemas, or the names in another collection. The CLI asks this to learn which URL makes an object of a type.
 pub(crate) async fn get(
     State(state): State<AppState>,
     Path(path): Path<String>,
-    Query(parameters): Query<rest_databases::Parameters>,
+    Query(parameters): Query<rest_containers::Parameters>,
     headers: HeaderMap,
 ) -> Response {
     let token = match session_token(&headers) {
@@ -508,9 +519,17 @@ pub(crate) async fn get(
         Err(e) => return failure(&e, None),
     };
     let (kind, above) = match resource(&path) {
-        Some(Resource::Database(name)) => return rest_databases::fetch(state, token, &name).await,
+        Some(Resource::Database(name)) => {
+            return rest_containers::fetch(state, token, None, &name).await;
+        }
+        Some(Resource::Schema(database, name)) => {
+            return rest_containers::fetch(state, token, Some(&database), &name).await;
+        }
         Some(Resource::Collection(Kind::Database, _)) => {
-            return rest_databases::list(state, token, parameters).await;
+            return rest_containers::list(state, token, None, parameters).await;
+        }
+        Some(Resource::Collection(Kind::Schema, above)) => {
+            return rest_containers::list(state, token, above.first(), parameters).await;
         }
         Some(Resource::Collection(kind, above)) => (kind, above),
         None => return not_found(&path),
@@ -614,6 +633,17 @@ mod tests {
             sql(Kind::Role, &[], role).unwrap(),
             "CREATE ROLE \"a \"\"b\"\"\" COMMENT = 'it''s'"
         );
+    }
+
+    /// `snowflake.core` sends `managed_access` with every schema.
+    #[test]
+    fn a_schema_may_say_that_access_is_not_managed() {
+        let schema = |managed| json!({"name": "s", "managed_access": managed});
+        assert_eq!(
+            sql(Kind::Schema, &["d"], schema(false)).unwrap(),
+            "CREATE SCHEMA d.s"
+        );
+        assert!(sql(Kind::Schema, &["d"], schema(true)).is_err());
     }
 
     #[test]

@@ -67,7 +67,9 @@ fn time(value: Option<&Value>) -> String {
     ))
 }
 
-fn database(row: &Row<'_>) -> Vec<(&'static str, String)> {
+/// The object of a row of `SHOW DATABASES`, or with `of_a_schema` of
+/// `SHOW SCHEMAS`: the two have most of their fields.
+fn container(row: &Row<'_>, of_a_schema: bool) -> Vec<(&'static str, String)> {
     let yes = |column| (row.text(column) == "Y").to_string();
     // `kind` of the `SHOW` is another thing: what is transient has it in `options`.
     let transient = row.text("options") == "TRANSIENT";
@@ -76,7 +78,7 @@ fn database(row: &Row<'_>) -> Vec<(&'static str, String)> {
         comment => string(comment),
     };
     let days: u64 = row.text("retention_time").parse().unwrap_or_default();
-    vec![
+    let mut fields = vec![
         ("created_on", time(row.value("created_on"))),
         ("name", name(row.text("name"))),
         (
@@ -85,26 +87,49 @@ fn database(row: &Row<'_>) -> Vec<(&'static str, String)> {
         ),
         ("is_default", yes("is_default")),
         ("is_current", yes("is_current")),
-        ("origin", string(row.text("origin"))),
+    ];
+    // Which database a schema is in is never in quotes.
+    fields.push(if of_a_schema {
+        ("database_name", string(row.text("database_name")))
+    } else {
+        ("origin", string(row.text("origin")))
+    });
+    fields.extend([
         ("owner", string(row.text("owner"))),
         ("comment", comment),
         ("options", string(row.text("options"))),
+    ]);
+    if of_a_schema {
+        // Managed access is not kept: no statement can ask for it.
+        fields.push(("managed_access", "false".to_string()));
+    }
+    fields.extend([
         ("retention_time", days.to_string()),
-        // No database that was dropped is listed, and there are no budgets.
+        // Nothing that was dropped is listed, and there are no budgets.
         ("dropped_on", "null".to_string()),
-        ("budget", "null".to_string()),
-        ("owner_role_type", string(row.text("owner_role_type"))),
+    ]);
+    let budget = ("budget", "null".to_string());
+    let owner_role_type = ("owner_role_type", string(row.text("owner_role_type")));
+    fields.extend(if of_a_schema {
+        [owner_role_type, budget]
+    } else {
+        [budget, owner_role_type]
+    });
+    fields.extend([
         ("data_retention_time_in_days", days.to_string()),
         ("object_visibility", "null".to_string()),
-    ]
+    ]);
+    fields
 }
 
 impl CatalogExec<'_> {
-    /// `SHOW AS RESOURCE DATABASES`: the rows of `shown`, a `SHOW DATABASES`.
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS`: the rows of `shown`, that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
-        if !matches!(shown, Compiled::ShowDatabases(_)) {
-            return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind"));
-        }
+        let of_a_schema = match shown {
+            Compiled::ShowDatabases(_) => false,
+            Compiled::ShowSchemas { .. } => true,
+            _ => return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind")),
+        };
         let listed = self.run(shown)?;
         let rows = listed
             .rows
@@ -114,7 +139,7 @@ impl CatalogExec<'_> {
                     columns: &listed.columns,
                     values,
                 };
-                let fields: Vec<String> = database(&row)
+                let fields: Vec<String> = container(&row, of_a_schema)
                     .into_iter()
                     .map(|(name, value)| format!("{}:{value}", string(name)))
                     .collect();

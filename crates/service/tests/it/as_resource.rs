@@ -1,6 +1,6 @@
 //! `SHOW AS RESOURCE`: an object as the REST API describes it, one JSON text a row.
-//! `recorded_resources/databases.jsonl` holds what Snowflake answered (recorded
-//! 2026-12-28, the role's name replaced) for the databases made below.
+//! `recorded_resources/` holds what Snowflake answered (recorded 2026-12-28 and
+//! 2026-12-29, the role's name replaced) for the objects made below.
 
 #![allow(clippy::unwrap_used)]
 
@@ -38,8 +38,7 @@ const NOT_KEPT: [&str; 23] = [
     "catalog_sync_namespace_flatten_delimiter",
 ];
 
-fn session() -> (Service, String) {
-    let at = Timestamp::from_micros(1_798_490_729_320_000);
+fn session_at(at: Timestamp) -> (Service, String) {
     let svc = Service::new(Arc::new(VirtualClock::starting_at(at)));
     let credentials = Credentials {
         account: None,
@@ -49,6 +48,11 @@ fn session() -> (Service, String) {
         .login(&credentials, &RequestedContext::default())
         .unwrap()
         .session_token;
+    (svc, token)
+}
+
+fn session() -> (Service, String) {
+    let (svc, token) = session_at(Timestamp::from_micros(1_798_490_729_320_000));
     for sql in [
         r#"create database "SNOWMOCK_REST1214 ""Q""""#,
         r#"create database "SNOWMOCK_REST1214 mixed""#,
@@ -119,6 +123,49 @@ fn the_filters_are_those_of_show() {
     assert_eq!(got[0]["name"], "SNOWMOCK_REST1214_B");
     let none = resources(&svc, &token, "show as resource databases like 'none'");
     assert_eq!(none.len(), 0);
+}
+
+#[test]
+fn schemas_have_the_recorded_fields() {
+    let at = Timestamp::from_micros(1_798_565_812_413_000);
+    let (svc, token) = session_at(at);
+    for sql in [
+        "create database snowmock_rest1214_s",
+        r#"create schema a comment = 'it''s "quoted"'"#,
+        "create transient schema b data_retention_time_in_days = 0",
+        r#"create schema "mixed Case""#,
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource schemas in database snowmock_rest1214_s",
+    );
+    let recorded: Vec<Map<String, Json>> = include_str!("../recorded_resources/schemas.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(got.len(), recorded.len());
+    for (got, recorded) in got.iter().zip(&recorded) {
+        for (field, value) in recorded {
+            let own = ["created_on", "owner", "is_current"].contains(&field.as_str());
+            // Managed access, which the last schema had, is not kept.
+            let managed = got["name"] == "\"mixed Case\""
+                && ["options", "managed_access"].contains(&field.as_str());
+            if field == "pipe_execution_paused" || NOT_KEPT.contains(&field.as_str()) {
+                assert!(!got.contains_key(field), "{field}");
+            } else if field == "object_visibility" || !(own || managed) {
+                assert_eq!(got.get(field), Some(value), "{field} of {got:?}");
+            } else {
+                assert!(got.contains_key(field), "{field}");
+            }
+        }
+        assert!(
+            got.keys().all(|field| recorded.contains_key(field)),
+            "{got:?}"
+        );
+    }
 }
 
 #[test]
