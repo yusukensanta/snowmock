@@ -201,6 +201,8 @@ struct Session {
     part_of_a_statement: bool,
     /// The query id of that request, until a statement takes it.
     next_id: Option<String>,
+    /// What the running statement cancelled before it got the session.
+    ahead: running::Ahead,
     /// The session's own tables, stages and file formats.
     temporary: temporary::Temporary,
 }
@@ -230,6 +232,8 @@ pub enum QueryStatus {
     Succeeded,
     /// It failed, with this error.
     Failed(SfError),
+    /// It runs, or waits to run.
+    Running,
 }
 
 /// A session and what is known of it without waiting for its statement.
@@ -1010,6 +1014,7 @@ impl Service {
             running: snowmock_core::Cancel::default(),
             part_of_a_statement: false,
             next_id: None,
+            ahead: running::Ahead::default(),
             id: self.next_session_id.fetch_add(1, Ordering::Relaxed),
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
                 .as_str()
@@ -1090,6 +1095,11 @@ impl Service {
         let Ok(id) = uuid::Uuid::parse_str(id) else {
             return Ok(None);
         };
+        // It notes how it ended before it leaves this list. Looked at first: one that
+        // ends between the two looks has its status by then.
+        if self.running.is_of(&id.to_string(), &open.user) {
+            return Ok(Some(QueryStatus::Running));
+        }
         // No session is locked: a status is asked for while statements run.
         let sessions = self
             .sessions
@@ -1108,6 +1118,25 @@ impl Service {
         }
         // That of a session which is closed, while its result is kept.
         Ok(self.results.status(id, &open.user, self.clock.now()))
+    }
+
+    /// Notes that the statement `id` of the session `token` failed with `error`,
+    /// if nothing is known of how it ended: one that never ran, because it was
+    /// cancelled while it waited or because too many waited. A client that
+    /// didn't wait for its answer asks for its status.
+    pub fn failed_unrun(&self, token: &str, id: &str, error: &SfError) {
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return;
+        };
+        // A session that is gone is asked about by nobody.
+        let Ok(open) = self.session(token) else {
+            return;
+        };
+        let statuses = open.statuses.lock();
+        statuses
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id)
+            .or_insert_with(|| Some(error.clone()));
     }
 
     /// The result of the earlier statement `id`, for a client that fetches it
@@ -1145,7 +1174,7 @@ impl Service {
             .rows(Some(id), now)
             // Another session's statement that ran, with no result kept.
             .map_err(|error| match status {
-                Some(_) if error.code == "000709" => failed(SfError::not_supported(format!(
+                Some(QueryStatus::Succeeded) if error.code == "000709" => failed(SfError::not_supported(format!(
                     "the result of query {id}, which was too large or too old to keep, or a file transfer's,"
                 ))),
                 _ => failed(error),
@@ -1403,6 +1432,7 @@ impl Service {
         let session = &mut *session;
         session.running = admitted.cancel.clone();
         session.next_id = Some(admitted.query_id.clone());
+        session.ahead = admitted.ahead.clone();
         // Until the end, so that a panic leaves it so.
         session.life = Life::Broken;
         let done = admitted
@@ -1417,6 +1447,7 @@ impl Service {
                 done
             });
         session.next_id = None;
+        session.ahead = running::Ahead::default();
         session.life = Life::Open;
         done.map_err(|mut failed| {
             // However a block or a wait worded it.
@@ -1743,7 +1774,11 @@ impl Service {
             ConstExpr::CancelQuery(None) => None,
             ConstExpr::CancelQuery(Some(id)) => Some(match uuid::Uuid::parse_str(id) {
                 Err(_) => "invalid UUID".to_string(),
-                Ok(id) if execute && self.running.cancel_query(&id.to_string()) => {
+                Ok(id)
+                    if execute
+                        && (session.ahead.query(&id.to_string())
+                            || self.running.cancel_query(&id.to_string())) =>
+                {
                     format!("query [{id}] terminated.")
                 }
                 Ok(_) => "Identified SQL statement is not currently executing.".to_string(),
@@ -1759,7 +1794,10 @@ impl Service {
                 Some(if !known {
                     "invalid session id".to_string()
                 } else if execute {
-                    let cancelled = self.running.cancel_session(*id, &session.running);
+                    let cancelled = session
+                        .ahead
+                        .session(*id)
+                        .unwrap_or_else(|| self.running.cancel_session(*id, &session.running));
                     format!("{cancelled} cancelled.")
                 } else {
                     String::new()

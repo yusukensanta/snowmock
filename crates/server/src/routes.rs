@@ -27,8 +27,8 @@ use snowmock_service::{
 };
 
 use crate::client::{Client, PeerAddress};
-use crate::held::{self, Answer, Elapsed, Held};
-use crate::open::Open;
+use crate::held::{self, Answer, Elapsed, Held, Waiter};
+use crate::open::{self, Open};
 use crate::run;
 use crate::wire;
 
@@ -147,6 +147,12 @@ pub(crate) async fn login(
     }
 }
 
+/// Whether `sql` is a `PUT` or a `GET`, which the driver carries out with the answer.
+fn moves_files(sql: &str) -> bool {
+    let word = open::first_word(sql);
+    ["PUT", "GET"].iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// `POST /queries/v1/query-request`
 pub(crate) async fn query(
     State(state): State<AppState>,
@@ -179,6 +185,7 @@ pub(crate) async fn query(
         Err(e) => return error_response(client, &e, None),
     };
     let sql = req.sql_text;
+    let moves_files = moves_files(&sql);
     let always_transfers = client.always_transfers(&sql);
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
@@ -198,10 +205,12 @@ pub(crate) async fn query(
     };
     let sent_as = query.request_id.clone().map(|id| (session, id));
     // Before the statement waits, so that it can be cancelled meanwhile.
-    let admitted = match state.service.admit(token, query.request_id.as_deref()) {
+    let mut admitted = match state.service.admit(token, query.request_id.as_deref()) {
         Ok(admitted) => admitted,
         Err(e) => return error_response(client, &e, None),
     };
+    // Not once the server is stopping: it takes no connection to be asked on.
+    let detaches = async_exec && !describe_only && !moves_files && !state.held.is_stopping();
     let open = state.open.statement(&sql);
     let request = run::Request {
         token: token.to_string(),
@@ -217,7 +226,15 @@ pub(crate) async fn query(
         && let Some(first) = state.held.claim(sent_as, &query_id, query.is_resent())
     {
         drop((admitted, open));
-        return resent(&state, client, token, &first, async_exec).await;
+        return resent(&state, client, token, &first, detaches, async_exec).await;
+    }
+    if !describe_only {
+        state
+            .service
+            .cancel_ahead(token, &mut admitted, &request.sql);
+    }
+    if detaches {
+        admitted.detach();
     }
     let mut statement = Box::pin(run::statement(
         state.service.clone(),
@@ -230,6 +247,7 @@ pub(crate) async fn query(
     let first = poll_fn(|context| Poll::Ready(statement.as_mut().poll(context))).await;
     // A task of its own: a client that goes away can send the request again.
     let held = state.held.clone();
+    let (service, sender, id) = (state.service.clone(), token.to_string(), query_id.clone());
     tokio::spawn(async move {
         let outcome = match first {
             Poll::Ready(outcome) => outcome,
@@ -240,24 +258,42 @@ pub(crate) async fn query(
         {
             held.forget(&sent_as);
         }
+        if let Err(e) = &outcome {
+            service.failed_unrun(&sender, &id, &e.error);
+        }
         let failed = outcome.is_err();
         let response = response_of(client, &headers, describe_only, always_transfers, outcome);
         running.ended(Answer::of(response).await, failed);
     });
+    if detaches {
+        waiter.detach();
+        return held::detached(&query_id);
+    }
+    waited(&state, client, waiter, &query_id, async_exec).await
+}
+
+/// The answer to the request whose statement `waiter` waits for.
+async fn waited(
+    state: &AppState,
+    client: Client,
+    waiter: Waiter,
+    query_id: &str,
+    async_exec: bool,
+) -> Response {
     let gone = || error_response(client, &SfError::internal("statement task failed"), None);
     match waiter.answer(Some(state.held.within())).await {
         Ok(answer) => {
             waiter.delivered();
             answer.unwrap_or_else(gone)
         }
-        // A request that asked not to wait is answered when its statement has ended, as
-        // before: its driver doesn't ask for the result of one that is in progress.
+        // A request that asked not to wait and wasn't detached, and every request once
+        // the server is stopping, is answered when its statement has ended.
         Err(Elapsed) if async_exec || state.held.is_stopping() => {
             let answer = waiter.answer(None).await.ok().flatten();
             waiter.delivered();
             answer.unwrap_or_else(gone)
         }
-        Err(Elapsed) => held::in_progress(&query_id),
+        Err(Elapsed) => held::in_progress(query_id),
     }
 }
 
@@ -276,8 +312,13 @@ async fn resent(
     client: Client,
     token: &str,
     query_id: &str,
+    detaches: bool,
     async_exec: bool,
 ) -> Response {
+    if detaches && let Ok(Some(QueryStatus::Running)) = state.service.query_status(token, query_id)
+    {
+        return held::detached(query_id);
+    }
     let limit = (!async_exec && !state.held.is_stopping()).then(|| state.held.within());
     if let Ok((_, user)) = state.service.identify(token)
         && let Some(answer) = state.held.answer(query_id, &user, limit).await
@@ -416,8 +457,8 @@ fn abort_response(client: Client, aborted: snowmock_core::SfResult<bool>) -> Res
     }
 }
 
-/// `GET /monitoring/queries/{id}`: how a statement ended. Drivers ask after
-/// an asynchronous one, which here has ended by the time it is answered.
+/// `GET /monitoring/queries/{id}`: whether a statement runs, or how it ended.
+/// Drivers ask after an asynchronous one.
 pub(crate) async fn query_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -428,6 +469,7 @@ pub(crate) async fn query_status(
     let status = session_token(&headers).and_then(|t| state.service.query_status(t, &id));
     let queries = match status {
         Ok(None) => vec![],
+        Ok(Some(QueryStatus::Running)) => vec![json!({"id": id, "status": "RUNNING"})],
         Ok(Some(QueryStatus::Succeeded)) => vec![json!({"id": id, "status": "SUCCESS"})],
         Ok(Some(QueryStatus::Failed(error))) => {
             sql_state = Some(error.sqlstate.clone());
@@ -516,16 +558,18 @@ pub(crate) async fn session(
         Ok(token) => token.to_string(),
         Err(e) => return error_response(client, &e, None),
     };
+    // Nobody waits for a statement that was sent asynchronously, and neither does the
+    // client that logs out.
+    let mut detached = false;
     if let Ok((session, _)) = state.service.identify(&token) {
         state.held.forget_session(session);
+        detached = state.service.runs_detached(session);
     }
     // It waits for a running statement, and removes files.
     let service = state.service.clone();
     // Its open transaction is undone.
     let open = state.open.statement("ROLLBACK");
-    // A task of its own: a session that is taken out is also ended when the client gives
-    // the request up.
-    let closed = tokio::spawn(async move {
+    let mut closed = Box::pin(async move {
         let _open = open;
         let Some(closing) = service.closing(&token).await? else {
             return Ok(());
@@ -533,9 +577,24 @@ pub(crate) async fn session(
         tokio::task::spawn_blocking(move || service.end(closing))
             .await
             .unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}"))))
-    })
-    .await;
-    match closed.unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}")))) {
+    });
+    // Its first poll, where the session stops being one, is here.
+    let first = poll_fn(|context| Poll::Ready(closed.as_mut().poll(context))).await;
+    // A task of its own: a session that is taken out is also ended when the client gives
+    // the request up.
+    let closed = tokio::spawn(async move {
+        match first {
+            Poll::Ready(closed) => closed,
+            Poll::Pending => closed.await,
+        }
+    });
+    if detached {
+        return Json(Envelope::empty_ok()).into_response();
+    }
+    match closed
+        .await
+        .unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}"))))
+    {
         Ok(()) => Json(Envelope::empty_ok()).into_response(),
         Err(e) => error_response(client, &e, None),
     }

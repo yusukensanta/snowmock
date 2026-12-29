@@ -83,7 +83,14 @@ impl Service {
         };
         session.running_file = true;
         let mut last = Err(QueryError::from(SfError::internal("no statement")));
-        for statement in statements {
+        // The request's query id is that of the last statement, whose result the
+        // request has. One that fails before it leaves the id unused.
+        let mut own = session.next_id.take();
+        let mut statements = statements.into_iter().peekable();
+        while let Some(statement) = statements.next() {
+            if statements.peek().is_none() {
+                session.next_id = own.take();
+            }
             last = self
                 .run_in(session, None, &statement.text, &BTreeMap::new(), None, mode)
                 .map_err(|mut failed| {
