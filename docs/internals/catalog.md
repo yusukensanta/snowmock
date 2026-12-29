@@ -107,7 +107,7 @@ Not verified against Snowflake: the statement type id of a clone (snowmock repor
 
 ## `CREATE SCHEMA … CLONE` and `CREATE DATABASE … CLONE`
 
-`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself.
+`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself. Everything that the clone has is created in one transaction of the metadata store: with a data directory, after a failure or a killed server none of it is there, and with `OR REPLACE` the old schema or database stays ([micro-partitions](micro-partitions.md#a-server-that-stops-while-a-statement-runs)). Calls of the store from other sessions wait until it is written.
 
 Recorded 2026-12-26 for a schema:
 

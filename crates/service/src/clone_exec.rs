@@ -194,8 +194,11 @@ impl CatalogExec<'_> {
             transient,
             retention_days: kept_days(contents[0].schema.retention_days, transient),
         };
-        let created = self.store.create_schema(schema, clone.mode)?;
-        self.fill(contents, &moved, transient, &grants)?;
+        let created = self.make(|| {
+            let created = self.store.create_schema(schema, clone.mode)?;
+            self.fill(contents, &moved, transient, &grants)?;
+            Ok(created)
+        })?;
         self.context.database = Some(database);
         self.context.schema = Some(name.clone());
         Ok(Self::created(created, "Schema", &name))
@@ -242,33 +245,49 @@ impl CatalogExec<'_> {
             transient: clone.transient,
             retention_days: kept_days(source.retention_days, clone.transient),
         };
-        let created = self.store.create_database(database, clone.mode)?;
-        for schema in contents.iter().map(|c| &c.schema) {
-            let new = Schema {
-                database: name.to_string(),
-                created_on: self.now,
-                owner: self.context.role.clone(),
-                transient: clone.transient || schema.transient,
-                retention_days: kept_days(
-                    schema.retention_days,
-                    clone.transient || schema.transient,
-                ),
-                ..schema.clone()
-            };
-            self.store.create_schema(new, CreateMode::Fail)?;
-            // A schema is inside what is cloned, so it keeps its grants.
-            self.regrant(
-                &grants,
-                &schema.owner,
-                &grant::schema_key(from, &schema.name),
-                &grant::schema_key(name, &schema.name),
-            )?;
-        }
         let public = contents.iter().any(|c| c.schema.name == PUBLIC);
-        self.fill(contents, &moved, clone.transient, &grants)?;
+        let created = self.make(|| {
+            let created = self.store.create_database(database, clone.mode)?;
+            for schema in contents.iter().map(|c| &c.schema) {
+                let new = Schema {
+                    database: name.to_string(),
+                    created_on: self.now,
+                    owner: self.context.role.clone(),
+                    transient: clone.transient || schema.transient,
+                    retention_days: kept_days(
+                        schema.retention_days,
+                        clone.transient || schema.transient,
+                    ),
+                    ..schema.clone()
+                };
+                self.store.create_schema(new, CreateMode::Fail)?;
+                // A schema is inside what is cloned, so it keeps its grants.
+                self.regrant(
+                    &grants,
+                    &schema.owner,
+                    &grant::schema_key(from, &schema.name),
+                    &grant::schema_key(name, &schema.name),
+                )?;
+            }
+            self.fill(contents, &moved, clone.transient, &grants)?;
+            Ok(created)
+        })?;
         self.context.database = Some(name.to_string());
         self.context.schema = public.then(|| PUBLIC.to_string());
         Ok(Self::created(created, "Database", name))
+    }
+
+    /// Makes a clone with all that it has, or nothing when a part fails or
+    /// the server ends in the middle.
+    fn make(&self, work: impl FnOnce() -> SfResult<Created>) -> SfResult<Created> {
+        let (mut work, mut created) = (Some(work), None);
+        self.store.atomically(&mut || {
+            if let Some(work) = work.take() {
+                created = Some(work()?);
+            }
+            Ok(())
+        })?;
+        created.ok_or_else(|| SfError::internal("a clone was not made"))
     }
 
     /// What a clone of `schema` will have.
@@ -466,6 +485,6 @@ impl CatalogExec<'_> {
         if copied.is_empty() {
             return Ok(());
         }
-        self.store.grant(copied)
+        self.store.grant_permanent(copied)
     }
 }

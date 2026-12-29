@@ -57,6 +57,8 @@ fails with `000604`.
 - A statement that is being planned runs on until it is planned.
 - Reading the files of a `COPY INTO <table>` is not interrupted; the load is then not
   committed.
+- A `COPY INTO <location>` that has begun to write its files writes all of them. On Snowflake
+  the cancel stops it, and the files written by then stay (recorded).
 - The time of `STATEMENT_TIMEOUT_IN_SECONDS` begins when the statement gets its session,
   so the wait for an earlier statement of it doesn't count, and neither does a large
   statement's wait for its turn before that. A turn that is waited for later counts: in a
@@ -67,8 +69,6 @@ fails with `000604`.
 - One that has already changed something runs to its end, however long it takes.
 - In a block, the timeout is that of the whole request; `ALTER SESSION` inside it doesn't
   set one for the statements that follow, as it does on Snowflake.
-- A driver that sends a request again with its `requestId` runs the statement again
-  ([#1257](https://github.com/yusukensanta/snowmock/issues/1257)).
 - The value of a warehouse counts, as Snowflake documents; not recorded.
 - `SYSTEM$CANCEL_ALL_QUERIES` in a block of the session it names doesn't cancel the block;
   Snowflake cancels it too (recorded).
