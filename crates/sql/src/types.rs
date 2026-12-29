@@ -21,6 +21,62 @@ fn invalid(text: &str) -> SfError {
     )
 }
 
+/// Whether `e` refuses a `NUMBER` for its precision or scale.
+pub(crate) fn no_number(e: &SfError) -> bool {
+    matches!(&*e.code, "001811" | "001812" | "000922")
+}
+
+/// The `NUMBER` of the precision and scale in `args`, which `text` writes. Outside their
+/// ranges they are refused as on Snowflake (recorded 2026-12-29), which doesn't give the
+/// place in the statement here.
+///
+/// Snowflake also refuses a scale of 38, with the message used here. snowmock takes it, as
+/// the engine works out such a scale, for one for an `AVG`, and writes it in the casts of
+/// the values that it keeps.
+fn number(args: &str, text: &str) -> SfResult<SfType> {
+    let mut args = args.split(',').map(str::trim).filter(|a| !a.is_empty());
+    let mut next = |default: u8| {
+        args.next().map_or(Ok(i128::from(default)), |a| {
+            a.parse::<i128>().map_err(|_| invalid(text))
+        })
+    };
+    let precision = next(MAX_NUMBER_PRECISION)?;
+    let scale = next(0)?;
+    if args.next().is_some() {
+        return Err(invalid(text));
+    }
+    let outside = |code: &str, what: &str, n: i128, most: u8| {
+        let sign = if n < 0 { "-" } else { "" };
+        let n = grouped(u64::try_from(n.unsigned_abs()).unwrap_or(u64::MAX));
+        SfError::new(
+            code,
+            "42601",
+            format!(
+                "SQL compilation error: error line 0 at position 0\nInvalid number {what}: \
+                 {sign}{n}. Must be between 0 and {most}."
+            ),
+        )
+    };
+    let within = |n: i128, most: u8| u8::try_from(n).ok().filter(|n| *n <= most);
+    let precision = within(precision, MAX_NUMBER_PRECISION)
+        .ok_or_else(|| outside("001811", "precision", precision, MAX_NUMBER_PRECISION))?;
+    let scale = within(scale, MAX_NUMBER_PRECISION)
+        .ok_or_else(|| outside("001812", "scale", scale, MAX_NUMBER_PRECISION - 1))?;
+    if precision == 0 {
+        return Err(invalid(text));
+    }
+    if scale > precision {
+        return Err(SfError::new(
+            "000922",
+            "42601",
+            format!(
+                "SQL compilation error:\ninvalid data type specification ({scale}>{precision})"
+            ),
+        ));
+    }
+    Ok(SfType::Number { precision, scale })
+}
+
 /// `length` if it is between 1 and `longest`; otherwise the error `code`, which
 /// calls it `what` (recorded 2026-12-26). The place in the statement isn't known.
 fn bounded(length: u64, longest: u32, code: &str, what: &str) -> SfResult<u32> {
@@ -61,14 +117,29 @@ fn grouped(n: u64) -> String {
 }
 
 /// Fails if a cast in `tree` is to a string or binary type of a length that
-/// there isn't.
+/// there isn't, or to a number of a precision or scale that there isn't.
 ///
 /// # Errors
-/// `001810` for a string and `001816` for bytes.
+/// `001810` for a string and `001816` for bytes; `001811`, `001812` and `000922`
+/// for a number.
 pub(crate) fn check_casts(tree: &impl Visit) -> SfResult<()> {
+    refused_cast(tree, |e| {
+        matches!(&*e.code, "001810" | "001816") || no_number(e)
+    })
+}
+
+/// [`check_casts`] for numbers only, for a view's query and a `COPY` transformation.
+///
+/// # Errors
+/// `001811`, `001812` and `000922`.
+pub(crate) fn check_numbers(tree: &impl Visit) -> SfResult<()> {
+    refused_cast(tree, no_number)
+}
+
+fn refused_cast(tree: &impl Visit, refuses: fn(&SfError) -> bool) -> SfResult<()> {
     let checked = visit_expressions(tree, |expr| match expr {
         Expr::Cast { data_type, .. } => match sf_type(&data_type.to_string()) {
-            Err(e) if matches!(&*e.code, "001810" | "001816") => ControlFlow::Break(e),
+            Err(e) if refuses(&e) => ControlFlow::Break(e),
             _ => ControlFlow::Continue(()),
         },
         _ => ControlFlow::Continue(()),
@@ -100,6 +171,9 @@ pub fn sf_type(text: &str) -> SfResult<SfType> {
         Some((n, rest)) => (n.trim(), rest.trim_end_matches(')')),
         None => (core.trim(), ""),
     };
+    if matches!(name, "NUMBER" | "DECIMAL" | "DEC" | "NUMERIC") && tz.is_none() {
+        return number(args, text);
+    }
     let nums: Vec<u64> = if args.is_empty() {
         Vec::new()
     } else {
@@ -118,14 +192,6 @@ pub fn sf_type(text: &str) -> SfResult<SfType> {
     let ty = match (name, tz) {
         ("INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT", None) => {
             SfType::INTEGER
-        }
-        ("NUMBER" | "DECIMAL" | "DEC" | "NUMERIC", None) => {
-            let precision = small(0, MAX_NUMBER_PRECISION)?;
-            let scale = small(1, 0)?;
-            if precision == 0 || precision > MAX_NUMBER_PRECISION || scale > precision {
-                return Err(invalid(text));
-            }
-            SfType::Number { precision, scale }
         }
         ("FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL", None) => {
             SfType::Float

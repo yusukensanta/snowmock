@@ -55,6 +55,7 @@ mod nan;
 mod number_conversions;
 mod number_formats;
 mod number_formats_written;
+mod number_types;
 mod old_routines;
 mod one_name;
 mod order_by_alias;

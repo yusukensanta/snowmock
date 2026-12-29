@@ -409,7 +409,13 @@ pub(crate) fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> 
             });
         }
         let default = if default.is_some() { "DEFAULT " } else { "" };
-        types.push(sf_type(ty_text).map_or_else(
+        let ty = sf_type(ty_text);
+        if let Err(e) = &ty
+            && crate::types::no_number(e)
+        {
+            return Err(e.clone());
+        }
+        types.push(ty.map_or_else(
             |_| ty_text.to_ascii_uppercase(),
             |t| {
                 t.to_string()
@@ -511,6 +517,7 @@ fn routine_details(mut c: Cursor<'_>) -> RoutineDetails {
     let mut comment = None;
     let mut unwritten = None;
     let mut repositories = Vec::new();
+    let mut refused = None;
     let mut put = |key: &str, value: String| {
         details.insert(key.to_string(), value);
     };
@@ -520,8 +527,12 @@ fn routine_details(mut c: Cursor<'_>) -> RoutineDetails {
             "RETURNS" if c.eat(&["NULL"]) => put(routine::NULL_CALL, "FALSE".into()),
             "STRICT" => put(routine::NULL_CALL, "FALSE".into()),
             "RETURNS" if c.eat(&["TABLE"]) => {
-                let Ok(columns) = arguments(&mut c, true) else {
-                    break;
+                let columns = match arguments(&mut c, true) {
+                    Ok(columns) => columns,
+                    Err(e) => {
+                        refused = Some(e).filter(crate::types::no_number);
+                        break;
+                    }
                 };
                 put(routine::RETURNS, format!("TABLE {}", columns.named));
                 put(routine::COLUMNS, columns.parameters);
@@ -535,6 +546,7 @@ fn routine_details(mut c: Cursor<'_>) -> RoutineDetails {
                     // `TIMESTAMP(3) WITH TIME ZONE`.
                     type_words(&mut c, &mut ty);
                 }
+                refused = sf_type(&ty).err().filter(crate::types::no_number);
                 put(routine::RETURNS, returned_type(&ty));
             }
             "LANGUAGE" => {
@@ -592,6 +604,7 @@ fn routine_details(mut c: Cursor<'_>) -> RoutineDetails {
         details,
         comment,
         unwritten,
+        refused,
     }
 }
 
@@ -601,6 +614,8 @@ struct RoutineDetails {
     comment: Option<String>,
     /// The first clause that none of the facts is kept of.
     unwritten: Option<String>,
+    /// Why a type after `RETURNS` is no type.
+    refused: Option<SfError>,
 }
 
 /// The facts to store of a routine, with whether there is a clause that none is
@@ -611,6 +626,14 @@ pub(crate) fn facts(c: Cursor<'_>) -> (BTreeMap<String, String>, Option<String>)
     let unwritten = found.unwritten.unwrap_or_default();
     details.insert(routine::UNWRITTEN.to_string(), unwritten);
     (details, found.comment)
+}
+
+/// [`facts`] of a routine that is created: a type after `RETURNS` has to be one.
+fn checked_facts(c: Cursor<'_>) -> SfResult<(BTreeMap<String, String>, Option<String>)> {
+    match routine_details(c.clone()).refused {
+        Some(refused) => Err(refused),
+        None => Ok(facts(c)),
+    }
 }
 
 /// The tokens of `text` with their places in it.
@@ -984,7 +1007,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         let mut comment = properties.remove("COMMENT");
         if ty.signature {
-            let (details, written) = facts(c.clone());
+            let (details, written) = checked_facts(c.clone())?;
             let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
             // What Snowpark's `udf.register` and `sproc.register` make for the
             // session: it could only be called, which snowmock can't do.
