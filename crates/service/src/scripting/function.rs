@@ -121,6 +121,7 @@ impl Function {
         let mut session = Session {
             running: snowmock_core::cancel::current(),
             next_id: None,
+            ahead: crate::running::Ahead::default(),
             part_of_a_statement: true,
             id: 0,
             account: self.account.clone(),

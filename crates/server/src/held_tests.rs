@@ -297,7 +297,8 @@ async fn ended(server: &Server, token: &str, id: &str) -> Value {
         let url = format!("/monitoring/queries/{id}");
         let answer = parsed(&server.get(&url, token).await);
         let query = answer["data"]["queries"][0].clone();
-        if query["status"] != "RUNNING" {
+        // One that never ran has no status for an instant.
+        if query["status"] != "RUNNING" && !query.is_null() {
             return query;
         }
         tokio::task::yield_now().await;
@@ -375,6 +376,54 @@ fn an_asynchronous_request_that_is_sent_again_runs_once() {
             .whole(&token, "select count(*) from d.public.t")
             .await;
         assert_eq!(parsed(&count)["data"]["rowset"], json!([["1"]]));
+    });
+}
+
+/// Its client didn't wait for it, so it doesn't wait to log out either.
+#[test]
+fn a_logout_does_not_wait_for_an_asynchronous_statement() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let other = server.login("alice").await;
+        let held = server.held(&token).await;
+        let id = detached(&server, &token, "/queries/v1/query-request", "select 1").await;
+        let closed = server.post("/session?delete=true", &token, json!({})).await;
+        assert_eq!(closed["success"], true, "{closed}");
+        drop(held);
+        assert_eq!(ended(&server, &other, &id).await["status"], "SUCCESS");
+    });
+}
+
+/// A cancel on the same session doesn't wait for what it is to cancel.
+#[test]
+fn a_session_cancels_its_own_asynchronous_statement() {
+    run(async {
+        let server = Server::new();
+        let token = server.login("alice").await;
+        let uri = "/queries/v1/query-request";
+        for cancel in ["query", "all"] {
+            let held = server.held(&token).await;
+            let id = detached(&server, &token, uri, "select 1").await;
+            let sql = if cancel == "query" {
+                format!("select system$cancel_query('{id}')")
+            } else {
+                let (session, _) = server.service.identify(&token).unwrap();
+                format!("select system$cancel_all_queries({session})")
+            };
+            // Sent while the session is held: it cancels before its turn.
+            let sent = server.start(&token, &sql, cancel).await;
+            assert_eq!(ended(&server, &token, &id).await["errorCode"], "000604");
+            drop(held);
+            let answer = parsed(&server.result(&sent, &token).await);
+            let said = if cancel == "query" {
+                format!("query [{id}] terminated.")
+            } else {
+                // The statement, and the request that holds the session here.
+                "2 cancelled.".to_string()
+            };
+            assert_eq!(answer["data"]["rowset"], json!([[said]]), "{answer}");
+        }
     });
 }
 

@@ -213,11 +213,13 @@ impl Service {
                     "TABLE(<procedure>) with a variable or bind, or only described",
                 ));
             }
-            let out = self
-                .script(session, mode, |session| {
-                    self.answer_of(session, &found.call, &BTreeMap::new(), mode, true)
-                })
-                .map_err(|failed| failed.error)?;
+            // The request's query id is the whole statement's, not the call's.
+            let own = session.next_id.take();
+            let out = self.script(session, mode, |session| {
+                self.answer_of(session, &found.call, &BTreeMap::new(), mode, true)
+            });
+            session.next_id = own;
+            let out = out.map_err(|failed| failed.error)?;
             let scan = format!("RESULT_SCAN('{}')", out.query_id);
             let changed = changed.get_or_insert_with(|| sql.to_string());
             // The columns of a `RESULT_SCAN` keep their names (recorded), those of a

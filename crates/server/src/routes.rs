@@ -147,6 +147,12 @@ pub(crate) async fn login(
     }
 }
 
+/// Whether `sql` is a `PUT` or a `GET`, which the driver carries out with the answer.
+fn moves_files(sql: &str) -> bool {
+    let word = open::first_word(sql);
+    ["PUT", "GET"].iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// `POST /queries/v1/query-request`
 pub(crate) async fn query(
     State(state): State<AppState>,
@@ -179,9 +185,7 @@ pub(crate) async fn query(
         Err(e) => return error_response(client, &e, None),
     };
     let sql = req.sql_text;
-    // A `PUT` or a `GET` is the driver's to carry out, with the answer.
-    let word = open::first_word(&sql);
-    let moves_files = ["PUT", "GET"].iter().any(|w| word.eq_ignore_ascii_case(w));
+    let moves_files = moves_files(&sql);
     let always_transfers = client.always_transfers(&sql);
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
@@ -201,10 +205,12 @@ pub(crate) async fn query(
     };
     let sent_as = query.request_id.clone().map(|id| (session, id));
     // Before the statement waits, so that it can be cancelled meanwhile.
-    let admitted = match state.service.admit(token, query.request_id.as_deref()) {
+    let mut admitted = match state.service.admit(token, query.request_id.as_deref()) {
         Ok(admitted) => admitted,
         Err(e) => return error_response(client, &e, None),
     };
+    // Not once the server is stopping: it takes no connection to be asked on.
+    let detaches = async_exec && !describe_only && !moves_files && !state.held.is_stopping();
     let open = state.open.statement(&sql);
     let request = run::Request {
         token: token.to_string(),
@@ -220,7 +226,15 @@ pub(crate) async fn query(
         && let Some(first) = state.held.claim(sent_as, &query_id, query.is_resent())
     {
         drop((admitted, open));
-        return resent(&state, client, token, &first, async_exec).await;
+        return resent(&state, client, token, &first, detaches, async_exec).await;
+    }
+    if !describe_only {
+        state
+            .service
+            .cancel_ahead(token, &mut admitted, &request.sql);
+    }
+    if detaches {
+        admitted.detach();
     }
     let mut statement = Box::pin(run::statement(
         state.service.clone(),
@@ -228,8 +242,6 @@ pub(crate) async fn query(
         admitted,
         request,
     ));
-    // Not once the server is stopping: it takes no connection to be asked on.
-    let detaches = async_exec && !describe_only && !moves_files && !state.held.is_stopping();
     let (running, waiter) = state.held.add(&query_id, user);
     // Its first poll, where it takes its place in its session, is here.
     let first = poll_fn(|context| Poll::Ready(statement.as_mut().poll(context))).await;
@@ -300,11 +312,10 @@ async fn resent(
     client: Client,
     token: &str,
     query_id: &str,
+    detaches: bool,
     async_exec: bool,
 ) -> Response {
-    if async_exec
-        && !state.held.is_stopping()
-        && let Ok(Some(QueryStatus::Running)) = state.service.query_status(token, query_id)
+    if detaches && let Ok(Some(QueryStatus::Running)) = state.service.query_status(token, query_id)
     {
         return held::detached(query_id);
     }
@@ -547,16 +558,18 @@ pub(crate) async fn session(
         Ok(token) => token.to_string(),
         Err(e) => return error_response(client, &e, None),
     };
+    // Nobody waits for a statement that was sent asynchronously, and neither does the
+    // client that logs out.
+    let mut detached = false;
     if let Ok((session, _)) = state.service.identify(&token) {
         state.held.forget_session(session);
+        detached = state.service.runs_detached(session);
     }
     // It waits for a running statement, and removes files.
     let service = state.service.clone();
     // Its open transaction is undone.
     let open = state.open.statement("ROLLBACK");
-    // A task of its own: a session that is taken out is also ended when the client gives
-    // the request up.
-    let closed = tokio::spawn(async move {
+    let mut closed = Box::pin(async move {
         let _open = open;
         let Some(closing) = service.closing(&token).await? else {
             return Ok(());
@@ -564,9 +577,24 @@ pub(crate) async fn session(
         tokio::task::spawn_blocking(move || service.end(closing))
             .await
             .unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}"))))
-    })
-    .await;
-    match closed.unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}")))) {
+    });
+    // Its first poll, where the session stops being one, is here.
+    let first = poll_fn(|context| Poll::Ready(closed.as_mut().poll(context))).await;
+    // A task of its own: a session that is taken out is also ended when the client gives
+    // the request up.
+    let closed = tokio::spawn(async move {
+        match first {
+            Poll::Ready(closed) => closed,
+            Poll::Pending => closed.await,
+        }
+    });
+    if detached {
+        return Json(Envelope::empty_ok()).into_response();
+    }
+    match closed
+        .await
+        .unwrap_or_else(|e| Err(SfError::internal(format!("closing a session: {e}"))))
+    {
         Ok(()) => Json(Envelope::empty_ok()).into_response(),
         Err(e) => error_response(client, &e, None),
     }

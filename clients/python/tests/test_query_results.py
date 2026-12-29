@@ -70,6 +70,34 @@ def test_an_asynchronous_query_runs_after_its_answer(conn, connect):
     assert cancelled.value.errno == 604
 
 
+def test_an_asynchronous_query_is_cancelled_by_its_own_session(conn):
+    """As Snowpark's ``AsyncJob.cancel()`` does it."""
+    cur = conn.cursor()
+    query_id = cur.execute_async(ENDLESS)["queryId"]
+    said = conn.cursor().execute(f"select system$cancel_query('{query_id}')")
+    assert said.fetchone() == (f"query [{query_id}] terminated.",)
+    assert conn.is_an_error(conn.get_query_status(query_id))
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["select 1/0 from table(p())", "execute immediate $$ begin return 1/0; end $$"],
+)
+def test_an_asynchronous_id_is_the_whole_statements(conn, sql):
+    cur = conn.cursor()
+    cur.execute("create database if not exists async_ids")
+    cur.execute("use schema async_ids.public")
+    cur.execute(
+        "create or replace temporary procedure p() returns table (a int) language sql"
+        " as $$ declare r resultset default (select 1 as a); begin return table(r); end $$"
+    )
+    query_id = cur.execute_async(sql)["queryId"]
+    with pytest.raises(DatabaseError):
+        cur.get_results_from_sfqid(query_id)
+        cur.fetchall()
+    assert conn.is_an_error(conn.get_query_status(query_id))
+
+
 def test_an_asynchronous_query_fails_when_it_is_read(conn):
     cur = conn.cursor()
     query_id = cur.execute_async("select 1/0")["queryId"]

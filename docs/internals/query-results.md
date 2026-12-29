@@ -31,7 +31,7 @@ The connectors can fetch a result by its id without running a statement. What th
 
 A driver sends a statement with `asyncExec`, takes its id, asks `GET /monitoring/queries/{id}` until it has ended, and reads the result with `RESULT_SCAN`. `collect_nowait`, `block=False`, `to_pandas_batches` and `to_local_iterator` of Snowpark do that. snowmock does the same (#1201): a request with `asyncExec` is answered with the code `333334`, the query id and a `getResultUrl`, and the statement runs on. The status is `RUNNING` while it runs or waits for its session, then `SUCCESS` or `FAILED_WITH_ERROR`, for the statements of the same user; an unknown id has none. A statement that never ran, cancelled while it waited or refused because too many waited, is `FAILED_WITH_ERROR` too. The code is what the Python and Node.js drivers read as detached; **Snowflake's answer to this request is not recorded** (`scripts/record/driver.py --part slow` sends it). A `PUT`, a `GET` and a request that only describes are answered when they have ended, as is every request once the server is stopping.
 
-The statements of one session run one after the other, so one that follows an asynchronous one on the same session waits for it.
+The statements of one session run one after the other, so one that follows an asynchronous one on the same session waits for it, except a `SELECT` of `SYSTEM$CANCEL_QUERY` or `SYSTEM$CANCEL_ALL_QUERIES` ([cancel](cancel.md)). A logout doesn't wait for it: the session is closed when the statement has ended.
 
 ## A statement that takes long
 
@@ -43,7 +43,7 @@ snowmock does the same (`server/src/held.rs`): the statement runs on, and the an
 
 A driver that got no answer sends its request again, with the same `requestId` and `retryCount` (the SQL API: `retry=true`); Snowflake doesn't run a statement that has run already ([SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests); what it answers to a driver is not recorded).
 
-snowmock remembers the `requestId` of the latest 10,000 requests, per session, until the session is closed (one of at most 128 characters; drivers send a UUID). A request with the mark of a retry whose `requestId` it remembers runs nothing: it is told that the first one still runs, or gets its answer or error. Where only the result is left, it is the one `GET /queries/{id}/result` has; where that wasn't kept either (over 64 MiB, or old), the request fails with `SNOWMOCK-0005`. A request that only described, moved files (`PUT`, `GET`), or never ran (`SNOWMOCK-0003`) runs as usual, and so does one without the mark.
+snowmock remembers the `requestId`s of the latest 10,000 requests, counted over all sessions together, each with the session that sent it and until that session is closed (one of at most 128 characters; drivers send a UUID). A request with the mark of a retry whose `requestId` it remembers runs nothing: it is told that the first one still runs, or gets its answer or error. Where only the result is left, it is the one `GET /queries/{id}/result` has; where that wasn't kept either (over 64 MiB, or old), the request fails with `SNOWMOCK-0005`. A request that only described, moved files (`PUT`, `GET`), or never ran (`SNOWMOCK-0003`) runs as usual, and so does one without the mark.
 
 ## Differences
 

@@ -75,9 +75,10 @@ fails with `000604`.
 - Both functions take only literals, in a `SELECT` without `FROM` or in `SET`.
 - A statement that has already changed something is counted and answered as cancelled, and
   runs to its end; a block, a procedure or a script file then stops at its next statement.
-- A statement sent on the session that it is to cancel waits for that session like any
-  other, so it can't cancel what runs there; on Snowflake statements of one session run at
-  once. Use another session, or the driver's abort.
+- A statement waits for the one before it on its session, where Snowflake runs them at
+  once. A `SELECT` of `SYSTEM$CANCEL_QUERY` or `SYSTEM$CANCEL_ALL_QUERIES` cancels what it
+  names of its own session before it waits, and then answers; in another statement, such
+  as `SET` or a block, they can't cancel what runs on their own session.
 - A statement that fails after such a function has run doesn't undo the cancel (not
   recorded).
 - A function whose body is a block can't call either function (`SNOWMOCK-0001`).
