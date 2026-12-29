@@ -935,3 +935,66 @@ fn frames_of_months_whose_start_is_never_behind_their_end() {
         assert!(done.is_ok(), "{frame}: {:?}", done.err().map(|e| e.error));
     }
 }
+
+/// snowmock has no interval type yet, so a difference of two timestamps is read as
+/// nothing else, where it used to be the engine's text or its nanoseconds (#1281).
+#[test]
+fn a_difference_of_timestamps_is_read_as_nothing_else() {
+    let (svc, token) = session();
+    column(&svc, &token, "create database d");
+    column(&svc, &token, "use schema d.public");
+    column(
+        &svc,
+        &token,
+        "create table t (a timestamp_ntz, b timestamp_ntz, s string)",
+    );
+    column(
+        &svc,
+        &token,
+        "insert into t (a, b) values ('2024-01-02', '2024-01-01')",
+    );
+    for sql in [
+        "select (a - b)::varchar from t",
+        "select cast(a - b as string) from t",
+        "select try_cast(a - b as string) from t",
+        "select (a - b)::number from t",
+        "select to_varchar(a - b) from t",
+        "select to_char(a - b) from t",
+        "select (a - b) || 'x' from t",
+        "select concat(a - b, 'x') from t",
+        "select length(a - b) from t",
+        "select hex_encode(a - b) from t",
+        "select listagg(a - b) from t",
+        "select max(a - b)::varchar from t",
+        "select coalesce(a - b, a - b)::varchar from t",
+        "select x::varchar from (select a - b as x from t)",
+        "select (a::timestamp_ltz - b::timestamp_ltz)::varchar from t",
+        "insert into t (s) select a - b from t",
+        "update t set s = a - b",
+        "select ('2024-01-02'::timestamp - '2024-01-01'::timestamp)::varchar",
+    ] {
+        let error = svc.execute(&token, sql).err().map(|e| e.error);
+        assert_eq!(
+            error.map(|e| e.code),
+            Some("SNOWMOCK-0001".to_string()),
+            "{sql}"
+        );
+    }
+    // Two differences can still be compared, and date arithmetic is as it was.
+    assert_eq!(
+        column(
+            &svc,
+            &token,
+            "select ((a - b) = (a - b))::varchar from t where a is not null"
+        ),
+        ["true"]
+    );
+    assert_eq!(
+        column(
+            &svc,
+            &token,
+            "select ('2024-01-03'::date - '2024-01-01'::date)::varchar"
+        ),
+        ["2"]
+    );
+}

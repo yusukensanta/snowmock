@@ -343,6 +343,28 @@ impl AnalyzerRule for Rule {
     }
 }
 
+/// The functions that give an argument back as it is, or only count it.
+const GIVES_BACK: [&str; 9] = [
+    "coalesce",
+    "count",
+    "first_value",
+    "lag",
+    "last_value",
+    "lead",
+    "max",
+    "min",
+    "nvl",
+];
+
+/// snowmock has no interval type, so the difference of two timestamps is the
+/// engine's own, which no result can have and which reads as something else
+/// than on Snowflake (#1281).
+fn refused_difference(ty: &DataType) -> Result<()> {
+    Err(DataFusionError::External(Box::new(SfError::not_supported(
+        &format!("result type {ty}"),
+    ))))
+}
+
 fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
     let refused = |what: String| {
         Err(DataFusionError::External(Box::new(SfError::not_supported(
@@ -354,6 +376,9 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
             let to = field.data_type();
             let bytes = to.is_bytes() || matches!(to, DataType::FixedSizeBinary(_));
             let from = expr.type_of(schema)?;
+            if matches!(from, DataType::Duration(_)) && from != *to {
+                return refused_difference(&from);
+            }
             if bytes && from != *to && Stamp::of(&from).is_some() && Stamp::of(to).is_none() {
                 return refused("a timestamp in place of a BINARY".into());
             }
@@ -377,6 +402,16 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
         }
         _ => return Ok(()),
     };
+    // A function gives back a difference of timestamps at most; one that reads
+    // it would read the engine's text or its nanoseconds.
+    if !GIVES_BACK.contains(&name) {
+        for arg in args {
+            let ty = arg.type_of(schema)?;
+            if matches!(ty, DataType::Duration(_)) {
+                return refused_difference(&ty);
+            }
+        }
+    }
     if name.starts_with("snowmock_") || TAKES.contains(&name) {
         return Ok(());
     }

@@ -136,6 +136,14 @@ pub(crate) fn check_types<'a>(
         if field.data_type().is_null() {
             continue;
         }
+        // A column can't hold the difference of two timestamps, which the engine
+        // would write as its own text or number (#1281).
+        if matches!(field.data_type(), DataType::Duration(_)) {
+            return Err(SfError::not_supported(format!(
+                "result type {}",
+                field.data_type()
+            )));
+        }
         // A type that snowmock has no name for is left to the conversion.
         let Ok(ty) = sf_type_of(field.data_type()) else {
             continue;
