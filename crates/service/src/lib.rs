@@ -731,6 +731,17 @@ impl Bind {
             },
             // A NULL without a type (Python, JDBC).
             "ANY" if value.is_none() => SfType::TEXT,
+            // As recorded (#1361), Snowflake takes no value of these, only a NULL of
+            // the latter two. An array of them isn't recorded.
+            "OBJECT" if value.is_none() && self.array.is_none() => SfType::Object,
+            "ARRAY" if value.is_none() && self.array.is_none() => SfType::Array,
+            semi @ ("VARIANT" | "OBJECT" | "ARRAY") if self.array.is_none() => {
+                return Err(SfError::new(
+                    "002040",
+                    "42601",
+                    format!("SQL compilation error:\nUnsupported data type '{semi}'."),
+                ));
+            }
             other => return Err(SfError::not_supported(format!("bind type {other}"))),
         };
         let Some(text) = value else {
@@ -11146,7 +11157,7 @@ mod tests {
                 &[(1, Bind::new("VARIANT", Some("{}")))].into(),
             )
             .unwrap_err();
-        assert_eq!(err.error.code, "SNOWMOCK-0001");
+        assert_eq!(err.error.code, "002040");
     }
 
     #[test]

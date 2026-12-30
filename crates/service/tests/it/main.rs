@@ -85,6 +85,7 @@ mod row_counts;
 mod savepoints;
 mod scripting;
 mod secrets_in_programs;
+mod semi_structured_binds;
 mod set_literals;
 mod set_no_rows;
 mod show_functions;
