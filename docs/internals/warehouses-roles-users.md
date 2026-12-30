@@ -41,13 +41,13 @@ These three types build on the generic object store ([generic-objects.md](generi
   - `is_default` and `is_inherited` are always `N`. The three counters of `SHOW ROLES` count the stored grants ([grants](grants.md)), which nothing checks.
   - The logged-in user does not appear in `SHOW USERS`.
 - `USE WAREHOUSE` / `USE ROLE` do not check that the object exists.
-- `USE SECONDARY ROLES` changes only what `CURRENT_SECONDARY_ROLES()` returns, because nothing checks privileges. A list of roles is refused (`SNOWMOCK-0001`), and `002043` if one doesn't exist (recorded).
+- `USE SECONDARY ROLES` changes only what `CURRENT_SECONDARY_ROLES()` and `IS_ROLE_IN_SESSION` return, because nothing checks privileges. A list with a role that doesn't exist is `002043` and changes nothing; whether the role is granted to the user is not checked.
 - A login finds a stored user, and so its `DEFAULT_SECONDARY_ROLES`, by the user's name and not by its `LOGIN_NAME`. Any other login starts with `ALL`, and so does one of a user whose `DEFAULT_SECONDARY_ROLES` holds anything else than `()`: snowmock stores the property without checking it.
-- `CURRENT_SECONDARY_ROLES()` works wherever an expression does, like the other context functions. The text for `ALL` follows the documentation: its example, and that it names only the roles granted to the user directly, not those below them. The text for nothing active (`{"roles":"","value":""}`) is recorded. Not verified:
-  - [ ] The order of the names, and whether the primary role and `PUBLIC` are among them. snowmock: by name; the primary role if it is granted to the user, `PUBLIC` only if it was granted.
-  - [ ] The text after `USE SECONDARY ROLES NONE`. snowmock: the one for nothing active.
-  - [ ] The text after `USE SECONDARY ROLES a, b`. Refused by snowmock.
-  - [ ] What `USE ROLE` does to the secondary roles. snowmock: nothing.
+- `CURRENT_SECONDARY_ROLES()` works wherever an expression does, like the other context functions. Recorded (2026-12-30): under `ALL`, `roles` names the roles granted to the user directly without the primary role; after a list, `value` has the names as written and `roles` the other way round, with the primary role if it is listed; `USE ROLE` keeps the list. The text for nothing active (`{"roles":"","value":""}`) is recorded too. Not verified:
+  - [ ] The order of the names. snowmock: by name under `ALL`; after a list, the reverse of what was written, as recorded once for two roles.
+  - [ ] Whether `PUBLIC` is among them under `ALL`. snowmock: only if it was granted.
+  - [ ] A list that names a role the user doesn't have, or a role twice. snowmock: accepted; once.
+  - [ ] A listed role that is renamed or dropped. snowmock: the list keeps the name it had.
 - The last-login, expiry and lock columns are always NULL. The MFA and PAT flags are `false`.
 - `SHOW USERS` `allowed_interfaces` is the `ALLOWED_INTERFACES` property, upper-cased in brackets: `[ALL]` by default (recorded). A lowercase value is upper-cased (`streamlit` shows as `[STREAMLIT]`, recorded). A list renders as `[A, B]`, the form Snowflake uses in its `001422` error message. Only `ALL` and `STREAMLIT` were accepted when recorded, and `ALL` can't be combined, so no list display could be recorded.
 - Columns for features snowmock doesn't model show fixed values, chosen by snowmock rather than recorded:

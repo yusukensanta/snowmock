@@ -97,6 +97,7 @@ use snowmock_catalog::parameters::{self, Literal, LiteralKind};
 use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::stack::{on_own_stack, on_stack};
 use snowmock_core::{Clock, Ident, SfError, SfResult, SfType, Timestamp, Value};
+pub use snowmock_sql::SecondaryRoles;
 use snowmock_sql::{
     Compiled, ConstExpr, ConstItem, ContextFunction, MergeStatement, SessionChange, SessionValue,
     TableChange, is_large, stack_size,
@@ -159,9 +160,8 @@ pub struct SessionContext {
     pub user: String,
     /// Current role; never empty (defaults to PUBLIC).
     pub role: String,
-    /// Whether every role of the user is in use beside it (`USE SECONDARY ROLES
-    /// ALL`), or none.
-    pub secondary_roles: bool,
+    /// The roles in use beside it, as `USE SECONDARY ROLES` last said.
+    pub secondary_roles: SecondaryRoles,
     /// Current warehouse, if any.
     pub warehouse: Option<String>,
     /// Current database, if any.
@@ -1018,8 +1018,13 @@ impl Service {
         let stored = self
             .catalog
             .object(&snowmock_catalog::grant::account_key("USER", &user))?;
-        let secondary_roles =
-            stored.is_none_or(|user| snowmock_catalog::typed::starts_with_secondary_roles(&user));
+        let secondary_roles = if stored
+            .is_none_or(|user| snowmock_catalog::typed::starts_with_secondary_roles(&user))
+        {
+            SecondaryRoles::All
+        } else {
+            SecondaryRoles::None
+        };
         let context = SessionContext {
             user,
             role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
