@@ -339,6 +339,15 @@ fn boolean(key: &str, value: &OptionValue) -> SfResult<bool> {
     }
 }
 
+/// `TRUE` or `FALSE` of `PUT`, which quotes a value that it refuses as it was
+/// written (recorded 2026-12-30), not in upper case.
+fn put_boolean(key: &str, value: &OptionValue) -> SfResult<bool> {
+    boolean(key, value).map_err(|refused| match value {
+        OptionValue::Word(written) | OptionValue::Text(written) => invalid(key, written),
+        _ => refused,
+    })
+}
+
 /// A value that only one setting is supported for.
 fn only(key: &str, value: &OptionValue, supported: &[&str]) -> SfResult<()> {
     let found = word(key, value)?;
@@ -2605,8 +2614,8 @@ impl CatalogExec<'_> {
             let key = key.as_str();
             match key {
                 "PARALLEL" => upload.parallel = parallel(key, value)?,
-                "AUTO_COMPRESS" => upload.auto_compress = boolean(key, value)?,
-                "OVERWRITE" => upload.overwrite = boolean(key, value)?,
+                "AUTO_COMPRESS" => upload.auto_compress = put_boolean(key, value)?,
+                "OVERWRITE" => upload.overwrite = put_boolean(key, value)?,
                 "SOURCE_COMPRESSION" => {
                     let found = word(key, value)?;
                     if !SOURCE_COMPRESSIONS.contains(&found.as_str()) {

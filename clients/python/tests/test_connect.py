@@ -630,3 +630,23 @@ def test_context_functions_in_statements(connect):
         cur.execute("create view v as select who, r, current_schema() s from t")
         row = cur.execute("select * from v where who = current_user()").fetchone()
     assert row == ("ALICE", "SYSADMIN", "PUBLIC")
+
+
+def test_semi_structured_columns_have_no_length(conn):
+    cur = conn.cursor()
+    # Recorded on Snowflake (#1367).
+    cur.execute("select to_variant(1) v, object_construct('a', 1) o, array_construct(1) a")
+    assert [d.internal_size for d in cur.description] == [None, None, None]
+
+
+def test_put_quotes_a_refused_boolean_as_written(conn, tmp_path):
+    cur = conn.cursor()
+    # Recorded on Snowflake (#1367).
+    path = tmp_path / "a.csv"
+    path.write_text("1\n")
+    cur.execute("create database if not exists put_words")
+    cur.execute("create stage put_words.public.s")
+    with pytest.raises(ProgrammingError) as refused:
+        cur.execute(f"put file://{path} @put_words.public.s overwrite = maybe")
+    assert refused.value.errno == 1008
+    assert "invalid value [maybe] for parameter 'OVERWRITE'" in refused.value.msg
