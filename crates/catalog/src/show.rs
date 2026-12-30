@@ -1195,6 +1195,27 @@ pub const SHOW_SCHEMA_OBJECTS: &[ShowColumn] = &[
     text("owner_role_type"),
 ];
 
+/// Columns of `SHOW STAGES` (recorded 2026-12-30, #1317).
+pub const SHOW_STAGES: &[ShowColumn] = &[
+    ltz("created_on"),
+    text("name"),
+    text("database_name"),
+    text("schema_name"),
+    text("url"),
+    text("has_credentials"),
+    text("has_encryption_key"),
+    text("owner"),
+    text("comment"),
+    text("region"),
+    text("type"),
+    text("cloud"),
+    text("notification_channel"),
+    text("storage_integration"),
+    text("endpoint"),
+    text("owner_role_type"),
+    text("directory_enabled"),
+];
+
 /// Columns of `SHOW SCHEMA VARIABLES` (recorded in #241).
 pub const SHOW_SCHEMA_VARIABLES: &[ShowColumn] = &[
     ltz("created_on"),
@@ -1550,6 +1571,10 @@ mod tests {
         assert_matches_golden(
             SHOW_VIEWS,
             include_str!("../../../registry/schemas/show_views.yaml"),
+        );
+        assert_matches_golden(
+            SHOW_STAGES,
+            include_str!("../../../registry/schemas/show_stages.yaml"),
         );
         assert_matches_golden(
             SHOW_OBJECTS,

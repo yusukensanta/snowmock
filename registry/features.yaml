@@ -2341,7 +2341,7 @@
 - { id: 'sql.show_snapshots', kind: command, name: 'SHOW SNAPSHOTS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-snapshots', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_snapshots_in_snapshot_set', kind: command, name: 'SHOW SNAPSHOTS IN SNAPSHOT SET — Deprecated', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-snapshots-in-snapshot-set', level: L0, crate: null }
 - { id: 'sql.show_specifications', kind: command, name: 'SHOW SPECIFICATIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-specifications', level: L0, crate: null }
-- { id: 'sql.show_stages', kind: command, name: 'SHOW STAGES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-stages', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_stages', kind: command, name: 'SHOW STAGES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-stages', level: L2, crate: snowmock-catalog, internals_note: docs/internals/stages.md }
 - { id: 'sql.show_storage_lifecycle_policies', kind: command, name: 'SHOW STORAGE LIFECYCLE POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-storage-lifecycle-policies', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_streamlits', kind: command, name: 'SHOW STREAMLITS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-streamlits', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_streams', kind: command, name: 'SHOW STREAMS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-streams', level: L1, crate: snowmock-catalog }
