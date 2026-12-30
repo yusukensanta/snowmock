@@ -160,8 +160,8 @@ pub mod statement_type {
     pub const UNLOAD: u32 = 0x3700;
     /// `PUT`.
     pub const PUT: u32 = 0x7102;
-    /// `LIST`.
-    pub const LIST: u32 = 0x7103;
+    /// `LIST`: that of a `SHOW`. Recorded.
+    pub const LIST: u32 = SHOW;
     /// `GET`.
     pub const GET: u32 = 0x7101;
     /// `REMOVE`.
