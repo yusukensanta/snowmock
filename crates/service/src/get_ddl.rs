@@ -14,7 +14,7 @@ use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 use crate::catalog_exec::CatalogExec;
 use crate::get_ddl_objects::{pipe_ddl, stream_ddl, task_ddl};
 use crate::get_ddl_routines::routine_ddl;
-use crate::temporary::makes_temporary;
+use crate::temporary::{is_temporary, makes_temporary};
 
 /// The words that are quoted as names, as recorded.
 const RESERVED: &[&str] = &[
@@ -370,6 +370,12 @@ impl CatalogExec<'_> {
             .objects("FILE FORMAT", Some(database), Some(name))?;
         formats.sort_by(|a, b| a.key.name.cmp(&b.key.name));
         for format in &formats {
+            // Where a temporary one goes isn't recorded.
+            if is_temporary("FILE FORMAT", &format.properties) {
+                return Err(SfError::not_supported(
+                    "GET_DDL of a schema with a TEMPORARY file format",
+                ));
+            }
             out.push('\n');
             out.push_str(&file_format_ddl(format, full)?);
         }
@@ -756,12 +762,14 @@ fn file_format_ddl(format: &CatalogObject, full: bool) -> SfResult<String> {
             "GET_DDL of a file format with {what}"
         )))
     };
-    if format.properties.contains_key("MODIFIERS") {
-        return refused("TEMPORARY");
-    }
+    let temporary = match format.properties.get("MODIFIERS").map(String::as_str) {
+        None => "",
+        Some("TEMPORARY" | "TEMP") => "TEMPORARY ",
+        Some(other) => return refused(other),
+    };
     let stored = format.properties.get("TYPE");
     let kind = stored.map_or_else(|| "CSV".to_string(), |t| t.to_ascii_uppercase());
-    let mut out = format!("CREATE OR REPLACE FILE FORMAT {name}\n");
+    let mut out = format!("CREATE OR REPLACE {temporary}FILE FORMAT {name}\n");
     let options = match kind.as_str() {
         "CSV" => CSV,
         "JSON" => JSON,
@@ -776,7 +784,10 @@ fn file_format_ddl(format: &CatalogObject, full: bool) -> SfResult<String> {
         let _ = writeln!(out, "\tTYPE = {stored}");
     }
     let unknown = format.properties.keys().find(|k| {
-        *k != "TYPE" && !k.starts_with("snowmock.") && !options.iter().any(|(n, _)| n == k)
+        *k != "TYPE"
+            && *k != "MODIFIERS"
+            && !k.starts_with("snowmock.")
+            && !options.iter().any(|(n, _)| n == k)
     });
     if let Some(unknown) = unknown {
         return refused(unknown);
