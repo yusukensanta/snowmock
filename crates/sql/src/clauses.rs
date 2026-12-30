@@ -1342,7 +1342,7 @@ mod tests {
                 "('Authorization'=# 'a'='b')",
             ),
             (
-                "('a'='it's', 'x-key'='dum'my1', 'b'='c')",
+                "('a'='it's', 'x-key'='it's dummy1', 'b'='c')",
                 "('a'='it's', 'x-key'=#, 'b'='c')",
             ),
             (
