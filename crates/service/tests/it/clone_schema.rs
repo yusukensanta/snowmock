@@ -412,3 +412,57 @@ fn a_clone_into_a_transient_database_is_transient() {
         ["TRANSIENT"; 3]
     );
 }
+
+#[test]
+fn a_property_written_twice_is_refused() {
+    let s = source();
+    // Recorded 2026-12-30, #1378.
+    for (sql, name) in [
+        (
+            "create schema d.c clone d.a comment='a' comment='b'",
+            "comment",
+        ),
+        (
+            "create or replace transient schema d.c clone d.a COMMENT='a' COMMENT='a';",
+            "COMMENT",
+        ),
+        // Before anything is looked up.
+        (
+            "create schema d.c clone d.none COMMENT='a' COMMENT='b'",
+            "COMMENT",
+        ),
+        (
+            "create schema if not exists d.a clone d.a Comment='a' comment='b' Comment='c'",
+            "Comment",
+        ),
+        (
+            "create schema d.c clone d.a data_retention_time_in_days=0 data_retention_time_in_days=0",
+            "data_retention_time_in_days",
+        ),
+    ] {
+        let (code, state, message) = s.error(sql);
+        assert_eq!(
+            (code.as_str(), state.as_str()),
+            ("001424", "22023"),
+            "{sql}"
+        );
+        assert_eq!(
+            message,
+            format!("SQL compilation error:\nduplicate property '{name}';")
+        );
+    }
+    // Once, the retention time stays refused.
+    assert_eq!(
+        s.code("create schema d.c clone d.a data_retention_time_in_days=0"),
+        "SNOWMOCK-0001"
+    );
+    // Two spellings are taken; here the last counts.
+    s.run("create schema d.c clone d.a comment='a' Comment='b'");
+    assert_eq!(
+        s.cells("show schemas like 'c' in database d", &["comment"]),
+        ["b"]
+    );
+    // A database clone, which was not recorded, keeps the last one too.
+    s.run("create database e clone d comment='a' comment='b'");
+    assert_eq!(s.cells("show databases like 'e'", &["comment"]), ["b"]);
+}

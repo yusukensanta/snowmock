@@ -65,10 +65,12 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    | `ALTER TABLE ... ADD COLUMN` | `0x6202` | recorded |
    | `ALTER TABLE ... DROP COLUMN` | `0x6203` | recorded |
    | Other `ALTER` (table rename, mixed table changes, other types) | `0x6200` | recorded for `ALTER WAREHOUSE`/`ALTER DATABASE ... SET` |
-   | `DROP` (any type) | `0x6300` | recorded for TABLE, DATABASE, SCHEMA and VIEW |
+   | `DROP` (any type but a role) | `0x6300` | recorded for TABLE, DATABASE, SCHEMA and VIEW |
+   | `DROP ROLE` | `0x6305` | recorded |
+   | `ALTER ROLE ... RENAME TO` | `0x640B` | recorded |
    | `UNDROP` (any type) | `0x6800` | recorded for TABLE and SCHEMA |
 
-   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `GRANT` and `REVOKE` report the ids recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`; [grants](grants.md)). `BEGIN` (`0x5400`), `ALTER TABLE ... RENAME COLUMN` reports its recorded id (`0x6402`). `MERGE` (`0x3400`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`.
+   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, UNDROP, and DROP apart from a role), the other variants get it too; what Snowflake reports for `DROP DATABASE ROLE` or for renaming one is not recorded. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `GRANT` and `REVOKE` report the ids recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`; [grants](grants.md)). `BEGIN` (`0x5400`), `ALTER TABLE ... RENAME COLUMN` reports its recorded id (`0x6402`). `MERGE` (`0x3400`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`.
 
 ## `DATA_RETENTION_TIME_IN_DAYS`
 
@@ -107,7 +109,7 @@ Not verified against Snowflake: the statement type id of a clone (snowmock repor
 
 ## `CREATE SCHEMA … CLONE` and `CREATE DATABASE … CLONE`
 
-`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself. Everything that the clone has is created in one transaction of the metadata store: with a data directory, after a failure or a killed server none of it is there, and with `OR REPLACE` the old schema or database stays ([micro-partitions](micro-partitions.md#a-server-that-stops-while-a-statement-runs)). Calls of the store from other sessions wait until it is written.
+`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. A property of a schema clone written twice in the same spelling is `001424` (recorded 2026-12-30, #1378; up to v0.21.0 the last `COMMENT` counted); a database clone keeps the last one, as that was not recorded. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself. Everything that the clone has is created in one transaction of the metadata store: with a data directory, after a failure or a killed server none of it is there, and with `OR REPLACE` the old schema or database stays ([micro-partitions](micro-partitions.md#a-server-that-stops-while-a-statement-runs)). Calls of the store from other sessions wait until it is written.
 
 Recorded 2026-12-26 for a schema:
 
@@ -182,7 +184,8 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 
 ## Differences
 
-- A property of `CREATE SCHEMA` written in two spellings (`Comment = 'a' COMMENT = 'b'`) takes the first value. Snowflake takes one by the spellings, whatever their order: `COMMENT` before `comment` before `Comment` (recorded 2026-12-30). snowmock does not imitate that (#1342).
+- A `COMMENT` written before `CLONE` is taken. For a schema, Snowflake answers with a syntax error (`001003`, recorded 2026-12-30); a database clone was not recorded.
+- A property of `CREATE SCHEMA` written in two spellings (`Comment = 'a' COMMENT = 'b'`) takes the first value, and with `CLONE` the last. Snowflake takes one by the spellings, whatever their order: `COMMENT` before `comment` before `Comment` (recorded 2026-12-30). snowmock does not imitate that (#1342).
 - `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. The clause can be written more than once: the last one counts, and the first word that is none of the two is the error (recorded 2026-12-30; up to v0.21.0 two in a row were a syntax error, and a clause right behind a `;` was taken, which is a syntax error now). `TYPE = STAGE` lists the 32 properties of a table's stage with their defaults, and for a view its location alone (recorded 2026-12-28, #1194). A table's stage has no options here (`CREATE TABLE … STAGE_FILE_FORMAT` is a syntax error).
 - A `ROLLBACK`, or a write that began before `SET NOT NULL` or a lower precision, is not kept apart from the `ALTER` ([transactions](transactions.md#differences)). A NULL that comes back is found by queries, though the column says `NOT NULL`; a number too wide for the new precision fails the queries that read it.
 - `ALTER COLUMN`: two changes of the nullability, the default or the type of one column in a statement, another scale of a time or length of a binary, a lower precision of a column added with a default, and `SET DEFAULT` of a sequence over a default that reads one are `SNOWMOCK-0001`.

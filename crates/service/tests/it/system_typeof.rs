@@ -95,3 +95,27 @@ fn a_literal_has_its_length_wherever_the_call_stands() {
     .unwrap();
     assert_eq!(first(&svc, &token, "select b from vv"), lob.to_lowercase());
 }
+
+/// Recorded on Snowflake, 2026-12-30 (#1362): the storage of a date, time or timestamp
+/// is by its type and scale.
+#[test]
+fn dates_and_times_say_their_storage() {
+    let (svc, token) = session();
+    for (ty, answer) in [
+        ("DATE", "DATE[SB4]"),
+        ("TIME(0)", "TIME(0)[SB4]"),
+        ("TIME(4)", "TIME(4)[SB4]"),
+        ("TIME(5)", "TIME(5)[SB8]"),
+        ("TIME(9)", "TIME(9)[SB8]"),
+        ("TIMESTAMP_NTZ(0)", "TIMESTAMP_NTZ(0)[SB8]"),
+        ("TIMESTAMP_NTZ(7)", "TIMESTAMP_NTZ(7)[SB8]"),
+        ("TIMESTAMP_NTZ(8)", "TIMESTAMP_NTZ(8)[SB16]"),
+        ("TIMESTAMP_LTZ(7)", "TIMESTAMP_LTZ(7)[SB8]"),
+        ("TIMESTAMP_LTZ(9)", "TIMESTAMP_LTZ(9)[SB16]"),
+        ("TIMESTAMP_TZ(3)", "TIMESTAMP_TZ(3)[SB8]"),
+        ("TIMESTAMP_TZ(4)", "TIMESTAMP_TZ(4)[SB16]"),
+    ] {
+        let got = first(&svc, &token, &format!("select system$typeof(null::{ty})"));
+        assert_eq!(got, answer, "{ty}");
+    }
+}

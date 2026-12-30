@@ -2,6 +2,8 @@
 //! what its statement said, and how it stands to the other tasks of its schema.
 //! Fields in Snowflake's order. Tasks don't run, so each is suspended.
 
+use std::collections::BTreeMap;
+
 use snowmock_catalog::{CatalogObject, ObjectKey, parameters};
 use snowmock_sql::task_clauses;
 
@@ -112,20 +114,63 @@ fn session_parameters(task: &CatalogObject) -> String {
     object(set.collect())
 }
 
-/// How `task` stands to the other tasks of its schema.
-fn relations(task: &CatalogObject, after: &[String], schema: &[CatalogObject]) -> String {
-    let mut fields = Vec::new();
-    if let Some(root) = root(task, schema) {
-        fields.push(("FinalizedRootTask", string(&full_name(root))));
+/// A task as another names it.
+struct Named {
+    name: String,
+    full: String,
+}
+
+impl Named {
+    fn of(task: &CatalogObject) -> Self {
+        Named {
+            name: task.key.name.clone(),
+            full: full_name(task),
+        }
     }
-    fields.push(("Predecessors", list(after.iter().map(|a| string(a)))));
-    let finalizer = schema
-        .iter()
-        .find(|other| root(other, schema).is_some_and(|root| root.key.name == task.key.name));
-    if let Some(finalizer) = finalizer {
-        fields.push(("FinalizerTask", string(&full_name(finalizer))));
+}
+
+/// The finalizers among the tasks of one schema, and their roots. Read once for
+/// all the rows of the schema.
+pub(crate) struct Graph {
+    /// The root of each finalizer, by the finalizer's name.
+    roots: BTreeMap<String, Named>,
+    /// The first finalizer of each root, by the root's name.
+    finalizers: BTreeMap<String, Named>,
+}
+
+impl Graph {
+    pub(crate) fn of(schema: &[CatalogObject]) -> Self {
+        let mut graph = Graph {
+            roots: BTreeMap::new(),
+            finalizers: BTreeMap::new(),
+        };
+        for task in schema {
+            if let Some(root) = root(task, schema) {
+                graph.roots.insert(task.key.name.clone(), Named::of(root));
+                let finalizers = graph.finalizers.entry(root.key.name.clone());
+                finalizers.or_insert_with(|| Named::of(task));
+            }
+        }
+        graph
     }
-    object(fields)
+
+    /// Whether `task` is the finalizer of a task of its schema.
+    pub(crate) fn finalizes(&self, task: &CatalogObject) -> bool {
+        self.roots.contains_key(&task.key.name)
+    }
+
+    /// `task_relations` of `task`, whose predecessors are `after`, full names.
+    pub(crate) fn relations(&self, task: &CatalogObject, after: &[String]) -> String {
+        let mut fields = Vec::new();
+        if let Some(root) = self.roots.get(&task.key.name) {
+            fields.push(("FinalizedRootTask", string(&root.full)));
+        }
+        fields.push(("Predecessors", list(after.iter().map(|a| string(a)))));
+        if let Some(finalizer) = self.finalizers.get(&task.key.name) {
+            fields.push(("FinalizerTask", string(&finalizer.full)));
+        }
+        object(fields)
+    }
 }
 
 /// A property that is a whole number, or `null`.
@@ -144,19 +189,14 @@ fn config(task: &CatalogObject) -> String {
 }
 
 /// The object of `task`, whose row of `SHOW TASKS` is `row` and whose
-/// predecessors are `after`, full names; `schema` holds the tasks beside it.
-pub(crate) fn task(
-    row: &Row<'_>,
-    task: &CatalogObject,
-    after: &[String],
-    schema: &[CatalogObject],
-) -> String {
+/// predecessors are `after`, full names; `graph` is that of its schema.
+pub(crate) fn task(row: &Row<'_>, task: &CatalogObject, after: &[String], graph: &Graph) -> String {
     let definition = task.definition.as_deref().unwrap_or_default();
     let (when, body) = match task_clauses(definition) {
         Ok(found) => (found.when, found.body),
         Err(_) => (None, definition.to_string()),
     };
-    let root_of_it = root(task, schema);
+    let root_of_it = graph.roots.get(&task.key.name);
     let database = task.key.database.as_deref().unwrap_or_default();
     let within = shown(&[database, task.key.schema.as_deref().unwrap_or_default()]) + ".";
     let short = after
@@ -189,7 +229,7 @@ pub(crate) fn task(
         ),
         (
             "finalize",
-            root_of_it.map_or_else(null, |root| string(&shown(&[&root.key.name]))),
+            root_of_it.map_or_else(null, |root| string(&shown(&[&root.name]))),
         ),
         (
             "task_auto_retry_attempts",
@@ -199,7 +239,7 @@ pub(crate) fn task(
         ("session_parameters", session_parameters(task)),
         ("definition", string(&body)),
         ("predecessors", list(short)),
-        ("task_relations", string(&relations(task, after, schema))),
+        ("task_relations", string(&graph.relations(task, after))),
         (
             "user_task_managed_initial_warehouse_size",
             text("USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE"),
