@@ -32,10 +32,8 @@ fn a_body_names_its_own_columns_by_their_place() {
         "create function s() returns int as 'select $2 from r'",
         "create function t() returns table (p int) as 'select $2 from r'",
         "create function p(x int) returns int as 'select $2 + x from r'",
-        "create function past() returns int as 'select $3 from r'",
-        "create function far() returns int as 'select max(a) from r where b = $3 - 28'",
-        "create function hidden() returns int as \
-         'select max(c) from (values (1, 2)) v(c, d) where d - d = $1 - 100'",
+        // A `$n` that is only quoted is not looked at.
+        "create function text() returns int as $$ 'costs $9' $$",
     ] {
         run(sql);
     }
@@ -58,15 +56,29 @@ fn a_body_names_its_own_columns_by_their_place() {
         .execute(&token, "select p($1) from o")
         .map(|out| out.rows);
     assert_eq!(error.unwrap_err().error.code, "SNOWMOCK-0001");
-    // A place that the body doesn't have is nothing of the statement's.
-    for sql in [
-        "select past()",
-        "select past() from o",
-        "select far() from o",
-        "select hidden()",
-        "select hidden() from q",
+    // A place that the body doesn't have, and a type that isn't the declared
+    // one, fail at CREATE, as on Snowflake.
+    run("create table z as select 1 a, 'zz' b");
+    for (sql, code) in [
+        (
+            "create function past() returns int as 'select $3 from r'",
+            "000904",
+        ),
+        (
+            "create function far() returns int as 'select max(a) from r where b = $3 - 28'",
+            "000904",
+        ),
+        (
+            "create function hidden() returns int as \
+             'select max(c) from (values (1, 2)) v(c, d) where d - d = $1 - 100'",
+            "000904",
+        ),
+        (
+            "create function wrong() returns int as 'select $2 from z'",
+            "090207",
+        ),
     ] {
         let error = svc.execute(&token, sql).map(|out| out.rows).unwrap_err();
-        assert_eq!(error.error.code, "000904", "{sql}");
+        assert_eq!(error.error.code, code, "{sql}: {}", error.error);
     }
 }

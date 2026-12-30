@@ -1287,9 +1287,11 @@ impl CatalogExec<'_> {
         if overload.is_block() {
             return check_block(overload, text);
         }
-        // `$1` is a column of a `VALUES` list on Snowflake, and none here.
+        // A `$n` is a column by its place, and the body is checked like any
+        // other (#743). A text that only quotes one is taken as before.
         let mut pairs = text.as_bytes().windows(2);
-        if pairs.any(|two| two[0] == b'$' && two[1].is_ascii_digit()) {
+        let quotes_one = pairs.any(|two| two[0] == b'$' && two[1].is_ascii_digit());
+        if quotes_one && !snowmock_sql::writes_a_place(text) {
             return Ok(());
         }
         let (store, variables) = (self.store, self.variables);
