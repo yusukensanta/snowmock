@@ -3,7 +3,7 @@
 //! | Function | Result |
 //! | --- | --- |
 //! | `get(v, key)` | the attribute `key` of an object or the element `key` of an array, as a `VARIANT`; NULL when there is none |
-//! | `get_path(v, 'a.b[0]')` | the same for each step of a constant path |
+//! | `get_path(v, 'a.b[0]')` | the same for each step of a path |
 //!
 //! The query rewrite (`snowmock_sql`) turns `v:a.b`, `v['a']` and `v[0]` into
 //! calls of `get`, one for each step.
@@ -201,11 +201,7 @@ pub(super) fn parse_path(path: &str) -> SfResult<Vec<Key>> {
         }
     }
     if keys.is_empty() {
-        return Err(SfError::new(
-            "100073",
-            "22000",
-            format!("Bad compound object's field path name '{path}' in GET_PATH"),
-        ));
+        return Err(bad_name(path));
     }
     Ok(keys)
 }
@@ -233,6 +229,30 @@ fn keys(array: &ArrayRef) -> SfResult<Vec<Option<Key>>> {
     let numbers = cast(array, &DataType::Decimal128(38, 0)).map_err(internal)?;
     let numbers = numbers.as_primitive::<Decimal128Type>();
     Ok(numbers.iter().map(|n| n.map(Key::Index)).collect())
+}
+
+/// The steps of each row's path, of a `GET_PATH` whose path isn't constant.
+/// Any path that is none is `100073` there, also beside a NULL value
+/// (recorded 2026-12-30).
+fn row_paths(array: &ArrayRef) -> SfResult<Vec<Option<Vec<Key>>>> {
+    let text = cast(array, &DataType::Utf8).map_err(|e| SfError::internal(format!("path: {e}")))?;
+    let text = text.as_string::<i32>();
+    (0..text.len())
+        .map(|i| {
+            text.is_valid(i)
+                .then(|| parse_path(text.value(i)).map_err(|_| bad_name(text.value(i))))
+                .transpose()
+        })
+        .collect()
+}
+
+/// `100073`: `path` names nothing.
+fn bad_name(path: &str) -> SfError {
+    SfError::new(
+        "100073",
+        "22000",
+        format!("Bad compound object's field path name '{path}' in GET_PATH"),
+    )
 }
 
 /// Snowflake's error for a call with the wrong number of arguments.
@@ -333,17 +353,14 @@ impl ScalarUDFImpl for Function {
                 .into_iter()
                 .map(|k| k.map(|k| vec![k]))
                 .collect()
-        } else {
-            let ColumnarValue::Scalar(path) = other else {
-                return Err(sf(SfError::not_supported(
-                    "GET_PATH with a path that is not a constant",
-                )));
-            };
+        } else if let ColumnarValue::Scalar(path) = other {
             let path = match path.try_as_str() {
                 Some(Some(path)) => Some(parse_path(path).map_err(sf)?),
                 _ => None,
             };
             vec![path; n]
+        } else {
+            row_paths(&other.to_array(n)?).map_err(sf)?
         };
         let mut out = StringBuilder::new();
         for (i, keys) in keys.iter().enumerate() {
