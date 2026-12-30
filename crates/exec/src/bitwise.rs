@@ -19,11 +19,12 @@ use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::ScalarValue;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    Cast, ColumnarValue, Distinct, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility,
 };
 use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::SfError;
@@ -62,6 +63,7 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
                 name,
                 signature: Signature::user_defined(Volatility::Immutable),
                 computed: 0,
+                wide: 0,
             })
         })
     })
@@ -74,6 +76,8 @@ struct Bits {
     signature: Signature,
     /// The arguments that the engine computes, a bit for each: see [`Widths`].
     computed: u8,
+    /// The arguments that come from a cast to an integer name, a bit for each.
+    wide: u8,
 }
 
 /// Which arguments of a call are computed, a bit for each. The digits of a
@@ -99,6 +103,155 @@ pub(crate) fn literal<'a>(
         .copied()
         .flatten()
         .filter(|_| !was)
+}
+
+/// Whether `expr`, which reads the columns of `input`, is a `NUMBER(38,0)` that
+/// the engine holds as a 64-bit integer: a cast to `INT` or another integer
+/// name, and what is made of one. Its 38 digits count in the bit functions
+/// (recorded 2026-12-30, #1473), where other integers of the engine, such as a
+/// `LENGTH`, have 18 or fewer.
+fn from_int_cast(expr: &Expr, input: Option<&LogicalPlan>) -> bool {
+    let any = |exprs: &[&Expr]| exprs.iter().any(|e| from_int_cast(e, input));
+    match expr {
+        // As `engine_cast` of `snowmock-sql` writes it.
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
+            *field.data_type() == DataType::Int64
+                && matches!(
+                    &**expr,
+                    Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })
+                        if *field.data_type() == DataType::Decimal128(38, 0)
+                )
+        }
+        Expr::Alias(alias) => any(&[&alias.expr]),
+        Expr::Negative(inner) => any(&[inner]),
+        Expr::BinaryExpr(b) => any(&[&b.left, &b.right]),
+        Expr::Case(case) => {
+            let thens = case.when_then_expr.iter().map(|(_, then)| &**then);
+            thens
+                .chain(case.else_expr.as_deref())
+                .any(|e| from_int_cast(e, input))
+        }
+        Expr::ScalarFunction(f) if matches!(f.func.name(), "abs" | "coalesce" | "nvl") => {
+            f.args.iter().any(|e| from_int_cast(e, input))
+        }
+        Expr::AggregateFunction(f) if matches!(f.func.name(), "min" | "max" | "sum") => {
+            f.params.args.first().is_some_and(|e| any(&[e]))
+        }
+        Expr::WindowFunction(w) => {
+            matches!(
+                w.fun.name(),
+                "min" | "max" | "sum" | "lag" | "lead" | "first_value" | "last_value"
+            ) && w.params.args.first().is_some_and(|e| any(&[e]))
+        }
+        Expr::ScalarSubquery(s) => column_from_int_cast(&s.subquery, 0),
+        Expr::Column(column) => input.is_some_and(|input| {
+            let at = input.schema().maybe_index_of_column(column);
+            at.is_some_and(|at| column_from_int_cast(input, at))
+        }),
+        _ => false,
+    }
+}
+
+/// [`from_int_cast`] for the column at `at` of `plan`.
+fn column_from_int_cast(plan: &LogicalPlan, at: usize) -> bool {
+    let of = |expr: Option<&Expr>, input| expr.is_some_and(|e| from_int_cast(e, Some(input)));
+    match plan {
+        LogicalPlan::Projection(p) => of(p.expr.get(at), &p.input),
+        LogicalPlan::SubqueryAlias(a) => column_from_int_cast(&a.input, at),
+        LogicalPlan::Filter(f) => column_from_int_cast(&f.input, at),
+        LogicalPlan::Sort(s) => column_from_int_cast(&s.input, at),
+        LogicalPlan::Limit(l) => column_from_int_cast(&l.input, at),
+        LogicalPlan::Distinct(Distinct::All(input)) => column_from_int_cast(input, at),
+        LogicalPlan::Aggregate(a) => {
+            // The keys come first, then the calls.
+            let keys = a.schema.fields().len() - a.aggr_expr.len();
+            match at.checked_sub(keys) {
+                Some(call) => of(a.aggr_expr.get(call), &a.input),
+                None => grouping_set_to_exprlist(&a.group_expr)
+                    .is_ok_and(|keys| of(keys.get(at).copied(), &a.input)),
+            }
+        }
+        LogicalPlan::Window(w) => match at.checked_sub(w.input.schema().fields().len()) {
+            Some(call) => of(w.window_expr.get(call), &w.input),
+            None => column_from_int_cast(&w.input, at),
+        },
+        LogicalPlan::Union(u) => u.inputs.iter().any(|i| column_from_int_cast(i, at)),
+        LogicalPlan::Join(j) => {
+            let left = j.left.schema().fields().len();
+            match at.checked_sub(left) {
+                Some(right) => column_from_int_cast(&j.right, right),
+                None => column_from_int_cast(&j.left, at),
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Which arguments of a bit function are [`from_int_cast`].
+fn wide(args: &[Expr], input: Option<&LogicalPlan>) -> u8 {
+    let bits = args.iter().take(8).enumerate();
+    bits.fold(0, |mask, (at, arg)| {
+        mask | (u8::from(from_int_cast(arg, input)) << at)
+    })
+}
+
+/// `plan` with what [`wide`] says of each bit function. A wider result changes
+/// the types that are planned, so this is done while the statement is planned,
+/// not by [`Widths`], which keeps them.
+pub(crate) fn int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
+    // The engine reads a recursive CTE by the types it had before it recurses,
+    // so one that widens them would fail: such a statement keeps them.
+    let mut recursive = false;
+    plan.apply_with_subqueries(|node| {
+        recursive |= matches!(node, LogicalPlan::RecursiveQuery(_));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if recursive {
+        return Ok(plan);
+    }
+    let mut widened = false;
+    let marked = plan.transform_up_with_subqueries(|node| {
+        let input = match node.inputs().as_slice() {
+            [input] => Some((*input).clone()),
+            _ => None,
+        };
+        node.map_expressions(|expr| {
+            expr.transform_up(|expr| Ok(of_int_casts(expr, input.as_ref(), &mut widened)))
+        })
+    })?;
+    if !widened {
+        return Ok(marked.data);
+    }
+    marked
+        .data
+        .transform_up_with_subqueries(|node| node.recompute_schema().map(Transformed::yes))
+        .map(|t| t.data)
+}
+
+fn of_int_casts(expr: Expr, input: Option<&LogicalPlan>, widened: &mut bool) -> Transformed<Expr> {
+    let Expr::ScalarFunction(mut call) = expr else {
+        return Transformed::no(expr);
+    };
+    let wrapped = null_args::wrapped(&call.func);
+    let udf = wrapped.unwrap_or(&call.func).inner();
+    let bits = udf.downcast_ref::<Bits>();
+    let Some((bits, wide)) = bits.map(|b| (b, wide(&call.args, input))) else {
+        return Transformed::no(Expr::ScalarFunction(call));
+    };
+    if wide == 0 {
+        return Transformed::no(Expr::ScalarFunction(call));
+    }
+    *widened = true;
+    let marked = ScalarUDF::from(Bits {
+        wide,
+        signature: bits.signature.clone(),
+        ..*bits
+    });
+    call.func = Arc::new(match wrapped {
+        Some(_) => null_args::wrap(Arc::new(marked)),
+        None => marked,
+    });
+    Transformed::yes(Expr::ScalarFunction(call))
 }
 
 /// Keeps what [`computed`] says of each call before anything is folded.
@@ -257,7 +410,7 @@ pub(crate) fn counted(ty: &DataType, constant: Option<&ScalarValue>, or: bool) -
 
 /// The precision of a result: `BITOR` one more than the longest argument, the
 /// others the longest and 2 at least. A shift to the left has all 38.
-fn precision(op: Op, args: &ReturnFieldArgs, computed: u8) -> u8 {
+fn precision(op: Op, args: &ReturnFieldArgs, computed: u8, wide: u8) -> u8 {
     if op == Op::Left {
         return 38;
     }
@@ -266,7 +419,14 @@ fn precision(op: Op, args: &ReturnFieldArgs, computed: u8) -> u8 {
         .arg_fields
         .iter()
         .enumerate()
-        .map(|(i, field)| counted(field.data_type(), literal(args, i, computed), or))
+        .map(|(i, field)| {
+            let ty = field.data_type();
+            if i < 8 && wide & (1 << i) != 0 && ty.is_integer() {
+                38
+            } else {
+                counted(ty, literal(args, i, computed), or)
+            }
+        })
         .max()
         .unwrap_or(0);
     if or {
@@ -493,7 +653,7 @@ impl ScalarUDFImpl for Bits {
         let ty = if binary {
             DataType::Binary
         } else {
-            DataType::Decimal128(precision(self.op, &args, self.computed), 0)
+            DataType::Decimal128(precision(self.op, &args, self.computed, self.wide), 0)
         };
         Ok(Arc::new(Field::new(self.name(), ty, true)))
     }

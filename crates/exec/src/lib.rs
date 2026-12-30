@@ -1589,6 +1589,7 @@ fn passes(
         .and_then(arith_chains::joined)
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
+        .and_then(bitwise::int_casts)
         .and_then(ltz::typed_unions)
         .and_then(stamp_guard::check_try_casts)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
