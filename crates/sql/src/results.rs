@@ -137,11 +137,36 @@ impl Visitor for Check {
                 arg => ControlFlow::Break(not_an_index(arg)),
             };
         }
+        if let Some(error) = call(expr, SYSTEM_WAIT).and_then(column_argument) {
+            return ControlFlow::Break(error);
+        }
         match of(RESULT_SCAN).and_then(not_constant) {
             Some(error) => ControlFlow::Break(error),
             None => ControlFlow::Continue(()),
         }
     }
+}
+
+const SYSTEM_WAIT: &str = "SYSTEM$WAIT";
+
+/// `001015` for an argument of `SYSTEM$WAIT` that reads a column (recorded 2026-12-30):
+/// the wait is one, not one a row.
+fn column_argument(f: &Function) -> Option<SfError> {
+    arguments(f).into_iter().enumerate().find_map(|(at, arg)| {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(
+            column @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+        )) = arg
+        else {
+            return None;
+        };
+        Some(compilation(
+            "001015",
+            "22023",
+            &format!(
+                "argument {at} to function {SYSTEM_WAIT} needs to be constant, found '{column}'"
+            ),
+        ))
+    })
 }
 
 /// The error for the argument `arg` of `RESULT_SCAN`, unless it is a constant.

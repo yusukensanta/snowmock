@@ -2062,7 +2062,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SYSTEM$VERIFY_EXTERNAL_OAUTH_TOKEN`](https://docs.snowflake.com/en/sql-reference/functions/system_verify_ext_oauth_token) | Not supported |
 | [`SYSTEM$VERIFY_EXTERNAL_SECRET_INTEGRATION`](https://docs.snowflake.com/en/sql-reference/functions/system_verify_external_secret_integration) | Not supported |
 | [`SYSTEM$VERIFY_EXTERNAL_VOLUME`](https://docs.snowflake.com/en/sql-reference/functions/system_verify_external_volume) | Not supported |
-| [`SYSTEM$WAIT`](https://docs.snowflake.com/en/sql-reference/functions/system_wait) | Not supported |
+| [`SYSTEM$WAIT`](https://docs.snowflake.com/en/sql-reference/functions/system_wait) | Emulated |
 | [`SYSTEM$WAIT_FOR_OPENFLOW_CONNECTOR_STATUS`](https://docs.snowflake.com/en/sql-reference/functions/system_wait_for_openflow_connector_status) | Not supported |
 | [`SYSTEM$WAIT_FOR_OPENFLOW_DEPLOYMENT_STATUS`](https://docs.snowflake.com/en/sql-reference/functions/system_wait_for_openflow_deployment_status) | Not supported |
 | [`SYSTEM$WAIT_FOR_OPENFLOW_RUNTIME_STATUS`](https://docs.snowflake.com/en/sql-reference/functions/system_wait_for_openflow_runtime_status) | Not supported |
