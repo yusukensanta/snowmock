@@ -24,6 +24,7 @@ mod aliases;
 mod alter_actions;
 mod alter_columns;
 mod alter_retention;
+mod alter_text;
 mod ambiguous;
 mod binary_literals;
 mod block_body;
