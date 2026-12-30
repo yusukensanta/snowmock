@@ -162,11 +162,8 @@ impl ColumnMeta {
             kind,
             SfTypeName::Variant | SfTypeName::Object | SfTypeName::Array
         ));
-        Self {
-            byte_length: Some(MAX_TEXT_LENGTH),
-            length: Some(MAX_TEXT_LENGTH),
-            ..Self::base(name, kind)
-        }
+        // Snowflake gives these no length (recorded 2026-12-30, #1367).
+        Self::base(name, kind)
     }
 
     /// Marks the column as never NULL.
@@ -212,6 +209,14 @@ mod tests {
           "collation": null
         }
         "#);
+    }
+
+    #[test]
+    fn semi_structured_columns_have_no_length() {
+        for kind in [SfTypeName::Variant, SfTypeName::Object, SfTypeName::Array] {
+            let column = ColumnMeta::semi_structured("v", kind);
+            assert_eq!((column.length, column.byte_length), (None, None));
+        }
     }
 
     #[test]
