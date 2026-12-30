@@ -9,7 +9,7 @@ Snowflake keeps object metadata (databases, schemas, tables and their columns) i
 Behaviour that clients notice:
 
 - Unquoted identifiers are stored upper-case; double-quoted ones keep their exact case.
-- A new database gets a `PUBLIC` schema, and `CREATE DATABASE` / `CREATE SCHEMA` make the new object the session's current one. `CREATE SCHEMA` takes `TRANSIENT` and `COMMENT`. `VOLATILE` is another word for `TEMPORARY`; a new table has change tracking and schema evolution off and a retention of 1 day (recorded 2026-12-27).
+- A new database gets a `PUBLIC` schema, and `CREATE DATABASE` / `CREATE SCHEMA` make the new object the session's current one. `CREATE SCHEMA` takes `TRANSIENT` and `COMMENT`; a `COMMENT` or `DATA_RETENTION_TIME_IN_DAYS` written twice in the same spelling is `001424`, also for a schema that exists (recorded 2026-12-30). `VOLATILE` is another word for `TEMPORARY`; a new table has change tracking and schema evolution off and a retention of 1 day (recorded 2026-12-27).
 - DDL returns a single `status` column with a sentence such as `Table ORDERS successfully created.`
 - `IF NOT EXISTS` and `IF EXISTS` turn the "already exists" (002002) and "does not exist" (002003) errors into status messages.
 - An unqualified name needs a current database (and, for tables, a current schema). Without one the statement fails with error 090105 or 090106.
@@ -182,7 +182,8 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 
 ## Differences
 
-- `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. `TYPE = STAGE` lists the 32 properties of a table's stage with their defaults, and for a view its location alone (recorded 2026-12-28, #1194). A table's stage has no options here (`CREATE TABLE … STAGE_FILE_FORMAT` is a syntax error).
+- A property of `CREATE SCHEMA` written in two spellings (`Comment = 'a' COMMENT = 'b'`) takes the first value. Snowflake takes one by the spellings, whatever their order: `COMMENT` before `comment` before `Comment` (recorded 2026-12-30). snowmock does not imitate that (#1342).
+- `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. The clause can be written more than once: the last one counts, and the first word that is none of the two is the error (recorded 2026-12-30; up to v0.21.0 two in a row were a syntax error, and a clause right behind a `;` was taken, which is a syntax error now). `TYPE = STAGE` lists the 32 properties of a table's stage with their defaults, and for a view its location alone (recorded 2026-12-28, #1194). A table's stage has no options here (`CREATE TABLE … STAGE_FILE_FORMAT` is a syntax error).
 - A `ROLLBACK`, or a write that began before `SET NOT NULL` or a lower precision, is not kept apart from the `ALTER` ([transactions](transactions.md#differences)). A NULL that comes back is found by queries, though the column says `NOT NULL`; a number too wide for the new precision fails the queries that read it.
 - `ALTER COLUMN`: two changes of the nullability, the default or the type of one column in a statement, another scale of a time or length of a binary, a lower precision of a column added with a default, and `SET DEFAULT` of a sequence over a default that reads one are `SNOWMOCK-0001`.
 - A statement with `database..name` is read with `PUBLIC` written into it. So the text of a view made that way has `PUBLIC`, an unaliased column that is computed from such a name shows it, and the position in an error on the same line is 6 further for each. A name in the argument of `IDENTIFIER(…)` is not read that way.
