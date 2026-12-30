@@ -216,6 +216,9 @@ impl ScalarUDFImpl for NumberText {
             &call.args[1],
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
         );
+        if let Texts::Many(texts) = &text {
+            return Ok(ColumnarValue::Array(read_all(texts, is_float)));
+        }
         args::result(&call.args, call.number_rows, |rows| {
             let values: StringArray = (0..rows)
                 .map(|row| {
@@ -226,6 +229,20 @@ impl ScalarUDFImpl for NumberText {
             Ok(Arc::new(values) as Arc<dyn Array>)
         })
     }
+}
+
+/// `texts` as the engine's cast reads them. Nearly every column is read as it
+/// is, and is then passed on instead of copied (#1274).
+fn read_all(texts: &StringArray, is_float: bool) -> ArrayRef {
+    let mut all = texts.iter().flatten();
+    if all.all(|text| read(text, is_float).is_none()) {
+        return Arc::new(texts.clone());
+    }
+    let values: StringArray = texts
+        .iter()
+        .map(|text| text.map(|text| read(text, is_float).unwrap_or(Cow::Borrowed(text))))
+        .collect();
+    Arc::new(values)
 }
 
 pub(crate) const FLOAT: &str = "snowmock_float_to_number";
@@ -369,7 +386,26 @@ impl ScalarUDFImpl for FloatToNumber {
 
 #[cfg(test)]
 mod tests {
-    use super::{fixed, float, scaled};
+    use arrow::array::{Array, AsArray, StringArray};
+
+    use super::{fixed, float, read_all, scaled};
+
+    #[test]
+    fn a_column_that_is_read_as_it_is_is_not_copied() {
+        let texts = StringArray::from(vec![Some("12"), None, Some("abc"), Some(""), Some("1.5")]);
+        for is_float in [false, true] {
+            let read = read_all(&texts, is_float);
+            let read = read.as_string::<i32>();
+            assert_eq!(read, &texts);
+            assert_eq!(read.value_data().as_ptr(), texts.value_data().as_ptr());
+        }
+        // One text to rewrite, in a slice: the others stay, and so do the NULLs.
+        let texts = StringArray::from(vec![Some("7"), Some("1"), None, Some("."), Some("x")]);
+        let read = read_all(&texts.slice(1, 4), false);
+        let expected = StringArray::from(vec![Some("1"), None, Some("0"), Some("x")]);
+        assert_eq!(read.as_string::<i32>(), &expected);
+        assert_eq!(read.len(), 4);
+    }
 
     #[test]
     fn a_float_is_rounded_from_its_binary_value() {
