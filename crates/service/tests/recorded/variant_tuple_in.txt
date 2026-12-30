@@ -1,0 +1,41 @@
+> CREATE TABLE ~t (k INT, v VARIANT, s VARCHAR, d DATE)
+ok
+
+> INSERT INTO ~t SELECT column1, PARSE_JSON(column2), column3, column4::DATE FROM VALUES (1,'1','1','2020-01-01'),(2,'"x"','x',NULL),(3,'null',NULL,'2021-01-01'),(4,NULL,'5','2022-01-01'),(5,'1.0','1.0','2020-01-01')
+[{"#rows inserted":5}]
+
+> SELECT 'a' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE (v, k) IN (SELECT v, k FROM ~t)
+  UNION ALL SELECT 'b' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE (k, v) NOT IN (SELECT k, v FROM ~t WHERE k < 2)
+  UNION ALL SELECT 'c' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE (v, 1) IN (SELECT v, 1 FROM ~t WHERE k IN (1, 3))
+  UNION ALL SELECT 'd' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE (v, k) IN (SELECT k, k FROM ~t)
+  UNION ALL SELECT 'h' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE (v, v) IN (SELECT v, v FROM ~t)
+  UNION ALL SELECT 'n' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE NOT ((v, k) IN (SELECT v, k FROM ~t WHERE k IN (1, 4)))
+  UNION ALL SELECT 'o' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE (v, k) NOT IN (SELECT v, k FROM ~t WHERE k IN (1, 4))
+  UNION ALL SELECT 'p' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM ~t WHERE (v, k) NOT IN (SELECT v, k FROM ~t WHERE k < 0)
+  ORDER BY t
+[{"R":"1,2,3,5","T":"a"},{"R":"2,3,5","T":"b"},{"R":"1,3,5","T":"c"},{"R":"1","T":"d"},{"R":"1,2,3,5","T":"h"},{"R":"2,3,4,5","T":"n"},{"R":"","T":"o"},{"R":"1,2,3,4,5","T":"p"}]
+
+> SELECT k FROM ~t WHERE (v, k) IN (SELECT s, k FROM ~t) ORDER BY k
+[{"K":1},{"K":2}]
+
+> SELECT k FROM ~t WHERE (s, k) IN (SELECT v, k FROM ~t) ORDER BY k
+[{"K":1},{"K":2}]
+
+> SELECT k FROM ~t o WHERE (v, k) IN (SELECT v, k FROM ~t WHERE k = o.k) ORDER BY k
+[{"K":1},{"K":2},{"K":3},{"K":5}]
+
+> SELECT k FROM ~t WHERE (OBJECT_CONSTRUCT('a', k), k) IN (SELECT OBJECT_CONSTRUCT('a', k), k FROM ~t) ORDER BY k
+[{"K":1},{"K":2},{"K":3},{"K":4},{"K":5}]
+
+> SELECT k FROM ~t WHERE (d, v) IN (SELECT v, v FROM ~t)
+ERR 100071 22000 Failed to cast variant value 1 to DATE
+
+> SELECT k FROM ~t WHERE (v::INT, k) IN (SELECT v, k FROM ~t WHERE k IN (1, 5))
+ERR 100071 22000 Failed to cast variant value "x" to FIXED
+
+> WITH x AS (SELECT * FROM ~t)
+  SELECT 'cin' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM x AS o WHERE (v, k) IN (SELECT v, k FROM ~t AS i WHERE i.k <= o.k)
+  UNION ALL SELECT 'cnot' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM x AS o WHERE (v, k) NOT IN (SELECT v, k FROM ~t AS i WHERE i.k <> o.k)
+  UNION ALL SELECT 'cnotnull' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM x AS o WHERE (v, k) NOT IN (SELECT v, k + 0 FROM ~t AS i WHERE i.k >= o.k)
+  ORDER BY t
+[{"R":"1,2,3,5","T":"cin"},{"R":"1,2,3,4,5","T":"cnot"},{"R":"","T":"cnotnull"}]
