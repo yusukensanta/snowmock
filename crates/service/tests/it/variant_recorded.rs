@@ -856,3 +856,37 @@ fn conversion_functions_take_a_variant_without_a_format() {
         (r#"insert into bn select parse_json('"00FF"')"#, "002023"),
     ]);
 }
+
+/// Recorded 2026-12-30 (#1300): a condition keeps the rows that it excludes away
+/// from a function that would fail on them.
+#[test]
+fn a_guard_keeps_rows_from_functions_that_take_arrays_only() {
+    let (svc, token) = session();
+    for sql in [
+        "create table g (i int, v variant)",
+        r#"insert into g select column1, parse_json(column2) from values (1,'5'),(2,'"a"'),(3,'true'),(4,'{"a":1}'),(5,'null'),(6,null),(7,'[1,null]')"#,
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    for (sql, want) in [
+        (
+            "select count(iff(is_array(v), array_compact(v), null)) from g",
+            "1",
+        ),
+        (
+            "select count(*) from g where is_array(v) and array_size(array_compact(v)) > 0",
+            "1",
+        ),
+        (
+            "select count(case when is_array(v) then array_cat(v, [1]) end), count(case when is_array(v) then array_to_string(v, ',') end) from g where i <> 7",
+            "0|0",
+        ),
+        (
+            "with c as (select v from g where i = 7) select count(*) from c where array_size(array_compact(v)) > 0",
+            "1",
+        ),
+        ("select count(array_compact(v)) from g where i > 100", "0"),
+    ] {
+        assert_eq!(answer(&svc, &token, sql), want, "{sql}");
+    }
+}
