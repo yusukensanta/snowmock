@@ -1177,6 +1177,43 @@ fn flatten_gives_a_row_for_each_part() {
     );
 }
 
+/// Recorded 2026-12-30 (#1300): `RECURSIVE` gives a row for a scalar where
+/// `FLATTEN` starts.
+#[test]
+fn a_recursive_flatten_of_a_scalar_is_one_row() {
+    let (svc, t) = session();
+    let select = "select key, path, index, value, this from table(flatten";
+    for (args, rows) in [
+        ("input => parse_json('5')", vec!["-||-|5|5"]),
+        ("input => parse_json('null')", vec!["-||-|null|null"]),
+        (
+            "input => parse_json('\"abc\"'), mode => 'ARRAY'",
+            vec![r#"-||-|"abc"|"abc""#],
+        ),
+        (
+            "input => parse_json('{\"a\":{\"b\":5}}'), path => 'a.b'",
+            vec!["b|a.b|-|5|5"],
+        ),
+        (
+            "input => parse_json('{\"a\":[7,8]}'), path => 'a[1]', outer => true",
+            vec!["-|a[1]|1e-0|8|8"],
+        ),
+        ("input => null::variant", vec![]),
+    ] {
+        let sql = format!("{select}({args}, recursive => true))");
+        assert_eq!(lines(&svc, &t, &sql), rows, "{sql}");
+    }
+    // Each input row has its own.
+    assert_eq!(
+        lines(
+            &svc,
+            &t,
+            "select value, typeof(value) from (select parse_json(column1) v from values ('1'), ('[2]'), ('\"c\"')), lateral flatten(input => v, recursive => true) order by seq"
+        ),
+        ["1|INTEGER", "2|INTEGER", "\"c\"|VARCHAR"]
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // a list of statements
 fn lateral_flatten_reads_the_row_beside_it() {

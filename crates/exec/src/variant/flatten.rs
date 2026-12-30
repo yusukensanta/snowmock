@@ -586,6 +586,52 @@ mod tests {
         .collect()
     }
 
+    /// Recorded 2026-12-30: a scalar where `FLATTEN` starts is a row of its own
+    /// when `RECURSIVE`, whatever the mode.
+    #[test]
+    fn a_scalar_at_the_start_is_a_row_when_recursive() {
+        for mode in [Mode::Both, Mode::Object, Mode::Array] {
+            for outer in [false, true] {
+                assert_eq!(flat("5", "", outer, true, mode), ["-||-|5"]);
+            }
+        }
+        for (text, shown) in [("null", "null"), (r#""abc""#, r#""abc""#), ("true", "true")] {
+            assert_eq!(
+                flat(text, "", false, true, Mode::Both),
+                [format!("-||-|{shown}")]
+            );
+        }
+        // KEY and INDEX are those of the last step of PATH.
+        for (text, path, row) in [
+            (r#"{"a": {"b": 5}}"#, "a.b", "b|a.b|-|5"),
+            (r#"{"a": [7, 8]}"#, "a[1]", "-|a[1]|1|8"),
+            (r#"{"x y": 3}"#, "['x y']", "x y|['x y']|-|3"),
+            (r#"{"a": null}"#, "a", "a|a|-|null"),
+        ] {
+            assert_eq!(flat(text, path, false, true, Mode::Both), [row], "{path}");
+            assert!(flat(text, path, false, false, Mode::Both).is_empty(), "{path}");
+        }
+        // Nothing is there: no row. (`undefined` is a SQL NULL in an array.)
+        for (text, path) in [("5", "a"), (r#"{"a": 1}"#, "z"), ("[undefined]", "[0]")] {
+            assert!(flat(text, path, false, true, Mode::Both).is_empty(), "{path}");
+        }
+        // THIS is the scalar itself.
+        let options = Options {
+            outer: false,
+            recursive: true,
+            mode: Mode::Both,
+        };
+        let made = rows(
+            json::parse("5", Duplicates::Reject).unwrap(),
+            &Start::default(),
+            options,
+            &[Column::This],
+            &mut MOST_TEXT.clone(),
+        )
+        .unwrap();
+        assert_eq!(made[0].this.as_deref(), Some("5"));
+    }
+
     #[test]
     fn arrays_and_objects_give_a_row_for_each_part() {
         assert_eq!(
