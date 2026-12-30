@@ -2845,20 +2845,54 @@ mod tests {
             (err.code.as_str(), err.sqlstate.as_str()),
             ("002043", "02000")
         );
-        // What the function returns for a list isn't recorded.
-        assert_eq!(f.fails("use secondary roles r").code, "SNOWMOCK-0001");
         let binds = std::collections::BTreeMap::new();
         f.svc
             .describe(&f.token, "use secondary roles all", &binds)
             .unwrap();
         assert_eq!(current(&f), r#"{"roles":"","value":""}"#);
         f.run("use secondary roles all");
-        f.fails("use secondary roles r");
+        f.fails("use secondary roles nobody");
         assert_eq!(current(&f), r#"{"roles":"R,R2","value":"ALL"}"#);
         f.run("set mine = current_secondary_roles()");
         assert_eq!(
             f.status("select $mine"),
             r#"{"roles":"R,R2","value":"ALL"}"#
+        );
+    }
+
+    /// Recorded 2026-12-30: `value` has the names in the order written, `roles` the other
+    /// way round, the primary role among them; a change of the primary role
+    /// keeps the list.
+    #[test]
+    fn a_list_of_secondary_roles() {
+        let f = Fixture::new();
+        let current = |f: &Fixture| f.status("select current_secondary_roles()");
+        assert_eq!(f.status("use secondary roles r"), SUCCESS);
+        assert_eq!(current(&f), r#"{"roles":"R","value":"R"}"#);
+        f.run("use secondary roles r, R2");
+        let both = r#"{"roles":"R2,R","value":"R,R2"}"#;
+        assert_eq!(current(&f), both);
+        f.run("use role r2");
+        assert_eq!(current(&f), both);
+        // They count for the session, with the roles below them.
+        let in_session = "select iff(is_role_in_session('below'), 'yes', 'no')";
+        f.run("create role below");
+        f.run("grant role below to role r");
+        assert_eq!(f.status(in_session), "yes");
+        f.run("use secondary roles none");
+        assert_eq!(f.status(in_session), "no");
+    }
+
+    /// Recorded 2026-12-30: under `ALL` the primary role is not listed.
+    #[test]
+    fn all_secondary_roles_leave_out_the_primary_one() {
+        let f = Fixture::new();
+        f.run("grant role r to user tester");
+        f.run("grant role r2 to user tester");
+        f.run("use role r");
+        assert_eq!(
+            f.status("select current_secondary_roles()"),
+            r#"{"roles":"R2","value":"ALL"}"#
         );
     }
 
