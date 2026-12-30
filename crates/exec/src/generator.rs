@@ -62,7 +62,7 @@ impl RelationPlanner for Planner {
             && let Some(time) = time
         {
             let time = context.sql_to_expr(time, &DFSchema::empty())?;
-            let time = ExprSimplifier::new(SimplifyContext::default()).simplify(time)?;
+            let time = folded(time)?;
             if !matches!(&time, Expr::Literal(value, _) if value.is_null()) {
                 let what = "GENERATOR with a TIMELIMIT and no ROWCOUNT";
                 return Err(DataFusionError::External(Box::new(SfError::not_supported(
@@ -104,14 +104,20 @@ fn limits(expr: &SqlExpr) -> Option<(Option<SqlExpr>, Option<SqlExpr>)> {
     Some((named("rowcount"), named("timelimit")))
 }
 
+/// `expr` with its constants computed, over arguments of the types that the
+/// engine's functions expect.
+fn folded(expr: Expr) -> Result<Expr> {
+    let simplifier = ExprSimplifier::new(SimplifyContext::default());
+    simplifier.simplify(simplifier.coerce(expr, &DFSchema::empty())?)
+}
+
 /// The number of rows that `count` asks for, or `None` if it is NULL.
 fn rows_of(count: Expr) -> Result<Option<u64>> {
     let failed = |code: &str, what: String| {
         let message = format!("SQL compilation error:\n{what}");
         DataFusionError::External(Box::new(SfError::new(code, "22023", message)))
     };
-    let simplifier = ExprSimplifier::new(SimplifyContext::default());
-    let count = simplifier.simplify(count)?;
+    let count = folded(count)?;
     let Expr::Literal(value, _) = &count else {
         let shown = mixed_bytes::written(&count);
         let what =
