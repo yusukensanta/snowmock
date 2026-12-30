@@ -11,9 +11,9 @@ use std::collections::btree_map::Entry;
 use snowmock_catalog::show::{ShowColumn, ShowResult};
 use snowmock_catalog::{CatalogObject, CreateMode, ObjectKey};
 use snowmock_core::{SfError, SfResult, SfType, Value};
-use snowmock_sql::task_clauses;
+use snowmock_sql::{ObjName, task_clauses};
 
-use crate::as_resource_task::Graph;
+use crate::as_resource_task::{Graph, root_named};
 use crate::catalog_exec::CatalogExec;
 use crate::get_ddl_objects::referred;
 
@@ -224,13 +224,17 @@ impl CatalogExec<'_> {
         properties: &BTreeMap<String, String>,
         definition: Option<&str>,
     ) -> SfResult<()> {
-        let Some(Ok(clauses)) = definition.map(task_clauses) else {
-            return Ok(());
-        };
         // Then nothing is made.
         if mode == CreateMode::IfNotExists && self.store.object(key)?.is_some() {
             return Ok(());
         }
+        // A name that is taken is that error, which comes later (recorded).
+        if mode != CreateMode::Fail || self.store.object(key)?.is_none() {
+            self.check_root(key, properties)?;
+        }
+        let Some(Ok(clauses)) = definition.map(task_clauses) else {
+            return Ok(());
+        };
         let mut found = Vec::new();
         for named in &clauses.after {
             let (database, schema, name) = self.resolve_table(named, "CREATE TASK")?;
@@ -276,12 +280,77 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
-    /// Refuses `ALTER TASK ... SET SCHEDULE` of a task with a predecessor.
+    /// Whether `task` is known to have no predecessor.
+    fn is_root(&self, task: &CatalogObject) -> SfResult<bool> {
+        let definition = task.definition.as_deref().unwrap_or_default();
+        Ok(task_clauses(definition).is_ok() && self.predecessor_names(task)?.is_empty())
+    }
+
+    /// `091479` where the `FINALIZE` of `key` names a root of another schema
+    /// (recorded 2026-12-30). A name that is no task, one with a predecessor,
+    /// or one whose clauses can't be read, is taken as it is (#1386).
+    fn check_root(&self, key: &ObjectKey, properties: &BTreeMap<String, String>) -> SfResult<()> {
+        let Some(named) = properties.get("FINALIZE") else {
+            return Ok(());
+        };
+        // A task beside the finalizer is its root, as everywhere else.
+        let (database, schema) = (key.database.as_deref(), key.schema.as_deref());
+        // A finalizer in no schema is that error, which comes later.
+        let there = |(d, s)| self.store.schema(d, s).map(|found| found.is_some());
+        if !database
+            .zip(schema)
+            .map(there)
+            .transpose()?
+            .unwrap_or_default()
+        {
+            return Ok(());
+        }
+        let beside = self.store.objects(&key.kind, database, schema)?;
+        if root_named(named, key, &beside).is_some() {
+            return Ok(());
+        }
+        // The property has the name without its quotes.
+        let parts: Vec<&str> = named.split('.').collect();
+        let written = ObjName(parts.iter().map(|part| (*part).to_string()).collect());
+        if parts.len() > 3 {
+            return Ok(());
+        }
+        // Without a current database or schema, the name means no task.
+        let Ok((database, schema, name)) = self.resolve_table(&written, "CREATE TASK") else {
+            return Ok(());
+        };
+        let other = ObjectKey {
+            database: Some(database),
+            schema: Some(schema),
+            name,
+            ..key.clone()
+        };
+        if (&other.database, &other.schema) == (&key.database, &key.schema) {
+            return Ok(());
+        }
+        match self.store.object(&other)? {
+            Some(root) if self.is_root(&root)? => Err(SfError::new(
+                "091479",
+                "42601",
+                format!(
+                    "Cannot finalize graph {} in a different schema.",
+                    shown(&parts)
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses `ALTER TASK ... SET SCHEDULE` of a task with a predecessor, and
+    /// `SET FINALIZE` with a root of another schema.
     pub(crate) fn check_task_set(
         &self,
         task: &CatalogObject,
         properties: &BTreeMap<String, String>,
     ) -> SfResult<()> {
+        if task.key.kind == "TASK" {
+            self.check_root(&task.key, properties)?;
+        }
         let sets = task.key.kind == "TASK" && properties.contains_key("SCHEDULE");
         if sets && !self.predecessor_names(task)?.is_empty() {
             return Err(scheduled_and_after(&task.key.name));

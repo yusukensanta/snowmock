@@ -37,6 +37,9 @@ impl Service {
         mode: Mode,
         in_from: bool,
     ) -> SfResult<Returned> {
+        if call.name.0 == ["SYSTEM$WAIT"] && !in_from && call.with.is_none() {
+            return self.call_system_wait(session, call, binds, mode);
+        }
         if is_snowflakes(&call.name) {
             return Err(SfError::not_supported(format!(
                 "a call of Snowflake's own procedure {}",
@@ -120,6 +123,29 @@ impl Service {
         }
         session.owners_rights = before.1;
         done
+    }
+
+    /// `CALL SYSTEM$WAIT(…)`, which answers as the function does, in a column of its name.
+    fn call_system_wait(
+        &self,
+        session: &mut Session,
+        call: &Call,
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+    ) -> SfResult<Returned> {
+        if call.args.iter().any(|(name, _)| name.is_some()) {
+            return Err(SfError::not_supported("a named argument of SYSTEM$WAIT"));
+        }
+        let args: Vec<&str> = call.args.iter().map(|(_, arg)| arg.text.as_str()).collect();
+        let sql = format!(
+            "SELECT SYSTEM$WAIT({}\n) AS \"SYSTEM$WAIT\"",
+            args.join(", ")
+        );
+        let out = Run::new(self, session).statement(&sql, binds, mode)?;
+        Ok(Returned {
+            columns: out.columns,
+            rows: out.rows,
+        })
     }
 
     fn run_procedure(

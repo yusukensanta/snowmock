@@ -92,6 +92,8 @@ pub struct QueryRequest {
 pub mod statement_type {
     /// SELECT and other row-returning queries. Recorded.
     pub const SELECT: u32 = 0x1000;
+    /// A request of several statements. Recorded.
+    pub const MULTI_STATEMENT: u32 = 0xA000;
     /// INSERT. Recorded.
     pub const INSERT: u32 = 0x3100;
     /// UPDATE. Recorded.
@@ -206,6 +208,12 @@ pub struct QueryResponseData {
     pub send_result_time: i64,
     /// Always `json` for now; Arrow results come with the Python driver (M4).
     pub query_result_format: String,
+    /// The query ids of the statements of a request of several, `,` between them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_ids: Option<String>,
+    /// Their `statementTypeId`s, in the same order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_types: Option<String>,
 }
 
 impl QueryResponseData {
@@ -238,6 +246,8 @@ impl QueryResponseData {
             version: 1,
             send_result_time: sent_at_millis,
             query_result_format: "json".to_string(),
+            result_ids: None,
+            result_types: None,
         }
     }
 }
