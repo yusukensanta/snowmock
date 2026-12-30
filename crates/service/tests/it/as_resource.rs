@@ -623,6 +623,51 @@ fn a_schedule_is_minutes_or_cron() {
     assert_eq!(schedules, [&minutes(120, 0), &cron, &minutes(1, 30)]);
 }
 
+/// SQL takes any text for a parameter of a task, so it may not be of its type.
+#[test]
+fn a_parameter_of_another_type_is_still_json() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create task t statement_timeout_in_seconds = 'x' use_cached_result = yes as select 1",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource tasks in schema d.public");
+    assert_eq!(
+        got[0]["session_parameters"],
+        serde_json::json!({"STATEMENT_TIMEOUT_IN_SECONDS": "x", "USE_CACHED_RESULT": "YES"})
+    );
+}
+
+/// A name with a dot is not the end of a longer name, nor is another schema's.
+#[test]
+fn a_finalizer_has_the_root_of_that_name() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create task b as select 1",
+        r#"create task "x.B" as select 1"#,
+        r#"create task f finalize = "x.B" as select 1"#,
+        "create task g finalize = other.public.b as select 1",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource tasks in schema d.public");
+    let roots: Vec<(&Json, &Json)> = got.iter().map(|t| (&t["name"], &t["finalize"])).collect();
+    let none = Json::Null;
+    let quoted = Json::from("\"x.B\"");
+    assert_eq!(
+        roots,
+        [
+            (&Json::from("B"), &none),
+            (&Json::from("F"), &quoted),
+            (&Json::from("G"), &none),
+            (&quoted, &none),
+        ]
+    );
+}
+
 #[test]
 fn what_is_not_served_is_refused() {
     let (svc, token) = session();

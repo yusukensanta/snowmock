@@ -121,8 +121,11 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
     tasks = f"databases/{db}/schemas/PUBLIC/tasks"
     for number, name in enumerate((a, missing), 1):
         rec.hide(f"{name}_K", f"REC_K{number}")
-    # Without a warehouse or a schedule, so that it can't run.
-    task = {"name": f"{a}_K", "definition": "SELECT 1", "warehouse": "SNOWMOCK_NO_SUCH_WH"}
+    # A task is made suspended and none is resumed, so it never runs.
+    task = {"name": f"{a}_K", "definition": "SELECT 1"}
+    if rec.conn.warehouse:
+        rec.hide(rec.conn.warehouse, "REC_WH")
+        task["warehouse"] = rec.conn.warehouse
     stage = {"name": f"{a}_G", "comment": "recorded"}
     rec.hide(f"{db}_REST", "REC_REST")
     mine = f"like={db}_REST%25"

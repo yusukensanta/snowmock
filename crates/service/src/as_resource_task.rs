@@ -25,10 +25,16 @@ fn property<'a>(task: &'a CatalogObject, key: &str) -> Option<&'a str> {
 /// The task of the schema that `FINALIZE` of `task` names.
 fn root<'a>(task: &CatalogObject, schema: &'a [CatalogObject]) -> Option<&'a CatalogObject> {
     let named = property(task, "FINALIZE")?;
-    // The name as written, with or without its database and schema.
-    schema.iter().find(|other| {
-        let rest = named.strip_suffix(&other.key.name);
-        rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    // The name as written, without quotes, alone or after its schema.
+    let key = &task.key;
+    let within = key.schema.as_deref().unwrap_or_default();
+    let database = key.database.as_deref().unwrap_or_default();
+    let alone = schema.iter().find(|other| other.key.name == named);
+    alone.or_else(|| {
+        schema.iter().find(|other| {
+            let name = &other.key.name;
+            named == format!("{within}.{name}") || named == format!("{database}.{within}.{name}")
+        })
     })
 }
 
@@ -82,9 +88,15 @@ fn schedule(text: Option<&str>) -> String {
 fn session_parameters(task: &CatalogObject) -> String {
     let set = task.properties.iter().filter_map(|(key, value)| {
         let parameter = parameters::find(key).filter(|p| !OWN.contains(&p.name))?;
+        // A statement may have given what is not of the type: that stays a text.
         let value = match parameter.ty {
-            parameters::ParamType::Boolean => value.to_ascii_lowercase(),
-            parameters::ParamType::Number => value.clone(),
+            parameters::ParamType::Boolean => value
+                .to_ascii_lowercase()
+                .parse::<bool>()
+                .map_or_else(|_| string(value), |flag| flag.to_string()),
+            parameters::ParamType::Number => value
+                .parse::<i64>()
+                .map_or_else(|_| string(value), |number| number.to_string()),
             parameters::ParamType::String => string(value),
         };
         Some((parameter.name, value))

@@ -406,6 +406,10 @@ fn task(fields: &mut Fields) -> SfResult<(String, String)> {
         let _ = write!(last, " AFTER {}", identifiers(predecessors)?);
     }
     if let Some(root) = fields.text("finalize")? {
+        // The statement would read `FINALIZE` as part of the definition.
+        if !last.is_empty() {
+            return Err(invalid("a task has predecessors or finalizes, not both"));
+        }
         let _ = write!(last, " FINALIZE = {}", identifier(root)?);
     }
     if let Some(condition) = fields.text("condition")? {
@@ -905,6 +909,7 @@ mod tests {
             json!({"name": "t", "definition": "SELECT 1", "session_parameters": {"WAREHOUSE": "w"}}),
             json!({"name": "t", "definition": "SELECT 1", "warehouse": "w x"}),
             json!({"name": "t", "definition": "SELECT 1", "target_completion_interval": {}}),
+            json!({"name": "t", "definition": "SELECT 1", "predecessors": ["a"], "finalize": "r"}),
         ] {
             assert!(
                 sql(Kind::Task, &["d", "s"], refused.clone()).is_err(),
