@@ -648,6 +648,8 @@ pub struct Bind {
     pub value: Option<String>,
     /// For array binding: the values, one per row.
     pub array: Option<Vec<Option<String>>>,
+    /// Whether the array was read from files that a driver staged.
+    pub(crate) staged: bool,
     /// For a variable of a block: its value and type, which are used instead.
     pub(crate) typed: Option<(SfType, Value)>,
 }
@@ -659,6 +661,7 @@ impl Bind {
             bind_type: bind_type.into(),
             value: value.map(str::to_string),
             array: None,
+            staged: false,
             typed: None,
         }
     }
@@ -669,6 +672,7 @@ impl Bind {
             bind_type: bind_type.into(),
             value: None,
             array: Some(values),
+            staged: false,
             typed: None,
         }
     }
@@ -9468,6 +9472,31 @@ mod tests {
                     Value::Null
                 ],
             ]
+        );
+    }
+
+    /// Recorded on Snowflake (#1363).
+    #[test]
+    fn a_query_takes_no_array_bind() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in [
+            "create database d",
+            "use schema d.public",
+            "create table t (id int, n number)",
+        ] {
+            svc.execute(&token, sql).unwrap();
+        }
+        let array = |v: &str| Bind::array("TEXT", vec![Some(v.into()), Some(v.into())]);
+        let binds = [(1, array("1")), (2, array("2"))].into();
+        let err = svc
+            .execute_with_binds(&token, "insert into t (id, n) select ?, ?", &binds)
+            .unwrap_err()
+            .error;
+        assert_eq!(err.code, "002049");
+        assert_eq!(
+            err.message,
+            "SQL compilation error: error line 1 at position 29\nBind variable ? not set."
         );
     }
 

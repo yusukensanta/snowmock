@@ -289,6 +289,20 @@ fn cell_literal(bind: &Bind, row: Option<usize>, in_values: bool) -> SfResult<Bi
     })
 }
 
+/// `100080` for staged records of `fields` values in a statement that takes `listed`.
+/// Snowflake's message goes on with the place in the file.
+fn too_few_staged(fields: usize, listed: usize) -> SfError {
+    SfError::new(
+        "100080",
+        "22000",
+        format!(
+            "Number of columns in file ({fields}) does not match that of the corresponding \
+             table ({listed}), use file format option error_on_column_count_mismatch=false \
+             to ignore this error"
+        ),
+    )
+}
+
 /// What a session answers to context functions: their values, and the roles in
 /// use.
 pub(crate) type Answers = (Vec<(ContextFunction, BindLiteral)>, Vec<String>);
@@ -984,11 +998,22 @@ impl CatalogExec<'_> {
                 "SQL compilation error:\nArray bind variables must all have the same length.",
             ));
         }
+        // As recorded (#1363): a query takes no array, and Snowflake says that its
+        // first placeholder is not set.
+        if !in_values {
+            source.bind(&|_, placeholder| Err(placeholder.missing_bind()))?;
+        }
         let bound = source.bind_rows(rows, &|row, pos, placeholder| {
-            let bind = self
-                .binds
-                .get(&pos)
-                .ok_or_else(|| placeholder.missing_bind())?;
+            let bind = self.binds.get(&pos).ok_or_else(|| {
+                // Staged records with fewer fields than the list has placeholders
+                // are a file with too few columns (#1363).
+                if self.binds.values().any(|b| b.staged) {
+                    let listed = source.placeholder_row().map_or(pos, |row| row.len());
+                    too_few_staged(self.binds.len(), listed)
+                } else {
+                    placeholder.missing_bind()
+                }
+            })?;
             cell_literal(bind, Some(row), true)
         })?;
         self.with_results(bound)
