@@ -18,6 +18,7 @@
 
 mod aggregates;
 mod alias_columns;
+mod all_of_one;
 mod args;
 mod arith;
 mod arith_chains;
@@ -1568,6 +1569,8 @@ fn passes(
     types: &[DataType],
 ) -> datafusion::error::Result<datafusion::logical_expr::LogicalPlan> {
     set_cells::strip(plan)
+        // Before the scalar subqueries are looked over, to be one of them.
+        .and_then(all_of_one::rewrite)
         .and_then(scalar_subqueries::planned)
         .and_then(concat::joined)
         .and_then(arith_chains::joined)

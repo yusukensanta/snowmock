@@ -1,0 +1,21 @@
+> create table ~A(g int, n int) as select column1, column2 from values (1,10),(2,10),(3,null),(4,0),(5,5)
+ok
+
+> create table ~B(g int, n int) as select column1, column2 from values (2,1),(2,20),(3,7),(4,null),(5,5),(5,5)
+ok
+
+> select 'max_ge' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select max(n) from ~B b where b.g = a.g) union all select 'max_lt' f, listagg(g, ',') within group (order by g) r from ~A a where n < all (select max(n) from ~B b where b.g = a.g) union all select 'max_ne' f, listagg(g, ',') within group (order by g) r from ~A a where n <> all (select max(n) from ~B b where b.g = a.g) union all select 'max_eq' f, listagg(g, ',') within group (order by g) r from ~A a where n = all (select max(n) from ~B b where b.g = a.g) union all select 'max_le' f, listagg(g, ',') within group (order by g) r from ~A a where g <= all (select max(n) from ~B b where b.g = a.g) union all select 'min_ge' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select min(n) from ~B b where b.g = a.g) union all select 'min_gt' f, listagg(g, ',') within group (order by g) r from ~A a where g > all (select min(n) from ~B b where b.g = a.g) union all select 'sum_ge' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select sum(n) from ~B b where b.g = a.g) union all select 'sum_le' f, listagg(g, ',') within group (order by g) r from ~A a where g <= all (select sum(n) from ~B b where b.g = a.g) union all select 'avg_ge' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select avg(n) from ~B b where b.g = a.g) order by f
+[{"F":"avg_ge","R":"5"},{"F":"max_eq","R":"5"},{"F":"max_ge","R":"5"},{"F":"max_le","R":"2,3,5"},{"F":"max_lt","R":"2"},{"F":"max_ne","R":"2"},{"F":"min_ge","R":"2,5"},{"F":"min_gt","R":"2"},{"F":"sum_ge","R":""},{"F":"sum_le","R":"2,3,5"}]
+
+> select 'plus' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select max(n) + 1 from ~B b where b.g = a.g) union all select 'str' f, listagg(g, ',') within group (order by g) r from ~A a where n::string >= all (select max(n) from ~B b where b.g = a.g) union all select 'not' f, listagg(g, ',') within group (order by g) r from ~A a where not (n >= all (select max(n) from ~B b where b.g = a.g)) union all select 'null' f, listagg(g, ',') within group (order by g) r from ~A a where (n >= all (select max(n) from ~B b where b.g = a.g)) is null union all select 'having' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select max(n) from ~B b where b.g = a.g having count(*) > 0) union all select 'countif' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select count_if(n > 0) from ~B b where b.g = a.g) union all select 'join' f, listagg(g, ',') within group (order by g) r from ~A a where n >= all (select max(b.n) from ~B b join ~A x on x.g = b.g where b.g = a.g) order by f
+[{"F":"countif","R":"2,4,5"},{"F":"having","R":"1,5"},{"F":"join","R":"5"},{"F":"not","R":"2"},{"F":"null","R":"1,3,4"},{"F":"plus","R":""},{"F":"str","R":"5"}]
+snowmock: [{"F":"countif","R":"2,4,5"},{"F":"having","R":"1,5"},{"F":"join","R":"5"},{"F":"not","R":"2"},{"F":"null","R":"1,3,4"},{"F":"plus","R":"1"},{"F":"str","R":"5"}]
+
+> select g, n >= all (select max(n) from ~B b where b.g = a.g) ge from ~A a order by g
+[{"G":1,"GE":null},{"G":2,"GE":false},{"G":3,"GE":null},{"G":4,"GE":null},{"G":5,"GE":true}]
+
+> create table ~D as select * from ~A
+ok
+
+> delete from ~D d where n >= all (select max(n) from ~B b where b.g = d.g)
+[{"#rows deleted":1}]
