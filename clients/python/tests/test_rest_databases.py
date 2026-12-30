@@ -218,6 +218,9 @@ def test_tasks(databases):
         Task(name="a", definition="SELECT 1", schedule=timedelta(hours=2), comment="it's",
              session_parameters={"TIMEZONE": "UTC"}, config={"k": 1})
     )  # fmt: skip
+    # The session's current schema becomes another one: a name in a definition is
+    # still of the schema that the request names.
+    databases.create(Database(name="rest_k2"))
     tasks.create(Task(name="b", definition="SELECT 2", predecessors=["a"], condition="1 = 1"))
     tasks.create(Task(name="c", definition="SELECT 3", schedule=Cron("0 9 * * *", "UTC")))
 
