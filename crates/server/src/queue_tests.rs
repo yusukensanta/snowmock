@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use snowmock_catalog::{MemoryStore, MetadataStore, SqliteStore};
 use snowmock_core::{Timestamp, VirtualClock};
 use snowmock_service::{QueryError, Queued, Service};
 use tokio::task::JoinHandle;
@@ -24,8 +25,12 @@ struct Server {
 
 impl Server {
     fn new() -> Self {
+        Self::with_catalog(Arc::new(MemoryStore::default()))
+    }
+
+    fn with_catalog(catalog: Arc<dyn MetadataStore>) -> Self {
         let clock = VirtualClock::starting_at(Timestamp::from_micros(1_700_000_000_000_000));
-        let service = Arc::new(Service::new(Arc::new(clock)));
+        let service = Arc::new(Service::with_catalog(Arc::new(clock), catalog));
         let app = crate::router(Arc::clone(&service));
         Self { service, app }
     }
@@ -45,6 +50,12 @@ impl Server {
         let data = json!({"data": {"ACCOUNT_NAME": "acme", "LOGIN_NAME": "alice"}});
         let answer = self.post("/session/v1/login-request", "", data).await;
         answer["data"]["token"].as_str().unwrap().to_string()
+    }
+
+    /// Logs in without waiting for the answer.
+    fn send_login(&self) -> JoinHandle<String> {
+        let server = self.clone();
+        tokio::spawn(async move { server.login().await })
     }
 
     /// The rows of `sql`, which succeeds.
@@ -270,5 +281,42 @@ fn a_statement_that_waits_can_be_cancelled() {
         drop(held);
         let rows = server.sql(&token, "select count(*) from t").await;
         assert_eq!(rows, json!([["0"]]));
+    });
+}
+
+/// A clone holds the metadata store until it commits, and a login reads it (#1301).
+#[test]
+fn a_login_that_waits_for_the_store_holds_no_worker() {
+    let store = Arc::new(SqliteStore::in_memory().unwrap());
+    let server = Server::with_catalog(Arc::clone(&store) as Arc<dyn MetadataStore>);
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let (answered, done) = std::sync::mpsc::channel();
+    run(async {
+        let token = server.login().await;
+        let holder = std::thread::spawn(move || {
+            let mut in_time = false;
+            store
+                .atomically(&mut || {
+                    locked.send(()).unwrap();
+                    // Gives up in the end, so that a blocked worker fails the test.
+                    in_time = done.recv_timeout(Duration::from_secs(20)).is_ok();
+                    Ok(())
+                })
+                .unwrap();
+            in_time
+        });
+        is_locked.recv().unwrap();
+        let logins: Vec<_> = (0..2).map(|_| server.send_login()).collect();
+        // The runtime has one worker, this thread: the logins start before the rest.
+        tokio::task::yield_now().await;
+        let body = json!({});
+        let answer = server.post("/session/heartbeat", &token, body).await;
+        assert_eq!(answer["success"], true, "{answer}");
+        // Fails only when the holder has given up, which the assert below reports.
+        let _ = answered.send(());
+        assert!(holder.join().unwrap(), "the heartbeat waited for the store");
+        for login in logins {
+            login.await.unwrap();
+        }
     });
 }
