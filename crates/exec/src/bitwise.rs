@@ -18,14 +18,18 @@ use arrow::compute::cast;
 use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::ScalarValue;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
+use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::SfError;
 
 use crate::args::{self, Texts};
+use crate::null_args;
 use crate::typing::IsBytes as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +61,7 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
                 op,
                 name,
                 signature: Signature::user_defined(Volatility::Immutable),
+                computed: 0,
             })
         })
     })
@@ -67,6 +72,78 @@ struct Bits {
     op: Op,
     name: &'static str,
     signature: Signature,
+    /// The arguments that the engine computes, a bit for each: see [`Widths`].
+    computed: u8,
+}
+
+/// Which arguments of a call are computed from constants alone. The digits of a
+/// result come from its literals, and such an argument is none where the result is
+/// planned but one once the engine has folded it, which gave the result another
+/// type than planned (#1412).
+fn computed(args: &[Expr]) -> u8 {
+    let computed = |arg: &Expr| !matches!(arg, Expr::Literal(..)) && arg.column_refs().is_empty();
+    let bits = args.iter().take(8).enumerate();
+    bits.fold(0, |mask, (at, arg)| mask | (u8::from(computed(arg)) << at))
+}
+
+/// The literal at `at`, unless the argument was computed before it was one.
+pub(crate) fn literal<'a>(
+    args: &ReturnFieldArgs<'a>,
+    at: usize,
+    computed: u8,
+) -> Option<&'a ScalarValue> {
+    let was = at < 8 && computed & (1 << at) != 0;
+    args.scalar_arguments
+        .get(at)
+        .copied()
+        .flatten()
+        .filter(|_| !was)
+}
+
+/// Keeps what [`computed`] says of each call before anything is folded.
+#[derive(Debug)]
+pub(crate) struct Widths;
+
+impl AnalyzerRule for Widths {
+    fn name(&self) -> &'static str {
+        "snowmock_bit_widths"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.transform_up_with_subqueries(|node| {
+            node.map_expressions(|expr| expr.transform_up(|expr| Ok(marked(expr))))
+        })
+        .map(|t| t.data)
+    }
+}
+
+fn marked(expr: Expr) -> Transformed<Expr> {
+    let Expr::ScalarFunction(mut call) = expr else {
+        return Transformed::no(expr);
+    };
+    let mask = computed(&call.args);
+    // Behind what makes it nullable.
+    let wrapped = null_args::wrapped(&call.func);
+    let udf = wrapped.unwrap_or(&call.func).inner();
+    let marked = if mask == 0 {
+        None
+    } else if let Some(bits) = udf.downcast_ref::<Bits>() {
+        Some(ScalarUDF::from(Bits {
+            computed: mask,
+            signature: bits.signature.clone(),
+            ..*bits
+        }))
+    } else {
+        crate::bit_funcs::marked(udf.as_ref(), mask)
+    };
+    let Some(marked) = marked else {
+        return Transformed::no(Expr::ScalarFunction(call));
+    };
+    call.func = Arc::new(match wrapped {
+        Some(_) => null_args::wrap(Arc::new(marked)),
+        None => marked,
+    });
+    Transformed::yes(Expr::ScalarFunction(call))
 }
 
 fn failed(error: SfError) -> DataFusionError {
@@ -179,7 +256,7 @@ pub(crate) fn counted(ty: &DataType, constant: Option<&ScalarValue>, or: bool) -
 
 /// The precision of a result: `BITOR` one more than the longest argument, the
 /// others the longest and 2 at least. A shift to the left has all 38.
-fn precision(op: Op, args: &ReturnFieldArgs) -> u8 {
+fn precision(op: Op, args: &ReturnFieldArgs, computed: u8) -> u8 {
     if op == Op::Left {
         return 38;
     }
@@ -188,10 +265,7 @@ fn precision(op: Op, args: &ReturnFieldArgs) -> u8 {
         .arg_fields
         .iter()
         .enumerate()
-        .map(|(i, field)| {
-            let constant = args.scalar_arguments.get(i).copied().flatten();
-            counted(field.data_type(), constant, or)
-        })
+        .map(|(i, field)| counted(field.data_type(), literal(args, i, computed), or))
         .max()
         .unwrap_or(0);
     if or {
@@ -418,7 +492,7 @@ impl ScalarUDFImpl for Bits {
         let ty = if binary {
             DataType::Binary
         } else {
-            DataType::Decimal128(precision(self.op, &args), 0)
+            DataType::Decimal128(precision(self.op, &args, self.computed), 0)
         };
         Ok(Arc::new(Field::new(self.name(), ty, true)))
     }
