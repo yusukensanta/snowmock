@@ -37,14 +37,12 @@ impl Visitor for Positions {
         let fetched = query.fetch.as_ref().and_then(|f| f.quantity.as_ref());
         for count in counts.into_iter().chain([fetched]).flatten() {
             if !is_count(count) {
-                let shown = count.to_string();
-                let found = shown.split(['(', ' ']).find(|word| !word.is_empty());
                 return ControlFlow::Break(SfError::new(
                     "001003",
                     "42000",
                     format!(
                         "SQL compilation error:\nsyntax error: unexpected '{}'",
-                        found.unwrap_or("(")
+                        first_token(&count.to_string())
                     ),
                 ));
             }
@@ -68,6 +66,14 @@ impl Visitor for Positions {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// The word or mark that `text` begins with.
+fn first_token(text: &str) -> &str {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '$');
+    let end = text.find(|c| !word(c)).unwrap_or(text.len());
+    let mark = text.chars().next().map_or(0, char::len_utf8);
+    &text[..end.max(mark)]
 }
 
 /// The name of a `LAG`, `LEAD` or `NTH_VALUE` over a window, the number that
