@@ -127,6 +127,11 @@ fn routine(kind: Kind, database: &str, schema: &str, reference: &str) -> Option<
     let [name] = name.0.as_slice() else {
         return None;
     };
+    // What is read as types can hold a string, which would not be written back.
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_ ,()".contains(c);
+    if !types.chars().all(plain) {
+        return None;
+    }
     let name = format!("\"{}\"{types}", name.replace('"', "\"\""));
     let above = [database, schema].map(|n| is_identifier(n).then(|| n.to_string()));
     let [Some(database), Some(schema)] = above else {
@@ -939,6 +944,7 @@ mod tests {
             "procedures/x.p()",
             "procedures/p(int); drop database d",
             "procedures/p(int) as 'x'",
+            "procedures/p('a''); drop database d --')",
             "functions/f()",
         ] {
             assert_eq!(at(none), None, "{none}");

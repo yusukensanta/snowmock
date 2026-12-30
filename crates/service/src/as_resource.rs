@@ -304,7 +304,10 @@ impl CatalogExec<'_> {
                     // Gone since the `SHOW`, or an external or data metric
                     // function, which the API lists elsewhere.
                     let found = within.iter().find(|r| as_resource_routine::is_of(&row, r));
-                    let Some(found) = found.filter(|r| r.subtype.is_none()) else {
+                    let listed = |r: &&CatalogObject| {
+                        r.subtype.is_none() && as_resource_routine::is_described(r)
+                    };
+                    let Some(found) = found.filter(listed) else {
                         continue;
                     };
                     as_resource_routine::routine(&row, found)

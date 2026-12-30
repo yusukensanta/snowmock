@@ -707,6 +707,8 @@ fn procedures_have_the_recorded_fields() {
     routines_as_recorded(
         "procedures",
         &[
+            "create procedure rec_db.public.jp(x float) returns float language javascript strict
+                 as 'return X;'",
             "create procedure rec_db.public.p(n number(10,2), b boolean default TRUE)
                  returns varchar not null language sql execute as caller as 'begin return ''ok''; end'",
             r#"create procedure rec_db.public."lower"() returns table (a number) language sql strict
@@ -764,6 +766,47 @@ fn overloads_and_another_language() {
         "show as resource procedures in schema d.public",
     );
     assert!(!got[0].contains_key("execute_as"));
+}
+
+#[test]
+fn a_column_of_a_structured_type_is_one_column() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create function f() returns table (o object(a varchar, b number), b int) as 'select 1, 2'",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource user functions in schema d.public",
+    );
+    let columns = got[0]["return_type"]["column_list"].as_array().unwrap();
+    let names: Vec<&Json> = columns.iter().map(|c| &c["name"]).collect();
+    assert_eq!(names, [&Json::from("O"), &Json::from("B")]);
+    assert_eq!(columns[1]["datatype"], "NUMBER");
+}
+
+/// The API's clients refuse a whole listing for one of these, so it isn't in it.
+#[test]
+fn a_routine_without_what_its_language_needs_is_not_listed() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create function good() returns int as '1'",
+        "create function no_version(x int) returns int language java handler = 'A.f' as 'x'",
+        "create function no_handler() returns int language python runtime_version = '3.11' as 'x'",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource user functions in schema d.public",
+    );
+    let names: Vec<&Json> = got.iter().map(|f| &f["name"]).collect();
+    assert_eq!(names, [&Json::from("GOOD")]);
 }
 
 #[test]

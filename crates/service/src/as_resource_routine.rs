@@ -40,6 +40,20 @@ fn types(listed: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Where the first comma outside brackets is.
+fn first_comma(text: &str) -> Option<usize> {
+    let mut depth = 0_i32;
+    text.char_indices().find_map(|(at, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return Some(at),
+            _ => {}
+        }
+        None
+    })
+}
+
 /// A type without its length, but `VECTOR(FLOAT, 3)` and the like as they are.
 fn base_type(written: &str) -> &str {
     if written.parse::<snowmock_core::SfType>().is_ok() {
@@ -74,14 +88,13 @@ fn return_type(stored: &CatalogObject) -> String {
             ("nullable", (!returns_not_null(definition)).to_string()),
         ]);
     };
-    // The columns are `<name> <type>`; a name can hold anything, so each type
-    // ends where the next name begins.
+    // The columns are `<name> <type>`; a name can hold anything, so it is taken
+    // off before the comma after its type is looked for.
     let columns = routine::parameters(fact(stored, routine::COLUMNS).unwrap_or_default());
     let mut listed = Vec::new();
-    for (at, column) in columns.iter().enumerate() {
+    for column in &columns {
         rest = rest.strip_prefix(&column.name).unwrap_or(rest).trim_start();
-        let next = columns.get(at + 1).map(|n| format!(", {} ", n.name));
-        let end = next.and_then(|next| rest.find(&next)).unwrap_or(rest.len());
+        let end = first_comma(rest).unwrap_or(rest.len());
         listed.push(object(vec![
             ("name", string(&shown(&[&column.name]))),
             ("datatype", string(base_type(&rest[..end]))),
@@ -121,6 +134,21 @@ fn language_config(stored: &CatalogObject, of_a_function: bool) -> String {
         }
     }
     object(fields)
+}
+
+/// Whether `stored` has all that the API's models ask for. One object without
+/// it makes a client refuse the whole listing, and nothing is made up for it.
+pub(crate) fn is_described(stored: &CatalogObject) -> bool {
+    let has = |key| fact(stored, key).is_some_and(|v| !v.is_empty());
+    let language = fact(stored, routine::LANGUAGE).unwrap_or("SQL");
+    let handled = match language {
+        "SQL" | "JAVASCRIPT" => true,
+        "JAVA" | "PYTHON" | "SCALA" => has(routine::RUNTIME_VERSION) && has(routine::HANDLER),
+        _ => false,
+    };
+    // An older version kept the types of the arguments and not their names.
+    let parameters = routine::parameters(fact(stored, routine::PARAMETERS).unwrap_or_default());
+    handled && has(routine::RETURNS) && parameters.len() == arguments_count(stored)
 }
 
 /// The object of `stored`, whose row of the `SHOW` is `row`.
