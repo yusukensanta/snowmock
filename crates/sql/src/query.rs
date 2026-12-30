@@ -22,6 +22,7 @@ use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
 use crate::source::{Source, computed_name};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3207,7 +3208,7 @@ impl BindLiteral {
             Self::Boolean(b) => V::Boolean(b),
             Self::Cast { text, ty } => {
                 // Bytes are read alike whatever BINARY_INPUT_FORMAT is.
-                let literal = if ty == "BINARY" {
+                let literal = if ty.starts_with("BINARY") {
                     V::HexStringLiteral
                 } else {
                     string_literal
@@ -3336,6 +3337,21 @@ pub enum Constant<'a> {
     Boolean(bool),
     /// The digits of `X'..'`, as written.
     Hex(&'a str),
+}
+
+/// Whether an expression of `query` names `alias`.
+fn reads(query: &sqlparser::ast::Query, alias: &sqlparser::ast::Ident) -> bool {
+    let name = &alias.value;
+    let mut read = false;
+    let _ = crate::walk::visit_expressions(query, |e| {
+        if let Expr::Identifier(ident) = e
+            && ident.value.eq_ignore_ascii_case(name)
+        {
+            read = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    read
 }
 
 /// The constant that `e` is, if it is one.
@@ -3893,6 +3909,67 @@ impl SqlQuery {
             v.rows = expanded;
         }
         Ok(out)
+    }
+
+    /// The positions of the placeholders whose every use is a whole value of a
+    /// column for which `wanted` answers, counted from 0: a cell of a `VALUES`
+    /// list or an item of a `SELECT` list without `*`. None where the column
+    /// that a placeholder lands in can't be told.
+    #[must_use]
+    pub fn placeholders_only_in(&self, wanted: &dyn Fn(usize) -> bool) -> BTreeSet<usize> {
+        // Each use stands for its position, so the numbering is that of a bind.
+        const MARK: &str = "\u{1}placeholder ";
+        let uses = RefCell::new(BTreeMap::<usize, usize>::new());
+        let Ok(marked) = self.bind(&|position, _| {
+            *uses.borrow_mut().entry(position).or_default() += 1;
+            Ok(BindLiteral::Text(format!("{MARK}{position}")))
+        }) else {
+            return BTreeSet::new();
+        };
+        let marked_at = |cell: &Expr| match cell_value(cell) {
+            Expr::Value(v) => match &v.value {
+                sqlparser::ast::Value::SingleQuotedString(text) => text
+                    .strip_prefix(MARK)
+                    .and_then(|p| p.parse::<usize>().ok()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let rows: Vec<Vec<&Expr>> = match marked.query.body.as_ref() {
+            SetExpr::Values(values) => values.rows.iter().map(|row| row.iter().collect()).collect(),
+            SetExpr::Select(select) => {
+                let items = select.projection.iter().map(|item| match item {
+                    SelectItem::UnnamedExpr(e) => Some(e),
+                    // Read by its alias, the value goes to another place too.
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        (!reads(&marked.query, alias)).then_some(expr)
+                    }
+                    _ => None,
+                });
+                items.collect::<Option<Vec<_>>>().into_iter().collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut found = BTreeMap::<usize, usize>::new();
+        for row in &rows {
+            for (column, cell) in row.iter().enumerate() {
+                // Rows of a list share the column's type: all of them or none.
+                if wanted(column)
+                    && let Some(position) = marked_at(cell)
+                    && rows
+                        .iter()
+                        .all(|other| other.get(column).is_some_and(|c| marked_at(c).is_some()))
+                {
+                    *found.entry(position).or_default() += 1;
+                }
+            }
+        }
+        let uses = uses.into_inner();
+        found
+            .into_iter()
+            .filter(|(position, count)| uses.get(position) == Some(count))
+            .map(|(position, _)| position)
+            .collect()
     }
 
     /// For a `VALUES` list: the same rows with every value cast to text.
