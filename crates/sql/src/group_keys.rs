@@ -51,6 +51,103 @@ fn body(of: &mut SetExpr, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_
     }
 }
 
+/// The most grouping sets that Snowflake takes from one `CUBE` or `ROLLUP`.
+const MOST_SETS: usize = 128;
+
+/// Writes a `ROLLUP` or `CUBE` that the engine can't read as the grouping sets
+/// that it stands for (#1300): one with a key twice, which the engine names
+/// once, or with several keys in brackets. One with a position is left as it is.
+pub(crate) fn write_out_sets(query: &mut Query, columns: &ColumnsOf<'_>) {
+    let _ = VisitMut::visit(query, &mut Sets { columns });
+}
+
+struct Sets<'a> {
+    columns: &'a ColumnsOf<'a>,
+}
+
+impl VisitorMut for Sets<'_> {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        sets_of(&mut query.body, self.columns);
+        ControlFlow::Continue(())
+    }
+}
+
+/// The selects of `body`, as [`body`] has them.
+fn sets_of(of: &mut SetExpr, columns: &ColumnsOf<'_>) {
+    match of {
+        SetExpr::Select(select) => {
+            let taken = Taken::of(&select.from, columns);
+            let items = &select.projection;
+            if let GroupByExpr::Expressions(by, _) = &mut select.group_by {
+                for expr in by {
+                    if let Some(sets) = grouping_sets(expr, items, &taken) {
+                        *expr = Expr::GroupingSets(sets);
+                    }
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            sets_of(left, columns);
+            sets_of(right, columns);
+        }
+        _ => {}
+    }
+}
+
+/// The grouping sets of a `ROLLUP` or `CUBE` that has to be written out.
+fn grouping_sets(expr: &Expr, items: &[SelectItem], taken: &Taken) -> Option<Vec<Vec<Expr>>> {
+    let (of, cube) = match expr {
+        Expr::Rollup(of) => (of, false),
+        Expr::Cube(of) => (of, true),
+        _ => return None,
+    };
+    let count = if cube {
+        u32::try_from(of.len())
+            .ok()
+            .and_then(|n| 1_usize.checked_shl(n))?
+    } else {
+        of.len() + 1
+    };
+    let keys = || of.iter().flatten();
+    let position = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, Value::Number(..)));
+    if count > MOST_SETS || keys().any(position) {
+        return None;
+    }
+    // A column with and without its table's name is one key to the engine.
+    let named: Vec<Expr> = keys()
+        .map(|key| {
+            let key = alike(&expanded(key, items, taken));
+            match key {
+                Expr::CompoundIdentifier(mut parts) => match parts.pop() {
+                    Some(column) => Expr::Identifier(column),
+                    None => Expr::CompoundIdentifier(parts),
+                },
+                key => key,
+            }
+        })
+        .collect();
+    let twice = named
+        .iter()
+        .enumerate()
+        .any(|(i, k)| named[..i].contains(k));
+    if !twice && of.iter().all(|set| set.len() == 1) {
+        return None;
+    }
+    let chosen = |take: &dyn Fn(usize) -> bool| -> Vec<Expr> {
+        let sets = of.iter().enumerate().filter(|(i, _)| take(*i));
+        sets.flat_map(|(_, set)| set.iter().cloned()).collect()
+    };
+    Some(if cube {
+        (0..count)
+            .map(|bits| chosen(&|i| bits & (1 << i) != 0))
+            .collect()
+    } else {
+        (0..count).map(|first| chosen(&|i| i < first)).collect()
+    })
+}
+
 /// The expressions that `group_by` groups by, those of its `ROLLUP`, `CUBE` and
 /// `GROUPING SETS` one by one.
 fn keys(group_by: &GroupByExpr) -> Vec<&Expr> {
