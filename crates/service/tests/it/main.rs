@@ -79,6 +79,7 @@ mod results;
 mod retention;
 mod round_scale;
 mod routine_grants;
+mod row_counts;
 mod savepoints;
 mod scripting;
 mod secrets_in_programs;

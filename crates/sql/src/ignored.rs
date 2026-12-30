@@ -186,6 +186,10 @@ impl Visitor for Ignored {
         {
             return syntax_error("rows");
         }
+        // After the syntax errors above, which come first.
+        if let Err(error) = crate::row_counts::check(query) {
+            return ControlFlow::Break(error);
+        }
         // The engine drops the `FETCH` of a recursive CTE, and Snowflake has no
         // limit in a recursive term.
         for cte in with.iter().flat_map(|with| &with.cte_tables) {

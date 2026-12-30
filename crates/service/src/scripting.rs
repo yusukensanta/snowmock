@@ -2014,6 +2014,11 @@ impl<'a> Run<'a> {
                 if !name.is_count {
                     return Ok((n, Bind::typed(variable.ty, variable.value)));
                 }
+                if let (Some(offset), Value::Number { unscaled, scale: 0 }) =
+                    (name.offsets, &variable.value)
+                {
+                    snowmock_sql::check_row_count_variable(offset, &name.name, *unscaled)?;
+                }
                 // A plain number has to be there.
                 match &variable.value {
                     Value::Null | Value::Number { scale: 0, .. } => {
