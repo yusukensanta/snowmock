@@ -92,6 +92,8 @@ pub struct QueryRequest {
 pub mod statement_type {
     /// SELECT and other row-returning queries. Recorded.
     pub const SELECT: u32 = 0x1000;
+    /// A block of Snowflake Scripting. Recorded.
+    pub const BLOCK: u32 = 0x9000;
     /// A request of several statements. Recorded.
     pub const MULTI_STATEMENT: u32 = 0xA000;
     /// INSERT. Recorded.
@@ -160,14 +162,14 @@ pub mod statement_type {
     pub const COPY: u32 = 0x3600;
     /// `COPY INTO <location>`, from the same list.
     pub const UNLOAD: u32 = 0x3700;
-    /// `PUT`.
+    /// `PUT`. The answer that has the driver upload has none (recorded).
     pub const PUT: u32 = 0x7102;
     /// `LIST`: that of a `SHOW`. Recorded.
     pub const LIST: u32 = SHOW;
-    /// `GET`.
+    /// `GET`. The answer that has the driver download has none (recorded).
     pub const GET: u32 = 0x7101;
-    /// `REMOVE`, snowmock's own.
-    pub const REMOVE: u32 = 0x7104;
+    /// `REMOVE`: none of the families. Recorded.
+    pub const REMOVE: u32 = 0;
 }
 
 /// `data` of a successful query response in the JSON result format.
@@ -302,8 +304,6 @@ pub struct UploadResponseData {
     pub stage_info: StageInfo,
     /// Id of the `PUT`.
     pub query_id: String,
-    /// See [`statement_type`].
-    pub statement_type_id: u32,
     /// Session parameters, as in every answer.
     pub parameters: Vec<NameValue>,
     /// Current database after the statement.
@@ -339,8 +339,6 @@ pub struct DownloadResponseData {
     pub presigned_urls: Option<Vec<String>>,
     /// Id of the `GET`.
     pub query_id: String,
-    /// See [`statement_type`].
-    pub statement_type_id: u32,
     /// Session parameters, as in every answer.
     pub parameters: Vec<NameValue>,
     /// Current database after the statement.

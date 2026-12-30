@@ -521,7 +521,9 @@ pub enum StatementKind {
     /// `COPY INTO <location>`.
     Unload,
     /// A block of Snowflake Scripting.
-    Script,
+    Block,
+    /// `CALL`.
+    Call,
     /// `GRANT`.
     Grant,
     /// `REVOKE`.

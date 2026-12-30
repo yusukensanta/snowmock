@@ -916,6 +916,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_block_has_its_own_statement_type_id_and_a_call_has_not() {
+        // A block's is recorded (2026-12-30). A CALL's isn't.
+        let app = app();
+        let token = login(&app).await;
+        sql(&app, &token, "create database d").await;
+        let create = "create procedure p() returns int language sql as 'begin return 1; end'";
+        let res = sql(&app, &token, create).await;
+        assert_eq!(res["success"], true, "{res}");
+        for (text, id) in [
+            ("execute immediate $$ begin return 1; end $$", 0x9000),
+            ("begin return 1; end", 0x9000),
+            ("execute immediate 'select 1'", 0x1000),
+            ("call p()", 0x1000),
+        ] {
+            let res = sql(&app, &token, text).await;
+            assert_eq!(res["data"]["statementTypeId"], id, "{text}: {res}");
+            assert_eq!(res["data"]["rowset"], json!([["1"]]), "{text}: {res}");
+        }
+    }
+
+    #[tokio::test]
     async fn unrecorded_statement_variants_share_the_recorded_value() {
         // Not recorded; the choices are listed in docs/internals/catalog.md.
         let app = app();
