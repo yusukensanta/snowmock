@@ -74,6 +74,9 @@ mod pipe_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pivot_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod position_tests;
 mod queue;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

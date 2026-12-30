@@ -77,6 +77,7 @@ mod one_key;
 mod pivot;
 mod pivot_values;
 mod placeholder;
+mod positions;
 mod print;
 mod qualify;
 pub use qualify::name_window_in_qualify;
@@ -1224,6 +1225,7 @@ fn compile_read(sql: &str, schema_options: bool) -> SfResult<Compiled> {
     qualify::check(&stmt, typed)?;
     check_functions(&stmt)?;
     window_frames::check(&stmt, sql)?;
+    positions::check(&stmt)?;
     cte_names::check(&stmt)?;
     match stmt {
         // Engine-free SELECT statements (constants, context functions, binds) first;
