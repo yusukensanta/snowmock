@@ -296,6 +296,10 @@ fn read_policy(mut c: Cursor<'_>) -> Result<PolicyClauses, Clause> {
     let (mut comment, mut exempt) = (None, None);
     // An argument can be named `COMMENT`, and compared at the end of the body.
     while to > from + 3 && !is_expression(&c.written_between(from, to)) {
+        c.pos = to - 1;
+        if c.peek() == Some(&Token::Comma) {
+            return Err(",".to_string());
+        }
         c.pos = to - 3;
         // A body can be more than the parser reads, so it stays as written
         // where no clause follows it.
@@ -314,12 +318,14 @@ fn read_policy(mut c: Cursor<'_>) -> Result<PolicyClauses, Clause> {
             _ => return Err(key),
         }
         to -= 3;
-        // Between two clauses, not behind the body (recorded 2026-12-30).
+        // Between these two clauses, and nowhere else (recorded 2026-12-30).
         c.pos = to - 1;
         if c.peek() == Some(&Token::Comma) {
             to -= 1;
-            c.pos = to.saturating_sub(2);
-            if c.peek() != Some(&Token::Eq) {
+            c.pos = to.saturating_sub(3);
+            let before = c.word_at(0);
+            let clause = matches!(before.as_deref(), Some("COMMENT" | "EXEMPT_OTHER_POLICIES"));
+            if !clause || c.peek_at(1) != Some(&Token::Eq) {
                 return Err(",".to_string());
             }
         }
@@ -336,6 +342,20 @@ fn read_policy(mut c: Cursor<'_>) -> Result<PolicyClauses, Clause> {
         exempt: exempt == Some(true),
         comment,
     })
+}
+
+/// Whether the cursor is at `(<tag> = '<value>', ...)`, which ends at `end`.
+fn lists_tags(mut c: Cursor<'_>, end: usize) -> bool {
+    loop {
+        // The bracket or a comma.
+        c.next();
+        if name(&mut c, 3).is_err() || c.next() != Some(&Token::Eq) || string(&mut c).is_none() {
+            return false;
+        }
+        if c.peek() != Some(&Token::Comma) {
+            return c.pos + 1 == end;
+        }
+    }
 }
 
 /// Where the text between `from` and the cursor, which is at its end, stops when
@@ -359,9 +379,10 @@ fn before_tags(c: &mut Cursor<'_>, from: usize) -> usize {
             break;
         }
     }
+    let listed = lists_tags(c.clone(), end);
     let mut start = c.pos.saturating_sub(1);
     c.pos = start;
-    if start <= from || c.word_at(0).as_deref() != Some("TAG") {
+    if !listed || start <= from || c.word_at(0).as_deref() != Some("TAG") {
         return end;
     }
     c.pos = start - 1;
@@ -420,6 +441,8 @@ mod tests {
                 false,
             ),
             ("v = tag(v)", "v = tag(v)", None, false),
+            // Not read by the parser, and still no tag.
+            ("{*} = tag(v)", "{*} = tag(v)", None, false),
             ("arr[0:1] || tag end", "arr[0:1] || tag end", None, false),
             ("(v)", "(v)", None, false),
         ] {
@@ -434,6 +457,9 @@ mod tests {
             ("true with = 1", "WITH"),
             ("v comment = 'a' comment = 'b'", "COMMENT"),
             ("v, comment = 'b'", ","),
+            ("v = 'a', comment = 'b'", ","),
+            ("v comment = 'c',", ","),
+            ("v comment = 'c', with tag (t = 'x')", ","),
             ("v exempt_other_policies = 1", "EXEMPT_OTHER_POLICIES"),
         ] {
             assert_eq!(behind(text), Err(clause.to_string()), "{text}");
