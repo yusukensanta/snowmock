@@ -264,7 +264,7 @@ pub(crate) async fn query(
     });
     if detaches {
         waiter.detach();
-        return held::detached(&query_id);
+        return held::in_progress(&query_id);
     }
     waited(&state, client, waiter, &query_id, async_exec).await
 }
@@ -350,7 +350,7 @@ async fn resent(
 ) -> Response {
     if detaches && let Ok(Some(QueryStatus::Running)) = state.service.query_status(token, query_id)
     {
-        return held::detached(query_id);
+        return held::in_progress(query_id);
     }
     let limit = (!async_exec && !state.held.is_stopping()).then(|| state.held.within());
     if let Ok((_, user)) = state.service.identify(token)
