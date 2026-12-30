@@ -241,3 +241,33 @@ fn a_task_moved_to_another_schema_has_no_predecessors() {
     };
     assert!(!ddl.contains("after"), "{ddl}");
 }
+
+/// A finalizer and its root name each other, and the finalizer says nothing
+/// about overlapping runs (recorded 2026-12-30, #1352).
+#[test]
+fn a_finalizer_and_its_root_are_in_task_relations() {
+    let s = session();
+    s.run("create task f finalize = d.public.a as select 2");
+    let shown = |sql: &str| {
+        let [relations, overlapping, policy] = [
+            "task_relations",
+            "allow_overlapping_execution",
+            "overlap_policy",
+        ]
+        .map(|column| s.column(sql, column).remove(0));
+        format!("{relations} {overlapping} {policy}")
+    };
+    let root = r#"{"Predecessors":[],"FinalizerTask":"D.PUBLIC.F"} false NO_OVERLAP"#;
+    let finalizer = r#"{"FinalizedRootTask":"D.PUBLIC.A","Predecessors":[]} null -"#;
+    assert_eq!(shown("describe task a"), root);
+    assert_eq!(shown("describe task f"), finalizer);
+    // Also when the other one is not listed.
+    assert_eq!(shown("show tasks like 'a'"), root);
+    assert_eq!(shown("show tasks like 'f'"), finalizer);
+    // Without its root a finalizer is a task like any other.
+    s.run("drop task a");
+    assert_eq!(
+        shown("describe task f"),
+        r#"{"Predecessors":[]} false NO_OVERLAP"#
+    );
+}

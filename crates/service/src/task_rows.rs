@@ -6,12 +6,14 @@
 //! definition each time, so that nothing else has to be kept up with it.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use snowmock_catalog::show::{ShowColumn, ShowResult};
 use snowmock_catalog::{CatalogObject, CreateMode, ObjectKey};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::task_clauses;
 
+use crate::as_resource_task::Graph;
 use crate::catalog_exec::CatalogExec;
 use crate::get_ddl_objects::referred;
 
@@ -87,9 +89,9 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// One row of `task`, whose predecessors are `after`. A definition with a clause
+/// One row of `task`, whose predecessors are `after` and whose schema has `graph`. A definition with a clause
 /// that isn't read is shown whole, without predecessors and condition.
-fn row(task: &CatalogObject, after: &[String]) -> Vec<Value> {
+fn row(task: &CatalogObject, after: &[String], graph: &Graph) -> Vec<Value> {
     let key = &task.key;
     let database = key.database.as_deref().unwrap_or_default();
     let schema = key.schema.as_deref().unwrap_or_default();
@@ -106,10 +108,11 @@ fn row(task: &CatalogObject, after: &[String]) -> Vec<Value> {
     };
     let property = |name: &str| task.properties.get(name).map(String::as_str);
     let opt = |value: Option<&str>| Value::opt_text(value.map(str::to_string));
-    // A task after another has no say in this (recorded).
+    // A task after another has no say in this, nor has a finalizer (recorded).
     let overlaps =
         property("ALLOW_OVERLAPPING_EXECUTION").is_some_and(|v| v.eq_ignore_ascii_case("TRUE"));
-    let (overlapping, policy) = match (after.is_empty(), overlaps) {
+    let is_root = after.is_empty() && !graph.finalizes(task);
+    let (overlapping, policy) = match (is_root, overlaps) {
         (false, _) => ("null", None),
         (true, false) => ("false", Some("NO_OVERLAP")),
         (true, true) => ("true", None),
@@ -134,7 +137,7 @@ fn row(task: &CatalogObject, after: &[String]) -> Vec<Value> {
         Value::Null,
         Value::text("ROLE"),
         opt(property("CONFIG")),
-        Value::text(format!("{{\"Predecessors\":[{}]}}", listed.join(","))),
+        Value::text(graph.relations(task, after)),
         Value::Null,
         Value::text("null"),
         Value::Null,
@@ -188,12 +191,24 @@ impl CatalogExec<'_> {
 
     /// The output of `SHOW TASKS` and `DESCRIBE TASK` for `tasks`.
     pub(crate) fn task_output(&self, tasks: &[CatalogObject]) -> SfResult<ShowResult> {
-        let rows = tasks
-            .iter()
-            .map(|task| Ok(row(task, &self.predecessor_names(task)?)));
+        // A finalizer and its root are looked for among all tasks of the
+        // schema, also those that are not listed.
+        let mut graphs = BTreeMap::new();
+        let mut rows = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let (database, schema) = (task.key.database.as_deref(), task.key.schema.as_deref());
+            let graph = match graphs.entry((database, schema)) {
+                Entry::Occupied(found) => found.into_mut(),
+                Entry::Vacant(free) => {
+                    let beside = self.store.objects(&task.key.kind, database, schema)?;
+                    free.insert(Graph::of(&beside))
+                }
+            };
+            rows.push(row(task, &self.predecessor_names(task)?, graph));
+        }
         Ok(ShowResult {
             columns: COLUMNS,
-            rows: rows.collect::<SfResult<_>>()?,
+            rows,
         })
     }
 
