@@ -1,11 +1,13 @@
 //! `ALTER TASK ... { ADD AFTER | REMOVE AFTER | MODIFY AS | MODIFY WHEN |
-//! REMOVE WHEN }`. The stored definition that these change is read and written
-//! by `stored.rs`, which `GET_DDL` shares.
+//! REMOVE WHEN }`, and the order of the clauses of `CREATE TASK`. The stored
+//! definition that these read and change is read and written by `stored.rs`,
+//! which `GET_DDL` shares.
 
+use snowmock_catalog::parameters;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::tokenizer::Token;
 
-use crate::generic::{Cursor, name};
+use crate::generic::{Cursor, name, properties};
 use crate::names::ObjName;
 
 /// What an `ALTER TASK` changes in the definition.
@@ -47,7 +49,10 @@ const PROPERTIES: &[&str] = &[
     "FINALIZE",
     "SCHEDULE",
     "SUSPEND_TASK_AFTER_NUM_FAILURES",
+    "TARGET_COMPLETION_INTERVAL",
     "TASK_AUTO_RETRY_ATTEMPTS",
+    "TIMEZONE",
+    "USER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS",
     "USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE",
     "USER_TASK_TIMEOUT_MS",
     "WAREHOUSE",
@@ -56,16 +61,19 @@ const PROPERTIES: &[&str] = &[
 /// What a `CREATE TASK` has behind its properties, from `AFTER`, `EXECUTE AS
 /// USER` or `WHEN` on (recorded 2026-12-30, #1520): in that order, then `AS` and
 /// the body. A property there was taken as part of the body. A definition that
-/// starts in another way is left as it is.
+/// starts in another way is left as it is, also behind tags and more properties.
 pub(crate) fn check_create(mut c: Cursor<'_>) -> SfResult<()> {
-    let _ = c.eat(&["COPY", "GRANTS"]);
+    skip_to_clauses(&mut c);
     let after = c.eat(&["AFTER"]);
     if after {
         loop {
-            if c.word_at(0).as_deref() == Some("AS") || name(&mut c.clone(), 3).is_err() {
+            if c.word_at(0).as_deref() == Some("AS") || !matches!(c.peek(), Some(Token::Word(_))) {
                 return Err(unexpected(&c));
             }
-            name(&mut c, 3)?;
+            // `db..name`, which isn't read here: the clauses are left as they are.
+            if name(&mut c, 3).is_err() {
+                return Ok(());
+            }
             if c.peek() != Some(&Token::Comma) {
                 break;
             }
@@ -95,8 +103,28 @@ pub(crate) fn check_create(mut c: Cursor<'_>) -> SfResult<()> {
     Ok(())
 }
 
-/// Moves to the `AS` behind a condition. A property or `EXECUTE` right behind a
-/// number, a string or a `)` is no part of one.
+/// Passes `COPY GRANTS`, tags and properties, which can stand before `AFTER`.
+fn skip_to_clauses(c: &mut Cursor<'_>) {
+    loop {
+        if c.eat(&["COPY", "GRANTS"]) {
+            continue;
+        }
+        let mut tag = c.clone();
+        let _ = tag.eat(&["WITH"]);
+        if tag.eat(&["TAG"]) && tag.group_text().is_ok() {
+            *c = tag;
+            continue;
+        }
+        let mut more = c.clone();
+        if more.peek_at(1) != Some(&Token::Eq) || properties(&mut more).is_err() {
+            return;
+        }
+        *c = more;
+    }
+}
+
+/// Moves to the `AS` behind a condition. A clause right behind what ends a value
+/// is no part of one.
 fn check_when(c: &mut Cursor<'_>) -> SfResult<()> {
     let mut depth = 0_usize;
     let mut value = false;
@@ -107,11 +135,7 @@ fn check_when(c: &mut Cursor<'_>) -> SfResult<()> {
             match word.as_deref() {
                 Some("AS") if empty => return Err(unexpected(c)),
                 Some("AS") => return Ok(()),
-                Some(w)
-                    if value
-                        && (matches!(w, "AFTER" | "EXECUTE")
-                            || PROPERTIES.contains(&w) && c.peek_at(1) == Some(&Token::Eq)) =>
-                {
+                Some(w) if value && starts_clause(c, w) => {
                     return Err(unexpected(c));
                 }
                 _ => {}
@@ -120,7 +144,7 @@ fn check_when(c: &mut Cursor<'_>) -> SfResult<()> {
         value = matches!(
             c.peek(),
             Some(Token::Number(..) | Token::SingleQuotedString(_) | Token::RParen)
-        );
+        ) || matches!(word.as_deref(), Some("TRUE" | "FALSE" | "NULL" | "END"));
         empty = false;
         match c.next() {
             Some(Token::LParen) => depth += 1,
@@ -129,6 +153,14 @@ fn check_when(c: &mut Cursor<'_>) -> SfResult<()> {
             Some(_) => {}
         }
     }
+}
+
+/// Whether the clause or property `word`, the next token, starts here.
+fn starts_clause(c: &Cursor<'_>, word: &str) -> bool {
+    matches!(word, "AFTER" | "COPY" | "EXECUTE" | "WITH")
+        || word == "TAG" && c.peek_at(1) == Some(&Token::LParen)
+        || c.peek_at(1) == Some(&Token::Eq)
+            && (PROPERTIES.contains(&word) || parameters::find(word).is_some())
 }
 
 /// The rest of the statement as written, without the `;` that ends it.

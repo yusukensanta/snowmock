@@ -265,7 +265,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// The text of a balanced `( ... )` group starting here, consumed.
-    fn group_text(&mut self) -> SfResult<String> {
+    pub(crate) fn group_text(&mut self) -> SfResult<String> {
         let start = self.idx[self.pos];
         let mut depth = 0usize;
         while let Some(t) = self.next() {
@@ -840,7 +840,7 @@ pub(crate) fn quoted_part(part: &str) -> String {
 }
 
 /// `KEY = value` pairs while they continue. Keys are upper-cased.
-fn properties(c: &mut Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
+pub(crate) fn properties(c: &mut Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
     let mut props = BTreeMap::new();
     while let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) {
         c.pos += 2;

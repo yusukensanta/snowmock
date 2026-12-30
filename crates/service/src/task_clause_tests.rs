@@ -71,6 +71,34 @@ fn only_when_and_as_stand_behind_after() {
 }
 
 #[test]
+fn a_clause_behind_a_condition_or_tags_is_found() {
+    for (sql, found) in [
+        (
+            "create task t after r when true comment = 'c' as select 1",
+            "comment",
+        ),
+        (
+            "create task t after r when 1 = 1 with tag (k = 'v') as select 1",
+            "with",
+        ),
+        (
+            "create task t after r when 1 = 1 timezone = 'UTC' as select 1",
+            "timezone",
+        ),
+        (
+            "create task t with tag (k = 'v') after r finalize = r as select 1",
+            "finalize",
+        ),
+        (
+            "create task t with tag (k = 'v') comment = 'c' when 1 = 1 schedule = 'x' as select 1",
+            "schedule",
+        ),
+    ] {
+        unexpected(sql, &format!("{found} "), found);
+    }
+}
+
+#[test]
 fn a_statement_that_ends_early_is_a_syntax_error() {
     for sql in [
         "create task t after",
@@ -114,6 +142,9 @@ fn conditions_and_users_are_still_taken() {
         "create task t2 after r when cast(1 as int) = 1 and 'comment' = 'x' as select 1",
         "create task t3 after r execute as user alice as select 1",
         "create task t4 comment = 'c' when 1 = 1 as select 1",
+        "create task d.public.r2 as select 1",
+        "create task d.public.t5 after d..r2 as select 1",
+        "create task t6 when case when 1 = 1 then true end = true as select 1",
     ] {
         run(&s, sql);
     }
