@@ -230,3 +230,93 @@ fn what_would_fail_fails() {
     }
     assert_eq!(count(&s, "e"), "2");
 }
+
+/// `id|parentOperators|operation|objects|expressions` of each operator.
+fn operators(s: &(Service, String), sql: &str) -> Vec<String> {
+    let rows = plan(s, sql);
+    rows.iter()
+        .skip(1)
+        .map(|row| {
+            let cells: Vec<&str> = row.split('|').collect();
+            [cells[1], cells[2], cells[3], cells[4], cells[6]].join("|")
+        })
+        .collect()
+}
+
+#[test]
+fn a_create_table_has_the_recorded_plan_and_creates_nothing() {
+    // Recorded 2026-12-30.
+    let s = session();
+    for sql in [
+        "create table u (a int not null default 1, b varchar) comment = 'c' cluster by (a)",
+        "create or replace table e (z int)",
+        "create table if not exists e (z int)",
+        "create table if not exists e as select 1 a",
+        "create table u like e",
+        "create table u clone e",
+        "create temporary table u (a int)",
+    ] {
+        assert_eq!(
+            operators(&s, &format!("explain {sql}")),
+            ["0|-|Result|-|-"],
+            "{sql}"
+        );
+    }
+    let ctas = "explain create or replace transient table u as select a + 1 x from e where a > 1";
+    assert_eq!(
+        operators(&s, ctas),
+        [
+            "0|-|Result|-|-",
+            "1|[0]|CreateTableAsSelect|-|SNOWMOCK.D.PUBLIC.U",
+            "2|[1]|TableScan|D.PUBLIC.E|-",
+        ]
+    );
+    assert_eq!(
+        operators(&s, "explain create table u as select 1 a")[2],
+        "2|[1]|Generator|-|-"
+    );
+    assert_eq!(
+        count(&s, "information_schema.tables where table_name = 'U'"),
+        "0"
+    );
+    assert_eq!(count(&s, "e"), "2");
+}
+
+#[test]
+fn a_create_table_that_would_fail_is_not_explained() {
+    let s = session();
+    for sql in [
+        "create table e (a int)",
+        "create table e as select 1 a",
+        "create table u like nope",
+        "create table u clone nope",
+        "create table nope.u (a int)",
+        "create table u (a int, a int)",
+        "create table u (a nosuchtype)",
+        "create table u (p, q) as select a from e",
+        "create table u as select nope from e",
+        "create table u (a int default nope.nextval)",
+        "create table u (a int) data_retention_time_in_days = 91",
+        "create table u (a date) as select true",
+        "create or replace temporary table e (a int) copy grants",
+    ] {
+        let explained = s.0.execute(&s.1, &format!("explain {sql}"));
+        let ran = s.0.execute(&s.1, sql);
+        let (Err(explained), Err(ran)) = (explained, ran) else {
+            panic!("{sql}: not refused by both")
+        };
+        assert_eq!(explained.error.code, ran.error.code, "{sql}");
+        assert_eq!(explained.error.message, ran.error.message, "{sql}");
+    }
+}
+
+#[test]
+fn a_create_table_with_a_bind_is_explained_as_its_query_is() {
+    let s = session();
+    let sql = "explain create table u as select * from e where a = ?";
+    assert_eq!(operators(&s, sql)[2], "2|[1]|TableScan|D.PUBLIC.E|-");
+    assert_eq!(
+        operators(&s, "explain create table u as select ? x")[2],
+        "2|[1]|Generator|-|-"
+    );
+}

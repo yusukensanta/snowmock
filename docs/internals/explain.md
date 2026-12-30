@@ -12,6 +12,7 @@
 - A query over one table is a `TableScan`; over several it is a `Result` with a `TableScan` of each; without a table a `Generator`. A view's tables are listed, not the view.
 - `INSERT`, `UPDATE`, `DELETE` and `MERGE` are a `Result` over the write; an `INSERT` has its source's tables below.
 - `SHOW` is a `Result`.
+- `CREATE TABLE` runs the checks of the statement, so that it fails on the same things, and creates nothing. As recorded (2026-12-30), its plan is a `Result` alone, also with `LIKE` or `CLONE`. With `AS SELECT` there is a `CreateTableAsSelect` below it, whose expression is the account and the full name of the table, and below that what the query reads; `IF NOT EXISTS` over a table that is there leaves both out.
 
 ## Differences
 
@@ -19,7 +20,7 @@
 - `partitionsAssigned` is every partition: snowmock prunes while a statement runs, not while it compiles.
 - `bytesAssigned` is the size of snowmock's Parquet files.
 - A table that a query reads twice is one `TableScan`, counted once.
-- `CREATE TABLE`, which Snowflake explains, and other statements are refused (`SNOWMOCK-0001`).
+- Other statements, `CREATE VIEW` among them, are refused (`SNOWMOCK-0001`); what Snowflake answers for them isn't recorded. Up to v0.22.0 `CREATE TABLE` was refused too.
 
 ## Try it
 

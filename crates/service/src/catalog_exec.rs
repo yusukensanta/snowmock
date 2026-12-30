@@ -675,7 +675,7 @@ impl CatalogExec<'_> {
             table @ (Compiled::CreateTable { .. }
             | Compiled::CreateTableAs { .. }
             | Compiled::CreateTableLike { .. }
-            | Compiled::CreateTableClone { .. }) => self.run_create_table(table),
+            | Compiled::CreateTableClone { .. }) => self.run_create_table(table, false),
             Compiled::Drop {
                 kind,
                 name,
@@ -744,8 +744,14 @@ impl CatalogExec<'_> {
         }
     }
 
-    /// `CREATE TABLE` in its four forms.
-    fn run_create_table(&mut self, compiled: Compiled) -> SfResult<Output> {
+    /// `CREATE TABLE` in its four forms. With `check_only`, for `EXPLAIN`, it
+    /// does all that can fail before a row is read, and creates nothing; its
+    /// answer then says nothing.
+    pub(crate) fn run_create_table(
+        &mut self,
+        compiled: Compiled,
+        check_only: bool,
+    ) -> SfResult<Output> {
         match compiled {
             Compiled::CreateTable {
                 name,
@@ -754,22 +760,29 @@ impl CatalogExec<'_> {
                 columns,
                 constraints,
                 comment,
-            } => self.create_table(&name, mode, kind, (columns, constraints), comment),
-            ctas @ Compiled::CreateTableAs { .. } => self.create_table_as(ctas),
+            } => self.create_table(
+                &name,
+                mode,
+                kind,
+                (columns, constraints),
+                comment,
+                check_only,
+            ),
+            ctas @ Compiled::CreateTableAs { .. } => self.create_table_as(ctas, check_only),
             Compiled::CreateTableLike {
                 name,
                 mode,
                 kind,
                 comment,
                 source,
-            } => self.create_table_like(&name, mode, kind, comment, &source),
+            } => self.create_table_like(&name, mode, kind, comment, &source, check_only),
             Compiled::CreateTableClone {
                 name,
                 mode,
                 kind,
                 comment,
                 source,
-            } => self.create_table_clone(&name, mode, kind, comment, &source),
+            } => self.create_table_clone(&name, mode, kind, comment, &source, check_only),
             _ => Err(SfError::internal("not a CREATE TABLE")),
         }
     }
@@ -805,6 +818,7 @@ impl CatalogExec<'_> {
         kind: TableKind,
         (columns, constraints): (Vec<ColumnDef>, Vec<NewConstraint>),
         comment: Option<String>,
+        check_only: bool,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
@@ -844,6 +858,20 @@ impl CatalogExec<'_> {
             self.set_options(&mut table)?;
         }
         let name = table.name.clone();
+        if check_only {
+            // The catalog says this when it is given the table.
+            let full = (
+                table.database.as_str(),
+                table.schema.as_str(),
+                name.as_str(),
+            );
+            self.require_database(full.0)?;
+            self.require_stored_schema(full.0, full.1)?;
+            if mode == CreateMode::Fail && self.has_table_of(kind, full)? {
+                return Err(already_exists(&name));
+            }
+            return Ok(Self::created(Created::AlreadyExisted, "Table", &name));
+        }
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
     }
@@ -899,6 +927,7 @@ impl CatalogExec<'_> {
         kind: TableKind,
         comment: Option<String>,
         source: &ObjName,
+        check_only: bool,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
@@ -973,6 +1002,9 @@ impl CatalogExec<'_> {
         };
         self.set_options(&mut table)?;
         let name = table.name.clone();
+        if check_only {
+            return Ok(Self::created(Created::AlreadyExisted, "Table", &name));
+        }
         let created = self.store.create_table(table, mode)?;
         Ok(Self::created(created, "Table", &name))
     }
@@ -988,6 +1020,7 @@ impl CatalogExec<'_> {
         kind: TableKind,
         comment: Option<String>,
         source: &ObjName,
+        check_only: bool,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
@@ -1059,6 +1092,9 @@ impl CatalogExec<'_> {
         }
         self.set_options(&mut table)?;
         let name = table.name.clone();
+        if check_only {
+            return Ok(Self::created(Created::AlreadyExisted, "Table", &name));
+        }
         let created = self.store.create_filled_table(table, mode, parts)?;
         Ok(Self::created(created, "Table", &name))
     }
