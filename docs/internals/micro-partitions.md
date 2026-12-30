@@ -86,7 +86,6 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 
 ## Differences
 
-- A filter that compares a `TIMESTAMP_NTZ` with `CURRENT_TIMESTAMP()` skips no partition: the cast to the session's zone (`snowmock_ltz_cast`) is a function that the pruner doesn't read.
 - What a statement writes to a table that was dropped or replaced meanwhile is lost. On Snowflake it is in the dropped table, and `UNDROP TABLE` shows it; here `UNDROP TABLE` brings the table back without it.
 - A statement fails with `SNOWMOCK-0001` and writes nothing when its table was renamed meanwhile to the name of a temporary table of the session.
 - An `INSERT OVERWRITE` that reads its table through a view can lose a row in a rare case: another session changes and renames the table and replaces the view by one that reads the new name, so that the statement starts again, and then a row is added while it runs the second time.

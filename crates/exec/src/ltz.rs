@@ -62,6 +62,7 @@ use crate::number_text;
 use crate::plan_widths;
 use crate::session_formats::OWN_TEXT;
 use crate::stamp_cast;
+use crate::timestamp_scale;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::widths::{self, Width};
 use crate::{outer_refs, random};
@@ -649,6 +650,27 @@ fn mentions(plan: &LogicalPlan) -> Result<(bool, bool)> {
         })
     })?;
     Ok(found)
+}
+
+/// The value, the type and the zone of `expr`, if it is a conversion here that
+/// reads the session zone, also one cut to a number of fraction digits.
+pub(crate) fn zone_cast(expr: &Expr) -> Option<(&Expr, DataType, &str)> {
+    let Expr::ScalarFunction(call) = expr else {
+        return None;
+    };
+    if let (true, [value, ..]) = (timestamp_scale::is(&call.func), call.args.as_slice()) {
+        return zone_cast(value);
+    }
+    let ltz = call.func.inner().downcast_ref::<Ltz>()?;
+    let to = match &ltz.op {
+        Op::Cast(to, _) => to.clone(),
+        Op::ToLtz | Op::TryToLtz => ltz_type(),
+        _ => return None,
+    };
+    match call.args.as_slice() {
+        [value] => Some((value, to, ltz.time_zone.as_str())),
+        _ => None,
+    }
 }
 
 /// The column whose instant `expr` is: a conversion of nothing but a column to a

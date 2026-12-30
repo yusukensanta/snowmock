@@ -51,6 +51,7 @@ use snowmock_storage::PartitionStore;
 
 use crate::instants::{engines_type, ltz_type};
 use crate::ltz;
+use crate::ltz_pruning;
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::wide_files;
 
@@ -156,7 +157,11 @@ impl SnowTable {
     /// Which partitions might hold rows matching `filters` (all, if unsure).
     fn keep(&self, state: &dyn Session, filters: &[Expr]) -> Vec<bool> {
         let all = vec![true; self.partitions.len()];
-        let Ok(filters) = of_instants(filters, &self.schema) else {
+        // A condition on a zone conversion, as bounds of the column (#302).
+        let Ok(filters) = ltz_pruning::bounded(filters, &self.schema) else {
+            return all;
+        };
+        let Ok(filters) = of_instants(&filters, &self.schema) else {
             return all;
         };
         let Some(predicate) = crate::long::balanced(filters, Operator::And) else {
