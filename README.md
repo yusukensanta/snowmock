@@ -142,7 +142,7 @@ snow stage copy -c snowmock people.csv @d.s.files
 snow object list table -c snowmock --database d --schema s
 ```
 
-`snow stage execute` runs files of plain SQL statements (no `-D` variables, which need templates). `snow object create` uses the REST API under `/api/v2`, of which snowmock serves what that command needs, for databases, schemas, tables, views, warehouses, roles and internal stages. The Python package `snowflake.core` can list, read, create and drop databases, schemas, tables, views and stages through it ([REST API](docs/internals/rest-api.md)). Not working yet: `snow sql --format json` or `json_ext` of a `BINARY` value, on which `snow` fails because snowmock answers in the JSON result format (#880).
+`snow stage execute` runs files of plain SQL statements (no `-D` variables, which need templates). `snow object create` uses the REST API under `/api/v2`, of which snowmock serves what that command needs, for databases, schemas, tables, views, warehouses, roles and internal stages. The Python package `snowflake.core` can list, read, create and drop databases, warehouses, schemas, tables, views and stages through it ([REST API](docs/internals/rest-api.md)). Not working yet: `snow sql --format json` or `json_ext` of a `BINARY` value, on which `snow` fails because snowmock answers in the JSON result format (#880).
 
 ## What works
 

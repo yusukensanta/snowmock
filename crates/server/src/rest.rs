@@ -1,6 +1,6 @@
 //! The REST API (`/api/v2`, `docs/internals/rest-api.md`): a `GET` of a
-//! collection, and a `POST` of a definition as JSON. Databases, schemas, tables and
-//! views have more, in [`rest_objects`]. Each `POST` is one `CREATE`
+//! collection, and a `POST` of a definition as JSON. Databases, warehouses, schemas,
+//! tables, views and stages have more, in [`rest_objects`]. Each `POST` is one `CREATE`
 //! statement in the session of the token, so it does what the SQL does.
 //!
 //! A field that snowmock doesn't turn into SQL is refused, not dropped.
@@ -108,6 +108,7 @@ pub(crate) fn resource(path: &str) -> Option<Resource> {
     let (plural, above): (&str, Vec<&str>) = match parts.as_slice() {
         [plural] => (plural, vec![]),
         ["databases", database] => return one(Kind::Database, &[database]),
+        ["warehouses", warehouse] => return one(Kind::Warehouse, &[warehouse]),
         ["databases", database, plural] => (plural, vec![database]),
         ["databases", database, "schemas", schema] => {
             return one(Kind::Schema, &[database, schema]);
@@ -533,8 +534,8 @@ fn names(out: &QueryOutcome) -> Vec<String> {
     cells.map(str::to_string).collect()
 }
 
-/// `GET /api/v2/…`: databases, schemas, tables and views, or the names in
-/// another collection. The CLI asks this to learn which URL makes an object of a type.
+/// `GET /api/v2/…`: the objects that can be read, or the names in another
+/// collection. The CLI asks this to learn which URL makes an object of a type.
 pub(crate) async fn get(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -550,7 +551,12 @@ pub(crate) async fn get(
             return rest_objects::fetch(state, token, kind, &names).await;
         }
         Some(Resource::Collection(
-            kind @ (Kind::Database | Kind::Schema | Kind::Table | Kind::View | Kind::Stage),
+            kind @ (Kind::Database
+            | Kind::Warehouse
+            | Kind::Schema
+            | Kind::Table
+            | Kind::View
+            | Kind::Stage),
             above,
         )) => return rest_objects::list(state, token, kind, &above, parameters).await,
         Some(Resource::Collection(kind, above)) => (kind, above),
@@ -643,6 +649,10 @@ mod tests {
         assert_eq!(resource("databases/d/tables/"), None);
         assert_eq!(resource("databases/d;x/schemas"), None);
         assert_eq!(resource("tasks"), None);
+        assert_eq!(
+            resource("warehouses/w"),
+            Some(Resource::One(Kind::Warehouse, vec!["w".to_string()]))
+        );
     }
 
     #[test]
