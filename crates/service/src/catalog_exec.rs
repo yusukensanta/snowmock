@@ -1190,6 +1190,9 @@ impl CatalogExec<'_> {
                 if ty.name == "TASK" {
                     return Ok(Output::show(self.task_output(&[object])?));
                 }
+                if ty.name == "STAGE" {
+                    return Ok(Output::show(crate::stage_exec::describe_stage(&object)));
+                }
                 Ok(Output::show(show::describe_object(&object)))
             }
             Compiled::ShowObjects { ty, scope, filter } => self.show_objects(ty, scope, &filter),

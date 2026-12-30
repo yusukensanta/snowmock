@@ -9,6 +9,7 @@
 //! HTTP through [`Service::stage_put`] and [`Service::stage_read`].
 
 mod binds;
+mod describe;
 mod external;
 mod format_name;
 mod header;
@@ -41,6 +42,7 @@ use snowmock_sql::{
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet, read_parquet_values};
 
+pub(crate) use self::describe::describe_stage;
 pub(crate) use self::external::check_stage_change;
 use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};
