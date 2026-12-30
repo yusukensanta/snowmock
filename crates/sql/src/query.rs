@@ -2148,6 +2148,9 @@ fn decode_case(expr: &mut Expr) {
     } else {
         None
     };
+    // With several searches the conditions are marked: one `BOOLEAN` among the
+    // values makes them all one, which only their types can tell.
+    let marked = !once && rest.len() > 2;
     let mut conditions = Vec::with_capacity(rest.len() / 2);
     let mut pairs = rest.into_iter();
     while let (Some(search), Some(result)) = (pairs.next(), pairs.next()) {
@@ -2167,6 +2170,11 @@ fn decode_case(expr: &mut Expr) {
         conditions,
         else_result,
     };
+    if marked {
+        let case = std::mem::replace(expr, Expr::value(sqlparser::ast::Value::Null));
+        let decode = Expr::value(sqlparser::ast::Value::Boolean(true));
+        *expr = call("snowmock_case", vec![case, decode]);
+    }
 }
 
 /// A `CASE`, inside `snowmock_case(…)`: the engine plans `CASE` without
@@ -4292,7 +4300,7 @@ mod tests {
         );
         assert_eq!(
             q.render(&qualify),
-            r#"SELECT snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' WHEN "A" IS NOT DISTINCT FROM NULL THEN 'n' ELSE 'z' END) AS "DECODE(A, 1, 'X', NULL, 'N', 'Z')", snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' END) AS "DECODE(A, 1, 'X')", decode("A", 1) AS "DECODE(A, 1)" FROM "DB"."S"."T""#
+            r#"SELECT snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' WHEN "A" IS NOT DISTINCT FROM NULL THEN 'n' ELSE 'z' END, true) AS "DECODE(A, 1, 'X', NULL, 'N', 'Z')", snowmock_case(CASE WHEN "A" IS NOT DISTINCT FROM 1 THEN 'x' END) AS "DECODE(A, 1, 'X')", decode("A", 1) AS "DECODE(A, 1)" FROM "DB"."S"."T""#
         );
     }
 

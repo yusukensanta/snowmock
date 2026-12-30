@@ -155,7 +155,7 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 - **A stage's `COPY_OPTIONS` are not applied.** A `COPY` from a stage that has them is refused. A named file format keeps its values without quotes, so a one-character option whose value is the string `'NONE'` reads as none.
 - **Nothing waits.** Two uploads of one file at once can both succeed. Two `COPY` statements at once both read the files, and the second to write starts again (#558). The values that a discarded attempt took from a sequence or an identity column are gone, so there can be a gap.
 - **A `GET` that finds no file** returns an empty result. What Snowflake answers then is not recorded.
-- **Statement type ids** of `GET`, `PUT`, `LIST`, `REMOVE`, `COPY INTO <table>` and `COPY INTO <location>` (`0x7101`, `0x7102`, `0x7103`, `0x7104`, `0x3600`, `0x3700`) are the JDBC driver's, not recorded.
+- **Statement type ids** of `GET`, `PUT`, `COPY INTO <table>` and `COPY INTO <location>` (`0x7101`, `0x7102`, `0x3600`, `0x3700`) are the JDBC driver's, and `0x7104` of `REMOVE` is snowmock's (that driver has `0x7103` for it). A real account sends none for `PUT` and `GET`, and `0` for `REMOVE` (recorded 2026-12-30), which snowmock doesn't do. `LIST` has that of a `SHOW` (`0x4400`), as recorded; up to v0.22.0 `0x7103`.
 - With `DATE_FORMAT`, `TIME_FORMAT` or `TIMESTAMP_FORMAT` in a file format, a transformation that computes a value or writes a cast is `SNOWMOCK-0001`: Snowflake reads a cast by the session's format and a field by the file format's. A JSON string that the format doesn't read is `Failed to cast variant value "…" to DATE`; Snowflake's message is `Can't parse '…' as date with format '…'`. So is a column that the statement leaves out and whose `DEFAULT` reads a text as a date or a time, which Snowflake reads by the session's format (2026-12-26). Unloading and Parquet files refuse these options.
 - `TRUNCATECOLUMNS` and `ENFORCE_LENGTH = FALSE` work for CSV files without expressions or casts in a transformation, and are `SNOWMOCK-0001` otherwise.
 - A query over a stage or `INFER_SCHEMA` that has listed a file and finds it gone (`REMOVE`, `PURGE`, a rename) fails with `091016`, never with fewer rows. A `GET` downloads after the statement: the request for a file that is gone gets an HTTP error. The race isn't recorded on Snowflake (#700).
@@ -288,7 +288,7 @@ The list below is what to run there (#407). Each item says what snowmock does to
 Protocol (record the raw response, for example with the connector's debug log):
 
 - [ ] The whole `data` of the answer to `PUT file:///tmp/a.csv @s`: every field, `stageInfo`, `encryptionMaterial`, and whether `src_locations` keeps `file://`, quotes or a Windows path. snowmock sends only what the connector needs.
-- [ ] `statementTypeId` of `GET`, `PUT`, `LIST`, `REMOVE` and `COPY INTO t`. snowmock: `0x7101`, `0x7102`, `0x7103`, `0x7104`, `0x3600`.
+- [ ] `statementTypeId` of `COPY INTO t`. snowmock: `0x3600`.
 - [ ] The whole `data` of the answer to `GET @s file:///tmp/out`: every field, the form of `src_locations` (snowmock: paths below the stage, such as `dir/a.csv.gz`) and `presignedUrls`.
 - [ ] `cursor.rowcount` after `COPY INTO t FROM @s` and after `PUT`. With snowmock the connector reports 1 and -1.
 

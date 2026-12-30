@@ -31,6 +31,7 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
+use crate::boolean_numbers;
 use crate::branches;
 use crate::comparisons;
 use crate::variant::implicit;
@@ -82,10 +83,14 @@ impl Planner {
         } else {
             None
         };
+        // One `BOOLEAN` among the value and the searched makes all of them one.
+        let mut subject_read = value.clone();
+        let searches = args.iter_mut().step_by(2);
+        boolean_numbers::list(std::iter::once(&mut subject_read).chain(searches), schema)?;
         let mut whens = Vec::with_capacity(args.len() / 2);
         let mut pairs = args.into_iter();
         while let (Some(mut search), Some(result)) = (pairs.next(), pairs.next()) {
-            let (mut value, op) = (value.clone(), Operator::IsNotDistinctFrom);
+            let (mut value, op) = (subject_read.clone(), Operator::IsNotDistinctFrom);
             comparisons::meet(&mut value, op, &mut search, schema, &self.time_zone)?;
             let matches = binary_expr(value, op, search);
             whens.push((Box::new(matches), Box::new(result)));

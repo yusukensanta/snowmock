@@ -316,13 +316,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unrecorded_statement_type_ids_are_the_jdbc_driver_s() {
-        // Not recorded; listed in docs/internals/stages.md.
+    async fn statement_type_ids_of_file_statements() {
+        // Only `LIST`'s is recorded; see docs/internals/stages.md.
         let app = app();
         let token = session(&app).await;
         for (text, id) in [
             ("PUT file:///tmp/a.csv @s", 0x7102),
-            ("LIST @s", 0x7103),
+            ("LIST @s", 0x4400),
             ("GET @s file:///tmp/out", 0x7101),
             ("REMOVE @s", 0x7104),
             ("COPY INTO t FROM @s", 0x3600),

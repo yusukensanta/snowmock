@@ -335,6 +335,11 @@ impl ExprPlanner for Planner {
             return Ok(PlannerResult::Planned(planned));
         }
         let (left, right) = (&mut expr.left, &mut expr.right);
+        // The engine types a comparison of the two as soon as it has it.
+        if crate::boolean_numbers::pair(left, right, schema)? {
+            let planned = binary_expr(expr.left, op, expr.right);
+            return Ok(PlannerResult::Planned(planned));
+        }
         if meet(left, op, right, schema, &self.time_zone)? {
             let planned = binary_expr(expr.left, op, expr.right);
             return Ok(PlannerResult::Planned(planned));

@@ -33,6 +33,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::Fixed;
+use crate::boolean_numbers;
 use crate::date_compare;
 use crate::format_funcs;
 use crate::iff::{self, Branch};
@@ -46,7 +47,7 @@ pub(crate) const CASE: &str = "snowmock_case";
 /// [`CASE`], for a planner that makes a `CASE` of its own.
 pub(crate) fn marker() -> ScalarUDF {
     ScalarUDF::from(CaseMarker {
-        signature: Signature::any(1, Volatility::Immutable),
+        signature: Signature::variadic_any(Volatility::Immutable),
     })
 }
 
@@ -54,7 +55,7 @@ pub(crate) fn marker() -> ScalarUDF {
 pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![
         ScalarUDF::from(CaseMarker {
-            signature: Signature::any(1, Volatility::Immutable),
+            signature: Signature::variadic_any(Volatility::Immutable),
         }),
         widths::tag_function(),
         ScalarUDF::from(Nullable {
@@ -272,8 +273,12 @@ impl ExprPlanner for Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let skip = match (expr.func.name(), expr.args.as_slice()) {
-            (CASE, [Expr::Case(case)]) => {
+            (CASE, [Expr::Case(case), decode @ ..]) => {
                 let mut case = case.clone();
+                if !decode.is_empty() {
+                    let conditions = case.when_then_expr.iter_mut();
+                    boolean_numbers::alike(conditions.map(|(when, _)| when.as_mut()), schema)?;
+                }
                 let mut thens: Vec<&mut Expr> = case
                     .when_then_expr
                     .iter_mut()

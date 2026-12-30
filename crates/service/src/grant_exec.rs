@@ -791,9 +791,12 @@ impl CatalogExec<'_> {
             self.store.grant(new.collect())?;
             bulk.then(|| wanted.iter().filter(|(_, names)| !names.is_empty()).count())
         };
+        let warning = hidden_by_schemas(&grants, on, &wanted)
+            .filter(|_| !statement.revoke)
+            .unwrap_or_default();
         Ok(Output::status(match affected {
             Some(n) => format!("{SUCCESS} {n} objects affected."),
-            None => SUCCESS.to_string(),
+            None => format!("{SUCCESS}{warning}"),
         }))
     }
 
@@ -1388,6 +1391,47 @@ impl CatalogExec<'_> {
             .map(|(key, created_on)| ownership_row(key, role, *created_on, false))
             .collect())
     }
+}
+
+/// The warning of a future grant of a database that schemas with their own
+/// rule for the type pass over.
+fn hidden_by_schemas(
+    grants: &[Grant],
+    on: &Target,
+    wanted: &[(Securable, Vec<String>)],
+) -> Option<String> {
+    let Target::Future { ty, .. } = on else {
+        return None;
+    };
+    let [
+        (
+            Securable::Future {
+                kind,
+                database,
+                schema: None,
+            },
+            _,
+        ),
+    ] = wanted
+    else {
+        return None;
+    };
+    let hidden = grants.iter().any(|g| {
+        matches!(&g.on, Securable::Future { kind: k, database: d, schema: Some(_) }
+            if k == kind && d == database)
+    });
+    let types = match ty {
+        GrantType::Other(t) => t.plural.unwrap_or(t.name),
+        GrantType::Schema => "SCHEMAS",
+        GrantType::Database => "DATABASES",
+        GrantType::Table => "TABLES",
+    };
+    hidden.then(|| {
+        format!(
+            "\nWarning: This database-level future grant will be ignored in schemas that already \
+             have schema-level future grants for {types}."
+        )
+    })
 }
 
 /// Fails with the first grant on an object, by grantee and privilege.
@@ -2464,6 +2508,29 @@ mod tests {
         ] {
             assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
         }
+    }
+
+    /// Recorded 2026-12-30: a rule of a database that some schema's own rule
+    /// hides is granted with a warning.
+    #[test]
+    fn a_future_grant_that_a_schema_hides_warns() {
+        let f = Fixture::new();
+        let all = "grant all on future tables in database db to role r2";
+        assert_eq!(f.status(all), SUCCESS);
+        f.run("grant select on future views in schema db.public to role r");
+        assert_eq!(f.status(all), SUCCESS, "another type");
+        f.run("grant select on future tables in schema db.public to role r");
+        assert_eq!(
+            f.status(all),
+            format!(
+                "{SUCCESS}\nWarning: This database-level future grant will be ignored in schemas \
+                 that already have schema-level future grants for TABLES."
+            )
+        );
+        assert_eq!(
+            f.status("revoke all on future tables in database db from role r2"),
+            SUCCESS
+        );
     }
 
     /// Recorded 2026-12-30: one grant skipped for its one dependent grant.
