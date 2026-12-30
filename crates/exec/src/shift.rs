@@ -44,6 +44,7 @@ use crate::iff;
 use crate::instants::is_ntz_or_ltz;
 use crate::ltz;
 use crate::now::SCALE;
+use crate::plan_widths;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::widths::{self, Rule, Width};
 
@@ -250,6 +251,21 @@ fn needs_rewrite(expr: &Expr) -> bool {
     shift(expr).is_some()
 }
 
+/// Casts `value` and `default` of a shift over `from` to `TIMESTAMP_TZ` with the
+/// finer of their scales.
+fn zoned(value: &mut Expr, default: &mut Expr, from: &LogicalPlan, time_zone: &str) -> Result<()> {
+    // A `UNION` has the scale of one branch until it is widened.
+    let widened = plan_widths::widest(from.clone())?;
+    let scale = scale_of(value.to_field(widened.schema())?.1.as_ref())
+        .max(scale_of(default.to_field(widened.schema())?.1.as_ref()));
+    let cast = timestamp_tz::function(time_zone);
+    for side in [value, default] {
+        let args = vec![std::mem::take(side), lit(i64::from(scale)), lit(false)];
+        *side = cast.call(args);
+    }
+    Ok(())
+}
+
 /// `window` as the same columns over a window of plain shifts.
 fn window_rewritten(
     tag: &Arc<datafusion::logical_expr::ScalarUDF>,
@@ -294,13 +310,7 @@ fn window_rewritten(
         ];
         ltz::to_highest(&mut [&mut value, &mut default], &input)?;
         if zones(&of_value, &of_default) {
-            let scale = scale_of(value.to_field(&input)?.1.as_ref())
-                .max(scale_of(default.to_field(&input)?.1.as_ref()));
-            let cast = timestamp_tz::function(time_zone);
-            for side in [&mut value, &mut default] {
-                let args = vec![std::mem::take(side), lit(i64::from(scale)), lit(false)];
-                *side = cast.call(args);
-            }
+            zoned(&mut value, &mut default, &window.input, time_zone)?;
         }
         let (value, default) = (&value, &default);
         let with = |args: Vec<Expr>| {
