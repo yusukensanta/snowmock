@@ -8,8 +8,10 @@
 //! - `BITMAP_TO_ARRAY` gives each position plus one, in the order of the bytes.
 //! - `BITMAP_ABSOLUTE_POSITION(bucket, position)` is the value that
 //!   `BITMAP_BUCKET_NUMBER` and `BITMAP_BIT_POSITION` cut into the two. A
-//!   `FLOAT`, a string or a `VARIANT` is a `NUMBER(18,0)` as the bucket, unless
-//!   it is a string constant, and a `NUMBER(4,0)` as the position.
+//!   `FLOAT`, a string or a `VARIANT` is a `NUMBER(18,0)` as the bucket and a
+//!   `NUMBER(4,0)` as the position. Snowflake gives a string constant its own
+//!   digits, which isn't done here: the engine takes `'1' || ''` for a
+//!   constant only after it has planned the result's type.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -234,13 +236,11 @@ impl ScalarUDFImpl for Function {
             Op::ToArray => Kind::Array.data_type(),
             Op::AbsolutePosition => {
                 // Five digits more than the bucket has, 18 if it says none.
-                let constant = args.scalar_arguments.first().copied().flatten();
                 let digits = match args.arg_fields[0].data_type() {
                     DataType::Decimal128(precision, _) => *precision,
-                    ty if ty.is_integer() => counted(ty, constant, false),
-                    // A string constant has its own digits, 18 at least.
-                    ty if ty.is_string() && constant.is_some() => {
-                        counted(ty, constant, false).max(18)
+                    ty if ty.is_integer() => {
+                        let constant = args.scalar_arguments.first().copied().flatten();
+                        counted(ty, constant, false)
                     }
                     _ => 18,
                 };
