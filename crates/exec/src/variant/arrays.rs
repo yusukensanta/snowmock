@@ -735,12 +735,19 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
             Ok(Some(Json::String(joined(list, &next!(text))?)))
         }
         "arrays_to_object" => {
-            let (keys, mut list) = (next!(items), next!(items).into_iter());
+            let (keys, list) = (next!(items), next!(items));
+            if keys.len() != list.len() {
+                return Err(SfError::new(
+                    "215001",
+                    "22000",
+                    "Key array and value array had unequal lengths in ARRAYS_TO_OBJECT",
+                ));
+            }
             let mut out: Vec<(String, Json)> = Vec::new();
-            for name in keys {
-                let value = match list.next() {
-                    None | Some(Json::Undefined) => Json::Null,
-                    Some(value) => value,
+            for (name, value) in keys.into_iter().zip(list) {
+                let value = match value {
+                    Json::Undefined => Json::Null,
+                    value => value,
                 };
                 match name {
                     Json::String(name) => out.push((name, value)),

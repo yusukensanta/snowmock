@@ -404,7 +404,23 @@ fn functions_over_arrays() {
             r#"1,a,,1.5,true,{"k":1}|-|10"#,
         ),
         ("select array_to_string([[1,2], 3], '-')", "100071"),
-        // Recorded 2026-12-30: the keys of ARRAYS_TO_OBJECT are strings; a SQL
+        // Recorded 2026-12-30: ARRAYS_TO_OBJECT takes arrays of one length, which
+        // it checks before the keys; a NULL for either array makes NULL.
+        ("select arrays_to_object([], [1])", "215001"),
+        ("select arrays_to_object(['a'], [])", "215001"),
+        ("select arrays_to_object([1, 2], [1])", "215001"),
+        ("select arrays_to_object(['a', 'a'], [1])", "215001"),
+        ("select arrays_to_object(j:l, [1]) from w", "215001"),
+        ("select arrays_to_object(['a'], j:l) from w", "215001"),
+        (
+            "select arrays_to_object([], []), arrays_to_object(null, [1, 2]), arrays_to_object(['a', 'b'], null), arrays_to_object([], null), arrays_to_object(j:z, [1, 2]), arrays_to_object(['a', 'b'], j:z), arrays_to_object(['a'], j:n), arrays_to_object(['a', 'b'], array_construct(null, null)) from w",
+            r#"{}|-|-|-|-|-|{"a":1.5}|{"a":null,"b":null}"#,
+        ),
+        (
+            "select iff(array_size(j:l) = 1, arrays_to_object(j:l, [1]), null) from w",
+            "-",
+        ),
+        // The keys of ARRAYS_TO_OBJECT are strings; a SQL
         // NULL key leaves its value out, and a JSON `null` is no string.
         ("select arrays_to_object([1], [1])", "215002"),
         ("select arrays_to_object([true], [1])", "215002"),
