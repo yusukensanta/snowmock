@@ -17,10 +17,6 @@
 //! - **Error codes.** A code that isn't a number makes the Python connector
 //!   raise `ValueError` and the Go driver return the error of its conversion,
 //!   so the message is lost. The JDBC driver shows it as 0.
-//! - **`AUTOCOMMIT`.** The JDBC driver can't log in without it among the
-//!   parameters of the answer. The others don't get it: with it, the Python
-//!   connector no longer commits an open transaction at the end of a `with`
-//!   block, and whether that is what happens on Snowflake isn't recorded.
 //!
 //! Drivers name themselves in the `User-Agent` of every request, so nothing
 //! has to be remembered from the login.

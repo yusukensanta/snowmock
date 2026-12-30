@@ -56,7 +56,6 @@ def test_autocommit_off_and_the_connection_methods(table):
 
 
 def test_closing_a_connection_rolls_back(table, connect):
-    # Not `with`: the connector commits when a `with` block ends without an error.
     other = connect(database=table.database)
     cur = other.cursor()
     cur.execute("begin")
@@ -68,4 +67,11 @@ def test_closing_a_connection_rolls_back(table, connect):
         cur = kept.cursor()
         cur.execute("begin")
         cur.execute("insert into t values (2, 'b')")
-    assert ids(table) == [2]
+    # With autocommit on the connector leaves an open transaction alone, and the
+    # logout rolls it back, as recorded on a real account (#1358).
+    assert ids(table) == []
+
+    with connect(database=table.database, autocommit=False) as kept:
+        cur = kept.cursor()
+        cur.execute("insert into t values (3, 'c')")
+    assert ids(table) == [3]
