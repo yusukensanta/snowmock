@@ -75,8 +75,8 @@ pub struct Upload {
 /// What a `GET` answers: which staged files the driver downloads, and where to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
-    /// The files, as paths below `location`. When there are none, the
-    /// statement's own empty result can be answered instead.
+    /// The files, as paths below `location`. There can be none; the driver gets
+    /// the answer all the same.
     pub files: Vec<String>,
     /// The key of the stage in the stage store: the file `path` is the staged
     /// file `<location>/<path>`.
@@ -2660,8 +2660,8 @@ impl CatalogExec<'_> {
         })
     }
 
-    /// A `GET`: the files that the location and `PATTERN` select. Without
-    /// any, the statement has a result of its own, with no rows.
+    /// A `GET`: the files that the location and `PATTERN` select, which can be
+    /// none. The driver makes the result.
     fn get(
         &self,
         get: &Get,
@@ -2693,22 +2693,6 @@ impl CatalogExec<'_> {
                 "GET of a staged file with a '.' or '..' part in its path ('{path}')"
             )));
         }
-        // Without files the result is empty, not made by the driver.
-        let output = if files.is_empty() {
-            let columns = vec![
-                column("file", SfType::TEXT),
-                column("size", SfType::INTEGER),
-                column("status", SfType::TEXT),
-                column("message", SfType::TEXT),
-            ];
-            Output {
-                columns,
-                rows: Vec::new(),
-                scan: None,
-            }
-        } else {
-            nothing()
-        };
         let download = Download {
             files,
             location: stage.root,
@@ -2719,7 +2703,8 @@ impl CatalogExec<'_> {
                 .to_string(),
             parallel: threads,
         };
-        Ok((output, Some(Transfer::Download(download))))
+        // Also with no file: the driver makes the result, or the error.
+        Ok((nothing(), Some(Transfer::Download(download))))
     }
 
     /// A `REMOVE`: deletes the files that the location and `PATTERN` select,
@@ -4227,19 +4212,11 @@ pub(crate) mod tests {
             None
         );
 
-        // Without files: a transfer of none, and an empty result that can be
-        // answered instead.
+        // Without files: a transfer of none, as with files.
         let none = f.run("GET @s/nope file:///tmp/out");
+        assert!(none.columns.is_empty() && none.rows.is_empty());
         let nothing = download("GET @s/nope file:///tmp/out");
         assert_eq!(nothing.files, Vec::<String>::new());
-        assert_eq!(
-            none.columns
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            ["file", "size", "status", "message"]
-        );
-        assert_eq!(none.rows.len(), 0);
 
         assert_eq!(f.error("GET @nope file:///tmp/out").code, "002003");
         assert_eq!(

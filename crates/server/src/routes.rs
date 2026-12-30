@@ -191,7 +191,6 @@ pub(crate) async fn query(
     };
     let sql = req.sql_text;
     let moves_files = moves_files(&sql);
-    let always_transfers = client.always_transfers(&sql);
     // describeOnly: drivers preparing a statement (executemany, prepared
     // statements) want its result shape and arrayBindSupported, not a run.
     let describe_only = req.describe_only;
@@ -263,7 +262,7 @@ pub(crate) async fn query(
             service.failed_unrun(&sender, &id, &e.error);
         }
         let failed = outcome.is_err();
-        let response = response_of(client, &headers, describe_only, always_transfers, outcome);
+        let response = response_of(client, &headers, describe_only, outcome);
         running.ended(Answer::of(response).await, failed);
     });
     if detaches {
@@ -398,7 +397,6 @@ fn response_of(
     client: Client,
     headers: &HeaderMap,
     describe_only: bool,
-    always_transfers: bool,
     outcome: Result<QueryOutcome, QueryError>,
 ) -> Response {
     match outcome {
@@ -413,12 +411,8 @@ fn response_of(
                 "query ok"
             );
             // A PUT or a GET: the driver transfers to or from this server,
-            // at the address it reached it by.
-            let transfer = out.transfer.as_ref().filter(|transfer| match transfer {
-                Transfer::Upload(_) => true,
-                Transfer::Download(download) => !download.files.is_empty() || always_transfers,
-            });
-            let Some(transfer) = transfer else {
+            // at the address it reached it by. A GET that found no file is one too.
+            let Some(transfer) = out.transfer.as_ref() else {
                 return Json(Envelope::ok(wire::query_response(&out))).into_response();
             };
             let base = match base_url(headers) {

@@ -308,11 +308,19 @@ mod tests {
         assert_eq!(data["parallel"], 2);
         assert_eq!(data["stageInfo"], put["data"]["stageInfo"]);
         assert_eq!(data.get("encryptionMaterial"), None);
-        // Nothing to download: an ordinary, empty result.
-        let none = sql(&app, &token, "GET @s/nope file:///tmp/out").await;
-        assert_eq!(none["data"].get("command"), None);
-        assert_eq!(none["data"]["rowset"], json!([]));
-        assert_eq!(none["data"]["rowtype"][0]["name"], "file");
+        // Nothing to download: a transfer of no files (recorded 2026-12-30).
+        for text in [
+            "GET @s/nope file:///tmp/out",
+            "GET @s file:///tmp/out PATTERN = 'nope'",
+            "/* a comment */ GET @s/nope file:///tmp/out",
+        ] {
+            let none = sql(&app, &token, text).await;
+            assert_eq!(none["data"]["command"], "DOWNLOAD", "{text}: {none}");
+            assert_eq!(none["data"]["src_locations"], json!([]), "{text}");
+            assert_eq!(none["data"].get("rowset"), None, "{text}");
+        }
+        let missing = sql(&app, &token, "GET @nope file:///tmp/out").await;
+        assert_eq!(missing["code"], "002003", "{missing}");
     }
 
     #[tokio::test]
