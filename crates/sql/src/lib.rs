@@ -729,6 +729,8 @@ pub enum Compiled {
         constraints: Vec<NewConstraint>,
         /// Comment.
         comment: Option<String>,
+        /// Written `CREATE OR ALTER`: a table that exists is altered.
+        or_alter: bool,
     },
     /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] name [(names)] AS <query>`
     CreateTableAs {
@@ -1131,6 +1133,22 @@ fn create_schema(options: schema_options::SchemaOptions) -> SfResult<Compiled> {
     Ok(compiled)
 }
 
+/// Whether `sql` begins with `CREATE OR ALTER`, comments aside.
+fn begins_create_or_alter(sql: &str) -> bool {
+    let dialect = sqlparser::dialect::SnowflakeDialect {};
+    let Ok(tokens) = sqlparser::tokenizer::Tokenizer::new(&dialect, sql).tokenize() else {
+        return false;
+    };
+    let mut words = tokens.iter().filter_map(|token| match token {
+        sqlparser::tokenizer::Token::Whitespace(_) => None,
+        sqlparser::tokenizer::Token::Word(word) => Some(word.value.to_ascii_uppercase()),
+        _ => Some(String::new()),
+    });
+    ["CREATE", "OR", "ALTER"]
+        .into_iter()
+        .all(|expected| words.next().as_deref() == Some(expected))
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -1142,8 +1160,12 @@ fn create_schema(options: schema_options::SchemaOptions) -> SfResult<Compiled> {
 /// - `001003` / `42000` for an unclosed `/*`, or `#`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
-    let compiled = compile_read(sql, true)?;
+    let mut compiled = compile_read(sql, true)?;
     column_names::check(&compiled)?;
+    // The parser drops the words for a table.
+    if let Compiled::CreateTable { or_alter, .. } = &mut compiled {
+        *or_alter = begins_create_or_alter(sql);
+    }
     Ok(compiled)
 }
 
