@@ -317,7 +317,7 @@ fn what_snowmock_lacks_is_not_caught() {
     let (svc, token) = session();
     for how in ["", "continue"] {
         for lacks in [
-            "execute immediate 'call system$wait(1)'",
+            "execute immediate 'call system$send_email()'",
             "execute immediate 'begin await all; end'",
             "select to_geography('x')",
             "let d := to_geography('x')",

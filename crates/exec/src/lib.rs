@@ -1792,6 +1792,10 @@ fn engine_error(e: &DataFusionError) -> SfError {
             snowmock_sql::unknown_function(name)
         };
     }
+    // The engine runs an async function in a few places only.
+    if text.contains("async functions should not be called directly") {
+        return SfError::not_supported("SYSTEM$WAIT in this place");
+    }
     let text = instants::with_names(&text);
     SfError::not_supported(format!("this query in the engine ({text})"))
 }

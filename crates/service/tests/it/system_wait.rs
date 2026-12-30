@@ -54,6 +54,9 @@ fn what_it_does_not_take_fails_as_on_snowflake() {
         ("1, 'weeks'", "002107"),
         ("1, 'seconds'", "002107"),
         ("x", "001015"),
+        ("x + 0", "001015"),
+        ("(x), 'SECONDS'", "001015"),
+        ("1 + 1", "001015"),
     ] {
         let sql = format!("select system$wait({arguments}) from (select 0 as x)");
         let err = svc.execute(&token, &sql).unwrap_err();
@@ -83,4 +86,38 @@ fn a_cancel_ends_the_wait() {
     }
     let err = waiting.join().unwrap().unwrap_err();
     assert_eq!(err.error.code, "000604");
+}
+
+#[test]
+fn call_answers_in_a_column_of_the_function_s_name() {
+    let (svc, token) = session();
+    for sql in ["call system$wait(0)", "call system$wait(0, 'SECONDS');"] {
+        let out = svc.execute(&token, sql).unwrap();
+        assert_eq!(out.columns[0].name, "SYSTEM$WAIT", "{sql}");
+        assert_eq!(out.rows, [[Value::text("waited 0 seconds")]], "{sql}");
+    }
+    let block = "begin call system$wait(0); return 1; end";
+    svc.execute(&token, block).unwrap();
+}
+
+#[test]
+fn a_clause_that_cannot_wait_says_so() {
+    let (svc, token) = session();
+    for sql in [
+        "create table t (a int, s varchar)",
+        "insert into t values (2, 'a'), (1, 'b')",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    for sql in [
+        "insert into t values (1, system$wait(0))",
+        "select a from t order by system$wait(0)",
+    ] {
+        let err = svc.execute(&token, sql).unwrap_err();
+        assert_eq!(err.error.code, "SNOWMOCK-0001", "{sql}");
+        assert!(
+            err.error.message.contains("SYSTEM$WAIT in this place"),
+            "{sql}"
+        );
+    }
 }

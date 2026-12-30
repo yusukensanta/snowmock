@@ -54,13 +54,13 @@ fails with `000604`.
 
 ### `SYSTEM$WAIT`
 
-A statement that waits is the plainest one to cancel or time out. `SYSTEM$WAIT(<amount> [, <unit>])` answers `waited <amount> <unit in lower case>` (#1360, tried 2026-12-30): the unit is `SECONDS` unless given, one of `DAYS`, `HOURS`, `MINUTES`, `SECONDS`, `MILLISECONDS`, `MICROSECONDS` and `NANOSECONDS` in upper case (another is `002107`, whose message Snowflake sends with its places unfilled). `'1'` and `0.0` are taken as whole numbers; `2.5`, a text that is no number and a column are `001015`; a NULL is `000005` (`XX000`); a negative amount is said back and waits for nothing. snowmock runs it as an async function (`exec`, `system_wait.rs`), so a cancel drops the wait where it sleeps. The time is that of the machine, not of a virtual clock.
+A statement that waits is the plainest one to cancel or time out. `SYSTEM$WAIT(<amount> [, <unit>])` answers `waited <amount> <unit in lower case>` (#1360, tried 2026-12-30): the unit is `SECONDS` unless given, one of `DAYS`, `HOURS`, `MINUTES`, `SECONDS`, `MILLISECONDS`, `MICROSECONDS` and `NANOSECONDS` in upper case (another is `002107`, whose message Snowflake sends with its places unfilled). The arguments are constants as written: a column, and also `1 + 1`, is `001015`. `'1'` and `0.0` are taken as whole numbers; `2.5` and a text that is no number are `001015`; a NULL is `000005` (`XX000`); a negative amount is said back and waits for nothing. snowmock runs it as an async function (`exec`, `system_wait.rs`), so a cancel drops the wait where it sleeps (not the one of a `CREATE` that committed an open transaction first, which nothing stops any more). `CALL SYSTEM$WAIT(…)` answers the same, in a column `SYSTEM$WAIT`. The time is that of the machine, not of a virtual clock.
 
 ## Differences
 
 - **`SYSTEM$WAIT` in a column that nothing reads** is not run: `SELECT 1 FROM (SELECT SYSTEM$WAIT(20))` answers at once, as the engine drops the column, where Snowflake waits (recorded 2026-12-30).
-- **`SYSTEM$WAIT`** evaluated for several batches of rows waits once for each. The text of `001015` for a column is that of the column as written, where Snowflake names it its own way.
-
+- **`SYSTEM$WAIT`** evaluated for several batches of rows waits once for each. The text of `001015` is that of the argument as written, where Snowflake names a column or a text its own way.
+- **`SYSTEM$WAIT` outside a `SELECT` list and `WHERE`**: in `VALUES`, `ORDER BY`, `GROUP BY`, a window and a `MERGE` clause it is `SNOWMOCK-0001`.
 - A statement that is being planned runs on until it is planned.
 - Reading the files of a `COPY INTO <table>` is not interrupted; the load is then not
   committed.
