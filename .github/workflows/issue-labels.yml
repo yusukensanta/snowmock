@@ -1,0 +1,40 @@
+name: issue-labels
+
+# Every issue says what kind it is and what happens to it next (CONTRIBUTING.md,
+# "Issues and labels"). The templates set a type and `needs-triage`; an issue
+# opened another way (the API, a Claude session) may come without. This adds
+# `needs-triage` to an issue that has no `type:` label or no label that says what
+# happens next, so that the next sweep finds it.
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Mark an issue that lacks its labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          ACTION: ${{ github.event.action }}
+          LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
+        run: |
+          has() { jq -e --arg p "$1" 'any(.[]; test($p))' <<<"$LABELS" >/dev/null; }
+          if [ "$ACTION" = reopened ] && has '^status:close-candidate$'; then
+            # Reopened after a sweep: the proposal to close no longer holds.
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$ISSUE/labels/status:close-candidate" --silent
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/labels" -f 'labels[]=needs-triage' --silent
+            echo "reopened: status:close-candidate replaced by needs-triage"
+            exit 0
+          fi
+          if has '^type:' && has '^(status:|needs-maintainer$|needs-triage$|type:epic$)'; then
+            echo "labels are complete"
+            exit 0
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/labels" -f 'labels[]=needs-triage' --silent
+          echo "added needs-triage: a type: label or a status label is missing"
