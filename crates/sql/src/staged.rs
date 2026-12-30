@@ -457,6 +457,16 @@ pub(crate) fn is_by_place(id: &Ident) -> bool {
     id.span.start.line & BY_PLACE != 0
 }
 
+/// The identifier that reads `column` of `source` in place of one at `span`.
+fn read_by(source: &Source, mut span: Span, column: String, by_place: bool) -> Vec<Ident> {
+    if by_place {
+        span.start.line |= BY_PLACE;
+    }
+    let mut ids: Vec<Ident> = source.name.iter().cloned().collect();
+    ids.push(Ident::with_quote_and_span('"', span, column));
+    ids
+}
+
 /// The engine name that `$n`, written `name`, reads of a source with `names`,
 /// and whether it is the first of a name the source has more than once; `None`
 /// where a column has the name `$n`, or there is no `n`th one. Where a name is
@@ -1375,13 +1385,7 @@ impl Resolver<'_> {
                 },
                 Columns::Unknown => return Ok(None),
             };
-            let mut ids: Vec<Ident> = source.name.iter().cloned().collect();
-            let mut span = name.span;
-            if first_of_repeats {
-                span.start.line |= BY_PLACE;
-            }
-            ids.push(Ident::with_quote_and_span('"', span, column));
-            return Ok(Some(ids));
+            return Ok(Some(read_by(source, name.span, column, first_of_repeats)));
         }
         // The `ORDER BY` of a set operation has no sources.
         if lacking || any && field.is_some() {
