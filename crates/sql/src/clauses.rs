@@ -917,8 +917,13 @@ pub fn redact_kept_list(kind: &str, name: &str, text: &str) -> String {
     if !["HEADERS", "WEBHOOK_HEADERS"].contains(&name) {
         return redact_stored_as(kind, text, false, Some(Forms::Stored));
     }
-    let kept = redact_stored_as("", &format!("{name}={text}"), false, None);
-    kept[name.len() + 1..].to_string()
+    let clause = format!("{name}={text}");
+    let plain = tokens(&clause, Quotes::Doubled);
+    // One reading only, so that the other headers stay.
+    let lost = lost_quotes(&clause, &plain).then(|| tokens(&clause, Quotes::Lost));
+    let scan = Scan::new(&clause, lost.as_ref().unwrap_or(&plain), "");
+    let (found, _) = scan.all(0, "");
+    masked(&clause, scan.bytes(&found)).split_off(name.len() + 1)
 }
 
 fn redact_stored_as(kind: &str, text: &str, written: bool, forms: Option<Forms>) -> String {
@@ -1460,6 +1465,19 @@ mod tests {
 
     #[test]
     fn lists_of_headers_and_others() {
+        for (value, rest) in [
+            ("'it's dummy1'", ", 'b'='c')"),
+            ("'dummy1''", ", 'b'='c')"),
+            ("'it'dummy1'", " , 'b'='c')"),
+            ("'it'dummy1'", " 'b'='c')"),
+            ("'it'dummy1'", ")"),
+        ] {
+            let list = |value: &str| format!("('x-key'={value}{rest}");
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", &list(value)),
+                list(HIDDEN)
+            );
+        }
         // Only a list of headers has such names.
         let list = "('hotkey'='it's', \"password\"='dummy1')";
         assert_eq!(
