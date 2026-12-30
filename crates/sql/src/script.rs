@@ -63,6 +63,8 @@ pub struct Reference {
     pub written: String,
     /// Whether it stands where only a plain number can: `LIMIT :n`.
     pub is_count: bool,
+    /// Whether it counts rows, and if so whether those of an offset.
+    pub offsets: Option<bool>,
     /// The byte of the fragment's text where its `?` is.
     at: usize,
     /// The bytes that the name took, which the `?` and blanks fill.
@@ -2339,6 +2341,7 @@ impl<'a> Reader<'a> {
             field: None,
             written: String::new(),
             is_count: false,
+            offsets: None,
             at: 0,
             length: 0,
         })
@@ -2413,6 +2416,8 @@ impl<'a> Reader<'a> {
                     };
                     words.iter().any(|word| self.is(before, word))
                 };
+                name.offsets = (name.is_count && !self.is_token(at - 1, &Token::RArrow))
+                    .then(|| self.is(at - 1, "OFFSET"));
                 fragment.names.push(name);
             }
         }
@@ -2471,6 +2476,7 @@ impl<'a> Reader<'a> {
                 field,
                 written: String::new(),
                 is_count: false,
+                offsets: None,
                 at: token.start - start,
                 length: last.end - token.start,
             });

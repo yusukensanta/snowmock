@@ -220,6 +220,10 @@ impl CatalogExec<'_> {
             Err(error) if ["001811", "001812", "000922"].contains(&error.code.as_str()) => {
                 return Err(error);
             }
+            // A row count over the bound (recorded 2026-12-30, #1310).
+            Err(error) if ["002010", "002011"].contains(&error.code.as_str()) => {
+                return Err(error);
+            }
             Err(_) => return Ok(()),
         };
         if parsed.has_binds {

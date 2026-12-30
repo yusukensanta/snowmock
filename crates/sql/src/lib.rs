@@ -75,6 +75,7 @@ mod query;
 mod recursion_types;
 mod redact;
 mod results;
+mod row_counts;
 mod sample;
 mod schema_options;
 pub mod script;
@@ -155,6 +156,7 @@ pub use redact::{
     redact_stored_program,
 };
 pub use results::{Results, default_with_results};
+pub use row_counts::check_row_count_variable;
 pub use sequence::{
     NEXTVAL_FUNCTION, Relation, SequenceName, default_reference, engine_expr_with_sequences,
     expr_sequences, nextval_call,

@@ -3274,12 +3274,14 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
 
 /// Replaces placeholders in `node` with literals from `value(position,
 /// placeholder)`; `?` is numbered in order of appearance, `:n` names `n`.
-fn substitute<T: VisitMut>(
+fn substitute<T: Visit + VisitMut>(
     node: &mut T,
     value: &dyn Fn(usize, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
 ) -> snowmock_core::SfResult<()> {
     let mut positions = Positions::new();
     let mut failure = None;
+    let mut counts = crate::row_counts::Placed::default();
+    counts.find(node);
     let _ = crate::walk::visit_expressions_mut(node, |e| {
         let Expr::Value(v) = e else {
             return ControlFlow::Continue(());
@@ -3287,21 +3289,18 @@ fn substitute<T: VisitMut>(
         let sqlparser::ast::Value::Placeholder(p) = &v.value else {
             return ControlFlow::Continue(());
         };
+        let (at, written) = (v.span.start, p);
         let literal = positions
             .position(p)
             .ok_or_else(|| snowmock_core::SfError::not_supported(format!("bind placeholder {p}")))
-            .and_then(|pos| value(pos, &Placeholder::new(p, v.span.start)));
+            .and_then(|pos| value(pos, &Placeholder::new(p, at)))
+            .and_then(BindLiteral::into_expr)
+            .and_then(|expr| counts.check(at, written, &expr).map(|()| expr));
         match literal {
-            Ok(l) => match l.into_expr() {
-                Ok(expr) => {
-                    *e = expr;
-                    ControlFlow::Continue(())
-                }
-                Err(err) => {
-                    failure = Some(err);
-                    ControlFlow::Break(())
-                }
-            },
+            Ok(expr) => {
+                *e = expr;
+                ControlFlow::Continue(())
+            }
             Err(err) => {
                 failure = Some(err);
                 ControlFlow::Break(())
@@ -3412,11 +3411,13 @@ pub enum VariableRef<'a> {
 
 /// Replaces `$name` and `GETVARIABLE('name')` in `node` with literals from
 /// `value(reference, placeholder)`.
-fn substitute_variables<T: VisitMut>(
+fn substitute_variables<T: Visit + VisitMut>(
     node: &mut T,
     value: &dyn Fn(VariableRef<'_>, &Placeholder) -> snowmock_core::SfResult<BindLiteral>,
 ) -> snowmock_core::SfResult<()> {
     let mut failure = None;
+    let mut counts = crate::row_counts::Placed::default();
+    counts.find(node);
     let _ = crate::walk::visit_expressions_mut(node, |e| {
         let mut computed = None;
         let (name, get, at) = match &*e {
@@ -3453,7 +3454,19 @@ fn substitute_variables<T: VisitMut>(
         } else {
             VariableRef::Dollar(&name)
         };
-        match value(reference, &at).and_then(BindLiteral::into_expr) {
+        let counted = |expr| match e {
+            Expr::Value(v) => match &v.value {
+                sqlparser::ast::Value::Placeholder(p) => {
+                    counts.check(v.span.start, p, &expr).map(|()| expr)
+                }
+                _ => Ok(expr),
+            },
+            _ => Ok(expr),
+        };
+        match value(reference, &at)
+            .and_then(BindLiteral::into_expr)
+            .and_then(counted)
+        {
             Ok(expr) => {
                 *e = expr;
                 ControlFlow::Continue(())
