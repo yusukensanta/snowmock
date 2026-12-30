@@ -61,6 +61,7 @@
 //!
 //! The functions and argument positions are listed in [`integer_args`].
 
+use crate::literal_digits;
 use crate::typing::TypeOf as _;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -293,6 +294,10 @@ pub(crate) fn constant_integer(expr: &Expr) -> Result<Option<ScalarValue>> {
 
 /// The value of `expr` if it is a constant.
 pub(crate) fn constant_value(expr: &Expr) -> Option<ScalarValue> {
+    // As it was written: a literal counted by its digits folds as before.
+    let mut written = expr.clone();
+    literal_digits::uncounted(&mut written).ok()?;
+    let expr = &written;
     let folded = match expr {
         Expr::Literal(..) => expr.clone(),
         _ if expr.column_refs().is_empty() => {

@@ -58,6 +58,11 @@ impl ScalarUDFImpl for Unpivot {
         let Some(first) = columns.first() else {
             return internal_err!("an UNPIVOT without columns");
         };
+        // A plain integer is the engine's, which says nothing of its digits:
+        // beside it a whole `NUMBER` that such an integer holds is of its
+        // type, as `GREATEST(1, 2)` beside `1` is (recorded 2026-12-30, #291).
+        let integer = columns.iter().find(|c| c.data_type().is_integer());
+        let first = integer.unwrap_or(first);
         let ty = first.data_type();
         let text = is_text(ty);
         for (at, column) in columns.iter().enumerate() {
@@ -66,6 +71,10 @@ impl ScalarUDFImpl for Unpivot {
                 |field: &Field| [SCALE, NTZ_SCALE].map(|k| field.metadata().get(k).cloned());
             let same = if text {
                 is_text(column.data_type())
+            } else if ty.is_integer()
+                && matches!(column.data_type(), DataType::Decimal128(p, 0) if *p <= 19)
+            {
+                true
             } else {
                 column.data_type() == ty && scale(column) == scale(first)
             };
