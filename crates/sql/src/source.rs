@@ -9,6 +9,8 @@
 //! a cast's type), so the item's extent is found by parsing it again from the
 //! statement's tokens.
 
+use std::cell::OnceCell;
+
 use sqlparser::ast::Select;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
@@ -31,6 +33,37 @@ pub(crate) struct Source<'a> {
     tokens: Vec<TokenWithSpan>,
     /// Byte offset where each line of `sql` starts.
     line_starts: Vec<usize>,
+}
+
+/// The [`Source`] of a statement, made when something first asks for it: it
+/// reads the whole text once more, which nothing needs for, say, an `INSERT`
+/// of a long list of rows (#1227).
+pub(crate) struct OnDemand<'a> {
+    sql: Option<&'a str>,
+    made: OnceCell<Option<Source<'a>>>,
+}
+
+impl<'a> OnDemand<'a> {
+    pub(crate) fn of(sql: &'a str) -> Self {
+        Self {
+            sql: Some(sql),
+            made: OnceCell::new(),
+        }
+    }
+
+    /// For a statement whose text isn't there.
+    pub(crate) fn none() -> Self {
+        Self {
+            sql: None,
+            made: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&Source<'a>> {
+        self.made
+            .get_or_init(|| self.sql.and_then(Source::new))
+            .as_ref()
+    }
 }
 
 impl<'a> Source<'a> {

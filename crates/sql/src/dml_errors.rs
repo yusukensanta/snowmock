@@ -120,6 +120,9 @@ impl Tokens {
 
     /// Fails a statement that has [`Tokens::inner_null_treatment`].
     pub(crate) fn check_null_treatment(sql: &str) -> SfResult<()> {
+        if !crate::lexical::mentions(sql, "nulls") {
+            return Ok(());
+        }
         let tokens = Self::of(sql);
         match tokens.inner_null_treatment() {
             Some(places) => Err(tokens.unexpected(&places)),
