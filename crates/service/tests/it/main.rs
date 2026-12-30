@@ -59,6 +59,7 @@ mod like_any_forms;
 mod like_over_booleans;
 mod long_chains;
 mod long_values;
+mod ltz_pruning;
 mod merge;
 mod multi_statement;
 mod nan;

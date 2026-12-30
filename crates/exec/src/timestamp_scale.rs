@@ -34,6 +34,11 @@ use crate::instants::{self, Stamp, ltz_type, ntz_type};
 use crate::ltz::overflow;
 use crate::now::{NTZ_SCALE, SCALE};
 
+/// Whether `func` is the function here.
+pub(crate) fn is(func: &ScalarUDF) -> bool {
+    func.inner().is::<TimestampScale>()
+}
+
 /// The function to register in every engine session.
 pub(crate) fn function() -> ScalarUDF {
     ScalarUDF::from(TimestampScale {
