@@ -542,21 +542,18 @@ impl Group {
             .collect();
         let float = |v: i256| v.to_string().parse::<f64>().unwrap_or(f64::NAN);
         let variance = rounded_variance(&exact, scale);
-        let (far, unit) = match rounded_mean(sum, n, scale) {
-            Some((mean, places)) => {
-                let finer = i256::from_i128(10)
-                    .wrapping_pow(u32::try_from(places - i32::from(scale)).unwrap_or(0));
-                let far = values
-                    .iter()
-                    .map(|v| float(v.wrapping_mul(finer).wrapping_sub(mean)));
-                (far.collect(), 10_f64.powi(places))
-            }
+        let (far, unit) = if let Some((mean, places)) = rounded_mean(sum, n, scale) {
+            let finer = i256::from_i128(10)
+                .wrapping_pow(u32::try_from(places - i32::from(scale)).unwrap_or(0));
+            let far = values
+                .iter()
+                .map(|v| float(v.wrapping_mul(finer).wrapping_sub(mean)));
+            (far.collect(), 10_f64.powi(places))
+        } else {
             // Numbers too large for it are read against their exact mean.
-            None => {
-                #[allow(clippy::cast_precision_loss)]
-                let unit = exact.len() as f64 * 10_f64.powi(i32::from(scale));
-                (exact.into_iter().map(float).collect(), unit)
-            }
+            #[allow(clippy::cast_precision_loss)]
+            let unit = exact.len() as f64 * 10_f64.powi(i32::from(scale));
+            (exact.into_iter().map(float).collect(), unit)
         };
         let variance =
             variance.map(|(rounded, places)| float(rounded) / 10_f64.powi(places) * unit * unit);
