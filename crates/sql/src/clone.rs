@@ -21,6 +21,13 @@ use crate::{Compiled, ContainerClone, ObjName};
 /// `001003` without a source, `001004` for `OR REPLACE` with `IF NOT EXISTS`,
 /// `001424` for a property of a schema written twice, `SNOWMOCK-0001` for any other clause.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
+    // Only for a database or a schema.
+    if !["database", "schema"]
+        .iter()
+        .any(|word| crate::lexical::mentions(sql, word))
+    {
+        return None;
+    }
     // What can't be read is the parser's error.
     let tokens = Tokenizer::new(sql).tokenize().ok()?;
     let mut tokens: Vec<Token> = tokens

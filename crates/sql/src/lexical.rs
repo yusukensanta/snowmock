@@ -258,3 +258,10 @@ fn refusal(sql: &str, offset: usize, kind: &str, what: &str) -> SfError {
         format!("SQL compilation error:\n{kind} error line {line} at position {position} {what}."),
     )
 }
+/// Whether `word` stands anywhere in `text`, in any case. For a check that can
+/// only find something in a text that has it.
+pub(crate) fn mentions(text: &str, word: &str) -> bool {
+    text.as_bytes()
+        .windows(word.len())
+        .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+}

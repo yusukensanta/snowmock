@@ -21,7 +21,7 @@ use crate::getnextval;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
-use crate::source::{Source, computed_name};
+use crate::source::{OnDemand, computed_name};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -202,7 +202,7 @@ impl VisitorMut for TypedReads {
 /// Normalises identifiers in place and aliases every projected expression,
 /// naming computed items from `source`, the statement text, when there is one.
 struct Normalize<'a> {
-    source: Option<Source<'a>>,
+    source: OnDemand<'a>,
     /// `VALUES` lists given a made-up alias so far; keeps the aliases apart.
     values_seen: usize,
     /// Whether the query reads staged files, so that `$1` is a column.
@@ -228,7 +228,7 @@ impl VisitorMut for Normalize<'_> {
                     keep_tops(&mut cte.query.body);
                 }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
-                    widen_anchor(&mut cte.query.body, &cte.alias, self.source.as_ref());
+                    widen_anchor(&mut cte.query.body, &cte.alias, &self.source);
                     alias_itself(&mut cte.query.body, &cte.alias.name);
                 }
             }
@@ -240,7 +240,7 @@ impl VisitorMut for Normalize<'_> {
         top_as_limit(query);
         drop_plus_in_limits(query);
         minus_as_except(&mut query.body);
-        alias_projection(&mut query.body, self.source.as_ref());
+        alias_projection(&mut query.body, &self.source);
         ControlFlow::Continue(())
     }
 
@@ -2251,13 +2251,17 @@ pub fn column_name(engine: &str) -> &str {
 /// Gives every projected expression of every SELECT in `body` an alias with
 /// its Snowflake column name, made distinct within the projection as
 /// [`column_name`] describes. Wildcards keep the table's column names.
-fn alias_projection(body: &mut SetExpr, source: Option<&Source>) {
+fn alias_projection(body: &mut SetExpr, source: &OnDemand) {
     match body {
         SetExpr::Select(select) => {
             // Only parsed again when an item needs it: a SELECT already
             // aliased here (a recursive CTE's anchor) has no unaliased items.
-            let texts = source
-                .filter(|_| select.projection.iter().any(named_by_text))
+            let texts = select
+                .projection
+                .iter()
+                .any(named_by_text)
+                .then(|| source.get())
+                .flatten()
                 .and_then(|source| source.items(select));
             let mut seen: BTreeMap<String, usize> = BTreeMap::new();
             for (i, item) in select.projection.iter_mut().enumerate() {
@@ -2521,7 +2525,7 @@ impl VisitorMut for AliasItself<'_> {
 /// Snowflake types the CTE's column. A column that every step only copies keeps
 /// the anchor's type (recorded 2026-12-27, #231). The columns are aliased first,
 /// so their names are those of the expressions as written.
-fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: Option<&Source>) {
+fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: &OnDemand) {
     let SetExpr::SetOperation { left, right, .. } = body else {
         return;
     };
@@ -3274,7 +3278,7 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
-            source: Source::new(&sql),
+            source: OnDemand::of(&sql),
             values_seen: 0,
             staged: false,
             calls: false,
@@ -3571,7 +3575,7 @@ impl SqlQuery {
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
-                source: Source::new(sql),
+                source: OnDemand::of(sql),
                 values_seen: 0,
                 staged,
                 calls: true,
@@ -4239,7 +4243,7 @@ pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
-            source: None,
+            source: OnDemand::none(),
             values_seen: 0,
             staged: true,
             calls: false,
@@ -4254,7 +4258,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
-            source: None,
+            source: OnDemand::none(),
             values_seen: 0,
             staged: false,
             calls: false,

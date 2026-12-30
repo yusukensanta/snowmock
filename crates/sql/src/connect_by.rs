@@ -41,7 +41,7 @@ use sqlparser::ast::{
 use crate::aliases::{Kind, is_aggregate};
 use crate::limits;
 use crate::query::{call, canon_ident};
-use crate::source::{Source, computed_name};
+use crate::source::{OnDemand, computed_name};
 
 /// The engine function that adds the values of a row to its path, and fails
 /// when they are on it already. Its arguments are the path and the values.
@@ -77,7 +77,7 @@ pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
         crate::merge::number_placeholders(statement);
     }
     let mut rewrite = Rewrite {
-        source: Source::new(sql),
+        source: OnDemand::of(sql),
         count: 0,
         error: None,
     };
@@ -101,7 +101,7 @@ impl sqlparser::ast::Visitor for Hierarchies {
 }
 
 struct Rewrite<'a> {
-    source: Option<Source<'a>>,
+    source: OnDemand<'a>,
     count: usize,
     error: Option<SfError>,
 }
@@ -128,7 +128,7 @@ impl VisitorMut for Rewrite<'_> {
 impl Rewrite<'_> {
     fn hierarchy(&mut self, query: &mut Query) -> SfResult<()> {
         self.count += 1;
-        hierarchy(query, self.count, self.source.as_ref())
+        hierarchy(query, self.count, &self.source)
     }
 
     /// The hierarchies of the branches of a set operation. A branch in
@@ -1564,7 +1564,7 @@ fn recursion(
 }
 
 /// Writes `query`, a SELECT with `CONNECT BY`, as a recursion.
-fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfResult<()> {
+fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()> {
     let SetExpr::Select(select) = &*query.body else {
         return Ok(());
     };
@@ -1579,7 +1579,7 @@ fn hierarchy(query: &mut Query, number: usize, source: Option<&Source>) -> SfRes
         ));
     }
     // The names of items without one are their texts as written.
-    let texts = source.and_then(|source| source.items(&select));
+    let texts = source.get().and_then(|source| source.items(&select));
     let joined = join::is_join(&select);
     if joined {
         join::flatten(&mut select, texts.as_deref())?;

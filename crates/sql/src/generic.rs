@@ -2264,6 +2264,14 @@ fn has_script(tokens: &[Token]) -> Option<SfResult<()>> {
 }
 
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
+    // None of these statements, and with no `;` not several: its tokens, of
+    // which an `INSERT` of rows has millions, are not read here (#1227).
+    let insert = sql
+        .get(..7)
+        .is_some_and(|start| start.eq_ignore_ascii_case("insert "));
+    if insert && !sql.contains(';') {
+        return None;
+    }
     let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(sql)
         .tokenize_with_location()
         .ok()?
