@@ -273,6 +273,10 @@ fn a_finalizer_of_a_root_in_another_schema_is_refused() {
         "create task f schedule = '1 hour' finalize = other.o as select 2",
         "OTHER.O",
     );
+    // A finalizer in a database that is not there stays that error.
+    let sql = "create task nodb.public.f finalize = d.other.o as select 2";
+    let error = s.0.execute(&s.1, sql).map(|_| ()).unwrap_err().error;
+    assert_eq!(error.code, "002003");
     s.run("use schema d.other");
     refused("create task d.public.f finalize = o as select 2", "O");
     s.run("use schema d.public");

@@ -271,6 +271,16 @@ impl CatalogExec<'_> {
         };
         // A task beside the finalizer is its root, as everywhere else.
         let (database, schema) = (key.database.as_deref(), key.schema.as_deref());
+        // A finalizer in no schema is that error, which comes later.
+        let there = |(d, s)| self.store.schema(d, s).map(|found| found.is_some());
+        if !database
+            .zip(schema)
+            .map(there)
+            .transpose()?
+            .unwrap_or_default()
+        {
+            return Ok(());
+        }
         let beside = self.store.objects(&key.kind, database, schema)?;
         if root_named(named, key, &beside).is_some() {
             return Ok(());
