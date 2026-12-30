@@ -36,10 +36,12 @@ pub const TEXT: &str = "snowmock.text";
 pub const TEXT_NAME: &str = "snowmock.text_name";
 /// Where the `COMMENT = '...'` clause is in [`TEXT`], with one blank behind it.
 pub const TEXT_COMMENT: &str = "snowmock.text_comment";
-/// `TRUE` for a stream, task, pipe or tag whose definition is its text as
-/// written; an older version wrote it out from the tokens, which lose a string's
-/// escapes. A tag loses it with an `ALTER` that changes nothing here, since its
-/// text is then not what Snowflake has.
+/// The policies whose text `GET_DDL` writes.
+pub const POLICIES: [&str; 2] = ["MASKING POLICY", "ROW ACCESS POLICY"];
+/// `TRUE` for a stream, task, pipe, tag or one of [`POLICIES`] whose definition is
+/// its text as written; an older version wrote it out from the tokens, which lose
+/// a string's escapes. A tag or policy loses it with an `ALTER` that changes
+/// nothing here, since its text is then not what Snowflake has.
 pub const AS_WRITTEN: &str = "snowmock.as_written";
 /// The full names of what the statement of a stream (its source) or a task (its
 /// predecessors) names, as they were resolved when it ran: the session's

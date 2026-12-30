@@ -371,11 +371,11 @@ pub(crate) struct Arguments {
     /// [`signature`]: `(NUMBER, VARCHAR)`.
     pub(crate) types: String,
     /// With the names in front, `(X NUMBER, Y VARCHAR)`, when they have names.
-    named: String,
+    pub(crate) named: String,
     /// [`routine::TYPES`]: `(NUMBER, DEFAULT VARCHAR)`.
     pub(crate) marked: String,
     /// [`routine::PARAMETERS`].
-    parameters: String,
+    pub(crate) parameters: String,
 }
 
 /// The arguments here, each with a name when they are `named`.
@@ -984,10 +984,21 @@ fn create_or_alter_sequence(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
-/// The comment of a tag behind its allowed values.
+/// Whether it is one of the policies that `GET_DDL` writes.
+fn is_policy(ty: &ObjectType) -> bool {
+    typed::POLICIES.contains(&ty.name)
+}
+
+/// The comment of a tag behind its allowed values, or of a policy behind its body.
 fn comment_behind(ty: &ObjectType, definition: Option<&str>) -> Option<String> {
-    let definition = definition.filter(|_| ty.name == "TAG")?;
-    crate::stored::tag_clauses(definition).ok()?.comment
+    let definition = definition?;
+    if ty.name == "TAG" {
+        crate::stored::tag_clauses(definition).ok()?.comment
+    } else if is_policy(ty) {
+        crate::stored::policy_clauses(definition).ok()?.comment
+    } else {
+        None
+    }
 }
 
 /// A task's block has to begin and end, as a procedure's does.
@@ -1078,7 +1089,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         // A view's text is compiled again when it is read, and `GET_DDL` reads
         // those of the others again.
-        let as_written = matches!(ty.name, "STREAM" | "TASK" | "PIPE" | "TAG");
+        let as_written = matches!(ty.name, "STREAM" | "TASK" | "PIPE" | "TAG") || is_policy(ty);
         if as_written {
             properties.insert(typed::AS_WRITTEN.to_string(), "TRUE".to_string());
         }

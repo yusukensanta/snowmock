@@ -1194,7 +1194,10 @@ impl CatalogExec<'_> {
                 if ty.name == "STAGE" {
                     return Ok(Output::show(crate::stage_exec::describe_stage(&object)));
                 }
-                Ok(Output::show(show::describe_object(&object)))
+                Ok(Output::show(
+                    crate::get_ddl_objects::describe_policy(&object)
+                        .unwrap_or_else(|| show::describe_object(&object)),
+                ))
             }
             Compiled::ShowObjects { ty, scope, filter } => self.show_objects(ty, scope, &filter),
             _ => Err(SfError::internal("not a generic object statement")),
@@ -2459,7 +2462,9 @@ impl CatalogExec<'_> {
 /// refuses the object and doesn't write its old text. Whether it is one of the
 /// types that need the mark.
 fn left_as_it_was(object: &mut CatalogObject) -> bool {
-    object.key.kind == "TAG" && object.properties.remove(typed::AS_WRITTEN).is_some()
+    let kind = object.key.kind.as_str();
+    (kind == "TAG" || typed::POLICIES.contains(&kind))
+        && object.properties.remove(typed::AS_WRITTEN).is_some()
 }
 
 /// `SET SECURE` or `UNSET SECURE`.

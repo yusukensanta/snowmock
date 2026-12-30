@@ -170,7 +170,8 @@ pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use stored::{
-    StreamSource, TagClauses, TaskClauses, pipe_body, stream_source, tag_clauses, task_clauses,
+    PolicyClauses, StreamSource, TagClauses, TaskClauses, pipe_body, policy_clauses, stream_source,
+    tag_clauses, task_clauses,
 };
 pub use task::TaskAlter;
 pub use types::sf_type as type_of;

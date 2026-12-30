@@ -1,15 +1,19 @@
 //! What `GET_DDL` reads again out of the stored text of a stream, a task, a
-//! pipe or a tag: everything after the leading `KEY = value` pairs of its `CREATE`
+//! pipe, a tag or a policy: everything after the leading `KEY = value` pairs of its `CREATE`
 //! statement. A clause that isn't understood is named, so that the caller can
 //! refuse the object and not leave it out.
 
 use std::collections::HashSet;
 
+use snowmock_catalog::routine::{self, Parameter};
+use snowmock_core::stack;
+use sqlparser::ast::Expr;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
 use crate::ObjName;
-use crate::generic::{Cursor, name, quoted_part};
+use crate::generic::{Cursor, arguments, name, quoted_part};
+use crate::limits::stack_size;
 
 /// The clause that can't be written.
 type Clause = String;
@@ -42,6 +46,23 @@ pub struct TagClauses {
     /// The values of `ALLOWED_VALUES`, each once, in the order written.
     pub allowed: Vec<String>,
     /// The comment behind them, as the statement gave it.
+    pub comment: Option<String>,
+}
+
+/// The clauses of a masking policy or a row access policy.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PolicyClauses {
+    /// The arguments with their base types, as `DESCRIBE` shows them: `(V VARCHAR)`.
+    pub signature: String,
+    /// The arguments, with their types as written.
+    pub arguments: Vec<Parameter>,
+    /// The type it returns, as written.
+    pub returns: String,
+    /// The expression, as written.
+    pub body: String,
+    /// `EXEMPT_OTHER_POLICIES = TRUE`.
+    pub exempt: bool,
+    /// The comment behind the body, as the statement gave it.
     pub comment: Option<String>,
 }
 
@@ -227,4 +248,251 @@ pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
         }
         if c.done() { Ok(clauses) } else { Err(here(&c)) }
     })
+}
+
+/// Whether `text` is one whole expression.
+fn is_expression(text: &str) -> bool {
+    // What follows an expression is no error on its own, but it is in brackets.
+    // Several with commas are a tuple there.
+    let read = crate::limits::parse_expr(&format!("({text}\n)"));
+    read.is_ok_and(|expr| !matches!(expr, Expr::Tuple(_)))
+}
+
+/// The clauses of a policy: `AS (<name> <type>, ...) RETURNS <type> -> <body>
+/// [COMMENT = '<text>' [,]] [EXEMPT_OTHER_POLICIES = { TRUE | FALSE }]
+/// [[WITH] TAG (...)]`. The tags aren't written (recorded 2026-12-30).
+///
+/// It reads the body as an expression, with the stack that its text needs: the
+/// statement that asks for it can be a short one.
+///
+/// # Errors
+/// The first clause that can't be written.
+pub fn policy_clauses(definition: &str) -> Result<PolicyClauses, Clause> {
+    let read = || with_cursor(definition, read_policy);
+    stack::on_stack(stack_size(definition), read).unwrap_or_else(|_| Err("text".to_string()))
+}
+
+fn read_policy(mut c: Cursor<'_>) -> Result<PolicyClauses, Clause> {
+    if !c.eat(&["AS"]) || c.peek() != Some(&Token::LParen) {
+        return Err(here(&c));
+    }
+    let listed = arguments(&mut c, true).map_err(|_| "AS".to_string())?;
+    let parameters = routine::parameters(&listed.parameters);
+    if parameters.is_empty() || parameters.iter().any(|p| p.default.is_some()) {
+        return Err("AS".to_string());
+    }
+    if !c.eat(&["RETURNS"]) {
+        return Err(here(&c));
+    }
+    let from = c.pos;
+    while c.peek() != Some(&Token::Arrow) {
+        c.next().ok_or("RETURNS")?;
+    }
+    let returns = c.written_between(from, c.pos);
+    c.next();
+    let from = c.pos;
+    while c.next().is_some() {}
+    let mut to = before_tags(&mut c, from);
+    let (mut comment, mut exempt) = (None, None);
+    // An argument can be named `COMMENT`, and compared at the end of the body.
+    while to > from + 3 && !is_expression(&c.written_between(from, to)) {
+        c.pos = to - 1;
+        if c.peek() == Some(&Token::Comma) {
+            return Err(",".to_string());
+        }
+        c.pos = to - 3;
+        // A body can be more than the parser reads, so it stays as written
+        // where no clause follows it.
+        let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) else {
+            // But no `KEY = (...)`, which can be credentials.
+            c.pos = opening(&c, from, to).unwrap_or(from).saturating_sub(2);
+            match c.word_at(0) {
+                Some(key) if c.pos > from && c.peek_at(1) == Some(&Token::Eq) => return Err(key),
+                _ => break,
+            }
+        };
+        c.pos += 2;
+        match (key.as_str(), c.word_at(0).as_deref()) {
+            ("COMMENT", _) if comment.is_none() => {
+                comment = Some(string(&mut c).ok_or(key)?);
+            }
+            ("EXEMPT_OTHER_POLICIES", Some(value @ ("TRUE" | "FALSE"))) if exempt.is_none() => {
+                exempt = Some(value == "TRUE");
+            }
+            // Not a part of the body, which isn't an expression with it.
+            _ => return Err(key),
+        }
+        to -= 3;
+        // Between these two clauses, and nowhere else (recorded 2026-12-30).
+        c.pos = to - 1;
+        if c.peek() == Some(&Token::Comma) {
+            to -= 1;
+            c.pos = to.saturating_sub(3);
+            let before = c.word_at(0);
+            let clause = matches!(before.as_deref(), Some("COMMENT" | "EXEMPT_OTHER_POLICIES"));
+            if !clause || c.peek_at(1) != Some(&Token::Eq) {
+                return Err(",".to_string());
+            }
+        }
+    }
+    let body = c.written_between(from, to);
+    if returns.is_empty() || body.is_empty() {
+        return Err("RETURNS".to_string());
+    }
+    Ok(PolicyClauses {
+        signature: listed.named,
+        arguments: parameters,
+        returns,
+        body,
+        exempt: exempt == Some(true),
+        comment,
+    })
+}
+
+/// Whether the cursor is at `(<tag> = '<value>', ...)`, which ends at `end`.
+fn lists_tags(mut c: Cursor<'_>, end: usize) -> bool {
+    loop {
+        // The bracket or a comma.
+        c.next();
+        if name(&mut c, 3).is_err() || c.next() != Some(&Token::Eq) || string(&mut c).is_none() {
+            return false;
+        }
+        if c.peek() != Some(&Token::Comma) {
+            return c.pos + 1 == end;
+        }
+    }
+}
+
+/// Where the bracket opens that closes in front of `to`, if one does.
+fn opening(c: &Cursor<'_>, from: usize, to: usize) -> Option<usize> {
+    let mut c = c.clone();
+    c.pos = to;
+    let mut depth = 0_usize;
+    while c.pos > from {
+        c.pos -= 1;
+        match c.peek() {
+            Some(Token::RParen) => depth += 1,
+            Some(Token::LParen) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return (c.pos + 1 < to).then_some(c.pos);
+        }
+    }
+    None
+}
+
+/// Where the text between `from` and the cursor, which is at its end, stops when
+/// `[WITH] TAG (...)` is left out behind it.
+fn before_tags(c: &mut Cursor<'_>, from: usize) -> usize {
+    let end = c.pos;
+    let Some(open) = opening(c, from, end) else {
+        return end;
+    };
+    c.pos = open;
+    let listed = lists_tags(c.clone(), end);
+    let mut start = c.pos.saturating_sub(1);
+    c.pos = start;
+    if !listed || start <= from || c.word_at(0).as_deref() != Some("TAG") {
+        return end;
+    }
+    c.pos = start - 1;
+    if start - 1 > from && c.word_at(0).as_deref() == Some("WITH") {
+        start -= 1;
+    } else if is_expression(&c.written_between(from, end)) {
+        // A function of that name.
+        return end;
+    }
+    start
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The body, the comment and `EXEMPT_OTHER_POLICIES` of what follows `->`.
+    fn behind(text: &str) -> Result<(String, Option<String>, bool), Clause> {
+        policy_clauses(&format!(
+            "as (v varchar, comment varchar) returns varchar -> {text}"
+        ))
+        .map(|p| (p.body, p.comment, p.exempt))
+    }
+
+    /// Which of them Snowflake takes, and what it keeps, is recorded on 2026-12-30.
+    #[test]
+    fn what_stands_behind_the_body_of_a_policy_is_no_part_of_it() {
+        for (text, body, comment, exempt) in [
+            ("v", "v", None, false),
+            ("v with tag (d.s.t = 'x')", "v", None, false),
+            ("v tag (t = 'x')", "v", None, false),
+            (
+                "v comment = 'c' with tag (d.s.t = 'x', u = 'y')",
+                "v",
+                Some("c"),
+                false,
+            ),
+            (
+                "case when true then v end comment = 'q', exempt_other_policies = true",
+                "case when true then v end",
+                Some("q"),
+                true,
+            ),
+            (
+                "v exempt_other_policies = false comment = $$d'd$$",
+                "v",
+                Some("d'd"),
+                false,
+            ),
+            ("comment = 'x'", "comment = 'x'", None, false),
+            (
+                "v = 'a' and comment = 'x' comment = 'r'",
+                "v = 'a' and comment = 'x'",
+                Some("r"),
+                false,
+            ),
+            ("v = tag(v)", "v = tag(v)", None, false),
+            // Not read by the parser, and still no tag.
+            ("{*} = tag(v)", "{*} = tag(v)", None, false),
+            ("arr[0:1] || tag end", "arr[0:1] || tag end", None, false),
+            ("(v)", "(v)", None, false),
+            (
+                "v = (select max(a) from t)",
+                "v = (select max(a) from t)",
+                None,
+                false,
+            ),
+        ] {
+            let want = (body.to_string(), comment.map(str::to_string), exempt);
+            assert_eq!(behind(text), Ok(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn clauses_that_a_policy_does_not_have_are_named() {
+        for (text, clause) in [
+            ("true with = 1", "WITH"),
+            ("v credentials = (aws_key_id = 'a')", "CREDENTIALS"),
+            ("v password = 'a'", "PASSWORD"),
+            ("v comment = 'a' comment = 'b'", "COMMENT"),
+            ("v, comment = 'b'", ","),
+            ("v = 'a', comment = 'b'", ","),
+            ("v comment = 'c',", ","),
+            ("v comment = 'c', with tag (t = 'x')", ","),
+            ("v exempt_other_policies = 1", "EXEMPT_OTHER_POLICIES"),
+        ] {
+            assert_eq!(behind(text), Err(clause.to_string()), "{text}");
+        }
+        let none = policy_clauses("as () returns boolean -> true");
+        assert_eq!(none, Err("AS".to_string()));
+    }
+
+    /// `DESCRIBE` reads it on the stack of a short statement.
+    #[test]
+    fn a_long_body_is_read_on_a_stack_of_its_own() {
+        let body = vec!["v"; 200_000].join(" || ");
+        assert_eq!(behind(&body), Ok((body.clone(), None, false)));
+        let joins = format!("exists (select 1 from t{})", " join t".repeat(5_000));
+        assert_eq!(behind(&joins), Ok((joins.clone(), None, false)));
+    }
 }

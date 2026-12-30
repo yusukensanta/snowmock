@@ -41,7 +41,7 @@ impl CatalogExec<'_> {
 }
 
 /// A type of an argument or of what is returned, as written in the text.
-fn routine_type(written: &str) -> String {
+pub(crate) fn routine_type(written: &str) -> String {
     let Ok(ty) = type_of(written) else {
         return written.to_ascii_uppercase();
     };
