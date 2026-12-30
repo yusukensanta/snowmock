@@ -89,6 +89,7 @@ mod set_literals;
 mod set_no_rows;
 mod show_functions;
 mod sql_functions;
+mod stage_status;
 mod stddev_numbers;
 mod subquery_errors;
 mod subquery_in_aggregate;

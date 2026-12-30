@@ -277,6 +277,8 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS), with files written by `COPY INT
   - *What doesn't come back* when the files are loaded again, on Snowflake as here: a string that is a `NULL_IF` string (`\N`) is NULL, in the enclosing character too; a NULL that was written in the enclosing character with `ESCAPE` (`"\\N"`) is that text, and one written with `NULL_IF = ('')` (`""`) is an empty string unless the load has the same `NULL_IF`; a carriage return at the end of a line, outside the enclosing character, is dropped; the empty line that a JSON file has for NULL is no record. The text of a `TIME` has no fraction, that of a timestamp has milliseconds, and a `FLOAT` has 10 to 15 digits in a CSV file and 16 in a JSON file.
   - *Partitions*: the directory is the value's text as in a CSV file, with nothing escaped. In a CSV unload with an enclosing character it is what stands between the quotes (`a""b/`, or `a\"b/` with `ESCAPE`). A `VARIANT` is JSON text, so a string in one has its quotes (`"US"/`) and JSON null is `null`. For NULL it is the first `NULL_IF` string in a CSV unload, and `__NULL__` when there is none and for JSON and Parquet; for an empty string it is `__NULL__`. `PARTITION BY` comes before all options.
 
+- **`PUT`'s options and the status of `CREATE STAGE`** (2026-12-30, `recordings/2026-12-30-driver.jsonl`): `PARALLEL = 0` or `100` and `OVERWRITE = maybe` are `001008`, and an option that `PUT` doesn't have is `001006` (`22023`), `invalid parameter 'COLOR'`. A `PUT` to a missing stage is `002003`. snowmock does the same, but quotes a refused word in upper case, and refuses `SOURCE_COMPRESSION = rar` with `001008` where Snowflake's server takes it and the driver fails. `CREATE STAGE` answers `Stage area S successfully created.` (up to v0.21.0 snowmock: `Stage S successfully created.`).
+
 ## Not verified against Snowflake
 
 The list below is what to run there (#407). Each item says what snowmock does today, so that a recording shows at once whether it differs. Setup for all of them: `CREATE STAGE s; CREATE TABLE t (id NUMBER, name VARCHAR);` and a file `a.csv` with `1,one` and `2,two`.
@@ -290,8 +292,6 @@ Protocol (record the raw response, for example with the connector's debug log):
 
 `PUT`:
 
-- [ ] `PUT file:///tmp/a.csv @no_such_stage`. snowmock: `002003` (`02000`), `Stage 'DB.SCHEMA.NO_SUCH_STAGE' does not exist or not authorized.`
-- [ ] `PUT … @s PARALLEL = 0`, `OVERWRITE = maybe`, `SOURCE_COMPRESSION = rar`, `COLOR = red`. snowmock: `001008` for a bad value (a guess), `SNOWMOCK-0001` for an unknown option.
 - [ ] `PUT … @s/dir` and `PUT … @s/dir/`: is the file `dir/a.csv.gz` both times? snowmock: yes.
 
 `LIST`:
