@@ -50,7 +50,7 @@ fn a_place_is_no_name_in_a_written_list() {
         ("create table n (\"$1\" int) cluster by (\"$1\")", "$1"),
         ("create or replace table n (\"$1\" int) copy grants", "$1"),
         (
-            "create table n (\"$1\") change_tracking = true as select 1",
+            "create table n (\"$1\" int) data_retention_time_in_days = 1",
             "$1",
         ),
         (
