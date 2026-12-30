@@ -1919,6 +1919,7 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         {
             ObjectAlter::Task(change?)
         } else {
+            alter_text::check_action(c.clone(), ty, &obj)?;
             no_trailing_words(c.clone(), ty.name)?;
             ObjectAlter::Other(c.rest_text())
         };

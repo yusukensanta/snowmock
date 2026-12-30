@@ -7,7 +7,111 @@ use sqlparser::tokenizer::Token;
 
 use crate::clauses::properties_in;
 use crate::generic::{Cursor, is_policy, syntax, takes_property, unknown_property};
+use crate::names::ObjName;
 use crate::stored::{TextAlter, is_whole_expression, policy_clauses, tag_columns};
+
+/// The words that begin an action in Snowflake's pages on `ALTER`, of any type
+/// (2026-12-30).
+const ACTIONS: &[&str] = &[
+    "ABORT",
+    "ADD",
+    "ALTER",
+    "APPLY",
+    "APPROVE",
+    "AS",
+    "CLUSTER",
+    "COMMIT",
+    "CONNECT",
+    "CONVERT",
+    "CREATE",
+    "DECLINE",
+    "DELETE",
+    "DEPLOY",
+    "DEREGISTER",
+    "DISABLE",
+    "DISCONNECT",
+    "DROP",
+    "ENABLE",
+    "ENROLL",
+    "EXECUTE",
+    "FETCH",
+    "FORCE",
+    "FROM",
+    "INCREMENT",
+    "MODIFY",
+    "MOVE",
+    "OPTIMIZE",
+    "PRIMARY",
+    "PUBLISH",
+    "PULL",
+    "PUSH",
+    "RECLUSTER",
+    "REFRESH",
+    "REGISTER",
+    "REMOVE",
+    "RENAME",
+    "REPLACE",
+    "RESET",
+    "RESTART",
+    "RESTORE",
+    "RESUME",
+    "REVERT",
+    "REVIEW",
+    "ROTATE",
+    "SET",
+    "SPECIFICATION",
+    "START",
+    "STOP",
+    "SUSPEND",
+    "SWAP",
+    "TERMINATE",
+    "TRIGGERS",
+    "UNPUBLISH",
+    "UNSET",
+    "UPDATE",
+    "UPGRADE",
+    "VERSION",
+];
+
+/// Refuses an `ALTER` of `ty` whose first word behind the name begins no action, or that
+/// has none. A word that only other types have is taken.
+pub(crate) fn check_action(mut c: Cursor<'_>, ty: &ObjectType, name: &ObjName) -> SfResult<()> {
+    let is_action = |word: &str| ACTIONS.contains(&word);
+    // The name can be left out (`ALTER WAREHOUSE SUSPEND`), and a type that snowmock
+    // doesn't have can be read as one: `ALTER SNAPSHOT SET s ...`.
+    if name.0.len() == 1 && is_action(name.last()) {
+        return Ok(());
+    }
+    // Taken without one (recorded 2026-12-30).
+    if ty.name == "RESOURCE MONITOR" && at_end(&c) {
+        return Ok(());
+    }
+    // Only a refresh can have several (recorded 2026-12-30).
+    if ty.name == "DYNAMIC TABLE" && c.peek() == Some(&Token::Comma) {
+        while c.peek() == Some(&Token::Comma) {
+            c.next();
+            crate::generic::name(&mut c, 3)?;
+        }
+        let refresh = c.eat(&["REFRESH"]);
+        c.eat(&["COPY", "SESSION"]);
+        return if refresh && at_end(&c) {
+            Ok(())
+        } else {
+            Err(c.unexpected())
+        };
+    }
+    // `SNAPSHOT POLICY p` is no type here, so it is read as a snapshot named `POLICY`.
+    if ty.name == "SNAPSHOT" && name.0.len() == 1 && name.last() == "POLICY" && !at_end(&c) {
+        let own = c.word_at(0).is_some_and(|word| is_action(&word));
+        if !own {
+            crate::generic::name(&mut c, 3)?;
+        }
+    }
+    match c.word_at(0) {
+        Some(word) if is_action(&word) => Ok(()),
+        _ => Err(c.unexpected()),
+    }
+}
 
 /// Refuses the action of an `ALTER` of `ty`, a tag or a policy. `change` is the one of
 /// its values or its body, if it is that.
@@ -241,8 +345,8 @@ mod tests {
         }
     }
 
-    /// Recorded 2026-12-30, but for the last three, for which the recording role lacks a
-    /// privilege.
+    /// Recorded 2026-12-30, but for a policy that exists and for `PROPAGATE`, for which the
+    /// recording role lacks a privilege.
     #[test]
     fn alter_tag() {
         for (want, actions) in [
@@ -275,6 +379,8 @@ mod tests {
                     "refresh",
                     "swap with t2",
                     "rename to t9 foo",
+                    // Snowflake's page has it without a name.
+                    "unset data movement policy",
                 ][..],
             ),
             (
@@ -316,6 +422,8 @@ mod tests {
                     "add allowed_values 'b';",
                     "set masking policy d.s.mp",
                     "unset masking policy d.s.mp",
+                    "set data movement policy d.s.p force",
+                    "unset data movement policy d.s.p",
                     "set propagate = on_dependency",
                 ],
             ),
@@ -416,6 +524,71 @@ mod tests {
             let verb = if end == "comment" { "unset" } else { "set" };
             let action = format!("{verb} {}{end}", part.repeat(50_000));
             assert_eq!(answer("tag t", &action), "ok");
+        }
+    }
+
+    /// Recorded 2026-12-30 with a name that doesn't exist.
+    #[test]
+    fn an_action_that_no_type_has() {
+        for kind in [
+            "alert",
+            "dynamic table",
+            "external table",
+            "git repository",
+            "network policy",
+            "notebook",
+            "pipe",
+            "secret",
+            "stage",
+            "streamlit",
+            "task",
+            "user",
+            "view",
+            "warehouse",
+        ] {
+            for action in ["foo", "foo = 1", ""] {
+                assert_eq!(
+                    answer(&format!("{kind} n"), action),
+                    "001003",
+                    "{kind} {action}"
+                );
+            }
+        }
+        for statement in [
+            "function n(int) foo",
+            "dynamic table a, b foo",
+            "dynamic table a, b suspend",
+            "dynamic table a,",
+            "dynamic table a, b refresh foo",
+            // Snowflake's page has it there.
+            "external table e if exists add partition (a = 'x') location 'y'",
+            "stage a, b refresh",
+            "task a, b resume",
+            "snapshot policy p foo",
+            "snapshot policy",
+        ] {
+            assert_eq!(answer(statement, ""), "001003", "{statement}");
+        }
+        for statement in [
+            "resource monitor n",
+            "warehouse suspend",
+            "user abort all queries",
+            "alert a resume",
+            "dynamic table d refresh",
+            "notebook n add live version from last",
+            "git repository g fetch",
+            "listing l as $$x$$",
+            "user u reset password",
+            "model m version v set comment = 'c'",
+            "external table e add partition (a = 'x') location 'y'",
+            "share s add accounts = a",
+            "dynamic table a, d.s.b refresh copy session",
+            "dynamic table if exists a, b, c refresh",
+            "snapshot policy d.s.p set comment = 'x'",
+            "snapshot policy p unset comment",
+            "connection c primary",
+        ] {
+            assert_eq!(answer(statement, ""), "ok", "{statement}");
         }
     }
 
