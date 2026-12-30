@@ -6,7 +6,7 @@ use snowmock_catalog::CreateMode;
 use snowmock_core::SfResult;
 use snowmock_sql::{Compiled, DropKind, ObjName};
 
-use super::CatalogExec;
+use super::{CatalogExec, written_twice};
 use crate::temporary::is_temporary;
 use crate::views;
 
@@ -27,9 +27,14 @@ impl CatalogExec<'_> {
                 let (database, schema) = self.resolve_schema(name, "CREATE SCHEMA")?;
                 *mode != CreateMode::Replace && self.store.schema(&database, &schema)?.is_some()
             }
+            // A name written twice fails, whatever stands (recorded 2026-12-30).
             Compiled::CreateTable {
-                name, mode, kind, ..
-            } => self.table_stands(name, *mode, *kind)?,
+                name,
+                mode,
+                kind,
+                columns,
+                ..
+            } => written_twice(columns).is_some() || self.table_stands(name, *mode, *kind)?,
             Compiled::CreateTableLike {
                 name,
                 mode,
