@@ -21,6 +21,8 @@ pub(crate) fn rewritten(sql: &str, error: &DataFusionError) -> Option<String> {
     let column = column.parse::<usize>().ok()?.checked_sub(1)?;
     let (ty, both) = match (scale(anchor), scale(step)) {
         (Some(anchor), Some(step)) if step > anchor => (format!("DECIMAL(38, {step})"), true),
+        // A step of fewer places takes the anchor's (recorded 2026-12-30, #231).
+        (Some(anchor), Some(step)) if step < anchor => (format!("DECIMAL(38, {anchor})"), false),
         (None, step_scale)
             if anchor == "Float64" && (step_scale.is_some() || step.starts_with("Int")) =>
         {
