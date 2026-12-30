@@ -164,7 +164,7 @@ The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sid
 
 ## Differences
 
-- In the `MATCH_CONDITION` of an `ASOF` join Snowflake sorts `-0` below `0`, so `-0 >= 0` finds nothing there (recorded 2026-12-30). snowmock can find the row.
+- In the `MATCH_CONDITION` of an `ASOF` join Snowflake sorts `-0` below `0`, so `-0 >= 0` finds nothing there (recorded 2026-12-30). snowmock can take another row there.
 - **`NULL op ALL (…)` over constants** is `FALSE` on Snowflake, and here when the set is a column of a `VALUES` of two or more literals, none `NULL` (recorded 2026-12-30, #1449), so a `NOT` over it keeps the row. A set that is computed, filtered or joined by `UNION` stays unknown here, where Snowflake can fold it to `FALSE` too.
 - **`NOT` over `= ANY` or `IN` of a subquery inside `CASE` or `IFF`** in a `WHERE` drops the unknown rows here and keeps them on Snowflake (`iff(k > 0, NOT (v = ANY (…)), FALSE)`, recorded 2026-12-30, #1450).
 - **The same over a left side that Snowflake knows to be `NULL` from the data,** such as `IFF(k > 0, NULL, v)` where every `k` is positive, matches no row on Snowflake and every row here.
