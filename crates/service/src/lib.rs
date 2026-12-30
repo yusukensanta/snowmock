@@ -729,6 +729,16 @@ impl Bind {
             "BINARY" => SfType::Binary {
                 length: snowmock_core::types::MAX_BINARY_LENGTH,
             },
+            // No types of a bind, but for a NULL of the latter two (#1361).
+            "OBJECT" if value.is_none() => SfType::Object,
+            "ARRAY" if value.is_none() => SfType::Array,
+            kind @ ("VARIANT" | "OBJECT" | "ARRAY") => {
+                return Err(SfError::new(
+                    "002040",
+                    "42601",
+                    format!("SQL compilation error:\nUnsupported data type '{kind}'."),
+                ));
+            }
             // A NULL without a type (Python, JDBC).
             "ANY" if value.is_none() => SfType::TEXT,
             other => return Err(SfError::not_supported(format!("bind type {other}"))),
@@ -11139,14 +11149,90 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.error.code, "100038");
-        let err = svc
-            .execute_with_binds(
+    }
+
+    /// Recorded on Snowflake (#1361): the three semi-structured types are no
+    /// types of a bind, except for a NULL `OBJECT` or `ARRAY`.
+    #[test]
+    fn semi_structured_binds() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in ["create database d", "use schema d.public"] {
+            svc.execute(&token, sql).unwrap();
+        }
+        svc.execute(
+            &token,
+            "create table b (id int, v variant, o object, a array)",
+        )
+        .unwrap();
+        let run = |sql: &str, bind: Bind| svc.execute_with_binds(&token, sql, &[(1, bind)].into());
+        let selects = [
+            "select ?",
+            "select typeof(?::variant)",
+            "select system$typeof(?)",
+        ];
+        let refused = [
+            ("VARIANT", Some("{}")),
+            ("VARIANT", Some("")),
+            ("VARIANT", None),
+            ("OBJECT", Some("{}")),
+            ("ARRAY", Some("[1]")),
+        ];
+        for (ty, value) in refused {
+            for sql in selects.into_iter().chain([
+                "insert into b (id, v) values (1, ?)",
+                "insert into b (id, v) select 2, ?",
+            ]) {
+                let err = run(sql, Bind::new(ty, value)).unwrap_err().error;
+                assert_eq!(
+                    (
+                        err.code.as_str(),
+                        err.sqlstate.as_str(),
+                        err.message.as_str()
+                    ),
+                    (
+                        "002040",
+                        "42601",
+                        format!("SQL compilation error:\nUnsupported data type '{ty}'.").as_str()
+                    ),
+                    "{sql} {value:?}"
+                );
+            }
+        }
+        for (ty, column, column_type) in [
+            ("OBJECT", "o", SfType::Object),
+            ("ARRAY", "a", SfType::Array),
+        ] {
+            let out = run("select ?", Bind::new(ty, None)).unwrap();
+            assert_eq!(
+                (out.rows[0][0].clone(), out.columns[0].ty),
+                (Value::Null, column_type)
+            );
+            let out = run(selects[1], Bind::new(ty, None)).unwrap();
+            assert_eq!(out.rows[0], [Value::Null]);
+            for sql in [
+                format!("insert into b (id, {column}) values (1, ?)"),
+                format!("insert into b (id, {column}) select 2, ?"),
+            ] {
+                run(&format!("explain {sql}"), Bind::new(ty, None)).unwrap();
+                run(&sql, Bind::new(ty, None)).unwrap();
+            }
+        }
+        let out = run(selects[2], Bind::new("OBJECT", None)).unwrap();
+        assert_eq!(out.rows[0], [Value::text("OBJECT[LOB]")]);
+        let out = svc
+            .execute(
                 &token,
-                "select ?",
-                &[(1, Bind::new("VARIANT", Some("{}")))].into(),
+                "select count(*) from b where o is null and a is null",
             )
-            .unwrap_err();
-        assert_eq!(err.error.code, "SNOWMOCK-0001");
+            .unwrap();
+        assert_eq!(
+            out.rows[0],
+            [Value::Number {
+                unscaled: 4,
+                scale: 0
+            }]
+        );
     }
 
     #[test]
