@@ -263,7 +263,9 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
             text: None,
             ty: "BINARY".to_string(),
         }),
-        SfType::Date
+        SfType::Object
+        | SfType::Array
+        | SfType::Date
         | SfType::Time { .. }
         | SfType::Binary { .. }
         | SfType::TimestampNtz { .. }
@@ -271,6 +273,20 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
         | SfType::TimestampTz { .. } => crate::variables::typed_literal(ty, &v),
         _ => literal(v),
     }
+}
+
+/// [`bind_literal`] for a query that is a `VALUES` list when `in_values`: a list takes no
+/// cast to a semi-structured type, and Snowflake takes the NULL of such a bind in an
+/// `INSERT`'s (#1361).
+fn cell_literal(bind: &Bind, row: Option<usize>, in_values: bool) -> SfResult<BindLiteral> {
+    Ok(match bind_literal(bind, row)? {
+        BindLiteral::Cast { text: None, ty }
+            if in_values && bind.typed.is_none() && matches!(&*ty, "OBJECT" | "ARRAY") =>
+        {
+            BindLiteral::Null
+        }
+        literal => literal,
+    })
 }
 
 /// What a session answers to context functions: their values, and the roles in
@@ -802,6 +818,15 @@ impl CatalogExec<'_> {
 
     /// Fills in placeholders from scalar binds.
     fn bound(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
+        self.bound_by(query, &|bind| bind_literal(bind, None))
+    }
+
+    /// [`Self::bound`] with `literal` for each bind.
+    fn bound_by(
+        &self,
+        query: &SqlQuery,
+        literal: &dyn Fn(&Bind) -> SfResult<BindLiteral>,
+    ) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
         let bound = query.bind(&|pos, placeholder| {
             let bind = self
@@ -813,7 +838,7 @@ impl CatalogExec<'_> {
                     "array binding outside INSERT ... VALUES",
                 ));
             }
-            bind_literal(bind, None)
+            literal(bind)
         })?;
         self.with_results(bound)
     }
@@ -948,8 +973,9 @@ impl CatalogExec<'_> {
             .values()
             .filter_map(|b| b.array.as_ref().map(Vec::len))
             .collect();
+        let in_values = source.is_values();
         let Some(&rows) = lengths.first() else {
-            return self.bound(source);
+            return self.bound_by(source, &|bind| cell_literal(bind, None, in_values));
         };
         if lengths.iter().any(|&n| n != rows) {
             return Err(SfError::new(
@@ -963,7 +989,7 @@ impl CatalogExec<'_> {
                 .binds
                 .get(&pos)
                 .ok_or_else(|| placeholder.missing_bind())?;
-            bind_literal(bind, Some(row))
+            cell_literal(bind, Some(row), true)
         })?;
         self.with_results(bound)
     }
@@ -973,8 +999,9 @@ impl CatalogExec<'_> {
     /// shape is wanted, and drivers describe before they have values.
     pub(crate) fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
+        let in_values = query.is_values();
         let bound = query.bind(&|pos, _| match self.binds.get(&pos) {
-            Some(bind) => bind_literal(bind, bind.array.as_ref().map(|_| 0)),
+            Some(bind) => cell_literal(bind, bind.array.as_ref().map(|_| 0), in_values),
             None => Ok(BindLiteral::Null),
         })?;
         self.with_results(bound)

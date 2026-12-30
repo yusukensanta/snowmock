@@ -1322,7 +1322,13 @@ impl CatalogExec<'_> {
             self.track_changes(&key)?;
         }
         let shown = key.name;
-        Ok(Self::created(created, &ty.display_name(), &shown))
+        let kind = if ty.name == "STAGE" {
+            // Snowflake's word for it (recorded 2026-12-30).
+            "Stage area".to_string()
+        } else {
+            ty.display_name()
+        };
+        Ok(Self::created(created, &kind, &shown))
     }
 
     /// Turns change tracking on for the table of a stream, as Snowflake does
