@@ -210,7 +210,9 @@ fn string_end(bytes: &[u8], mut at: usize) -> usize {
 fn follows_a_secret(text: &str, before: &[Token]) -> bool {
     let mut before = before.iter().rev().peekable();
     let _ = before.next_if(|t| matches!(t.kind, Kind::Assign | Kind::Colon));
-    before.next().is_some_and(|t| names_secret(text, *t))
+    before
+        .next()
+        .is_some_and(|t| names_secret(text, *t) || names_secret_header(text, *t))
 }
 
 /// Behind the quote that ends the string that opens at `at`, whose own quotes are
@@ -229,7 +231,12 @@ fn lost_end(text: &str, at: usize, secret: bool) -> usize {
             return true;
         };
         if first == b'\'' {
-            return !secret && marks.contains(',');
+            // `, 'b' = …`: another header.
+            let named = || {
+                let name = next[1..].split_once('\'');
+                name.is_some_and(|(_, rest)| rest.trim_start().starts_with('='))
+            };
+            return marks.contains(',') && (!secret || named());
         }
         if !is_word(first) {
             return !secret;
@@ -279,6 +286,41 @@ fn names_secret(text: &str, token: Token) -> bool {
     key.len() < 200 && is_secret(&key.to_ascii_uppercase())
 }
 
+/// Whether a string is the name of a header whose value is a secret: `Authorization`, or
+/// one such as `x-api-key`, which has a word for a secret anywhere in it.
+fn names_secret_header(text: &str, token: Token) -> bool {
+    let name = &text[token.from..token.to];
+    if !matches!(token.kind, Kind::Text | Kind::Quoted) || name.len() > 200 {
+        return false;
+    }
+    let name = name.trim_matches(['\'', '"', '$']).to_ascii_lowercase();
+    [
+        "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
+    ]
+    .contains(&name.as_str())
+        || ["token", "key", "secret", "password", "credential"]
+            .into_iter()
+            .any(|word| name.contains(word))
+}
+
+/// Whether the value of a header only says where the secret of a notification
+/// integration goes: `'Bearer SNOWFLAKE_WEBHOOK_SECRET'`.
+fn is_placeholder(value: &str) -> bool {
+    let mut words = value.trim_matches(['\'', '$']).split(' ').rev();
+    words.next() == Some("SNOWFLAKE_WEBHOOK_SECRET")
+        && words
+            .next()
+            .is_none_or(|scheme| ["Basic", "Bearer", "Token"].contains(&scheme))
+        && words.next().is_none()
+}
+
+/// Whether the property `name` is a list of headers.
+fn lists_headers(name: &str) -> bool {
+    name.eq_ignore_ascii_case("HEADERS") || name.eq_ignore_ascii_case("WEBHOOK_HEADERS")
+}
+
 /// Whether anything in `text` can be such a key: most texts have none.
 fn can_name_a_secret(text: &str) -> bool {
     let parts: [&[u8]; 6] = [
@@ -294,7 +336,7 @@ fn can_name_a_secret(text: &str) -> bool {
             .windows(part.len())
             .any(|w| w.eq_ignore_ascii_case(part))
     };
-    parts.into_iter().any(has) || has(b"API_KEY")
+    parts.into_iter().any(has) || has(b"API_KEY") || has(b"HEADERS")
 }
 
 /// The condition behind the clauses.
@@ -452,6 +494,32 @@ impl Scan<'_> {
         ((assigned || bare) && there).then_some(value)
     }
 
+    /// Adds the values of the secret headers in the list that opens at `at`, and gives
+    /// the index behind it.
+    fn headers(&self, at: usize, found: &mut Vec<Range<usize>>) -> usize {
+        let end = self.group_end(at);
+        let mut at = at + 1;
+        while at < end {
+            let key = self.tokens[at];
+            let secret = names_secret(self.text, key) || names_secret_header(self.text, key);
+            if !secret || !self.is(at + 1, Kind::Assign) || at + 2 >= end {
+                at += 1;
+                continue;
+            }
+            let value = at + 2;
+            let last = self.value_end(value).min(end);
+            // The next name can stand behind it without a comma.
+            at = (value + 1..last)
+                .find(|&next| self.is(next + 1, Kind::Assign))
+                .unwrap_or(last);
+            let bytes = self.tokens[value].from..self.tokens[at - 1].to;
+            if !is_placeholder(&self.text[bytes]) {
+                found.push(value..at);
+            }
+        }
+        end
+    }
+
     /// Whether every token from `at` to `end` is a minus sign.
     fn all_minus(&self, at: usize, end: usize) -> bool {
         self.tokens[at..end]
@@ -531,6 +599,13 @@ impl Scan<'_> {
             };
             if condition && depth == 0 {
                 break;
+            }
+            if (self.word(at, "HEADERS") || self.word(at, "WEBHOOK_HEADERS"))
+                && self.is(at + 1, Kind::Assign)
+                && self.is(at + 2, Kind::Open)
+            {
+                at = self.headers(at + 2, found);
+                continue;
             }
             // The names of tags and of the columns of a partition are no keys.
             let names = self.word(at, "TAG") || self.word(at, "PARTITION");
@@ -756,10 +831,21 @@ pub fn redact_kept(kind: &str, text: &str, written: bool) -> String {
     redact_stored_as(kind, text, written, None)
 }
 
-/// [`redact_kept`] for the list that a property of an object of `kind` has.
+/// [`redact_kept`] for the list that the property `name` of an object of `kind` has.
 #[must_use]
-pub fn redact_kept_list(kind: &str, text: &str) -> String {
-    redact_stored_as(kind, text, false, Some(Forms::Stored))
+pub fn redact_kept_list(kind: &str, name: &str, text: &str) -> String {
+    if !lists_headers(name) {
+        return redact_stored_as(kind, text, false, Some(Forms::Stored));
+    }
+    let plain = tokens(text, Quotes::Doubled);
+    let lost = lost_quotes(text, &plain).then(|| tokens(text, Quotes::Lost));
+    let tokens = lost.as_ref().unwrap_or(&plain);
+    let scan = Scan::new(text, tokens, "");
+    let mut found = Vec::new();
+    if scan.is(0, Kind::Open) {
+        scan.headers(0, &mut found);
+    }
+    masked(text, scan.bytes(&found))
 }
 
 fn redact_stored_as(kind: &str, text: &str, written: bool, forms: Option<Forms>) -> String {
@@ -1213,6 +1299,74 @@ mod tests {
         assert_eq!(kept, text.replace("'x'", HIDDEN));
     }
 
+    #[test]
+    fn the_secret_of_a_header() {
+        for (list, want) in [
+            ("'Authorization' = ~", "'Authorization' = #"),
+            (
+                "'Proxy-authorization'=~, 'b'='c'",
+                "'Proxy-authorization'=#, 'b'='c'",
+            ),
+            ("'a'='b', 'X-Token' = ~", "'a'='b', 'X-Token' = #"),
+            ("\"x_api_key\" = ~", "\"x_api_key\" = #"),
+            ("'My-Credentials' = 'a' || ~", "'My-Credentials' = #"),
+            (
+                "'SecretName' = ~ 'Passwords' = ~",
+                "'SecretName' = # 'Passwords' = #",
+            ),
+        ] {
+            for head in [
+                "create notification integration i type = webhook webhook_headers = (",
+                "alter integration i set webhook_headers=(",
+                "create external function f(a int) returns variant headers = (",
+            ] {
+                masks(
+                    &format!("{head}{list}) comment = 'c'"),
+                    &format!("{head}{want}) comment = 'c'"),
+                );
+            }
+        }
+        for sql in [
+            "create notification integration i webhook_headers = ('Content-Type'='application/json')",
+            "create notification integration i webhook_headers = ('Authorization'='Bearer SNOWFLAKE_WEBHOOK_SECRET')",
+            "create notification integration i webhook_headers = ('X-Key'='SNOWFLAKE_WEBHOOK_SECRET')",
+            "create external function f(a int) returns int context_headers = (current_user) as 'key'",
+            // Not the headers of a request.
+            "create catalog integration i a = ('x-key' = 'b')",
+        ] {
+            assert_eq!(redact_clauses_of(sql), sql);
+        }
+        for (kept, want) in [
+            (
+                "('Authorization'='Bearer dummy1' 'a'='b')",
+                "('Authorization'=# 'a'='b')",
+            ),
+            (
+                "('a'='it's', 'x-key'='dum'my1', 'b'='c')",
+                "('a'='it's', 'x-key'=#, 'b'='c')",
+            ),
+            (
+                "('X-Key'='SNOWFLAKE_WEBHOOK_SECRET')",
+                "('X-Key'='SNOWFLAKE_WEBHOOK_SECRET')",
+            ),
+        ] {
+            let want = want.replace('#', HIDDEN);
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", kept),
+                want
+            );
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", &want),
+                want
+            );
+        }
+        let kept = "returns variant api_integration = i headers = ('x-token' = 'dummy1') as 'u'";
+        assert_eq!(
+            redact_kept("EXTERNAL FUNCTION", kept, false),
+            kept.replace("'dummy1'", HIDDEN)
+        );
+    }
+
     /// Masking must not make a statement right that isn't (#1400).
     #[test]
     fn what_is_refused_stays_refused() {
@@ -1296,7 +1450,7 @@ mod tests {
             assert_eq!(redact_kept("USER", &kept, false), kept);
         }
         let list = "(a = 'the 'x', y' bearer_token = 'dummy1')";
-        assert!(!redact_kept_list("INTEGRATION", list).contains("dummy"));
+        assert!(!redact_kept_list("INTEGRATION", "A", list).contains("dummy"));
         for body in [
             "token = 'it's' or token = 'd'",
             "case when token = 'it's' then 'n' when token = 'keep' then 'y' end",
@@ -1306,7 +1460,7 @@ mod tests {
             assert_eq!(redact_kept("MASKING POLICY", &text, false), text);
         }
         for title in ["(beta token: ask Bob)", "(the token 'x')", "(token)"] {
-            assert_eq!(redact_kept_list("STREAMLIT", title), title);
+            assert_eq!(redact_kept_list("STREAMLIT", "TITLE", title), title);
         }
     }
 
