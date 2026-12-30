@@ -72,7 +72,17 @@ fn staged_binds_that_do_not_fit() {
     f.run(V5);
     assert_eq!(error(insert_two, "@SYSTEM$BIND/a").code, "091016");
     f.put("put file:///tmp/b @system$bind/a", "1", "\"1\"\n\"2\"\n");
-    assert_eq!(error(insert_two, "@SYSTEM$BIND/a").code, "002049");
+    // Recorded (#1363).
+    let few = error(insert_two, "@SYSTEM$BIND/a");
+    assert_eq!(
+        (few.code.as_str(), few.sqlstate.as_str()),
+        ("100080", "22000")
+    );
+    assert!(few.message.starts_with(
+        "Number of columns in file (1) does not match that of the corresponding table (2)"
+    ));
+    let query = "insert into t select ?, ?";
+    assert_eq!(error(query, "@SYSTEM$BIND/a").code, "002049");
     assert_eq!(error("select ?", "@SYSTEM$BIND/a").code, "SNOWMOCK-0001");
     f.put("put file:///tmp/b @system$bind/b", "1", "1,2\n3\n");
     assert_eq!(error(insert_two, "@SYSTEM$BIND/b").code, "SNOWMOCK-0001");

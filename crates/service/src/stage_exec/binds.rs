@@ -114,7 +114,11 @@ impl Service {
         }
         let binds = columns.into_iter().enumerate();
         Ok(binds
-            .map(|(i, values)| (i + 1, Bind::array("TEXT", values)))
+            .map(|(i, values)| {
+                let mut bind = Bind::array("TEXT", values);
+                bind.staged = true;
+                (i + 1, bind)
+            })
             .collect())
     }
 }

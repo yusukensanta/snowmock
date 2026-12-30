@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use snowmock_sql::SecondaryRoles;
+
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, VirtualClock, stack};
 use snowmock_sql::script;
 
@@ -39,7 +41,11 @@ pub(crate) fn text(
         "statement": exec.facts.statement,
         "user": exec.context.user,
         "role": exec.context.role,
-        "secondary_roles": exec.context.secondary_roles,
+        "secondary_roles": match &exec.context.secondary_roles {
+            SecondaryRoles::All => serde_json::json!(true),
+            SecondaryRoles::None => serde_json::json!(false),
+            SecondaryRoles::List(names) => serde_json::json!(names),
+        },
         "warehouse": exec.context.warehouse,
         "parameters": exec.session_parameters,
         "now": exec.now.as_micros(),
@@ -104,7 +110,11 @@ impl Function {
             context: SessionContext {
                 user: text("user")?,
                 role: text("role")?,
-                secondary_roles: flag("secondary_roles")?,
+                secondary_roles: match flag("secondary_roles") {
+                    Some(true) => SecondaryRoles::All,
+                    Some(false) => SecondaryRoles::None,
+                    None => SecondaryRoles::List(texts("secondary_roles")?),
+                },
                 warehouse: text("warehouse"),
                 database: home.next(),
                 schema: home.next(),

@@ -141,6 +141,7 @@ mod stored_paths;
 mod strict_nulls;
 mod sum;
 mod summaries;
+mod system_wait;
 mod table;
 mod text_funcs;
 mod text_lengths;
@@ -1179,6 +1180,8 @@ fn context(
     byte_funcs::register(&ctx);
     number_texts::register(&ctx);
     null_args::wrap_all(&ctx);
+    // After the wrapping, which would hide that it is async.
+    ctx.register_udf(system_wait::function());
     register_aliased(&ctx)?;
     variant::register(&ctx);
     for table in tables {
@@ -1788,6 +1791,10 @@ fn engine_error(e: &DataFusionError) -> SfError {
         } else {
             snowmock_sql::unknown_function(name)
         };
+    }
+    // The engine runs an async function in a few places only.
+    if text.contains("async functions should not be called directly") {
+        return SfError::not_supported("SYSTEM$WAIT in this place");
     }
     let text = instants::with_names(&text);
     SfError::not_supported(format!("this query in the engine ({text})"))
