@@ -187,9 +187,21 @@ pub(crate) fn has_places(query: &Query) -> bool {
 }
 
 /// Whether `query` has a quoted `"$1"`. That is the column of the name, or the
-/// first one where no column has it (recorded 2026-12-30, #743).
+/// first one where no column has it (recorded 2026-12-30, #743). Not where a
+/// lambda takes such a name: that is the parameter's.
 pub(crate) fn has_quoted_places(query: &Query) -> bool {
-    names_a_place(query, true)
+    names_a_place(query, true) && !takes_a_place(query)
+}
+
+/// Whether a lambda of `query` has a parameter `"$n"`.
+fn takes_a_place(query: &Query) -> bool {
+    visit_expressions(query, |expr| match expr {
+        Expr::Lambda(lambda) if lambda.params.iter().any(|p| number(&p.name.value).is_some()) => {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 fn names_a_place(query: &Query, quoted: bool) -> bool {
@@ -1463,7 +1475,12 @@ impl SqlQuery {
             found: Vec::new(),
             lenient: !self.places && !reads(&self.query),
         };
+        let lenient = resolver.lenient;
         if let ControlFlow::Break(e) = VisitMut::visit(&mut *out.query, &mut resolver) {
+            // What the resolver can't read, such as a `PIVOT`, runs as it did.
+            if lenient {
+                return Ok((self.clone(), Vec::new()));
+            }
             return Err(e);
         }
         let found = resolver.found;
