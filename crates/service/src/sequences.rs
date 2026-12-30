@@ -520,6 +520,12 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// The DEFAULT that reads the sequence `name`, if it is there.
+    pub(crate) fn sequence_default(&self, name: &ObjName) -> Option<String> {
+        let [database, schema, name] = self.sequence(name, None)?;
+        Some(sequence::default_text([&database, &schema, &name]))
+    }
+
     /// What a row of `table` gets in `column` when it has no value for it: the
     /// DEFAULT, the next value of an identity column, or NULL. As the engine's
     /// SQL.
