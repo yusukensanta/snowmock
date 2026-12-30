@@ -17,9 +17,9 @@ use datafusion::error::Result;
 use datafusion::logical_expr::planner::{
     ExprPlanner, PlannerResult, RawAggregateExpr, RawWindowExpr,
 };
-use datafusion::logical_expr::{Expr, lit};
+use datafusion::logical_expr::{Expr, WindowFrame, WindowFrameBound, lit};
 use snowmock_core::SfError;
-use snowmock_sql::WINDOW_ONLY;
+use snowmock_sql::{FROM_LAST, WINDOW_ONLY};
 
 use crate::int_args::{constant_integer, constant_value, is_text, sf};
 
@@ -108,6 +108,27 @@ fn check_position(n: &mut Expr) -> Result<()> {
     }
 }
 
+/// Makes `n` count from the last row. Snowflake does that over the whole
+/// partition only, and refuses every other frame (recorded 2026-12-30).
+fn count_from_last(n: &mut Expr, frame: &WindowFrame) -> Result<()> {
+    let whole = matches!(frame.start_bound, WindowFrameBound::Preceding(ref v) if v.is_null())
+        && matches!(frame.end_bound, WindowFrameBound::Following(ref v) if v.is_null());
+    if !whole {
+        return Err(sf(SfError::new(
+            "002312",
+            "0A000",
+            "SQL compilation error:\nUnsupported function modifier 'window order'",
+        )));
+    }
+    let Some(ScalarValue::Int64(Some(position))) = constant_integer(n)? else {
+        return Err(sf(SfError::not_supported(
+            "NTH_VALUE … FROM LAST with this position",
+        )));
+    };
+    *n = lit(-position);
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct Planner;
 
@@ -128,10 +149,19 @@ impl ExprPlanner for Planner {
                 ),
             )));
         }
-        if name == "nth_value"
-            && let Some(n) = expr.args.get_mut(1)
-        {
-            check_position(n)?;
+        if name == "nth_value" {
+            let from_last = expr.args.len() == 3
+                && matches!(expr.args.get(2), Some(Expr::Literal(ScalarValue::Utf8(Some(mark)), _))
+                    if mark == FROM_LAST);
+            if from_last {
+                expr.args.truncate(2);
+            }
+            if let Some(n) = expr.args.get_mut(1) {
+                check_position(n)?;
+                if from_last {
+                    count_from_last(n, &expr.window_frame)?;
+                }
+            }
         }
         Ok(PlannerResult::Original(expr))
     }
