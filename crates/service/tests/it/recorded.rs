@@ -359,6 +359,7 @@ recorded! {
     syntax_refused
     system_typeof
     timestamp_tz_casts
+    try_cast_temporal
     timestamp_tz_columns
     scalar_subqueries
     star_arguments
