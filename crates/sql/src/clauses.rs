@@ -465,12 +465,12 @@ impl Scan<'_> {
         while let Some(next) = self.tokens.get(end) {
             let last = self.tokens[end - 1];
             let mark = &self.text[last.from..last.to];
-            // A word goes with `||`, or with the mark that it touches. `?` is a
-            // value itself.
+            // A word goes with `||`, or with the mark that it touches. A `?` at
+            // the start is a value itself.
             let joined = mark == "|"
                 || matches!(last.kind, Kind::Other | Kind::Colon)
                     && last.to == next.from
-                    && mark != "?";
+                    && (mark != "?" || end - 1 > at);
             match next.kind {
                 Kind::Comma | Kind::Close | Kind::Semicolon | Kind::Arrow => break,
                 Kind::Word | Kind::Quoted if !joined => break,
@@ -859,6 +859,10 @@ mod tests {
             (
                 "create user u password = 'a' || ~",
                 "create user u password = #",
+            ),
+            (
+                "create user u password = a?^ b = ?",
+                "create user u password = # b = ?",
             ),
             (
                 "create user u password = 'a' ~, b = 1",
