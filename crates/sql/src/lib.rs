@@ -2120,6 +2120,65 @@ mod tests {
         );
     }
 
+    /// Words that mean nothing are a syntax error where Snowflake's grammar was tried
+    /// (recorded 2026-12-30, #1456).
+    #[test]
+    fn words_that_mean_nothing_are_a_syntax_error() {
+        for sql in [
+            "create stage s garbage",
+            "create or replace stage s url = 's3://b/' garbage here",
+            "create file format f type = csv garbage",
+            "alter warehouse if exists w suspend garbage",
+            "alter warehouse w suspend immediate",
+            "alter warehouse w resume if garbage",
+            "alter task t suspend garbage",
+            "alter task t resume now",
+            "alter pipe p refresh garbage",
+            "alter stage s refresh garbage",
+            "alter dynamic table d suspend garbage",
+            "alter alert a resume garbage",
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+        for sql in [
+            "create stage s",
+            "create stage s file_format = (type = csv) directory = (enable = true) comment = 'c';",
+            "create stage s with tag (a = 'b') comment = 'c'",
+            "create file format f type = csv, field_delimiter = ','",
+            "alter warehouse w suspend",
+            "alter warehouse w resume if suspended;",
+            "alter warehouse w abort all queries",
+            "alter task t suspend",
+            "alter pipe p refresh prefix = 'a/' modified_after = '2026-01-01T00:00:00Z'",
+            "alter stage s refresh subpath = 'a/'",
+            "alter dynamic table d refresh copy session",
+            "alter dynamic table d suspend recluster",
+            "alter alert a resume",
+            "alter pipe p refresh prefix = $p",
+            "create external table t with location = @s file_format = (type = parquet)",
+            "create warehouse w with auto_suspend = null warehouse_type = adaptive",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}: {:?}", compile(sql));
+        }
+    }
+
+    #[test]
+    fn properties_after_with_and_after_tags_are_read() {
+        for (sql, comment) in [
+            (
+                "create warehouse w with warehouse_size = 'LARGE' comment = 'c'",
+                "c",
+            ),
+            ("create stage s with tag (a = 'b') comment = 'd'", "d"),
+        ] {
+            let compiled = compile(sql).unwrap();
+            let Compiled::CreateObject { comment: got, .. } = compiled else {
+                panic!("{sql}");
+            };
+            assert_eq!(got.as_deref(), Some(comment), "{sql}");
+        }
+    }
+
     #[test]
     fn secure_is_set_and_unset() {
         for (sql, action) in [
