@@ -118,7 +118,7 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
             } else if kind != "USER" && value.starts_with('(') && value.ends_with(')') {
                 // And in the list of a property. A string that looks like one is
                 // stored without its quotes: a user has names of any form.
-                Some(redact_kept_list(kind, &masked(value))).filter(|kept| kept != value)
+                Some(redact_kept_list(kind, key, &masked(value))).filter(|kept| kept != value)
             } else {
                 Some(masked(value)).filter(|kept| kept != value)
             };
@@ -315,6 +315,10 @@ mod tests {
             ] {
                 store.create_object(made, CreateMode::Fail).unwrap();
             }
+            let headers = format!("('a'='it's', 'Authorization'='Bearer {secret}')");
+            let mut webhook = object("SECRET", None, None);
+            webhook.properties = [("WEBHOOK_HEADERS".to_string(), headers)].into();
+            store.create_object(webhook, CreateMode::Fail).unwrap();
             let gone = object("INTEGRATION", Some(format!("foo token = '{secret}'")), None);
             store.create_object(gone, CreateMode::Replace).unwrap();
         }
