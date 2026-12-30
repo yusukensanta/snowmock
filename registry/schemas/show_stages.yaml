@@ -1,0 +1,25 @@
+# Golden output columns of SHOW STAGES.
+# Recorded from a real Snowflake account on 2026-12-30 (SQL API).
+command: SHOW STAGES
+source: docs/internals/stages.md
+docs: https://docs.snowflake.com/en/sql-reference/sql/show-stages
+verified: true
+note: ""
+columns:
+  - { name: created_on, type: "TIMESTAMP_LTZ(3)", nullable: true }
+  - { name: name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: database_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: schema_name, type: "VARCHAR(16777216)", nullable: true }
+  - { name: url, type: "VARCHAR(16777216)", nullable: true }
+  - { name: has_credentials, type: "VARCHAR(16777216)", nullable: true }
+  - { name: has_encryption_key, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner, type: "VARCHAR(16777216)", nullable: true }
+  - { name: comment, type: "VARCHAR(16777216)", nullable: true }
+  - { name: region, type: "VARCHAR(16777216)", nullable: true }
+  - { name: type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: cloud, type: "VARCHAR(16777216)", nullable: true }
+  - { name: notification_channel, type: "VARCHAR(16777216)", nullable: true }
+  - { name: storage_integration, type: "VARCHAR(16777216)", nullable: true }
+  - { name: endpoint, type: "VARCHAR(16777216)", nullable: true }
+  - { name: owner_role_type, type: "VARCHAR(16777216)", nullable: true }
+  - { name: directory_enabled, type: "VARCHAR(16777216)", nullable: true }

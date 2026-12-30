@@ -3,18 +3,25 @@
 //! The engine's `eliminate_cross_join` takes a tree of inner joins apart into its
 //! inputs and its pairs of keys (the `=` of each `ON`, and those of the `WHERE`
 //! above), and joins the inputs again: always the first one left that has a key, or
-//! else the first one left. In version 56 it goes wrong twice (#361):
+//! else the first one left. Up to version 56.0.0 it went wrong twice (#361):
 //!
-//! - It drops a pair of an `ON` that no step can use. In `a JOIN (c JOIN m ON …)
+//! - It dropped a pair of an `ON` that no step can use. In `a JOIN (c JOIN m ON …)
 //!   ON a.id = c.id + m.id` it joins `a` with `c` first, and then no single input
 //!   has all of `c.id + m.id`: the statement returned every combination of rows.
-//! - It gives all joins of the new tree the top join's treatment of NULLs, so with
+//! - It gave all joins of the new tree the top join's treatment of NULLs, so with
 //!   both `=` and `IS NOT DISTINCT FROM` in one tree, either could
 //!   be evaluated as the other.
 //!
+//! Version 56.1.0 has both mended (<https://github.com/apache/datafusion/pull/27066>):
+//! it tests such a pair in a filter above the tree. It still joins `a` with every row of
+//! `c` first.
+//!
 //! [`OrderJoins`] takes the rule's place. Each pair keeps its own treatment of NULLs.
-//! Apart from that, a tree that loses no pair in the engine's order gets the plan that
-//! the engine gives it, unless it is small and has a key that can fail (see below). A tree
+//! Apart from that, a tree whose pairs all fit the engine's order gets the joins that the
+//! engine gives it, unless it is small and has a key that can fail (see below). Its filters
+//! can differ from those of 56.1.0: two where the engine has one, the conditions of the
+//! joins in the order of 56.0.0, and a pair that treats NULLs otherwise than the keys of
+//! its step in the join's filter, where the engine has it above the tree. A tree
 //! that loses one gets the order with the fewest cross joins and then the fewest pairs left
 //! over, for which a filter above the tree is added. In it a key that can fail (`guard.rs`)
 //! comes after those that can't, since these may exclude the rows on which it fails.
@@ -38,11 +45,9 @@
 //! key of an `=` in a join whose other keys take NULLs as equal. [`ExtractKeys`]
 //! leaves such a condition in the join's filter.
 //!
-//! The engine has fixes for all three after version 56
-//! (<https://github.com/apache/datafusion/pull/27066>,
-//! <https://github.com/apache/datafusion/pull/27222>). When they are released,
-//! [`ExtractKeys`] can go. Without [`OrderJoins`] the engine would then still join `a`
-//! with every row of `c` and test the pair at the end.
+//! The engine has a fix for that after version 56.1.0
+//! (<https://github.com/apache/datafusion/pull/27222>). When it is released,
+//! [`ExtractKeys`] can go.
 
 use crate::typing::TypeOf as _;
 use std::cmp::Reverse;
@@ -176,7 +181,8 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
         .iter()
         .filter_map(|join| join.filter.clone())
         .collect();
-    // The engine has the last one second.
+    // The engine had the last one second up to 56.0.0. It stays so: the order of the
+    // conditions can decide which of them fails first.
     if let Some(others @ [_, ..]) = filters.get_mut(1..) {
         others.rotate_right(1);
     }
@@ -717,6 +723,8 @@ mod tests {
     use std::sync::Mutex;
 
     use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::logical_expr::utils::find_valid_equijoin_key_pair;
+    use datafusion::optimizer::OptimizerContext;
     use datafusion::optimizer::eliminate_cross_join::EliminateCrossJoin;
     use datafusion::prelude::SessionContext;
     use snowmock_core::{Timestamp, Value};
@@ -1040,9 +1048,14 @@ mod tests {
             if loses(&plan, &engine) {
                 seen.1 += 1;
             } else if has_null_safe(&plan) {
-                assert_eq!(shape(&ours.data), shape(&engine), "{plan}");
+                // The engine tests a pair of the other kind above the tree, and we in
+                // the join's filter. The joins, their keys and the conditions are the same.
+                let (ours, engine) = (normal(&ours.data), normal(&engine));
+                assert_eq!(tables(&ours), tables(&engine), "{plan}");
+                assert_eq!(pairs(&ours, true), pairs(&engine, true), "{plan}");
+                assert_eq!(every(&ours), every(&engine), "{plan}");
             } else {
-                assert_eq!(ours.data, engine, "{plan}");
+                assert_eq!(normal(&ours.data), normal(&engine), "{plan}");
                 seen.0 += 1;
             }
             Ok(ours)
@@ -1106,45 +1119,175 @@ mod tests {
         found
     }
 
-    /// Whether `new` tests a pair of `plan` nowhere. A key may treat NULLs otherwise.
+    /// `plan` with what differs between the filters of the engine and of [`OrderJoins`]
+    /// taken out: the engine writes one filter for two, orders its conditions another way
+    /// ([`the_conditions_of_the_joins_keep_their_order`] holds ours), and drops those
+    /// that a key below already tests.
+    fn normal(plan: &LogicalPlan) -> LogicalPlan {
+        let normal = plan.clone().transform_up_with_subqueries(|node| {
+            let LogicalPlan::Filter(filter) = node else {
+                return Ok(Transformed::no(node));
+            };
+            let mut input = filter.input;
+            let mut all = Vec::new();
+            if let LogicalPlan::Filter(below) = input.as_ref() {
+                all.extend(split_conjunction(&below.predicate).into_iter().cloned());
+                input = Arc::clone(&below.input);
+            }
+            all.extend(split_conjunction(&filter.predicate).into_iter().cloned());
+            let keys = inner_keys(&input);
+            all.retain(|condition| {
+                !matches!(condition, Expr::BinaryExpr(b)
+                if matches!(b.op, Operator::Eq | Operator::IsNotDistinctFrom)
+                    && keys.contains(&text(
+                        &b.left,
+                        &b.right,
+                        Some(b.op == Operator::IsNotDistinctFrom),
+                    )))
+            });
+            // The engine can have a condition twice, as an `ON` pair and in the `WHERE`,
+            // either way round.
+            let mut all: Vec<Expr> = all.into_iter().map(one_way_round).collect();
+            all.sort_by_cached_key(ToString::to_string);
+            all.dedup();
+            Ok(Transformed::yes(match conjunction(all) {
+                Some(all) => LogicalPlan::Filter(Filter::try_new(all, input)?),
+                None => Arc::unwrap_or_clone(input),
+            }))
+        });
+        normal.unwrap().data
+    }
+
+    /// `condition` with the sides of an `=` in the order of their text.
+    fn one_way_round(condition: Expr) -> Expr {
+        match condition {
+            Expr::BinaryExpr(mut b)
+                if matches!(b.op, Operator::Eq | Operator::IsNotDistinctFrom)
+                    && b.left.to_string() > b.right.to_string() =>
+            {
+                mem::swap(&mut b.left, &mut b.right);
+                Expr::BinaryExpr(b)
+            }
+            other => other,
+        }
+    }
+
+    /// The keys of the tree of inner joins at the top of `plan`.
+    fn inner_keys(plan: &LogicalPlan) -> BTreeSet<String> {
+        match plan {
+            LogicalPlan::Projection(projection) => inner_keys(&projection.input),
+            LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
+                let null_safe = join.null_equality == NullEquality::NullEqualsNull;
+                let own = join.on.iter();
+                let mut keys: BTreeSet<_> = own.map(|(l, r)| text(l, r, Some(null_safe))).collect();
+                keys.extend(inner_keys(&join.left));
+                keys.extend(inner_keys(&join.right));
+                keys
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// Whether `new`, the engine's plan, has a join order that can't use a pair of `plan`:
+    /// no join has one side of it on the left and the other on the right, and `plan` has
+    /// no filter for it. Up to 56.0.0 the engine dropped such a pair.
     fn loses(plan: &LogicalPlan, new: &LogicalPlan) -> bool {
-        let (keys, tested) = (pairs(new, false), conditions(new, true));
+        let filtered = filtered(plan);
+        let engine = joins_in(new);
         joins_in(plan).iter().any(|join| {
             let null_safe = join.null_equality == NullEquality::NullEqualsNull;
             join.on.iter().any(|(l, r)| {
-                !keys.contains(&text(l, r, None)) && !tested.contains(&text(l, r, Some(null_safe)))
+                let fits = engine.iter().any(|j| {
+                    let (left, right) = (j.left.schema(), j.right.schema());
+                    find_valid_equijoin_key_pair(l, r, left, right)
+                        .unwrap()
+                        .is_some()
+                });
+                !fits && !filtered.contains(&text(l, r, Some(null_safe)))
             })
         })
     }
 
-    /// `plan` as text, without how joins treat NULLs.
-    fn shape(plan: &LogicalPlan) -> String {
-        let mut lines = Vec::new();
+    /// The conditions of all filters, of joins and above them.
+    fn all_filtered(plan: &LogicalPlan) -> Vec<Expr> {
+        let mut found = Vec::new();
         plan.apply_with_subqueries(|node| {
-            lines.push(match node {
-                LogicalPlan::Join(join) => {
-                    let mut own = join.clone();
-                    own.left = Arc::new(LogicalPlan::default());
-                    own.right = Arc::clone(&own.left);
-                    format!(
-                        "{} {:?}",
-                        join.join_type,
-                        conditions(&LogicalPlan::Join(own), false)
-                    )
-                }
-                node => node.display().to_string(),
-            });
+            let filter = match node {
+                LogicalPlan::Join(join) => join.filter.as_ref(),
+                LogicalPlan::Filter(filter) => Some(&filter.predicate),
+                _ => None,
+            };
+            let conditions = filter.into_iter().flat_map(split_conjunction);
+            found.extend(conditions.cloned());
             Ok(TreeNodeRecursion::Continue)
         })
         .unwrap();
-        lines.join("\n")
+        found
+    }
+
+    /// The pairs that filters test.
+    fn filtered(plan: &LogicalPlan) -> BTreeSet<String> {
+        let conditions = all_filtered(plan).into_iter();
+        conditions
+            .filter_map(|condition| match condition {
+                Expr::BinaryExpr(b)
+                    if matches!(b.op, Operator::Eq | Operator::IsNotDistinctFrom) =>
+                {
+                    let null_safe = b.op == Operator::IsNotDistinctFrom;
+                    Some(text(&b.left, &b.right, Some(null_safe)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every key and every condition of `plan`, wherever it is tested.
+    fn every(plan: &LogicalPlan) -> BTreeSet<String> {
+        let mut found = conditions(plan, true);
+        let others = all_filtered(plan).into_iter().filter(|condition| {
+            !matches!(condition, Expr::BinaryExpr(b)
+                if matches!(b.op, Operator::Eq | Operator::IsNotDistinctFrom))
+        });
+        found.extend(others.map(|condition| condition.to_string()));
+        found
     }
 
     /// The tables of `plan`, left to right.
     fn tables(plan: &LogicalPlan) -> Vec<String> {
-        let shape = shape(plan);
-        let tables = shape.lines().filter(|line| line.starts_with("TableScan"));
-        tables.map(str::to_string).collect()
+        let mut tables = Vec::new();
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(_) = node {
+                tables.push(node.display().to_string());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        tables
+    }
+
+    /// The `WHERE` has a filter of its own above the conditions of the joins. Of these the
+    /// last `ON` comes first, then the first, then those between: the order of the engine
+    /// before DataFusion 56.1.0. It stays, as the order can decide which condition fails
+    /// first.
+    #[tokio::test]
+    async fn the_conditions_of_the_joins_keep_their_order() {
+        let query = "select 1 from a join b on a.id < b.id join c on b.id < c.id \
+             join a d on c.id < d.id join b e on d.id < e.id where a.x < e.x";
+        let plan = empty_context().sql(&with_tables(query)).await.unwrap();
+        let ordered = OrderJoins
+            .rewrite(plan.logical_plan().clone(), &OptimizerContext::new())
+            .unwrap();
+        let ordered = ordered.data.display_indent().to_string();
+        let lines = ordered.lines().map(str::trim);
+        let filters: Vec<&str> = lines.filter(|line| line.starts_with("Filter:")).collect();
+        assert_eq!(
+            filters,
+            [
+                "Filter: a.x < e.x",
+                "Filter: d.id < e.id AND a.id < b.id AND c.id < d.id AND b.id < c.id",
+            ],
+            "{ordered}"
+        );
     }
 
     /// Random joins of `t0` to `t5`.
@@ -1241,7 +1384,8 @@ mod tests {
         }
     }
 
-    /// A plan is the engine's unless the engine loses a pair of it, and no pair is lost.
+    /// A plan has the engine's joins unless the engine's order can't use a pair of it, and
+    /// no pair is lost.
     #[tokio::test]
     async fn joins_have_the_order_of_the_engine_where_it_loses_nothing() {
         let compare = Arc::new(Compare::default());

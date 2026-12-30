@@ -1,4 +1,4 @@
-//! `DESCRIBE STAGE`: the options of a stage with their defaults. A stage keeps
+//! `DESCRIBE STAGE` and `SHOW STAGES`: the options of a stage with their defaults. A stage keeps
 //! each list of options as the text of its statement, which is read here
 //! (recorded 2026-12-30, #1317).
 
@@ -6,16 +6,13 @@ use std::collections::BTreeSet;
 
 use snowmock_catalog::CatalogObject;
 use snowmock_catalog::show::{
-    DESCRIBE_TABLE_STAGE, STAGE_DIRECTORY, STAGE_MATCH_BY_COLUMN_NAME, ShowResult, StageProperty,
-    TABLE_STAGE_COPY, stage_format, stage_unset,
+    DESCRIBE_TABLE_STAGE, SHOW_STAGES, STAGE_DIRECTORY, STAGE_MATCH_BY_COLUMN_NAME, ShowResult,
+    StageProperty, TABLE_STAGE_COPY, stage_format, stage_unset,
 };
 use snowmock_core::Value;
 use snowmock_sql::stage::{OptionValue, Options, format_options};
 
 use super::named_format;
-
-/// More `(` than this in a kept text, and it isn't read.
-const MOST_PARENTHESES: usize = 1000;
 
 /// The list of options that the stage keeps under `key`, empty when it has
 /// none. `None` when the kept text can't be read, so that nothing is made up
@@ -24,10 +21,6 @@ fn options(stage: &CatalogObject, key: &str) -> Option<Options> {
     let Some(text) = stage.properties.get(key) else {
         return Some(Vec::new());
     };
-    // The reader calls itself for each level of parentheses.
-    if text.matches('(').count() > MOST_PARENTHESES {
-        return None;
-    }
     if text.starts_with('(') {
         format_options(text).ok()
     } else if key == "FILE_FORMAT" {
@@ -177,6 +170,79 @@ pub(crate) fn describe_stage(stage: &CatalogObject) -> ShowResult {
     ShowResult {
         columns: DESCRIBE_TABLE_STAGE,
         rows,
+    }
+}
+
+/// The value of `key` in the kept list `list`, in upper case, empty when the
+/// list doesn't have it; `None` when the list can't be read.
+fn in_list(stage: &CatalogObject, list: &str, key: &str) -> Option<String> {
+    let options = options(stage, list)?;
+    Some(match found(&options, key) {
+        Some(OptionValue::Word(value) | OptionValue::Text(value)) => value.to_ascii_uppercase(),
+        _ => String::new(),
+    })
+}
+
+/// The row of `SHOW STAGES` for a stage. A column is NULL where the kept text
+/// that it comes from can't be read.
+fn show_row(stage: &CatalogObject) -> Vec<Value> {
+    let property = |key: &str| stage.properties.get(key).map(String::as_str);
+    let yes = |yes: bool| Value::text(if yes { "Y" } else { "N" });
+    let url = property("URL");
+    let scheme = url.and_then(|url| url.split_once("://"));
+    let scheme = scheme.map(|(scheme, _)| scheme.to_ascii_lowercase());
+    // Recorded for `s3` and `azure`.
+    let (cloud, region) = match scheme.as_deref() {
+        Some("s3") => (Some("AWS"), None),
+        Some("azure") => (Some("AZURE"), Some("unknown")),
+        _ => (None, None),
+    };
+    let temporary = property("MODIFIERS")
+        .unwrap_or_default()
+        .split(' ')
+        .any(|word| ["TEMPORARY", "TEMP"].contains(&word));
+    let kind = if url.is_some() {
+        Some("EXTERNAL".to_string())
+    } else {
+        in_list(stage, "ENCRYPTION", "TYPE").map(|encryption| {
+            let mut kind = "INTERNAL".to_string();
+            if encryption == "SNOWFLAKE_SSE" {
+                kind.push_str(" NO CSE");
+            }
+            if temporary {
+                kind.push_str(" TEMPORARY");
+            }
+            kind
+        })
+    };
+    let enabled = in_list(stage, "DIRECTORY", "ENABLE").map(|enabled| yes(enabled == "TRUE"));
+    let keyed = in_list(stage, "ENCRYPTION", "MASTER_KEY").map(|key| !key.is_empty());
+    vec![
+        Value::timestamp_ltz(stage.created_on),
+        Value::text(&stage.key.name),
+        Value::opt_text(stage.key.database.clone()),
+        Value::opt_text(stage.key.schema.clone()),
+        Value::text(url.unwrap_or_default()),
+        yes(property("CREDENTIALS").is_some()),
+        keyed.map_or(Value::Null, yes),
+        Value::text(&stage.owner),
+        Value::text(stage.comment.clone().unwrap_or_default()),
+        Value::opt_text(region.map(str::to_string)),
+        Value::opt_text(kind),
+        Value::opt_text(cloud.map(str::to_string)),
+        Value::Null,
+        Value::opt_text(property("STORAGE_INTEGRATION").map(str::to_string)),
+        Value::Null,
+        Value::text("ROLE"),
+        enabled.unwrap_or(Value::Null),
+    ]
+}
+
+/// `SHOW STAGES` of these stages.
+pub(crate) fn show_stages(stages: &[CatalogObject]) -> ShowResult {
+    ShowResult {
+        columns: SHOW_STAGES,
+        rows: stages.iter().map(show_row).collect(),
     }
 }
 

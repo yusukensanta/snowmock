@@ -89,7 +89,7 @@ fn options(s: &mut Scanner<'_>) -> SfResult<Options> {
         let value = match s.peek()? {
             Some(Tok::LParen) if key.eq_ignore_ascii_case("FILE_FORMAT") => {
                 s.next()?;
-                let inner = self::options(s)?;
+                let inner = s.nested(self::options)?;
                 s.expect(&Tok::RParen, "')'")?;
                 OptionValue::Options(inner)
             }

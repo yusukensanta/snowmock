@@ -356,6 +356,32 @@ fn functions_over_arrays() {
             "select array_slice([0,1,2,3], 1, 3), array_slice([0,1,2,3], -2, 4), array_slice([0,1,2,3], 1, -1), array_slice([0,1,2], 5, 9), array_slice([0,1], 1, null), array_slice([0,1,2,3], 3, 1), array_slice([0,1,2,3], -10, 2)",
             "[1,2]|[2,3]|[1,2]|[]|-|[]|[0,1]",
         ),
+        // Recorded 2026-12-30, over constants and columns: none of these takes a
+        // JSON `null`, and ARRAY_COMPACT takes no value that isn't an array. A SQL
+        // NULL argument makes the result NULL first.
+        ("select array_compact(j:n) from w", "100098"),
+        ("select array_compact(j:s) from w", "100098"),
+        ("select array_compact(j:o) from w", "100098"),
+        ("select array_compact(j:z) from w", "100098"),
+        ("select array_compact(j:t) from w", "100098"),
+        ("select array_compact(parse_json('null'))", "100098"),
+        ("select array_compact(5::variant)", "100098"),
+        ("select array_cat(j:z, [1]) from w", "100098"),
+        ("select array_cat([1], j:z) from w", "100098"),
+        (
+            "select array_cat(parse_json('null'), parse_json('null'))",
+            "100098",
+        ),
+        ("select array_to_string(j:z, ',') from w", "100098"),
+        ("select array_to_string(parse_json('null'), ',')", "100098"),
+        (
+            "select array_compact(j:missing), array_compact(null::variant), array_cat(j:z, null), array_cat(null, j:n), array_to_string(j:z, null), array_to_string(j:n, null), array_to_string(j:missing, ','), array_to_string(j:n, parse_json('null')) from w",
+            "-|-|-|-|-|-|-|-",
+        ),
+        (
+            "select array_compact(j:l), array_to_string(j:l, ',') from w",
+            "[1,2]|1,2",
+        ),
         (
             "select array_compact(array_construct(1, null, parse_json('null'), 2)), array_construct_compact(1, null, 2), array_reverse(array_construct(1,null,2)), array_repeat(1, 3)",
             "[1,2]|[1,2]|[2,undefined,1]|[1,1,1]",
@@ -874,4 +900,38 @@ fn conversion_functions_take_a_variant_without_a_format() {
         ),
         (r#"insert into bn select parse_json('"00FF"')"#, "002023"),
     ]);
+}
+
+/// Recorded 2026-12-30 (#1300): a condition keeps the rows that it excludes away
+/// from a function that would fail on them.
+#[test]
+fn a_guard_keeps_rows_from_functions_that_take_arrays_only() {
+    let (svc, token) = session();
+    for sql in [
+        "create table g (i int, v variant)",
+        r#"insert into g select column1, parse_json(column2) from values (1,'5'),(2,'"a"'),(3,'true'),(4,'{"a":1}'),(5,'null'),(6,null),(7,'[1,null]')"#,
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    for (sql, want) in [
+        (
+            "select count(iff(is_array(v), array_compact(v), null)) from g",
+            "1",
+        ),
+        (
+            "select count(*) from g where is_array(v) and array_size(array_compact(v)) > 0",
+            "1",
+        ),
+        (
+            "select count(case when is_array(v) then array_cat(v, [1]) end), count(case when is_array(v) then array_to_string(v, ',') end) from g where i <> 7",
+            "0|0",
+        ),
+        (
+            "with c as (select v from g where i = 7) select count(*) from c where array_size(array_compact(v)) > 0",
+            "1",
+        ),
+        ("select count(array_compact(v)) from g where i > 100", "0"),
+    ] {
+        assert_eq!(answer(&svc, &token, sql), want, "{sql}");
+    }
 }
