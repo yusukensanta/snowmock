@@ -27,7 +27,7 @@ use sqlparser::tokenizer::Span;
 use crate::ctes::Ctes;
 use crate::names::{ObjName, canon};
 use crate::query::{
-    ColumnsOf, SqlQuery, column_name, column_ref, engine_tree, known_columns, names_of_both,
+    ColumnsOf, REPEAT, SqlQuery, column_ref, engine_tree, known_columns, names_of_both,
     number_repeats, parts, repeat_name,
 };
 use crate::stage::MAX_FIELD;
@@ -478,15 +478,24 @@ fn nth_of(names: &[String], n: usize, name: &String) -> Option<(String, bool)> {
         return None;
     }
     let nth = names.get(n.checked_sub(1)?)?;
-    let shown = column_name(nth);
-    let same = |name: &&String| column_name(name) == shown;
+    let shown = unnumbered(nth);
+    let same = |name: &&String| unnumbered(name) == shown;
     if names.iter().filter(same).count() < 2 {
         return Some((nth.clone(), false));
     }
     Some(match names.iter().take(n).filter(same).count() {
-        1 => (shown.to_string(), true),
+        1 => (nth.clone(), true),
         count => (repeat_name(shown.to_string(), count), false),
     })
+}
+
+/// `name` without the number of a repeat ([`repeat_name`]). Unlike
+/// [`column_name`] it keeps a control character that someone wrote.
+fn unnumbered(name: &str) -> &str {
+    match name.rsplit_once(REPEAT) {
+        Some((base, count)) if count.parse::<usize>().is_ok() => base,
+        _ => name,
+    }
 }
 
 /// The columns that `$n` counts over the joins of `tables`, whose sources are
