@@ -14,6 +14,8 @@ use crate::{ColumnDef, Compiled, TableChange, generic};
 pub(crate) fn check(compiled: &Compiled) -> SfResult<()> {
     let listed;
     let found = match compiled {
+        // A clause that is kept beside the statement wraps it.
+        Compiled::CopyGrants(inner) | Compiled::WithOptions(inner, _) => return check(inner),
         Compiled::CreateTable { columns, .. } => first(names(columns)),
         Compiled::CreateTableAs {
             columns,
@@ -32,9 +34,9 @@ pub(crate) fn check(compiled: &Compiled) -> SfResult<()> {
             definition: Some(definition),
             ..
         } if ty.name == "VIEW" || ty.name == "MATERIALIZED VIEW" => {
-            // A definition that can't be read fails where it is read.
-            listed = generic::view_parts(definition).map_or_else(|_| Vec::new(), |p| p.0);
-            first(listed.iter().map(|(name, _)| name))
+            // The list alone: what follows it may not be read here.
+            listed = generic::listed_names(definition);
+            first(listed.iter())
         }
         _ => None,
     };

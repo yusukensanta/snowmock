@@ -45,6 +45,22 @@ fn a_place_is_no_name_in_a_written_list() {
         ),
         ("create table n (\"$1\") as select 1", "$1"),
         ("create table n (a, \"$2\" int) as select 1, 2", "$2"),
+        // Also beside clauses that are kept or refused on their own.
+        ("create table n (\"$1\" int) change_tracking = true", "$1"),
+        ("create table n (\"$1\" int) cluster by (\"$1\")", "$1"),
+        ("create or replace table n (\"$1\" int) copy grants", "$1"),
+        (
+            "create table n (\"$1\") change_tracking = true as select 1",
+            "$1",
+        ),
+        (
+            "create or replace view v (\"$1\") copy grants as select 1",
+            "$1",
+        ),
+        (
+            "create materialized view m (a, \"$2\") cluster by (a) as select x, y from t",
+            "$2",
+        ),
     ] {
         let error = run(sql).unwrap_err();
         assert_eq!(

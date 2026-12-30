@@ -1292,6 +1292,36 @@ pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<ListedColumn>, Strin
     Ok((columns, c.written_text()))
 }
 
+/// The first word of each item of the column list that `definition` begins
+/// with, canonical; none without such a list.
+pub(crate) fn listed_names(definition: &str) -> Vec<String> {
+    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, definition).tokenize() else {
+        return Vec::new();
+    };
+    let mut tokens = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)));
+    let mut names = Vec::new();
+    if tokens.next() != Some(&Token::LParen) {
+        return names;
+    }
+    let (mut depth, mut begins) = (0_usize, true);
+    for token in tokens {
+        if begins {
+            names.extend(canon_word(token));
+        }
+        begins = false;
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => break,
+            Token::RParen => depth -= 1,
+            Token::Comma => begins = depth == 0,
+            _ => {}
+        }
+    }
+    names
+}
+
 /// Whether `ALTER` is followed by `SESSION`, and not by the object type
 /// `SESSION POLICY`.
 fn is_session(c: &Cursor<'_>) -> bool {
