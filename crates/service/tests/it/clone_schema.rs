@@ -456,5 +456,13 @@ fn a_property_written_twice_is_refused() {
         s.code("create schema d.c clone d.a data_retention_time_in_days=0"),
         "SNOWMOCK-0001"
     );
+    // Two spellings are taken; here the last counts.
     s.run("create schema d.c clone d.a comment='a' Comment='b'");
+    assert_eq!(
+        s.cells("show schemas like 'c' in database d", &["comment"]),
+        ["b"]
+    );
+    // A database clone, which was not recorded, keeps the last one too.
+    s.run("create database e clone d comment='a' comment='b'");
+    assert_eq!(s.cells("show databases like 'e'", &["comment"]), ["b"]);
 }
