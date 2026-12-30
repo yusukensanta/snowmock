@@ -469,7 +469,7 @@ impl Replace<'_> {
                     "002063",
                     format!(
                         "\nWindow function [{}] appears outside of SELECT, QUALIFY, and ORDER BY clauses.",
-                        alias.expr
+                        crate::nth_from::unmarked(&alias.expr.to_string())
                     ),
                 );
             }

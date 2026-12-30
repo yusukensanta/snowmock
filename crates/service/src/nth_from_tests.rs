@@ -74,6 +74,30 @@ fn from_last_counts_from_the_end_of_the_partition() {
 }
 
 #[test]
+fn from_first_and_last_leave_the_rest_of_the_query_alone() {
+    let s = four();
+    for from in ["first", "last"] {
+        check(
+            &s,
+            &format!("select nth_value(1, 1) from {from} over (order by 1) v qualify true"),
+            "V",
+            &["1"],
+        );
+    }
+    for sql in [
+        "delete from t where nth_value(a, 1) from last over (order by a) = 1",
+        "select nth_value(a, 1) from last over (order by a) as x from t where x = 1",
+    ] {
+        let message = crate::pivot_tests::message(&s, sql);
+        assert!(
+            message.contains("NTH_VALUE") || message.contains("nth_value"),
+            "{message}"
+        );
+        assert!(!message.contains("snowmock:"), "{message}");
+    }
+}
+
+#[test]
 fn what_snowflake_refuses_is_refused() {
     let s = four();
     errors(

@@ -8,6 +8,12 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 /// The third argument of an `NTH_VALUE` that counts from the last row.
 pub const FROM_LAST: &str = "snowmock:from_last";
 
+/// `shown`, a printed call, without the third argument that stands for
+/// `FROM LAST`.
+pub(crate) fn unmarked(shown: &str) -> String {
+    shown.replace(&format!(", '{FROM_LAST}'"), "")
+}
+
 fn word_is(token: Option<&Token>, text: &str) -> bool {
     matches!(token, Some(Token::Word(w))
         if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(text))
