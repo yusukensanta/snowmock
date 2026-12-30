@@ -19,6 +19,9 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, UInt32Array, new_null_array};
 use arrow::compute::{cast, concat_batches, interleave, take};
 use arrow::datatypes::{DataType, Int64Type};
+use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::Transformed;
+use datafusion::logical_expr::{Expr, ExprSchemable as _, LogicalPlan};
 use snowmock_core::{SfError, SfResult};
 use snowmock_storage::PartitionInfo;
 
@@ -26,7 +29,7 @@ use crate::session_formats::Storing;
 use crate::table::ScanCounter;
 use crate::{
     Engine, Plan, Planning, ScanStats, StatementTime, TableInput, Target, assign, context,
-    engine_error, file_schema, ungrouped,
+    engine_error, file_schema, sized, ungrouped, widths,
 };
 
 /// What one `WHEN` clause does with the rows it takes. A pair is a column of
@@ -389,6 +392,54 @@ fn next_version(
     }
     target.check_not_null(&columns)?;
     RecordBatch::try_new(schema, columns).map_err(|e| internal(format!("batch: {e}")))
+}
+
+/// The source of a `MERGE` with the length of each value on the `CASE` that
+/// holds it, which otherwise loses it: a column takes a value that `LOWER` made
+/// longer only if its type fits (#1435).
+pub(crate) fn keep_lengths(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
+    let plan = plan.transform_up_with_subqueries(|node| {
+        let LogicalPlan::Projection(projection) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let schema = projection.input.schema();
+        let changed = node.clone().map_expressions(|expr| {
+            let Expr::Alias(alias) = &expr else {
+                return Ok(Transformed::no(expr));
+            };
+            // The `CASE` may be tagged with its width.
+            let case = match alias.expr.as_ref() {
+                Expr::ScalarFunction(f) if f.func.name() == widths::TAG => f.args.first(),
+                other => Some(other),
+            };
+            let Some(Expr::Case(case)) = case else {
+                return Ok(Transformed::no(expr));
+            };
+            let ([(_, value)], None) = (case.when_then_expr.as_slice(), &case.else_expr) else {
+                return Ok(Transformed::no(expr));
+            };
+            if !alias.name.starts_with(snowmock_sql::MERGE_VALUE) {
+                return Ok(Transformed::no(expr));
+            }
+            let (_, field) = value.to_field(schema)?;
+            let Some(length) = field.metadata().get(sized::LENGTH) else {
+                return Ok(Transformed::no(expr));
+            };
+            let entry = (sized::LENGTH.to_string(), length.clone());
+            let metadata = FieldMetadata::from(BTreeMap::from([entry]));
+            Ok(Transformed::yes(Expr::Alias(
+                alias.clone().with_metadata(Some(metadata)),
+            )))
+        })?;
+        changed.map_data(LogicalPlan::recompute_schema)
+    })?;
+    if !plan.transformed {
+        return Ok(plan.data);
+    }
+    // What reads those columns takes their fields anew.
+    plan.data
+        .transform_up_with_subqueries(|node| node.recompute_schema().map(Transformed::yes))
+        .map(|t| t.data)
 }
 
 #[cfg(test)]

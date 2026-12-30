@@ -265,7 +265,7 @@ mod tests {
             found(sql),
             concat!(
                 r#"SELECT "T"."__SNOWMOCK_ROW" AS "__SNOWMOCK_MATCH", true AS "__SNOWMOCK_SOURCE", "#,
-                r#"("A" + 1) AS "__SNOWMOCK_SET_0", (upper("T"."C")) AS "__SNOWMOCK_SET_1" "#,
+                r#"("A" + 1) AS "__SNOWMOCK_NEW_0", (upper("T"."C")) AS "__SNOWMOCK_NEW_1" "#,
                 r#"FROM "__SNOWMOCK_TARGET" AS "T" WHERE ("C" LIKE 'x%')"#
             )
         );
@@ -310,8 +310,8 @@ mod tests {
             .unwrap()
             .render(&|name| name.clone());
         for part in [
-            r#"(1) AS "__SNOWMOCK_SET_0""#,
-            r#"(2) AS "__SNOWMOCK_SET_1""#,
+            r#"(1) AS "__SNOWMOCK_NEW_0""#,
+            r#"(2) AS "__SNOWMOCK_NEW_1""#,
             r#"SELECT 3 AS "K""#,
             r#"("C" = 4)"#,
         ] {

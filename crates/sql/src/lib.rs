@@ -147,7 +147,7 @@ pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS}
 pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
 pub use marked::mark_arguments;
-pub use merge::{ByName, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
+pub use merge::{ByName, MERGE_VALUE, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
 pub use old_routine::{UpgradedRoutine, upgraded_routine};
 pub use one_key::written_names;

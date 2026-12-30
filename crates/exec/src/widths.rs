@@ -231,7 +231,7 @@ pub(crate) fn declared(ty: SfType) -> HashMap<String, String> {
 }
 
 /// The name of the engine function [`tag`] calls.
-const TAG: &str = "snowmock_width";
+pub(crate) const TAG: &str = "snowmock_width";
 
 /// `expr` with `width`'s length or scale, and no other: `None` removes any it
 /// carries (from one branch, say). The value is unchanged.
