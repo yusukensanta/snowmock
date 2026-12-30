@@ -1,0 +1,36 @@
+> SELECT $1, $2, $3, $4, $5 FROM (SELECT 1 a, 2 k, 3 b) l JOIN (SELECT 4 c, 2 k, 5 d) r USING (k)
+[{"$1":2,"$2":1,"$3":3,"$4":4,"$5":5}]
+
+> SELECT $1, $2, $3, $4 FROM (SELECT 1 a, 2 k, 3 j) l JOIN (SELECT 3 j, 2 k, 5 d) r USING (j, k)
+[{"$1":3,"$2":2,"$3":1,"$4":5}]
+
+> SELECT $1, $2, $3, $4 FROM (SELECT 1 a, 2 k, 3 j) l NATURAL JOIN (SELECT 3 j, 2 k, 5 d) r
+[{"$1":2,"$2":3,"$3":1,"$4":5}]
+
+> SELECT $1, $2, $3, $4 FROM (SELECT 1 a, 2 k) l JOIN (SELECT 2 k, 3 m) r USING (k) JOIN (SELECT 3 m, 9 z) s USING (m)
+[{"$1":3,"$2":2,"$3":1,"$4":9}]
+
+> SELECT $1, $2, $3 FROM (SELECT 1 a, 2 k) l FULL JOIN (SELECT 7 k, 3 m) r USING (k) ORDER BY 1
+[{"$1":2,"$2":1,"$3":null},{"$1":7,"$2":null,"$3":3}]
+
+> SELECT $1, $2, $3 FROM (SELECT 1 a, 2 k) l RIGHT JOIN (SELECT 7 k, 3 a) r USING (k)
+[{"$1":7,"$2":null,"$3":3}]
+
+> SELECT "$2" AS x FROM (SELECT 1 a, 2 k) l JOIN (SELECT 2 k) r USING (k) WHERE $1 = 2
+[{"X":1}]
+
+> SELECT (SELECT max($3) FROM (SELECT 7 m) u) AS r FROM (SELECT 1 a, 2 k) l JOIN (SELECT 2 k, 3 m) r USING (k)
+[{"R":3}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT l.a AS m FROM (SELECT 1 a, 2 k UNION ALL SELECT 5, 6) l JOIN (SELECT 2 k, 30 m UNION ALL SELECT 6, 10) r USING (k) ORDER BY $3
+[{"M":5},{"M":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT $1, $2, $3 FROM (SELECT 1 a, 2 k) l JOIN (SELECT 9 z) s ON l.a = 1 JOIN (SELECT 2 k) r USING (k)
+[{"$1":2,"$2":1,"$3":9}]
+
+> SELECT $1, $2 FROM (SELECT 1 a, 2 k) l JOIN (SELECT 2 k) r USING (k) CROSS JOIN (SELECT 9 z) s
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+snowmock: ERR SNOWMOCK-0001

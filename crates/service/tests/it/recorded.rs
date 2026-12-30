@@ -284,6 +284,7 @@ macro_rules! recorded {
 
 recorded! {
     lateral_correlated_from
+    joined_positions
     row_count_bounds
     quoted_positions
     aggregate_names
