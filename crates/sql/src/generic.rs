@@ -996,7 +996,9 @@ fn is_policy(ty: &ObjectType) -> bool {
 fn comment_behind(ty: &ObjectType, definition: Option<&str>) -> Option<String> {
     let definition = definition?;
     if ty.name == "TAG" {
-        crate::stored::tag_clauses(definition).ok()?.comment
+        let clauses = crate::stored::tag_columns(definition).others;
+        let mut comments = clauses.into_iter().filter(|clause| clause.key == "COMMENT");
+        comments.next().map(|clause| clause.value)
     } else if is_policy(ty) {
         crate::stored::policy_clauses(definition).ok()?.comment
     } else {

@@ -768,7 +768,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW STREAMLITS`](https://docs.snowflake.com/en/sql-reference/sql/show-streamlits) | Stored only |
 | [`SHOW STREAMS`](https://docs.snowflake.com/en/sql-reference/sql/show-streams) | Stored only |
 | [`SHOW TABLES`](https://docs.snowflake.com/en/sql-reference/sql/show-tables) | Emulated |
-| [`SHOW TAGS`](https://docs.snowflake.com/en/sql-reference/sql/show-tags) | Stored only |
+| [`SHOW TAGS`](https://docs.snowflake.com/en/sql-reference/sql/show-tags) | Emulated |
 | [`SHOW TASK GRAPHS`](https://docs.snowflake.com/en/sql-reference/sql/show-task-graphs) | Stored only |
 | [`SHOW TASKS`](https://docs.snowflake.com/en/sql-reference/sql/show-tasks) | Stored only |
 | [`SHOW TELEMETRY EVENT DEFINITIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-telemetry-event-definitions) | Not supported |

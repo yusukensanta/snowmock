@@ -51,6 +51,28 @@ pub struct TagClauses {
     pub comment: Option<String>,
 }
 
+/// What `SHOW TAGS` has of the clauses of a tag behind its leading `KEY = value` pairs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TagColumns {
+    /// The values of `ALLOWED_VALUES`, each once, in the order written.
+    pub allowed: Option<Vec<String>>,
+    /// The other clauses, in the order written.
+    pub others: Vec<TagClause>,
+    /// Whether all of the text could be read.
+    pub whole: bool,
+}
+
+/// A clause `KEY = value` of a tag.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TagClause {
+    /// The key in upper case.
+    pub key: String,
+    /// The value of the string or the word.
+    pub value: String,
+    /// All of it, as written.
+    pub written: String,
+}
+
 /// The clauses of a masking policy or a row access policy.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PolicyClauses {
@@ -268,6 +290,44 @@ pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
     })
 }
 
+/// The clauses of a tag as far as they can be read, in any order behind
+/// `ALLOWED_VALUES`: `PROPAGATE`, `ON_CONFLICT`, `MULTI_VALUE` and `COMMENT` too.
+#[must_use]
+pub fn tag_columns(definition: &str) -> TagColumns {
+    let read = with_cursor(definition, |mut c| {
+        let mut columns = TagColumns::default();
+        if c.eat(&["ALLOWED_VALUES"]) {
+            let mut allowed = Vec::new();
+            // None are left after a `DROP` of the last one.
+            let none = c.done() || c.peek_at(1) == Some(&Token::Eq);
+            if !none && values(&mut c, &mut allowed).is_none() {
+                return Ok(columns);
+            }
+            columns.allowed = Some(allowed);
+        }
+        while let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) {
+            let from = c.pos;
+            c.pos += 2;
+            let word = c.word_at(0);
+            let Some(value) = string(&mut c).or_else(|| {
+                c.next();
+                word
+            }) else {
+                return Ok(columns);
+            };
+            let written = c.written_between(from, c.pos);
+            columns.others.push(TagClause {
+                key,
+                value,
+                written,
+            });
+        }
+        columns.whole = c.done();
+        Ok(columns)
+    });
+    read.unwrap_or_default()
+}
+
 /// An `ALTER` of a tag or a policy that changes its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextAlter {
@@ -319,19 +379,27 @@ pub(crate) fn text_alter(c: &mut Cursor<'_>, policy: bool) -> Option<TextAlter> 
 /// or a new body isn't one alone.
 #[must_use]
 pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
-    let allowed = || Some(tag_clauses(definition).ok()?.allowed);
+    if let TextAlter::Body(body) = change {
+        return with_body(definition, body);
+    }
+    let read = tag_columns(definition);
+    if !read.whole {
+        return None;
+    }
+    let others = read.others.iter().filter(|clause| clause.key != "COMMENT");
+    let others: Vec<&str> = others.map(|clause| clause.written.as_str()).collect();
+    let others = others.join(" ");
     let values = match change {
-        TextAlter::Body(body) => return with_body(definition, body),
-        TextAlter::UnsetValues => return allowed().map(|_| String::new()),
+        TextAlter::Body(_) | TextAlter::UnsetValues => return Some(others),
         TextAlter::AddValues(added) => {
-            let mut values = allowed()?.unwrap_or_default();
+            let mut values = read.allowed.unwrap_or_default();
             let seen: HashSet<String> = values.iter().cloned().collect();
             values.extend(added.iter().filter(|v| !seen.contains(*v)).cloned());
             values
         }
         TextAlter::DropValues(dropped) => {
-            let Some(mut values) = allowed()? else {
-                return Some(String::new());
+            let Some(mut values) = read.allowed else {
+                return Some(others);
             };
             let dropped: HashSet<&String> = dropped.iter().collect();
             values.retain(|value| !dropped.contains(value));
@@ -340,7 +408,9 @@ pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
     };
     let values: Vec<String> = values.iter().map(|v| quoted_comment(v)).collect();
     Some(
-        format!("ALLOWED_VALUES {}", values.join(", "))
+        [&format!("ALLOWED_VALUES {}", values.join(", ")), &others]
+            .map(|part| part.trim_end())
+            .join(" ")
             .trim_end()
             .to_string(),
     )

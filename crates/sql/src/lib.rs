@@ -174,8 +174,8 @@ pub use stage::{changes_rows_of_a_table, first_word};
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use stored::{
-    PolicyClauses, StreamSource, TagClauses, TaskClauses, TextAlter, altered_text, pipe_body,
-    policy_clauses, stream_source, tag_clauses, task_clauses,
+    PolicyClauses, StreamSource, TagClause, TagClauses, TagColumns, TaskClauses, TextAlter,
+    altered_text, pipe_body, policy_clauses, stream_source, tag_clauses, tag_columns, task_clauses,
 };
 pub use task::TaskAlter;
 pub use types::sf_type as type_of;
