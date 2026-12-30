@@ -453,6 +453,7 @@ pub(crate) fn wrap_table_functions(tokens: &mut Vec<TokenWithSpan>) {
     // From the back, so that the places before stay.
     places.sort_unstable();
     for (place, opens) in places.into_iter().rev() {
+        // Every added token stands where `TABLE` does, which [`is_wrapper`] reads.
         let (text, span) = if opens {
             ("(SELECT * FROM ", tokens[place].span)
         } else {
@@ -464,6 +465,30 @@ pub(crate) fn wrap_table_functions(tokens: &mut Vec<TokenWithSpan>) {
         let added = added.into_iter().map(|token| TokenWithSpan { token, span });
         tokens.splice(place..place, added);
     }
+}
+
+/// The `SELECT` in `factor`, if it is a sampled `TABLE(GENERATOR(…))` as
+/// [`wrap_table_functions`] writes it. A user's subquery of one is `001080`.
+pub(crate) fn is_wrapper(factor: &TableFactor) -> Option<&Select> {
+    let TableFactor::Derived {
+        subquery,
+        sample: Some(_),
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    let SetExpr::Select(select) = subquery.body.as_ref() else {
+        return None;
+    };
+    let [from] = select.from.as_slice() else {
+        return None;
+    };
+    // In a statement as typed, `*` can't stand where its `SELECT` does.
+    let marked = matches!(select.projection.as_slice(), [SelectItem::Wildcard(options)]
+        if options.wildcard_token.0.span.start == select.select_token.0.span.start
+            && select.select_token.0.span.start.line > 0);
+    (marked && crate::aggregates::is_generator(&from.relation)).then_some(select)
 }
 
 /// Whether `tree` samples rows, which gives others each time.

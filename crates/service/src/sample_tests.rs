@@ -165,6 +165,42 @@ fn a_table_function_is_sampled() {
     );
 }
 
+/// Recorded on 2026-12-30 (#767): the rows of a `GENERATOR` can be counted and
+/// numbered when sampled, and still have no column.
+#[test]
+fn a_generator_is_sampled() {
+    let s = thousand();
+    let ten = "table(generator(rowcount => 10))";
+    for (from, want) in [
+        (format!("{ten} sample (3 rows)"), 3),
+        (format!("{ten} sample (100)"), 10),
+        (format!("{ten} g sample row (0)"), 0),
+    ] {
+        assert_eq!(count(&s, &from), want, "{from}");
+    }
+    check(
+        &s,
+        "select seq4() i from table(generator(rowcount => 3)) sample (100) order by 1",
+        "I",
+        &["0", "1", "2"],
+    );
+    for sql in [
+        "select * from table(generator(rowcount => 3)) sample (100)",
+        "select count(*) from (select * from table(generator(rowcount => 3))) sample (100)",
+        "select count(*) from (select all * from table(generator(rowcount => 3))) sample (100)",
+    ] {
+        errors(&s, &[(sql, "001080", "42601", "SELECT with no columns")]);
+    }
+    // A subquery of one with columns of its own is no such thing.
+    let own = "(select all seq4() x from table(generator(rowcount => 3))) sample (100)";
+    check(
+        &s,
+        &format!("select * from {own} order by 1"),
+        "X",
+        &["0", "1", "2"],
+    );
+}
+
 #[test]
 fn every_statement_samples_its_source() {
     let s = thousand();
