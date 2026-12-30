@@ -272,6 +272,7 @@ impl CatalogExec<'_> {
         let mut views = BTreeMap::new();
         let mut stages = BTreeMap::new();
         let mut tasks = BTreeMap::new();
+        let mut graphs = BTreeMap::new();
         let mut routines = BTreeMap::new();
         let warehouses = match of {
             Of::Warehouse => self.store.objects("WAREHOUSE", None, None)?,
@@ -319,7 +320,10 @@ impl CatalogExec<'_> {
                         continue;
                     };
                     let after = self.predecessor_names(found)?;
-                    as_resource_task::task(&row, found, &after, within)
+                    let graph = graphs
+                        .entry((database.to_string(), schema.to_string()))
+                        .or_insert_with(|| as_resource_task::Graph::of(within));
+                    as_resource_task::task(&row, found, &after, graph)
                 }
                 Of::Routine(kind) => match self.routine_resource(&row, kind, &mut routines)? {
                     Some(text) => text,
