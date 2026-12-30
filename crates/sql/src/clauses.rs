@@ -104,6 +104,8 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
         found.map_or(bytes.len(), |i| from + i + mark.len())
     };
     let mut out: Vec<Token> = Vec::new();
+    // Whether it is in a list of headers.
+    let mut headers = false;
     let mut squares = 0_usize;
     let mut at = 0;
     while at < bytes.len() {
@@ -132,7 +134,7 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
             b'\'' => {
                 at = match quotes {
                     Quotes::Doubled => string_end(bytes, at + 1),
-                    Quotes::Lost => lost_end(text, at, follows_a_secret(text, &out)),
+                    Quotes::Lost => lost_end(text, at, follows_a_secret(text, &out, headers)),
                     Quotes::LostInPolicy => lost_end(text, at, false),
                 };
                 Kind::Text
@@ -188,6 +190,7 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
             }
         };
         out.push(Token { kind, from, to: at });
+        headers = kind != Kind::Close && headers || opens_headers(text, &out);
     }
     out
 }
@@ -206,13 +209,29 @@ fn string_end(bytes: &[u8], mut at: usize) -> usize {
 }
 
 /// Whether the tokens so far end in a secret-like key, with or without an
-/// assignment.
-fn follows_a_secret(text: &str, before: &[Token]) -> bool {
+/// assignment. `headers` says that they end in a list of headers.
+fn follows_a_secret(text: &str, before: &[Token], headers: bool) -> bool {
     let mut before = before.iter().rev().peekable();
-    let _ = before.next_if(|t| matches!(t.kind, Kind::Assign | Kind::Colon));
-    before
-        .next()
-        .is_some_and(|t| names_secret(text, *t) || names_secret_header(text, *t))
+    let assigned = before.next_if(|t| matches!(t.kind, Kind::Assign | Kind::Colon));
+    let Some(&key) = before.next() else {
+        return false;
+    };
+    if headers {
+        assigned.is_some() && (names_secret(text, key) || names_secret_header(text, key))
+    } else {
+        names_secret(text, key)
+    }
+}
+
+/// Whether the last of `tokens` opens a list of headers.
+fn opens_headers(text: &str, tokens: &[Token]) -> bool {
+    let [.., name, assign, open] = tokens else {
+        return false;
+    };
+    let name = text[name.from..name.to].trim_matches('"');
+    assign.kind == Kind::Assign
+        && open.kind == Kind::Open
+        && (name.eq_ignore_ascii_case("HEADERS") || name.eq_ignore_ascii_case("WEBHOOK_HEADERS"))
 }
 
 /// Behind the quote that ends the string that opens at `at`, whose own quotes are
@@ -225,7 +244,7 @@ fn lost_end(text: &str, at: usize, secret: bool) -> usize {
     let ends = |behind: &str| {
         // What closes a list, or goes on with it, says nothing by itself: it can
         // stand in the string too.
-        let next = behind.trim_start_matches([',', ')', ';']).trim_start();
+        let next = behind.trim_start_matches(|c: char| c.is_whitespace() || ",);".contains(c));
         let marks = &behind[..behind.len() - next.len()];
         let Some(first) = next.bytes().next() else {
             return true;
@@ -236,7 +255,11 @@ fn lost_end(text: &str, at: usize, secret: bool) -> usize {
                 let name = next[1..].split_once('\'');
                 name.is_some_and(|(_, rest)| rest.trim_start().starts_with('='))
             };
-            return marks.contains(',') && (!secret || named());
+            return if secret {
+                !marks.is_empty() && named()
+            } else {
+                marks.contains(',')
+            };
         }
         if !is_word(first) {
             return !secret;
@@ -290,10 +313,12 @@ fn names_secret(text: &str, token: Token) -> bool {
 /// one such as `x-api-key`, which has a word for a secret anywhere in it.
 fn names_secret_header(text: &str, token: Token) -> bool {
     let name = &text[token.from..token.to];
-    if !matches!(token.kind, Kind::Text | Kind::Quoted) || name.len() > 200 {
+    if !matches!(token.kind, Kind::Text | Kind::Quoted | Kind::Word) {
         return false;
     }
-    let name = name.trim_matches(['\'', '"', '$']).to_ascii_lowercase();
+    let name = name
+        .trim_matches(['\'', '"', '$', ' '])
+        .to_ascii_lowercase();
     [
         "authorization",
         "proxy-authorization",
@@ -310,15 +335,11 @@ fn names_secret_header(text: &str, token: Token) -> bool {
 fn is_placeholder(value: &str) -> bool {
     let mut words = value.trim_matches(['\'', '$']).split(' ').rev();
     words.next() == Some("SNOWFLAKE_WEBHOOK_SECRET")
-        && words
-            .next()
-            .is_none_or(|scheme| ["Basic", "Bearer", "Token"].contains(&scheme))
+        && words.next().is_none_or(|scheme| {
+            let known = ["Basic", "Bearer", "Token"];
+            known.iter().any(|k| scheme.eq_ignore_ascii_case(k))
+        })
         && words.next().is_none()
-}
-
-/// Whether the property `name` is a list of headers.
-fn lists_headers(name: &str) -> bool {
-    name.eq_ignore_ascii_case("HEADERS") || name.eq_ignore_ascii_case("WEBHOOK_HEADERS")
 }
 
 /// Whether anything in `text` can be such a key: most texts have none.
@@ -498,23 +519,31 @@ impl Scan<'_> {
     /// the index behind it.
     fn headers(&self, at: usize, found: &mut Vec<Range<usize>>) -> usize {
         let end = self.group_end(at);
+        let closed = end - usize::from(end > at + 1 && self.is(end - 1, Kind::Close));
+        let assigned = |at: usize| self.is(at, Kind::Assign) || self.is(at, Kind::Colon);
         let mut at = at + 1;
-        while at < end {
+        while at < closed {
             let key = self.tokens[at];
-            let secret = names_secret(self.text, key) || names_secret_header(self.text, key);
-            if !secret || !self.is(at + 1, Kind::Assign) || at + 2 >= end {
+            let from = at + 2;
+            if !assigned(at + 1) {
                 at += 1;
                 continue;
             }
-            let value = at + 2;
-            let last = self.value_end(value).min(end);
-            // The next name can stand behind it without a comma.
-            at = (value + 1..last)
-                .find(|&next| self.is(next + 1, Kind::Assign))
-                .unwrap_or(last);
-            let bytes = self.tokens[value].from..self.tokens[at - 1].to;
-            if !is_placeholder(&self.text[bytes]) {
-                found.push(value..at);
+            // Up to a comma, or to the next name, which can stand there without one.
+            at = from;
+            while at < closed && !self.is(at, Kind::Comma) && (at == from || !assigned(at + 1)) {
+                at = if self.is(at, Kind::Open) {
+                    self.group_end(at).min(closed)
+                } else {
+                    at + 1
+                };
+            }
+            let secret = names_secret(self.text, key) || names_secret_header(self.text, key);
+            if secret && at > from {
+                let value = self.tokens[from].from..self.tokens[at - 1].to;
+                if !is_placeholder(&self.text[value]) {
+                    found.push(from..at);
+                }
             }
         }
         end
@@ -600,10 +629,7 @@ impl Scan<'_> {
             if condition && depth == 0 {
                 break;
             }
-            if (self.word(at, "HEADERS") || self.word(at, "WEBHOOK_HEADERS"))
-                && self.is(at + 1, Kind::Assign)
-                && self.is(at + 2, Kind::Open)
-            {
+            if opens_headers(self.text, &self.tokens[..self.tokens.len().min(at + 3)]) {
                 at = self.headers(at + 2, found);
                 continue;
             }
@@ -737,6 +763,60 @@ pub(crate) fn redact_clauses_of(sql: &str) -> Cow<'_, str> {
 
 /// [`redact_clauses_of`] for each statement of a block too, as a log may show it.
 pub(crate) fn redact_clauses_in(sql: &str) -> Cow<'_, str> {
+    match headers_in_strings(sql) {
+        Cow::Borrowed(sql) => redact_block(sql),
+        Cow::Owned(sql) => Cow::Owned(redact_block(&sql).into_owned()),
+    }
+}
+
+/// `sql` without the secret headers of the statements in its strings, for a log: what
+/// else is a secret there is found by its key alone (`redact.rs`).
+fn headers_in_strings(sql: &str) -> Cow<'_, str> {
+    let lists = |text: &str| {
+        let mut words = text.as_bytes().windows(b"HEADERS".len());
+        words.any(|word| word.eq_ignore_ascii_case(b"HEADERS"))
+    };
+    if !lists(sql) {
+        return Cow::Borrowed(sql);
+    }
+    let mut out = String::new();
+    let mut done = 0;
+    for token in tokens(sql, Quotes::Doubled) {
+        let text = &sql[token.from..token.to];
+        if token.kind != Kind::Text || !lists(text) {
+            continue;
+        }
+        let inner = text.trim_matches('$').trim_start_matches('\'');
+        let inner = inner.strip_suffix('\'').unwrap_or(inner);
+        let quoted = text.starts_with('\'');
+        let statement = if quoted {
+            inner.replace("''", "'").replace("\\'", "'")
+        } else {
+            inner.to_string()
+        };
+        let clean = redact_clauses_in(&statement);
+        if clean == statement {
+            continue;
+        }
+        out.push_str(&sql[done..token.from]);
+        let (mark, clean) = if quoted {
+            ("'", clean.replace('\'', "''"))
+        } else {
+            ("$$", clean.into_owned())
+        };
+        out.push_str(mark);
+        out.push_str(&clean);
+        out.push_str(mark);
+        done = token.to;
+    }
+    if done == 0 {
+        return Cow::Borrowed(sql);
+    }
+    out.push_str(&sql[done..]);
+    Cow::Owned(out)
+}
+
+fn redact_block(sql: &str) -> Cow<'_, str> {
     redact_clauses_at(sql, |at, before| {
         let begins = ["BEGIN", "THEN", "ELSE", "DO", "LOOP", "REPEAT"];
         at == 0 || before == ";" || begins.iter().any(|w| before.eq_ignore_ascii_case(w))
@@ -834,18 +914,11 @@ pub fn redact_kept(kind: &str, text: &str, written: bool) -> String {
 /// [`redact_kept`] for the list that the property `name` of an object of `kind` has.
 #[must_use]
 pub fn redact_kept_list(kind: &str, name: &str, text: &str) -> String {
-    if !lists_headers(name) {
+    if !["HEADERS", "WEBHOOK_HEADERS"].contains(&name) {
         return redact_stored_as(kind, text, false, Some(Forms::Stored));
     }
-    let plain = tokens(text, Quotes::Doubled);
-    let lost = lost_quotes(text, &plain).then(|| tokens(text, Quotes::Lost));
-    let tokens = lost.as_ref().unwrap_or(&plain);
-    let scan = Scan::new(text, tokens, "");
-    let mut found = Vec::new();
-    if scan.is(0, Kind::Open) {
-        scan.headers(0, &mut found);
-    }
-    masked(text, scan.bytes(&found))
+    let kept = redact_stored_as("", &format!("{name}={text}"), false, None);
+    kept[name.len() + 1..].to_string()
 }
 
 fn redact_stored_as(kind: &str, text: &str, written: bool, forms: Option<Forms>) -> String {
@@ -1304,6 +1377,18 @@ mod tests {
         for (list, want) in [
             ("'Authorization' = ~", "'Authorization' = #"),
             (
+                "authorization = ~, x_key : ~",
+                "authorization = #, x_key : #",
+            ),
+            (
+                "'x-token ' = ('a' || ~) , 'b' = 'c'",
+                "'x-token ' = # , 'b' = 'c'",
+            ),
+            (
+                "'x-key'=, 'x-token'=~, 'x-key'=",
+                "'x-key'=, 'x-token'=#, 'x-key'=",
+            ),
+            (
                 "'Proxy-authorization'=~, 'b'='c'",
                 "'Proxy-authorization'=#, 'b'='c'",
             ),
@@ -1360,6 +1445,38 @@ mod tests {
                 want
             );
         }
+        for kept in [
+            "('Authorization'='Bearer SNOWFLAKE_WEBHOOK_SECRET' 'a'='it's')",
+            "('Authorization'='bearer SNOWFLAKE_WEBHOOK_SECRET' , 'a'='it's')",
+            "('x-key'=, 'a'='it's')",
+            "('x-key'=)",
+        ] {
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", kept),
+                kept
+            );
+        }
+    }
+
+    #[test]
+    fn lists_of_headers_and_others() {
+        // Only a list of headers has such names.
+        let list = "('hotkey'='it's', \"password\"='dummy1')";
+        assert_eq!(
+            redact_kept_list("INTEGRATION", "A", list),
+            list.replace("'dummy1'", HIDDEN)
+        );
+        for log in [
+            "execute immediate 'create integration i webhook_headers = (''x-key''=''dummy1'')'",
+            "execute immediate $$begin create integration i headers = ('x-key'='dummy1'); end$$",
+        ] {
+            assert!(!redact_clauses_in(log).contains("dummy"), "{log}");
+        }
+        let many = format!(
+            "create integration i headers = ({})",
+            "'x-key'='a' ".repeat(50_000)
+        );
+        assert_eq!(redact_clauses_of(&many).matches(HIDDEN).count(), 50_000);
         let kept = "returns variant api_integration = i headers = ('x-token' = 'dummy1') as 'u'";
         assert_eq!(
             redact_kept("EXTERNAL FUNCTION", kept, false),
