@@ -163,7 +163,7 @@ query ids replaced, and of a URL only its path and the names of its parameters.
 ### The REST API
 
 The `rest` part (`--part rest` runs it alone, with no role to create) sends
-requests about databases, schemas, tables, views, stages and warehouses (a warehouse only read) to `/api/v2` with the session token and writes, of each
+requests about databases, schemas, tables, views, stages, tasks and warehouses (a warehouse only read) to `/api/v2` with the session token and writes, of each
 answer, the status, the headers that page a list and the fields in `KEPT` of
 `rest_requests.py`, with ids and the host taken out (#1214). It creates two more
 databases named after the first and drops them.

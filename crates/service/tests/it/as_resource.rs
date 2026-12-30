@@ -531,6 +531,143 @@ fn a_snowpark_warehouse_has_no_generation() {
     assert_eq!(got[0]["generation"], Json::Null);
 }
 
+/// The recorded tasks of one schema, with the database's name as it is here.
+fn tasks_as_recorded(statements: &[&str], recorded: &str) {
+    let (svc, token) = session();
+    for sql in ["create database rec_db", "create warehouse rec_wh"]
+        .iter()
+        .chain(statements)
+    {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource tasks in schema rec_db.public",
+    );
+    let recorded: Vec<Map<String, Json>> = recorded
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(got.len(), recorded.len());
+    for (got, mut recorded) in got.into_iter().zip(recorded) {
+        // snowmock numbers no tasks and runs none as a user.
+        for field in ["id", "execute_as_user"] {
+            assert!(
+                recorded.remove(field).is_some() && !got.contains_key(field),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            recorded.keys().collect::<Vec<_>>()
+        );
+        for (field, value) in &recorded {
+            // The time and the role are the run's.
+            if !["created_on", "owner"].contains(&field.as_str()) {
+                assert_eq!(&got[field], value, "{field} of {}", recorded["name"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn tasks_have_the_recorded_fields() {
+    tasks_as_recorded(
+        &[
+            "create task rec_db.public.a warehouse = rec_wh schedule = '60 minute' as SELECT 1",
+            "create task rec_db.public.b warehouse = rec_wh comment = 'it''s' user_task_timeout_ms = 60000
+                 after rec_db.public.a when 1 = 1 as SELECT 2",
+            r#"create task rec_db.public."mixed Case" warehouse = rec_wh
+                 schedule = 'USING CRON 0 9 * * * UTC' suspend_task_after_num_failures = 3
+                 config = $${"k": 1}$$ allow_overlapping_execution = true as SELECT 3"#,
+            r#"create task rec_db.public.c warehouse = rec_wh timezone = 'UTC' query_tag = 'x'
+                 after rec_db.public."mixed Case" as SELECT 4"#,
+        ],
+        include_str!("../recorded_resources/tasks.jsonl"),
+    );
+}
+
+#[test]
+fn a_finalizer_and_its_root_name_each_other() {
+    tasks_as_recorded(
+        &[
+            "create task rec_db.public.a warehouse = rec_wh schedule = '1 hours'
+                 task_auto_retry_attempts = 2 statement_timeout_in_seconds = 100
+                 use_cached_result = false as SELECT 1",
+            "create task rec_db.public.f warehouse = rec_wh finalize = rec_db.public.a as SELECT 2",
+        ],
+        include_str!("../recorded_resources/finalizer_tasks.jsonl"),
+    );
+}
+
+/// As recorded 2026-12-30: hours and seconds become minutes and seconds, and
+/// the text of a cron expression is as written.
+#[test]
+fn a_schedule_is_minutes_or_cron() {
+    let (svc, token) = session();
+    svc.execute(&token, "create database d").unwrap();
+    for (name, schedule) in [
+        ("h", "2 HOURS"),
+        ("m", "using cron  */5 * * * * America/Los_Angeles"),
+        ("s", "90 SECONDS"),
+    ] {
+        let sql = format!("create task {name} schedule = '{schedule}' as select 1");
+        svc.execute(&token, &sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource tasks in schema d.public");
+    let schedules: Vec<&Json> = got.iter().map(|task| &task["schedule"]).collect();
+    let minutes = |minutes: u32, seconds: u32| serde_json::json!({"schedule_type": "MINUTES_TYPE", "minutes": minutes, "seconds": seconds});
+    let cron = serde_json::json!({"schedule_type": "CRON_TYPE", "cron_expr": " */5 * * * *",
+        "timezone": "America/Los_Angeles"});
+    assert_eq!(schedules, [&minutes(120, 0), &cron, &minutes(1, 30)]);
+}
+
+/// SQL takes any text for a parameter of a task, so it may not be of its type.
+#[test]
+fn a_parameter_of_another_type_is_still_json() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create task t statement_timeout_in_seconds = 'x' use_cached_result = yes as select 1",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource tasks in schema d.public");
+    assert_eq!(
+        got[0]["session_parameters"],
+        serde_json::json!({"STATEMENT_TIMEOUT_IN_SECONDS": "x", "USE_CACHED_RESULT": "YES"})
+    );
+}
+
+/// A name with a dot is not the end of a longer name, nor is another schema's.
+#[test]
+fn a_finalizer_has_the_root_of_that_name() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create task b as select 1",
+        r#"create task "x.B" as select 1"#,
+        r#"create task f finalize = "x.B" as select 1"#,
+        "create task g finalize = other.public.b as select 1",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource tasks in schema d.public");
+    let roots: Vec<(&Json, &Json)> = got.iter().map(|t| (&t["name"], &t["finalize"])).collect();
+    let none = Json::Null;
+    let quoted = Json::from("\"x.B\"");
+    assert_eq!(
+        roots,
+        [
+            (&Json::from("B"), &none),
+            (&Json::from("F"), &quoted),
+            (&Json::from("G"), &none),
+            (&quoted, &none),
+        ]
+    );
+}
+
 #[test]
 fn what_is_not_served_is_refused() {
     let (svc, token) = session();

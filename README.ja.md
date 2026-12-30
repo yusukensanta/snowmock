@@ -142,7 +142,7 @@ snow stage copy -c snowmock people.csv @d.s.files
 snow object list table -c snowmock --database d --schema s
 ```
 
-`snow stage execute` は、ふつうのSQL文のファイルを実行できます（テンプレートが必要な `-D` の変数は、使えません）。`snow object create` は、`/api/v2` 以下のREST APIを使います。snowmockは、そのうち、このコマンドに必要な部分を提供します。対象は、データベース、スキーマ、テーブル、ビュー、ウェアハウス、ロール、内部ステージです。Pythonパッケージの `snowflake.core` は、このAPIで、データベース、ウェアハウス、スキーマ、テーブル、ビュー、ステージの一覧の取得、読み取り、作成、削除ができ、ウェアハウスの一時停止、再開、使用もできます（[REST API](docs/internals/rest-api.md)）。まだ動かないもの: `BINARY` の値に対する `snow sql --format json` と `json_ext`。snowmockがJSONの結果形式で答えるため、`snow` の側で失敗します（#880）。
+`snow stage execute` は、ふつうのSQL文のファイルを実行できます（テンプレートが必要な `-D` の変数は、使えません）。`snow object create` は、`/api/v2` 以下のREST APIを使います。snowmockは、そのうち、このコマンドに必要な部分を提供します。対象は、データベース、スキーマ、テーブル、ビュー、ウェアハウス、ロール、内部ステージ、タスクです。Pythonパッケージの `snowflake.core` は、このAPIで、データベース、ウェアハウス、スキーマ、テーブル、ビュー、ステージ、タスクの一覧の取得、読み取り、作成、削除ができ、ウェアハウスの一時停止、再開、使用もできます（[REST API](docs/internals/rest-api.md)）。まだ動かないもの: `BINARY` の値に対する `snow sql --format json` と `json_ext`。snowmockがJSONの結果形式で答えるため、`snow` の側で失敗します（#880）。
 
 ## 動くもの
 

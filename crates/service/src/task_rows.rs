@@ -68,7 +68,7 @@ fn scheduled_and_after(task: &str) -> SfError {
 
 /// A name as an error and the `predecessors` column show it: each part in
 /// quotes where it needs them.
-fn shown(parts: &[&str]) -> String {
+pub(crate) fn shown(parts: &[&str]) -> String {
     let parts = parts.iter().map(|part| {
         let plain = part.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
             && part

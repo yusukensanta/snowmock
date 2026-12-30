@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use snowmock_catalog::constraint::is_alive;
-use snowmock_catalog::information_schema;
+use snowmock_catalog::{CatalogObject, information_schema};
 use snowmock_core::civil::timestamp_text;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::Compiled;
@@ -15,6 +15,7 @@ use snowmock_sql::Compiled;
 use crate::Column;
 use crate::as_resource_stage;
 use crate::as_resource_table;
+use crate::as_resource_task;
 use crate::as_resource_view;
 use crate::as_resource_warehouse;
 use crate::catalog_exec::{CatalogExec, Output};
@@ -30,6 +31,7 @@ enum Of {
     Table,
     View,
     Stage,
+    Task,
     Warehouse,
 }
 
@@ -169,9 +171,30 @@ fn container(row: &Row<'_>, of_a_schema: bool) -> Vec<(&'static str, String)> {
     fields
 }
 
+/// The objects of a type in a schema, by database and schema.
+type Beside = BTreeMap<(String, String), Vec<CatalogObject>>;
+
 impl CatalogExec<'_> {
-    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS | STAGES | WAREHOUSES`: the
-    /// rows of `shown`, that `SHOW`.
+    /// The objects of `kind` in a schema, read once for all the rows of it.
+    fn beside<'a>(
+        &self,
+        read: &'a mut Beside,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<&'a [CatalogObject]> {
+        Ok(
+            match read.entry((database.to_string(), schema.to_string())) {
+                Entry::Occupied(within) => within.into_mut(),
+                Entry::Vacant(within) => {
+                    within.insert(self.store.objects(kind, Some(database), Some(schema))?)
+                }
+            },
+        )
+    }
+
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS | STAGES | TASKS |
+    /// WAREHOUSES`: the rows of `shown`, that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
         let of = match shown {
             Compiled::ShowDatabases(_) => Of::Database,
@@ -179,6 +202,7 @@ impl CatalogExec<'_> {
             Compiled::ShowTables { .. } => Of::Table,
             Compiled::ShowObjects { ty, .. } if ty.name == "VIEW" => Of::View,
             Compiled::ShowObjects { ty, .. } if ty.name == "STAGE" => Of::Stage,
+            Compiled::ShowObjects { ty, .. } if ty.name == "TASK" => Of::Task,
             Compiled::ShowObjects { ty, .. } if ty.name == "WAREHOUSE" => Of::Warehouse,
             _ => return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind")),
         };
@@ -188,6 +212,7 @@ impl CatalogExec<'_> {
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut stages = BTreeMap::new();
+        let mut tasks = BTreeMap::new();
         let warehouses = match of {
             Of::Warehouse => self.store.objects("WAREHOUSE", None, None)?,
             _ => Vec::new(),
@@ -226,14 +251,7 @@ impl CatalogExec<'_> {
                 }
                 Of::View => {
                     let (database, schema) = (row.text("database_name"), row.text("schema_name"));
-                    let within = match views.entry((database.to_string(), schema.to_string())) {
-                        Entry::Occupied(within) => within.into_mut(),
-                        Entry::Vacant(within) => within.insert(self.store.objects(
-                            "VIEW",
-                            Some(database),
-                            Some(schema),
-                        )?),
-                    };
+                    let within = self.beside(&mut views, "VIEW", database, schema)?;
                     let name = row.text("name");
                     let found = within.iter().find(|v| v.key.name == name);
                     // Gone since the `SHOW`, unless it is one that no statement made.
@@ -244,20 +262,24 @@ impl CatalogExec<'_> {
                 }
                 Of::Stage => {
                     let (database, schema) = (row.text("database_name"), row.text("schema_name"));
-                    let within = match stages.entry((database.to_string(), schema.to_string())) {
-                        Entry::Occupied(within) => within.into_mut(),
-                        Entry::Vacant(within) => within.insert(self.store.objects(
-                            "STAGE",
-                            Some(database),
-                            Some(schema),
-                        )?),
-                    };
+                    let within = self.beside(&mut stages, "STAGE", database, schema)?;
                     let name = row.text("name");
                     // Gone since the `SHOW`.
                     let Some(found) = within.iter().find(|s| s.key.name == name) else {
                         continue;
                     };
                     as_resource_stage::stage(&row, found)
+                }
+                Of::Task => {
+                    let (database, schema) = (row.text("database_name"), row.text("schema_name"));
+                    let within = self.beside(&mut tasks, "TASK", database, schema)?;
+                    let name = row.text("name");
+                    // Gone since the `SHOW`.
+                    let Some(found) = within.iter().find(|t| t.key.name == name) else {
+                        continue;
+                    };
+                    let after = self.predecessor_names(found)?;
+                    as_resource_task::task(&row, found, &after, within)
                 }
                 Of::Warehouse => {
                     let name = row.text("name");

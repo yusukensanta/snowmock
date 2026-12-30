@@ -10,6 +10,7 @@
 mod as_resource;
 mod as_resource_stage;
 mod as_resource_table;
+mod as_resource_task;
 mod as_resource_view;
 mod as_resource_warehouse;
 #[cfg(test)]

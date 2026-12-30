@@ -1,4 +1,6 @@
-"""The REST API of databases, schemas, tables, views, stages and warehouses through `snowflake.core`, the official Python client."""
+"""The REST API of databases, schemas, tables, views, stages, warehouses and tasks through `snowflake.core`, the official Python client."""
+
+from datetime import timedelta
 
 import pytest
 from snowflake.core import CreateMode, Root
@@ -7,6 +9,7 @@ from snowflake.core.exceptions import ConflictError, NotFoundError
 from snowflake.core.schema import Schema
 from snowflake.core.stage import Stage
 from snowflake.core.table import PrimaryKey, Table, TableColumn
+from snowflake.core.task import Cron, Task
 from snowflake.core.view import View, ViewColumn
 from snowflake.core.warehouse import Warehouse
 
@@ -206,6 +209,41 @@ def test_warehouse_actions(databases, conn):
         warehouses["rest_missing"].suspend(if_exists=True)
     finally:
         warehouses["rest_wc"].drop(if_exists=True)
+
+
+def test_tasks(databases):
+    databases.create(Database(name="rest_k"))
+    tasks = databases["rest_k"].schemas["public"].tasks
+    tasks.create(
+        Task(name="a", definition="SELECT 1", schedule=timedelta(hours=2), comment="it's",
+             session_parameters={"TIMEZONE": "UTC"}, config={"k": 1})
+    )  # fmt: skip
+    tasks.create(Task(name="b", definition="SELECT 2", predecessors=["a"], condition="1 = 1"))
+    tasks.create(Task(name="c", definition="SELECT 3", schedule=Cron("0 9 * * *", "UTC")))
+
+    fetched = tasks["a"].fetch()
+    assert (fetched.name, fetched.definition, fetched.comment) == ("A", "SELECT 1", "it's")
+    assert fetched.schedule == timedelta(hours=2)
+    assert (fetched.session_parameters, fetched.config) == ({"TIMEZONE": "UTC"}, {"k": 1})
+    assert (fetched.state, fetched.overlap_policy) == ("suspended", "NO_OVERLAP")
+    child = tasks["b"].fetch()
+    assert (child.predecessors, child.condition) == (["A"], "1 = 1")
+    assert tasks["c"].fetch().schedule.expr == "0 9 * * *"
+    assert names(tasks.iter()) == ["A", "B", "C"]
+    assert names(tasks.iter(like="b")) == ["B"]
+
+    with pytest.raises(ConflictError):
+        tasks.create(Task(name="a", definition="SELECT 1"))
+    # No task runs, so no action may look as if it did something.
+    for act in (tasks["a"].resume, tasks["a"].suspend, tasks["a"].execute):
+        with pytest.raises(NotFoundError):
+            act()
+    tasks["c"].drop()
+    with pytest.raises(NotFoundError):
+        tasks["c"].fetch()
+    with pytest.raises(NotFoundError):
+        tasks["c"].drop()
+    tasks["c"].drop(if_exists=True)
 
 
 def test_stages(databases):

@@ -93,7 +93,7 @@ def call(conn: Any, method: str, path: str, body: dict[str, Any] | None, roles: 
 
 
 def rest(rec: Any, db: str, system_roles: set[str]) -> None:
-    """The requests about databases, schemas, tables, views, stages and warehouses. `db` is the run's
+    """The requests about databases, schemas, tables, views, stages, tasks and warehouses. `db` is the run's
     database, in which two schemas, a table, a view and a stage are made; its name begins that
     of two more databases."""
     a, b, missing = f"{db}_REST1", f"{db}_REST2", f"{db}_REST3"
@@ -118,6 +118,14 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
     for number, name in enumerate((a, missing), 1):
         rec.hide(f"{name}_G", f"REC_G{number}")
     rec.hide(f"{missing}_W", "REC_W3")
+    tasks = f"databases/{db}/schemas/PUBLIC/tasks"
+    for number, name in enumerate((a, missing), 1):
+        rec.hide(f"{name}_K", f"REC_K{number}")
+    # A task is made suspended and none is resumed, so it never runs.
+    task = {"name": f"{a}_K", "definition": "SELECT 1"}
+    if rec.conn.warehouse:
+        rec.hide(rec.conn.warehouse, "REC_WH")
+        task["warehouse"] = rec.conn.warehouse
     stage = {"name": f"{a}_G", "comment": "recorded"}
     rec.hide(f"{db}_REST", "REC_REST")
     mine = f"like={db}_REST%25"
@@ -179,6 +187,14 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
         ("DELETE", f"{stages}/{missing}_G", None),
         ("DELETE", f"{stages}/{missing}_G?ifExists=true", None),
         ("DELETE", f"{stages}/{a}_G", None),
+        ("POST", tasks, task),
+        ("POST", tasks, task),
+        ("GET", f"{tasks}/{a}_K", None),
+        ("GET", f"{tasks}/{missing}_K", None),
+        ("GET", f"{tasks}?{mine}&showLimit=1", None),
+        ("DELETE", f"{tasks}/{missing}_K", None),
+        ("DELETE", f"{tasks}/{missing}_K?ifExists=true", None),
+        ("DELETE", f"{tasks}/{a}_K", None),
         # Read only: a warehouse belongs to the account.
         ("GET", f"warehouses/{missing}_W", None),
         ("GET", f"warehouses?like={missing}_W", None),

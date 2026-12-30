@@ -37,6 +37,9 @@ def test_create_objects(snow):
     snow("object", "create", "view", "--json", json.dumps(view), *at)
     assert names(snow.sql(f"show views in schema {snow.db}.s")) == ["V"]
 
+    snow("object", "create", "task", "name=k", "definition=select 1", *at)
+    assert names(snow.sql(f"show tasks in schema {snow.db}.s")) == ["K"]
+
 
 def test_create_again(snow):
     at = ["--database", snow.db, "--schema", "s"]
@@ -53,7 +56,7 @@ def test_create_refused(snow):
     unknown = json.dumps({"name": "t", "columns": [{"name": "i", "datatype": "int"}], "no_such_field": 1})
     refused = snow.run("object", "create", "table", "--json", unknown, *at)
     assert refused.returncode != 0 and "400 bad request" in refused.stdout + refused.stderr
-    other = snow.run("object", "create", "task", "name=a", *at)
+    other = snow.run("object", "create", "stream", "name=a", *at)
     assert other.returncode != 0 and "is not supported" in other.stdout + other.stderr
     assert snow.json("object", "list", "table", *at) == []
 
