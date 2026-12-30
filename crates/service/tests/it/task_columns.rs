@@ -291,14 +291,21 @@ fn a_finalizer_of_a_root_in_another_schema_is_refused() {
     refused("alter task f set finalize = d.other.o", "D.OTHER.O");
     // Nothing is made, so nothing is refused.
     s.run("create task if not exists a finalize = d.other.o as select 2");
-    // Left as before (#1386): no such task, and one that is no root.
-    s.run("create task g finalize = d.other.nope as select 2");
+    // No such task, and one that is no root, come before the schema.
     s.run("create task d.other.k after d.other.o as select 2");
-    s.run("create task h finalize = d.other.k as select 2");
-    // A task beside the finalizer is its root, wherever the session is.
+    for (root, code) in [("d.other.nope", "091471"), ("d.other.k", "091497")] {
+        let sql = format!("create task g finalize = {root} as select 2");
+        let error = s.0.execute(&s.1, &sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(error.code, code, "{sql}");
+    }
+    // A task beside the finalizer is its root, wherever the session is. A
+    // root has one finalizer, so each gives it up for the next.
+    s.run("alter task f unset finalize");
     s.run("use schema d.other");
     s.run("create task d.public.i finalize = a as select 2");
+    s.run("alter task d.public.i unset finalize");
     s.run("create task d.public.j finalize = public.a as select 2");
+    s.run("alter task d.public.j unset finalize");
     s.run("alter task d.public.f set finalize = d.public.a");
 }
 

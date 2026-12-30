@@ -6,6 +6,7 @@ use snowmock_catalog::{CatalogObject, ObjectKey, typed};
 use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ObjName, TaskAlter, TaskClauses, task_clauses};
 
+use crate::as_resource_task::root_named;
 use crate::catalog_exec::CatalogExec;
 use crate::get_ddl::ident;
 use crate::get_ddl_objects::referred;
@@ -66,6 +67,30 @@ impl CatalogExec<'_> {
     /// read keeps its text.
     pub(crate) fn cut_task(&self, gone: &ObjectKey) -> SfResult<()> {
         let name = full_name(gone);
+        let tasks =
+            self.store
+                .objects(&gone.kind, gone.database.as_deref(), gone.schema.as_deref())?;
+        // A finalizer of it is an ordinary task from now on (recorded
+        // 2026-12-30), also when another task takes the name.
+        let was_root = |task: &CatalogObject| {
+            let Some(named) = task.properties.get("FINALIZE") else {
+                return false;
+            };
+            let [database, schema, name] = &name;
+            let written = [
+                name.clone(),
+                format!("{schema}.{name}"),
+                format!("{database}.{schema}.{name}"),
+            ];
+            written.contains(named) && root_named(named, &task.key, &tasks).is_none()
+        };
+        let finalizers: Vec<CatalogObject> =
+            tasks.iter().filter(|t| was_root(t)).cloned().collect();
+        for mut task in finalizers {
+            task.properties.remove("FINALIZE");
+            let key = task.key.clone();
+            self.store.update_object(&key, task)?;
+        }
         let tasks =
             self.store
                 .objects(&gone.kind, gone.database.as_deref(), gone.schema.as_deref())?;
