@@ -690,6 +690,26 @@ impl Scan<'_> {
         }
     }
 
+    fn is_dot(&self, at: usize) -> bool {
+        let token = self.tokens[at];
+        &self.text[token.from..token.to] == "."
+    }
+
+    /// Whether the word at `at` follows a whole value, and is no part of it: in
+    /// `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE` and `INTERVAL '1' DAY` it is one.
+    fn follows_a_value(&self, at: usize) -> bool {
+        let before = |back: usize, words: &[&str]| {
+            at >= back && words.iter().any(|word| self.word(at - back, word))
+        };
+        let part = self.word(at, "PRECISION") && before(1, &["DOUBLE"])
+            || self.word(at, "VARYING") && before(1, &["CHAR", "CHARACTER", "NCHAR", "BINARY"])
+            || self.word(at, "ZONE")
+                && before(1, &["TIME"])
+                && before(2, &["WITH", "WITHOUT", "LOCAL"])
+            || self.is(at - 1, Kind::Text) && before(2, &["INTERVAL"]);
+        !part && (self.is_whole(at - 1) || self.is(at - 1, Kind::Comma))
+    }
+
     /// Whether a value can end with the token at `at`.
     fn is_whole(&self, at: usize) -> bool {
         let joins = || JOINING.iter().any(|word| self.word(at, word));
@@ -735,8 +755,8 @@ fn masked(text: &str, mut found: Vec<Range<usize>>) -> String {
     out
 }
 
-/// The error of a statement that is wrong as it was written and isn't without the
-/// secrets among its clauses: a string that doesn't end has an end then. The statement
+/// The error of a statement that is wrong as it was written and isn't, or is in another
+/// way, without the secrets among its clauses: a string that doesn't end has an end then. The statement
 /// must not run. The text of its own error can hold a secret. `named` puts names for
 /// `IDENTIFIER(…)`.
 pub fn refused_as_written(sql: &str, named: impl Fn(&str) -> String) -> Option<SfError> {
@@ -750,7 +770,10 @@ pub fn refused_as_written(sql: &str, named: impl Fn(&str) -> String) -> Option<S
     };
     // The clauses of a stage are masked in another way, which can make them right.
     let error = read(&redact_texts(sql)).err()?;
-    read(&clean).ok()?;
+    // Refused for the same reason without them, with an error that says more.
+    if read(&clean).is_err_and(|e| e.code == error.code) {
+        return None;
+    }
     let text = "SQL compilation error:\nsyntax error in the value of a password, key or token.";
     Some(SfError::new(&error.code, &error.sqlstate, text))
 }
@@ -901,6 +924,86 @@ impl Scan<'_> {
         }
         Some((ty.name, at))
     }
+}
+
+/// A property `KEY = value` of a statement.
+pub(crate) struct Property<'a> {
+    /// Its key, as written.
+    pub key: &'a str,
+    /// What an error can say for the key: a secret-like one in front of it without its
+    /// `=`, since the key can be the secret then.
+    pub shown: &'a str,
+    /// Where it begins.
+    pub at: usize,
+}
+
+/// The properties in `clauses`: what follows the name of an object. With them, where the
+/// body of a policy begins.
+pub(crate) fn properties_in(clauses: &str, policy: bool) -> (usize, Vec<Property<'_>>) {
+    let tokens = tokens(clauses, Quotes::Doubled);
+    let scan = Scan::new(clauses, &tokens, "");
+    let mut found = Vec::new();
+    let mut at = 0;
+    let mut from = 0;
+    if policy {
+        while at < tokens.len() && !scan.is(at, Kind::Arrow) {
+            at = if scan.is(at, Kind::Open) {
+                scan.group_end(at)
+            } else {
+                at + 1
+            };
+        }
+        from = at + 1;
+        at = from;
+    }
+    // How many `CASE` are open.
+    let mut cases = 0_usize;
+    // The secret-like key that has no `=`.
+    let mut bare = None;
+    while let Some(token) = tokens.get(at) {
+        if token.kind == Kind::Open {
+            at = scan.group_end(at);
+            continue;
+        }
+        // `v:end` is a path.
+        let part = at > 0 && (scan.is(at - 1, Kind::Colon) || scan.is_dot(at - 1));
+        if scan.word(at, "CASE") && !part {
+            cases += 1;
+        } else if scan.word(at, "END") && !part && cases > 0 {
+            cases -= 1;
+            at += 1;
+            continue;
+        }
+        let assign = tokens.get(at + 1).is_some_and(|next| {
+            next.kind == Kind::Assign && matches!(&clauses[next.from..next.to], "=" | "==")
+        });
+        // In front of a clause of a policy stands its body.
+        let begins = if policy {
+            at > from && scan.follows_a_value(at)
+        } else {
+            !part
+                && !["TABLE", "VIEW", "STAGE"]
+                    .iter()
+                    .any(|w| at > 0 && scan.word(at - 1, w))
+        };
+        let name = matches!(token.kind, Kind::Word | Kind::Quoted);
+        let text = &clauses[token.from..token.to];
+        if assign && name && (begins || !policy) {
+            found.push(Property {
+                key: text,
+                shown: bare.take().unwrap_or(text),
+                at: token.from,
+            });
+            // Its value can be a word.
+            at += 2 + usize::from(!scan.is(at + 2, Kind::Open));
+        } else {
+            if name && begins && bare.is_none() && names_secret(clauses, *token) {
+                bare = Some(text);
+            }
+            at += 1;
+        }
+    }
+    (tokens.get(from).map_or(0, |t| t.from), found)
 }
 
 /// The clauses that an object of `kind` keeps without the values of secret-like keys:
@@ -1553,6 +1656,77 @@ mod tests {
                     "{sql}"
                 );
             }
+        }
+    }
+
+    fn names_in(clauses: &str, policy: bool) -> Vec<&str> {
+        let (_, found) = properties_in(clauses, policy);
+        found.into_iter().map(|p| p.shown).collect()
+    }
+
+    #[test]
+    fn the_names_of_properties() {
+        for (clauses, names) in [
+            (
+                "allowed_values 'a', 'b = c' Foo = bar comment='c'",
+                vec!["Foo", "comment"],
+            ),
+            (
+                "on table a.b at (offset => 0) \"x y\" == (z = 1) append_only = true",
+                vec!["\"x y\"", "append_only"],
+            ),
+            ("with tag (a = 'b') on table t foo => 1", vec![]),
+            ("foo = foo bar = 1", vec!["foo", "bar"]),
+            (
+                "allowed_values 'a', 'secret' comment = 'c'",
+                vec!["comment"],
+            ),
+            ("on table a.user_token foo = 1", vec!["foo"]),
+            ("on table \"password\" foo = 1", vec!["foo"]),
+            ("on table t token ab-c = 1", vec!["token"]),
+        ] {
+            assert_eq!(names_in(clauses, false), names, "{clauses}");
+        }
+        let head = "as (v varchar, foo varchar) returns varchar ->";
+        for (behind, names) in [
+            ("foo = 'a'", vec![]),
+            ("v || foo = 'a' and not foo = v", vec![]),
+            ("v is distinct from foo = true", vec![]),
+            (
+                "case foo when 'a' then foo = 'b' else foo = 'c' end",
+                vec![],
+            ),
+            ("[1, foo = 'a'][1]::boolean", vec![]),
+            ("(select 1 from t where a = 1)", vec![]),
+            (
+                "case when v = 'a' then 1 else case v when 'b' then 2 end end = 1",
+                vec![],
+            ),
+            ("case v when 'a' then 1 end = 1 end = 2", vec!["end"]),
+            ("n::double precision = 1 and v::char varying = 'a'", vec![]),
+            ("t::timestamp with time zone = t", vec![]),
+            ("interval '1' day = interval '1' day", vec![]),
+            ("v precision = 1 zone = 2", vec!["precision", "zone"]),
+            ("v password abc = 1", vec!["password"]),
+            ("v password abc = 1 b = 2", vec!["password", "b"]),
+            ("password comment = 'c'", vec!["comment"]),
+            ("v || token foo = 1", vec!["foo"]),
+            ("'secret' comment = 'c'", vec!["comment"]),
+            (
+                "case when v:end::int = 1 then 1 end = -1 and v.case = 1",
+                vec![],
+            ),
+            ("t::timestamp with local time zone = t", vec![]),
+            ("v foo = v", vec!["foo"]),
+            ("foo foo = 'a'", vec!["foo"]),
+            ("upper(v) foo = -1 bar = (a = 1)", vec!["foo", "bar"]),
+            (
+                "v:foo::varchar comment = 'c', baz = a.b",
+                vec!["comment", "baz"],
+            ),
+        ] {
+            let clauses = format!("{head} {behind}");
+            assert_eq!(names_in(&clauses, true), names, "{behind}");
         }
     }
 

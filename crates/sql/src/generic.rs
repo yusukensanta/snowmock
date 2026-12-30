@@ -28,7 +28,7 @@ use crate::literals::Tokenizer;
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::routine::Parameter;
 use snowmock_catalog::show::{ShowFilter, checked_limit};
-use snowmock_catalog::{CreateMode, routine, typed};
+use snowmock_catalog::{CreateMode, parameters, routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::tokenizer::{Location, Span, Token};
 
@@ -1004,6 +1004,88 @@ fn comment_behind(ty: &ObjectType, definition: Option<&str>) -> Option<String> {
     }
 }
 
+/// What `CREATE` takes as `KEY = value` for the types whose properties are all
+/// recorded (2026-12-30). A name in quotes is none of them.
+const PROPERTIES: &[(&str, &[&str])] = &[
+    (
+        "TAG",
+        &["COMMENT", "MULTI_VALUE", "ON_CONFLICT", "PROPAGATE"],
+    ),
+    (
+        "STREAM",
+        &["APPEND_ONLY", "COMMENT", "INSERT_ONLY", "SHOW_INITIAL_ROWS"],
+    ),
+    ("MASKING POLICY", &["COMMENT", "EXEMPT_OTHER_POLICIES"]),
+    ("ROW ACCESS POLICY", &["COMMENT", "EXEMPT_OTHER_POLICIES"]),
+];
+
+/// Parameters that `parameters.rs` doesn't have and that Snowflake doesn't call
+/// unknown for a tag or a stream (recorded 2026-12-30).
+const OTHER_PARAMETERS: &[&str] = &[
+    "AUTO_EVENT_LOGGING",
+    "CATALOG",
+    "DATA_RETENTION_TIME_IN_DAYS",
+    "DEFAULT_DDL_COLLATION",
+    "EXTERNAL_VOLUME",
+    "MAX_DATA_EXTENSION_TIME_IN_DAYS",
+    "METRIC_LEVEL",
+    "REPLACE_INVALID_CHARACTERS",
+    "STORAGE_SERIALIZATION_POLICY",
+    "SUSPEND_TASK_AFTER_NUM_FAILURES",
+];
+
+/// Refuses a property that `ty` doesn't have among `clauses`, the text behind the name
+/// of a new object. Of several, Snowflake names the first by the alphabet.
+fn check_properties(ty: &ObjectType, clauses: &str) -> SfResult<()> {
+    let Some((_, known)) = PROPERTIES.iter().find(|(kind, _)| *kind == ty.name) else {
+        return Ok(());
+    };
+    let is_unknown = |key: &str| {
+        let key = key.to_ascii_uppercase();
+        // Those of an account are refused in another way, or taken.
+        let parameter = !is_policy(ty)
+            && (parameters::find(&key).is_some() || OTHER_PARAMETERS.contains(&key.as_str()));
+        !known.contains(&key.as_str()) && !parameter
+    };
+    let (body, found) = crate::clauses::properties_in(clauses, is_policy(ty));
+    let Some(last) = found.iter().rposition(|p| is_unknown(p.key)) else {
+        return Ok(());
+    };
+    // A body that is more than the scanner knows.
+    let end = found.get(last + 1).map_or(clauses.len(), |next| next.at);
+    if is_policy(ty) && crate::stored::is_whole_expression(&clauses[body..end]) {
+        return Ok(());
+    }
+    let first = found
+        .iter()
+        .filter(|p| is_unknown(p.key))
+        .map(|p| p.shown)
+        .min_by_key(|key| key.to_ascii_uppercase());
+    match first {
+        Some(key) => Err(SfError::new(
+            "001420",
+            "22023",
+            format!(
+                "SQL compilation error:\ninvalid property '{key}' for '{}'",
+                ty.name.replace(' ', "_")
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses clauses of a `CREATE` that would only be kept as text.
+fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
+    // Nothing would be copied by a `CLONE` further on.
+    if clone_at(c.clone()).is_some() {
+        return Err(SfError::not_supported(format!(
+            "CREATE {} with CLONE after other clauses",
+            ty.name
+        )));
+    }
+    check_properties(ty, &c.written_text())
+}
+
 /// A task's block has to begin and end, as a procedure's does.
 fn check_block(definition: Option<&str>) -> SfResult<()> {
     let Some(Ok(clauses)) = definition.map(crate::stored::task_clauses) else {
@@ -1036,13 +1118,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if clone_at(c.clone()) == Some(0) {
             return clone(c, ty, obj, mode, modifiers);
         }
-        // A `CLONE` further on would be kept as text, and nothing copied.
-        if clone_at(c.clone()).is_some() {
-            return Err(SfError::not_supported(format!(
-                "CREATE {} with CLONE after other clauses",
-                ty.name
-            )));
-        }
+        check_clauses(c, ty)?;
         let arguments = declared(c, ty)?;
         let signature = arguments.types;
         let copy_grants = ty.name != "SEQUENCE" && has_copy_grants(c.clone());

@@ -586,15 +586,116 @@ fn a_policy_that_is_not_there_or_cant_be_written() {
     );
     run(
         &s,
-        "create row access policy c as (v int) returns boolean -> true with = 1",
-    );
-    run(
-        &s,
         "create aggregation policy e as () returns aggregation_constraint -> no_aggregation_constraint()",
     );
-    for name in ["a", "b", "c", "e"] {
+    for name in ["a", "b", "e"] {
         let err = ddl(&s, &format!("'policy', '{name}'")).unwrap_err();
         assert_eq!(err.code, "SNOWMOCK-0001", "{name}: {err}");
+    }
+}
+
+/// `MASKING` and `ACCESS` stand for the head of a policy.
+const UNKNOWN: &[(&str, &str, &str)] = &[
+    ("create tag g allowed_values 'a' foo = bar", "foo", "TAG"),
+    ("create tag g owner = 'x'", "owner", "TAG"),
+    ("create tag g allowed_values = 'a'", "allowed_values", "TAG"),
+    ("create tag g \"foo\" = 1", "\"foo\"", "TAG"),
+    (
+        "create tag g \"FOO\" = 1 \"COMMENT\" = 'x'",
+        "\"COMMENT\"",
+        "TAG",
+    ),
+    // Of several, the first by the alphabet.
+    ("create tag g foo = 1 bar = 2 baz = 3", "bar", "TAG"),
+    ("create tag g b = 1 a = 2 c = 3", "a", "TAG"),
+    ("create tag g Foo = 1 FOO = 2", "Foo", "TAG"),
+    ("create tag nope.x.g foo = 1", "foo", "TAG"),
+    ("create stream g on table base foo == 1", "foo", "STREAM"),
+    ("create stream g on table nope foo = 1", "foo", "STREAM"),
+    (
+        "create stream g on table base at (offset => 0) foo = 1",
+        "foo",
+        "STREAM",
+    ),
+    (
+        "create stream g on table base append_only = maybe foo = 1",
+        "foo",
+        "STREAM",
+    ),
+    (
+        "create stream g on stage base directory = (enable = true)",
+        "directory",
+        "STREAM",
+    ),
+    ("MASKING v foo = v", "foo", "MASKING_POLICY"),
+    ("MASKING v foo = 1 comment = 'c'", "foo", "MASKING_POLICY"),
+    ("MASKING v comment = 'c' foo = 1", "foo", "MASKING_POLICY"),
+    ("MASKING v timezone = 'UTC'", "timezone", "MASKING_POLICY"),
+    ("MASKING v \"a b\" = 1", "\"a b\"", "MASKING_POLICY"),
+    (
+        "MASKING case when v = 'a' then v else 'b' end foo = 1",
+        "foo",
+        "MASKING_POLICY",
+    ),
+    ("ACCESS v is null foo = 1", "foo", "ROW_ACCESS_POLICY"),
+    (
+        "ACCESS case when v='a' then 1 else 2 end = 1 foo = 2",
+        "foo",
+        "ROW_ACCESS_POLICY",
+    ),
+    ("ACCESS v = 'a' end = 1", "end", "ROW_ACCESS_POLICY"),
+    ("ACCESS v precision = 1", "precision", "ROW_ACCESS_POLICY"),
+    ("ACCESS v in ('a') foo = 1", "foo", "ROW_ACCESS_POLICY"),
+    (
+        "ACCESS v = 'a' and v = 'b' comment = 'c' foo = (x = 1)",
+        "foo",
+        "ROW_ACCESS_POLICY",
+    ),
+];
+
+/// Every answer is recorded (2026-12-30).
+#[test]
+fn a_property_that_the_type_does_not_have() {
+    let s = session();
+    run(&s, "create table base (a int)");
+    let masking = "create masking policy p as (v varchar) returns varchar ->";
+    let access = "create row access policy p as (v varchar) returns boolean ->";
+    for (create, property, kind) in UNKNOWN {
+        let create = create.replace("MASKING", masking).replace("ACCESS", access);
+        let err = s.0.execute(&s.1, &create).unwrap_err().error;
+        assert_eq!(
+            (err.code.as_str(), err.sqlstate.as_str()),
+            ("001420", "22023"),
+            "{create}"
+        );
+        let want = format!("SQL compilation error:\ninvalid property '{property}' for '{kind}'");
+        assert_eq!(err.message, want, "{create}");
+    }
+}
+
+/// All of these run on Snowflake, but for the one with a parameter, which the recording
+/// role lacks a privilege for.
+#[test]
+fn properties_that_the_types_have() {
+    let s = session();
+    run(&s, "create table base (a int)");
+    run(&s, "create view user_token as select a from base");
+    for create in [
+        "create tag g1 allowed_values 'a' comment = 'c' multi_value = true",
+        "create stream g3 on table base append_only = true comment = 'c' show_initial_rows = false insert_only = false",
+        "create stream g4 on table base max_data_extension_time_in_days = 1",
+        "create masking policy g5 as (v varchar) returns varchar -> v exempt_other_policies = true comment = 'c'",
+        "create masking policy k1 as (password varchar) returns varchar -> password comment = 'c'",
+        "create tag k2 allowed_values 'public', 'secret' comment = 'c'",
+        "create stream k3 on view user_token append_only = true",
+        "create row access policy a1 as (v varchar) returns boolean -> case when v='a' then 1 else 2 end = 1 comment='c'",
+        "create row access policy a2 as (n double) returns boolean -> n::double precision = 1.5",
+        "create row access policy a3 as (v varchar) returns boolean -> v::char varying = 'a'",
+        "create row access policy a4 as (ts timestamp_tz) returns boolean -> ts::timestamp with time zone = ts",
+        "create row access policy a7 as (v varchar) returns boolean -> interval '1' day = interval '1' day",
+        "create row access policy g6 as (v varchar) returns boolean -> v = 'a' exempt_other_policies = true",
+    ] {
+        run(&s, create);
     }
 }
 
