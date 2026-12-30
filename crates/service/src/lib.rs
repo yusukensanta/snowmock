@@ -64,6 +64,9 @@ mod immediate;
 mod info_schema;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod nth_from_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod pivot_tests;
 mod queue;
 mod results;

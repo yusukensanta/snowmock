@@ -205,6 +205,8 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     let optional = alter_actions::take(sql, &mut tokens)?;
     let mut keys = key_options::take(&mut tokens)?;
     keys.optional = optional;
+    // Before the pass that looks for the `FROM` of the select list.
+    crate::nth_from::rewrite(&mut tokens);
     qualify::without_from(&mut tokens);
     crate::sample::wrap_table_functions(&mut tokens);
     crate::from_values::wrap(&mut tokens);

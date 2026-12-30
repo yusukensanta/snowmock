@@ -462,6 +462,7 @@ pub(crate) fn window_in_condition(function: &Function, table: Option<&Ident>) ->
             name.value = name.value.to_ascii_uppercase();
         }
     }
+    let shown = crate::nth_from::unmarked(&shown.to_string());
     SfError::new(
         "002063",
         "42601",
