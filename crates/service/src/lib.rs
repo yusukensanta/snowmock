@@ -11142,11 +11142,19 @@ mod tests {
         three("insert into u select ?, ?, ?");
         // An expression: the column isn't told, so nothing changes.
         three("insert into u select iff(true, ?, null), ?, ?");
+        // An alias that another item reads takes the value there too.
+        let one = [(1, Bind::new("REAL", Some("1000.0")))].into();
+        svc.execute_with_binds(&token, "insert into u (v, s) select ? as x, x", &one)
+            .unwrap();
         let out = svc
             .execute(&token, "select typeof(v), n::varchar, s from u order by 1")
             .unwrap();
         let row = |ty: &str| [ty, "1.01", "1000.0"].map(Value::text).to_vec();
-        assert_eq!(out.rows, [row("DECIMAL"), row("DOUBLE"), row("DOUBLE")]);
+        let aliased = [Value::text("INTEGER"), Value::Null, Value::text("1000.0")].to_vec();
+        assert_eq!(
+            out.rows,
+            [row("DECIMAL"), row("DOUBLE"), row("DOUBLE"), aliased]
+        );
         // Where a number must be a constant, it still is one.
         run(
             "select percentile_disc(?) within group (order by n) from t",

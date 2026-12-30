@@ -3331,6 +3331,21 @@ pub enum Constant<'a> {
     Hex(&'a str),
 }
 
+/// Whether an expression of `query` names `alias`.
+fn reads(query: &sqlparser::ast::Query, alias: &sqlparser::ast::Ident) -> bool {
+    let name = &alias.value;
+    let mut read = false;
+    let _ = crate::walk::visit_expressions(query, |e| {
+        if let Expr::Identifier(ident) = e
+            && ident.value.eq_ignore_ascii_case(name)
+        {
+            read = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    read
+}
+
 /// The constant that `e` is, if it is one.
 fn constant(e: &Expr) -> Option<Constant<'_>> {
     use sqlparser::ast::{UnaryOperator, Value as V};
@@ -3903,12 +3918,23 @@ impl SqlQuery {
         }) else {
             return BTreeSet::new();
         };
+        let marked_at = |cell: &Expr| match cell_value(cell) {
+            Expr::Value(v) => match &v.value {
+                sqlparser::ast::Value::SingleQuotedString(text) => text
+                    .strip_prefix(MARK)
+                    .and_then(|p| p.parse::<usize>().ok()),
+                _ => None,
+            },
+            _ => None,
+        };
         let rows: Vec<Vec<&Expr>> = match marked.query.body.as_ref() {
             SetExpr::Values(values) => values.rows.iter().map(|row| row.iter().collect()).collect(),
             SetExpr::Select(select) => {
                 let items = select.projection.iter().map(|item| match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        Some(e)
+                    SelectItem::UnnamedExpr(e) => Some(e),
+                    // Read by its alias, the value goes to another place too.
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        (!reads(&marked.query, alias)).then_some(expr)
                     }
                     _ => None,
                 });
@@ -3917,12 +3943,14 @@ impl SqlQuery {
             _ => Vec::new(),
         };
         let mut found = BTreeMap::<usize, usize>::new();
-        for row in rows {
-            for (column, cell) in row.into_iter().enumerate() {
-                if let Expr::Value(v) = cell_value(cell)
-                    && let sqlparser::ast::Value::SingleQuotedString(text) = &v.value
-                    && let Some(position) = text.strip_prefix(MARK).and_then(|p| p.parse().ok())
-                    && wanted(column)
+        for row in &rows {
+            for (column, cell) in row.iter().enumerate() {
+                // Rows of a list share the column's type: all of them or none.
+                if wanted(column)
+                    && let Some(position) = marked_at(cell)
+                    && rows
+                        .iter()
+                        .all(|other| other.get(column).is_some_and(|c| marked_at(c).is_some()))
                 {
                     *found.entry(position).or_default() += 1;
                 }

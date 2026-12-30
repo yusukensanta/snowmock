@@ -1008,7 +1008,15 @@ impl CatalogExec<'_> {
             .filter_map(|b| b.array.as_ref().map(Vec::len))
             .collect();
         let in_values = source.is_values();
-        let kept = source.placeholders_only_in(semi_structured);
+        let real = self
+            .binds
+            .values()
+            .any(|b| b.bind_type == "REAL" && b.typed.is_none());
+        let kept = if real {
+            source.placeholders_only_in(semi_structured)
+        } else {
+            BTreeSet::new()
+        };
         let inserted = |pos, bind: &Bind, row, in_values| {
             let literal = cell_literal(bind, row, in_values)?;
             Ok(if kept.contains(&pos) {
