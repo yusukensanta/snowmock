@@ -1360,8 +1360,7 @@ impl Resolver<'_> {
                 }
             };
             self.check_reachable(at, source, &written())?;
-            let mut first_of_repeats = false;
-            let column = match &source.columns {
+            let (column, by_place) = match &source.columns {
                 Columns::Staged(_) if field.is_some_and(|n| n > MAX_FIELD) => {
                     return Err(no_such_field(field, &name.value, &written(), start));
                 }
@@ -1374,18 +1373,16 @@ impl Resolver<'_> {
                     read.metadata
                         .extend(METADATA.iter().filter(|m| **m == name.value));
                     // `$01` is `$1`, unless a source has a column of that name.
-                    field.map_or_else(|| name.value.clone(), |n| format!("${n}"))
+                    let written = field.map_or_else(|| name.value.clone(), |n| format!("${n}"));
+                    (written, false)
                 }
                 Columns::Known(names) => match field.and_then(|n| nth_of(names, n, &name.value)) {
-                    Some((nth, first)) => {
-                        first_of_repeats = first;
-                        nth
-                    }
+                    Some(nth) => nth,
                     None => return Ok(None),
                 },
                 Columns::Unknown => return Ok(None),
             };
-            return Ok(Some(read_by(source, name.span, column, first_of_repeats)));
+            return Ok(Some(read_by(source, name.span, column, by_place)));
         }
         // The `ORDER BY` of a set operation has no sources.
         if lacking || any && field.is_some() {
