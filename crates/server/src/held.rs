@@ -62,7 +62,7 @@ impl Answer {
 
 /// The answer that says that the statement still runs, and where its answer will be: to a
 /// request that was held long enough, and to one that asked not to wait. The code and
-/// the message are those that Snowflake sends for the former (recorded 2026-12-30).
+/// the message are those that Snowflake sends for both (recorded 2026-12-30).
 pub(crate) fn in_progress(query_id: &str) -> Response {
     let data = json!({
         "queryId": query_id,
