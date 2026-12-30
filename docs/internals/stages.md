@@ -84,6 +84,8 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 
 ## Differences
 
+- **A refused word of a `PUT` or `GET` option** is quoted in upper case (`[MAYBE]`); Snowflake quotes it as written (`[maybe]`).
+- **`PUT … SOURCE_COMPRESSION = rar`** is `001008`; Snowflake's server takes the statement, and the driver then fails.
 - **Lists of options nest 50 deep at most** (`SNOWMOCK-0001`), in any statement about a stage and in a query of staged files; up to v0.21.0 a long enough statement stopped the server (#1329). Snowflake refuses an unknown nested option as `invalid parameter` (2026-12-30).
 - **`SHOW STAGES`** has `region` only for an `azure` URL (`unknown`, as recorded for a made-up account) and `cloud` only for `s3` and `azure`; `gcs` and the region of a real bucket aren't recorded. `notification_channel` and `endpoint` are NULL. `has_credentials` and `has_encryption_key` are `Y` when the statement gave `CREDENTIALS` or a `MASTER_KEY`, as Snowflake's documentation says; this isn't recorded. `type`, `directory_enabled` or `has_encryption_key` is NULL when the kept `ENCRYPTION` or `DIRECTORY` text can't be read.
 - **`DESCRIBE STAGE`** has no `DIRECTORY LAST_REFRESHED_ON`, as nothing is refreshed. For an external stage it has `STAGE_CREDENTIALS` and `PRIVATELINK` only for an `s3` URL, and no `STAGE_CREDENTIALS` when the stage has `CREDENTIALS` or a `STORAGE_INTEGRATION`: what Snowflake lists then, or with a `gcs` or `azure` URL, isn't recorded. A file format that a statement named without quotes or parentheses (`FILE_FORMAT = ff`) is listed in upper case, where Snowflake keeps `ff`. A value that Snowflake refuses (`TRIM_SPACE = 'true'`) is kept and listed. A list of options that can't be read (`COPY_OPTIONS = (SIZE_LIMIT = -1)`, a format name with a quote) has no rows, and an option that has no row for its file type, such as `SNAPPY_COMPRESSION`, isn't listed.
@@ -277,7 +279,7 @@ Run on 2026-12-25 against Snowflake 10.44 (AWS), with files written by `COPY INT
   - *What doesn't come back* when the files are loaded again, on Snowflake as here: a string that is a `NULL_IF` string (`\N`) is NULL, in the enclosing character too; a NULL that was written in the enclosing character with `ESCAPE` (`"\\N"`) is that text, and one written with `NULL_IF = ('')` (`""`) is an empty string unless the load has the same `NULL_IF`; a carriage return at the end of a line, outside the enclosing character, is dropped; the empty line that a JSON file has for NULL is no record. The text of a `TIME` has no fraction, that of a timestamp has milliseconds, and a `FLOAT` has 10 to 15 digits in a CSV file and 16 in a JSON file.
   - *Partitions*: the directory is the value's text as in a CSV file, with nothing escaped. In a CSV unload with an enclosing character it is what stands between the quotes (`a""b/`, or `a\"b/` with `ESCAPE`). A `VARIANT` is JSON text, so a string in one has its quotes (`"US"/`) and JSON null is `null`. For NULL it is the first `NULL_IF` string in a CSV unload, and `__NULL__` when there is none and for JSON and Parquet; for an empty string it is `__NULL__`. `PARTITION BY` comes before all options.
 
-- **`PUT`'s options and the status of `CREATE STAGE`** (2026-12-30, `recordings/2026-12-30-driver.jsonl`): `PARALLEL = 0` or `100` and `OVERWRITE = maybe` are `001008`, and an option that `PUT` doesn't have is `001006` (`22023`), `invalid parameter 'COLOR'`. A `PUT` to a missing stage is `002003`. snowmock does the same, but quotes a refused word in upper case, and refuses `SOURCE_COMPRESSION = rar` with `001008` where Snowflake's server takes it and the driver fails. `CREATE STAGE` answers `Stage area S successfully created.` (up to v0.21.0 snowmock: `Stage S successfully created.`).
+- **`PUT`'s options and the status of `CREATE STAGE`** (2026-12-30, `recordings/2026-12-30-driver.jsonl`): `PARALLEL = 0` or `100` and `OVERWRITE = maybe` are `001008`, and an option that `PUT` doesn't have is `001006` (`22023`), `invalid parameter 'COLOR'`. A `PUT` to a missing stage is `002003`. snowmock does the same but for the two points under Differences. A second `PUT` of a file to `@s/dir/` after one to `@s/dir` finds it there. `CREATE STAGE` answers `Stage area S successfully created.` (up to v0.21.0 snowmock: `Stage S successfully created.`).
 
 ## Not verified against Snowflake
 
@@ -289,10 +291,6 @@ Protocol (record the raw response, for example with the connector's debug log):
 - [ ] `statementTypeId` of `GET`, `PUT`, `LIST`, `REMOVE` and `COPY INTO t`. snowmock: `0x7101`, `0x7102`, `0x7103`, `0x7104`, `0x3600`.
 - [ ] The whole `data` of the answer to `GET @s file:///tmp/out`: every field, the form of `src_locations` (snowmock: paths below the stage, such as `dir/a.csv.gz`) and `presignedUrls`.
 - [ ] `cursor.rowcount` after `COPY INTO t FROM @s` and after `PUT`. With snowmock the connector reports 1 and -1.
-
-`PUT`:
-
-- [ ] `PUT … @s/dir` and `PUT … @s/dir/`: is the file `dir/a.csv.gz` both times? snowmock: yes.
 
 `LIST`:
 
