@@ -285,6 +285,7 @@ macro_rules! recorded {
 recorded! {
     lateral_correlated_from
     row_count_bounds
+    quoted_positions
     aggregate_names
     alias_column_list_wildcard
     cte_column_list_wildcard

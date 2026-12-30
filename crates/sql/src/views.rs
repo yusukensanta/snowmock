@@ -628,6 +628,8 @@ struct Expand<'a, 'v> {
     ctes: Vec<String>,
     /// A view that was put in has `$n`.
     places: bool,
+    /// Or a quoted `"$n"`.
+    quoted_places: bool,
     /// The views that get their whole name as an alias ([`Qualifiers`]).
     renamed: &'a BTreeSet<Vec<String>>,
     /// How many names were made up for them.
@@ -716,6 +718,7 @@ impl VisitorMut for Expand<'_, '_> {
         // and of its subqueries, and a view's are its own: each gets a new
         // name for each place where the view is read.
         self.places |= view.query.places;
+        self.quoted_places |= view.query.quoted_places;
         let mut subquery = view.query.query.clone();
         if !view.query.ctes.is_empty() {
             let names: BTreeMap<String, String> = view
@@ -860,6 +863,7 @@ impl SqlQuery {
             renamed: &renamed,
             ctes: Vec::new(),
             places: false,
+            quoted_places: false,
             made: 0,
             failure: None,
         };
@@ -869,6 +873,7 @@ impl SqlQuery {
         }
         out.ctes.extend(expand.ctes);
         out.places |= expand.places;
+        out.quoted_places |= expand.quoted_places;
         limits::check(&mut out.query)?;
         Ok(out)
     }

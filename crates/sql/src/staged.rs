@@ -181,17 +181,28 @@ pub(crate) fn reads(query: &Query) -> bool {
 }
 
 /// Whether `query`, not yet normalised, names a column by its place: `$1`
-/// or `t.$1`. A quoted `"$1"` alone doesn't count: it is read as the column
-/// of that name.
+/// or `t.$1`. A quoted `"$1"` alone doesn't count: see [`has_quoted_places`].
 pub(crate) fn has_places(query: &Query) -> bool {
+    names_a_place(query, false)
+}
+
+/// Whether `query` has a quoted `"$1"`. That is the column of the name, or the
+/// first one where no column has it (recorded 2026-12-30, #743).
+pub(crate) fn has_quoted_places(query: &Query) -> bool {
+    names_a_place(query, true)
+}
+
+fn names_a_place(query: &Query, quoted: bool) -> bool {
     visit_expressions(query, |expr| {
-        let unquoted = |id: &Ident| id.quote_style.is_none() && number(&id.value).is_some();
+        let written =
+            |id: &Ident| id.quote_style.is_some() == quoted && number(&id.value).is_some();
         let found = match expr {
             Expr::Value(value) => {
-                matches!(&value.value, Value::Placeholder(name) if number(name).is_some())
+                !quoted
+                    && matches!(&value.value, Value::Placeholder(name) if number(name).is_some())
             }
-            Expr::Identifier(id) => unquoted(id),
-            Expr::CompoundIdentifier(ids) => ids.last().is_some_and(unquoted),
+            Expr::Identifier(id) => written(id),
+            Expr::CompoundIdentifier(ids) => ids.last().is_some_and(written),
             _ => false,
         };
         if found {
@@ -405,6 +416,10 @@ struct Resolver<'a> {
     /// starts from, and the key.
     path: Option<(*const Expr, String)>,
     found: Vec<StagedRead>,
+    /// Whether the query names places only as a quoted `"$n"`. Such a name
+    /// takes a place where that gives an answer, and is otherwise left to the
+    /// engine: no statement fails here for it.
+    lenient: bool,
 }
 
 /// The items of a `FROM` in the order the visitor meets them.
@@ -1153,7 +1168,11 @@ impl Resolver<'_> {
         if !known && qualifier.is_none() {
             return Ok(());
         }
-        if let Some(mut ids) = self.column(qualifier, name, key)? {
+        let found = match self.column(qualifier, name, key) {
+            Err(_) if self.lenient => return Ok(()),
+            found => found?,
+        };
+        if let Some(mut ids) = found {
             *expr = if ids.len() == 1 {
                 Expr::Identifier(ids.remove(0))
             } else {
@@ -1415,7 +1434,7 @@ impl SqlQuery {
     /// which [`with_staged`](Self::with_staged) has to find.
     #[must_use]
     pub fn reads_staged(&self) -> bool {
-        reads(&self.query) || self.places
+        reads(&self.query) || self.places || self.quoted_places
     }
 
     /// The query with every column of staged files named and qualified, and
@@ -1442,6 +1461,7 @@ impl SqlQuery {
             unnamed: 0,
             path: None,
             found: Vec::new(),
+            lenient: !self.places && !reads(&self.query),
         };
         if let ControlFlow::Break(e) = VisitMut::visit(&mut *out.query, &mut resolver) {
             return Err(e);
