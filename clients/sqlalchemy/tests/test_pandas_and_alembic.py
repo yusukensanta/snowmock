@@ -89,3 +89,23 @@ def test_alembic_changes_columns(engine):
     with pytest.raises(sa.exc.ProgrammingError, match="unexpected 'SAVEPOINT'"), engine.begin() as c:
         with c.begin_nested():
             pass
+
+
+def test_alembic_gives_a_column_another_sequence(engine):
+    with engine.begin() as c:
+        for sql in (
+            "create sequence one",
+            "create sequence hundred start = 100",
+            "create table q (a int, n int default one.nextval, t time(3))",
+        ):
+            c.exec_driver_sql(sql)
+    with engine.connect() as c:
+        context = MigrationContext.configure(c)
+        with context.begin_transaction():
+            Operations(context).alter_column("q", "n", server_default=sa.text("hundred.nextval"))
+    with engine.begin() as c:
+        c.exec_driver_sql("insert into q (a) values (1)")
+        assert c.exec_driver_sql("select n from q").scalar() == 100
+    # Snowflake changes no scale of a time.
+    with pytest.raises(sa.exc.ProgrammingError, match="cannot change column T"), engine.begin() as c:
+        c.exec_driver_sql("alter table q alter column t set data type time(9)")

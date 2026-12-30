@@ -85,6 +85,15 @@ fn column(c: &ShowColumn) -> Column {
 
 pub(crate) const SUCCESS: &str = "Statement executed successfully.";
 
+/// The first name that repeats one before it.
+fn written_twice(columns: &[ColumnDef]) -> Option<&str> {
+    let mut seen = std::collections::HashSet::new();
+    columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .find(|name| !seen.insert(*name))
+}
+
 /// Snowflake's error when an unqualified name needs a current database.
 fn no_current_database(action: &str) -> SfError {
     SfError::new(
@@ -806,6 +815,15 @@ impl CatalogExec<'_> {
         // read the table must not write it back over its replacement.
         let _alone = sequence::hold();
         self.check_no_view(kind, [&database, &schema, &name])?;
+        // After the schema and, for a plain CREATE, the table that stands
+        // (#1409). `IF NOT EXISTS` over one fails too (recorded 2026-12-30).
+        if let Some(twice) = written_twice(&columns) {
+            self.require_database(&database)?;
+            self.require_stored_schema(&database, &schema)?;
+            if mode != CreateMode::Fail || !self.has_table_of(kind, (&database, &schema, &name))? {
+                return Err(snowmock_sql::duplicate_column(twice));
+            }
+        }
         let kept = mode == CreateMode::IfNotExists
             && self.has_table_of(kind, (&database, &schema, &name))?;
         let mut table = Table {
@@ -2349,7 +2367,10 @@ impl CatalogExec<'_> {
         for change in changes {
             match change {
                 TableChange::AlterColumns(columns) => {
-                    status = alter_column::alter_columns(&mut table, &partitions, columns)?;
+                    status =
+                        alter_column::alter_columns(&mut table, &partitions, columns, &|name| {
+                            self.sequence_default(name)
+                        })?;
                 }
                 TableChange::AddColumn {
                     mut column,

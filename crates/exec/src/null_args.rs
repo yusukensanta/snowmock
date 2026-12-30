@@ -102,6 +102,12 @@ pub(crate) fn wrap(f: Arc<ScalarUDF>) -> ScalarUDF {
     ScalarUDF::new_from_impl(NullFromArgs::new(f))
 }
 
+/// The function that [`wrap`] has wrapped, if `f` is one that it gave.
+pub(crate) fn wrapped(f: &ScalarUDF) -> Option<&ScalarUDF> {
+    let wrapper = f.inner().downcast_ref::<NullFromArgs>()?;
+    Some(&wrapper.inner)
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NullFromArgs {
     inner: Arc<ScalarUDF>,

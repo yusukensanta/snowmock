@@ -166,7 +166,7 @@ pub use sequence::{
 pub use session::{SessionChange, SessionValue};
 pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
 pub use set_cells::{SET_CELL, mark_set_branches};
-pub use stage::first_word;
+pub use stage::{changes_rows_of_a_table, first_word};
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use stored::{
@@ -452,10 +452,11 @@ pub enum ColumnAction {
     DropNotNull,
     /// `DROP DEFAULT`.
     DropDefault,
-    /// `SET DEFAULT …`, with whether it reads a sequence.
+    /// `SET DEFAULT …`.
     SetDefault {
-        /// Whether the new default is a sequence's next value.
-        sequence: bool,
+        /// The sequence, when the new default is its next value and nothing
+        /// else.
+        sequence: Option<ObjName>,
     },
     /// `[SET DATA] TYPE <type>`, or the type alone.
     SetType {
@@ -1321,6 +1322,29 @@ mod tests {
             Ok(Compiled::ConstSelect(items)) => items,
             Ok(other) => panic!("{sql}: not a constant select: {other:?}"),
             Err(e) => panic!("{sql}: {e}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_clone_clause_is_named_whole() {
+        for (clause, named) in [
+            ("clone d.s with managed access", "WITH MANAGED ACCESS"),
+            (
+                "clone d.s with managed access comment = 'c'",
+                "WITH MANAGED ACCESS",
+            ),
+            (
+                "clone d.s with managed access with tag (t = 'v')",
+                "WITH MANAGED ACCESS",
+            ),
+            ("with managed access clone d.s", "WITH MANAGED ACCESS"),
+            ("clone d.s with tag (t = 'v')", "WITH TAG"),
+        ] {
+            let sql = format!("create schema d.x {clause}");
+            let err = compile(&sql).unwrap_err();
+            assert_eq!(err.code, "SNOWMOCK-0001", "{sql}");
+            let message = format!("CLONE with {named} is not supported");
+            assert!(err.message.contains(&message), "{sql}: {err}");
         }
     }
 

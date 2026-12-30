@@ -47,3 +47,12 @@ snowmock: ERR SNOWMOCK-0001
 
 > select n from (with recursive r (n) as (select 1 union all select n + 1.5 from r where n < 3) select n from r) a union all select n from (with r as (select 1.25 n union all select 2.35) select n from r) b order by 1
 [{"N":1},{"N":1.25},{"N":2.35},{"N":2.5},{"N":4}]
+
+> WITH RECURSIVE r(n, x) AS (SELECT 1, 1.5 UNION ALL SELECT n+1, n FROM r WHERE n<3) SELECT TO_VARCHAR(x) x, SPLIT_PART(SYSTEM$TYPEOF(x), '[', 1) t FROM r ORDER BY n
+[{"T":"NUMBER(38,1)","X":"1.5"},{"T":"NUMBER(38,1)","X":"1.0"},{"T":"NUMBER(38,1)","X":"2.0"}]
+
+> WITH RECURSIVE r(n, x) AS (SELECT 1, 100.25 UNION ALL SELECT n+1, n*1.5 FROM r WHERE n<3) SELECT TO_VARCHAR(x) x, SPLIT_PART(SYSTEM$TYPEOF(x), '[', 1) t FROM r ORDER BY n
+[{"T":"NUMBER(38,2)","X":"100.25"},{"T":"NUMBER(38,2)","X":"1.50"},{"T":"NUMBER(38,2)","X":"3.00"}]
+
+> WITH RECURSIVE r(n, x) AS (SELECT 1, 1.5 UNION ALL SELECT n+1, IFF(n=1, NULL, n+1) FROM r WHERE n<3) SELECT TO_VARCHAR(x) x, SPLIT_PART(SYSTEM$TYPEOF(x), '[', 1) t FROM r ORDER BY n
+[{"T":"NUMBER(38,1)","X":"1.5"},{"T":"NUMBER(38,1)","X":null},{"T":"NUMBER(38,1)","X":"3.0"}]

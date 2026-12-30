@@ -1,0 +1,15 @@
+> create table ~S(k int, g int, v variant) as select column1, column2, parse_json(column3) from values (1,0,'10'),(2,1,'"b"'),(3,0,null),(4,2,'null'),(5,1,'[1]'),(6,2,'true'),(7,3,'2.5'),(8,1,'10.0'),(9,3,'"10"')
+ok
+
+> with t as (select * from ~S) select 'eqany' op, listagg(k, ',') within group (order by k) r from t where v = any (select v from t where g=1) union all select 'neall', listagg(k, ',') within group (order by k) from t where v <> all (select v from t where g=1) union all select 'gtany', listagg(k, ',') within group (order by k) from t where v > any (select v from t where g=1) union all select 'ltall', listagg(k, ',') within group (order by k) from t where v < all (select v from t where g=1) union all select 'geall', listagg(k, ',') within group (order by k) from t where v >= all (select v from t where g=0) union all select 'leany', listagg(k, ',') within group (order by k) from t where v <= any (select v from t where g=0) union all select 'eqall_empty', listagg(k, ',') within group (order by k) from t where v = all (select v from t where g=9) union all select 'gtany_empty', listagg(k, ',') within group (order by k) from t where v > any (select v from t where g=9) union all select 'neany', listagg(k, ',') within group (order by k) from t where v <> any (select v from t where g=0) union all select 'ltall3', listagg(k, ',') within group (order by k) from t where v < all (select v from t where g=2) order by op
+[{"OP":"eqall_empty","R":"1,2,3,4,5,6,7,8,9"},{"OP":"eqany","R":"1,2,5,8"},{"OP":"geall","R":""},{"OP":"gtany","R":"2,4,5,9"},{"OP":"gtany_empty","R":""},{"OP":"leany","R":"1,6,7,8"},{"OP":"ltall","R":"6,7"},{"OP":"ltall3","R":""},{"OP":"neall","R":"4,6,7,9"},{"OP":"neany","R":"2,4,5,6,7,9"}]
+
+> with s as (select column1 k, column2 g, parse_json(column3) v from values (1,0,'10'),(2,1,'"b"'),(3,0,null),(4,2,'null'),(5,1,'[1]')) select 'corr' op, listagg(k, ',') within group (order by k) r from s a where v >= all (select v from s b where b.g=a.g) union all select 'isnull', listagg(k, ',') within group (order by k) from s where (v = any (select v from s where g=0)) is null union all select 'const', listagg(k, ',') within group (order by k) from s where parse_json('10') = any (select v from s) order by op
+[{"OP":"const","R":"1,2,3,4,5"},{"OP":"corr","R":"4,5"},{"OP":"isnull","R":"2,3,4,5"}]
+
+> with s as (select column1 k, column2 g, parse_json(column3) v from values (1,0,'10'),(2,1,'"b"'),(3,0,null),(4,2,'null'),(5,1,'[1]')) select k, v > all (select v from s where g=1) a from s order by 1
+[{"A":false,"K":1},{"A":false,"K":2},{"A":null,"K":3},{"A":true,"K":4},{"A":false,"K":5}]
+
+> with a as (select 1 g, to_variant(10) v, 10 n), b as (select 2 g, to_variant(1) v, 1 n) select (select count(*) from a where v >= all (select max(v) from b where b.g=a.g)) x, (select count(*) from a where n >= all (select max(n) from b where b.g=a.g)) y
+[{"X":0,"Y":0}]
+snowmock: ERR SNOWMOCK-0001

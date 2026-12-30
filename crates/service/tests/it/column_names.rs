@@ -1,11 +1,11 @@
-//! A written list can't name a column `"$1"` (#1335), as recorded on Snowflake
-//! 2026-12-30.
+//! Names a written column list can't have: `"$1"` (#1335) and one name twice
+//! (#1409), as recorded on Snowflake 2026-12-30.
 
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, VirtualClock};
+use snowmock_core::{Timestamp, Value, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 
 #[test]
@@ -86,4 +86,85 @@ fn a_place_is_no_name_in_a_written_list() {
     ] {
         run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
+}
+
+#[test]
+fn a_table_has_no_column_twice() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql).map(|_| ()).map_err(|e| e.error);
+    run("create database d").unwrap();
+    run("create table t (x int)").unwrap();
+    for (sql, name) in [
+        ("create table n (a int, a int)", "A"),
+        ("create table n (a int, A text)", "A"),
+        // The first name that repeats one before it.
+        ("create table n (a int, b int, b int, a int)", "B"),
+        ("create temporary table n (a int, a int)", "A"),
+        (
+            "create transient table n (a int, a int) cluster by (a)",
+            "A",
+        ),
+        ("create or replace table t (a int, a int)", "A"),
+        ("create or replace table t (a int, a int) copy grants", "A"),
+        ("create table if not exists t (a int, a int)", "A"),
+        ("create table n (a int, a int) change_tracking = true", "A"),
+    ] {
+        let error = run(sql).unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str()),
+            ("002025", "42S21"),
+            "{sql}: {error}"
+        );
+        assert_eq!(
+            error.message,
+            format!("SQL compilation error:\nduplicate column name '{name}'"),
+            "{sql}"
+        );
+    }
+    // What Snowflake reports before the names.
+    for (sql, code) in [
+        ("create table t (a int, a int)", "002002"),
+        ("create table nowhere.n (a int, a int)", "002003"),
+        (
+            "create table if not exists nowhere.n (a int, a int)",
+            "002003",
+        ),
+        (
+            "create table n (a int, a int, primary key (nope))",
+            "000904",
+        ),
+        (
+            "create table n (a int default 1 autoincrement, a int)",
+            "002092",
+        ),
+    ] {
+        assert_eq!(run(sql).unwrap_err().code, code, "{sql}");
+    }
+    // The table that was to be replaced still stands, and names that differ
+    // in case are two.
+    run("select x from t").unwrap();
+    run("select * from n").unwrap_err();
+    run("create table n (\"a\" int, a int)").unwrap();
+    // It leaves an open transaction open.
+    run("begin").unwrap();
+    run("insert into t values (1)").unwrap();
+    run("create table m (a int, a int)").unwrap_err();
+    run("create or replace table t (a int, a int)").unwrap_err();
+    run("rollback").unwrap();
+    let count = svc.execute(&token, "select count(*) from t").unwrap().rows;
+    assert_eq!(
+        count[0][0],
+        Value::Number {
+            unscaled: 0,
+            scale: 0
+        }
+    );
 }

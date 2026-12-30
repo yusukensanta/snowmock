@@ -555,9 +555,10 @@ fn quoted_after(text: &str, from: usize) -> Option<Range<usize>> {
 /// Each clause is read from its own place on, from the last one to the first,
 /// so that one sees what is masked behind it. A reading stops reading where it
 /// meets one made before (`Seen`): a text of many lists that don't end would
-/// otherwise be read to its end once for each. A text made for it can still
-/// take quadratic time: lists that each mask something far behind them, or
-/// values joined with `||`, which stay and are read again.
+/// otherwise be read to its end once for each, and so would a long value joined
+/// with `||` ([`Joined`]). A text made for it can still take quadratic time:
+/// lists that each mask something far behind them, or that each read one long
+/// token, or a long run of tokens that stays for another reason.
 fn redact_clauses(text: &str) -> Option<String> {
     let upper = text.to_ascii_uppercase();
     if !upper.contains("STAGE") && !upper.contains("COPY") {
@@ -571,6 +572,7 @@ fn redact_clauses(text: &str) -> Option<String> {
     let mut kept = Tail::new(text);
     let mut seen = Seen::default();
     let mut unclosed = Unclosed::default();
+    let mut joined = Joined::default();
     let mut changed = false;
     for after in clauses {
         kept.reach(after);
@@ -588,7 +590,7 @@ fn redact_clauses(text: &str) -> Option<String> {
             continue;
         }
         let mut found = Vec::new();
-        let mut walk = Walk::new(&mut seen, list.len());
+        let mut walk = Walk::new(&mut seen, &mut joined, list.len());
         values(list, &mut code, 0, &mut found, &mut walk);
         found.retain(|(range, with)| {
             let value = &list[range.clone()];
@@ -603,6 +605,7 @@ fn redact_clauses(text: &str) -> Option<String> {
         }
         changed = true;
         unclosed.keep(list.len() - end);
+        joined.keep(list.len() - end);
         let mut masked = Vec::with_capacity(end);
         let mut done = 0;
         for (range, with) in found {
@@ -710,9 +713,23 @@ enum Exit {
     },
 }
 
+/// The runs without quotes that are joined with `||` or `+`: where each begins,
+/// and where it ends, counted as in [`Seen`]. Such a value stays, so a list
+/// that reaches one would otherwise read it to its end once more.
+#[derive(Default)]
+struct Joined(BTreeMap<usize, usize>);
+
+impl Joined {
+    /// Holds on to the runs that begin in the last `untouched` bytes alone.
+    fn keep(&mut self, untouched: usize) {
+        self.0.split_off(&(untouched + 1));
+    }
+}
+
 /// One reading, against what [`Seen`] holds.
 struct Walk<'a> {
     seen: Option<&'a mut Seen>,
+    joined: Option<&'a mut Joined>,
     len: usize,
     /// The places met whose list has not ended, and their depth.
     open: Vec<(usize, usize)>,
@@ -720,9 +737,10 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(seen: &'a mut Seen, len: usize) -> Self {
+    fn new(seen: &'a mut Seen, joined: &'a mut Joined, len: usize) -> Self {
         Self {
             seen: Some(seen),
+            joined: Some(joined),
             len,
             open: Vec::new(),
             met: Vec::new(),
@@ -733,6 +751,7 @@ impl<'a> Walk<'a> {
     fn once() -> Self {
         Self {
             seen: None,
+            joined: None,
             len: 0,
             open: Vec::new(),
             met: Vec::new(),
@@ -747,6 +766,31 @@ impl<'a> Walk<'a> {
         let known = seen.0.get(&left).copied();
         self.open.push((left, depth));
         known
+    }
+
+    /// The first run that is known to be a joined one and begins at `begin` or
+    /// behind it: where it begins and ends. It is asked for once and then
+    /// compared with, as a lookup for each token of a long run adds up.
+    fn joined_from(&self, begin: usize) -> Option<(usize, usize)> {
+        let runs = &self.joined.as_deref()?.0;
+        let (at, end) = runs.range(..=self.len - begin).next_back()?;
+        Some((self.len - at, self.len - end))
+    }
+
+    /// Forgets the run that begins at `begin`, which a reading has passed
+    /// inside a token: it would be passed again and again. Nothing but time
+    /// hangs on what is kept here.
+    fn forget_joined(&mut self, begin: usize) {
+        if let Some(joined) = self.joined.as_deref_mut() {
+            joined.0.remove(&(self.len - begin));
+        }
+    }
+
+    /// Notes that the run `from..to` is a joined one.
+    fn keep_joined(&mut self, from: usize, to: usize) {
+        if let Some(joined) = self.joined.as_deref_mut() {
+            joined.0.insert(self.len - from, self.len - to);
+        }
     }
 
     /// The list of `depth` has ended so.
@@ -1316,7 +1360,10 @@ fn value_of(
         && !is(at + 1, "|");
     if plain || key.secret && ![")", ",", ";"].iter().any(|m| is(at, m)) {
         let mut read = code;
-        let (value, last) = bare(text.as_bytes(), &mut read, at);
+        let mut once = Walk::once();
+        let Bare::Value(value, last) = bare(text.as_bytes(), &mut read, at, &mut once) else {
+            unreachable!("only a reading that is seen again knows of joined runs")
+        };
         found.push((value, HIDDEN_WORD));
         return Some(last + 1);
     }
@@ -1549,10 +1596,18 @@ fn values(
             }
             Some(_) if !value => {}
             _ => {
-                let (bare, last) = bare(text, code, i);
-                found.push((bare, HIDDEN_WORD));
-                i = last;
                 value = false;
+                match bare(text, code, i, walk) {
+                    Bare::Value(range, last) => {
+                        found.push((range, HIDDEN_WORD));
+                        i = last;
+                    }
+                    Bare::Joined(end) => {
+                        code.jump(end);
+                        i = 0;
+                        continue;
+                    }
+                }
             }
         }
         i += 1;
@@ -1561,12 +1616,27 @@ fn values(
     i
 }
 
+/// A value without quotes, as [`bare`] reads it.
+enum Bare {
+    /// Its range and the index of its last token.
+    Value(Range<usize>, usize),
+    /// It is joined from parts, so it stays; where it ends.
+    Joined(usize),
+}
+
 /// A value without quotes, which starts at `from` and goes on to a space, a
-/// comma or a `)`: its range and the index of its last token.
-fn bare(text: &[u8], code: &mut impl Code, from: usize) -> (Range<usize>, usize) {
+/// comma or a `)`.
+fn bare(text: &[u8], code: &mut impl Code, from: usize, walk: &mut Walk) -> Bare {
     let Some(first) = code.get(from) else {
-        return (text.len()..text.len(), from);
+        return Bare::Value(text.len()..text.len(), from);
     };
+    let start = first.range.start;
+    let mut ahead = walk.joined_from(start);
+    if let Some((at, end)) = ahead
+        && at == start
+    {
+        return Bare::Joined(end);
+    }
     let mut end = first.range.end;
     let mut last = from;
     while let Some(next) = code.get(last + 1) {
@@ -1575,10 +1645,26 @@ fn bare(text: &[u8], code: &mut impl Code, from: usize) -> (Range<usize>, usize)
         if next.range.start != end || ends {
             break;
         }
+        while let Some((at, _)) = ahead
+            && at < next.range.start
+        {
+            walk.forget_joined(at);
+            ahead = walk.joined_from(next.range.start);
+        }
+        if let Some((at, end)) = ahead
+            && at == next.range.start
+        {
+            walk.keep_joined(start, end);
+            return Bare::Joined(end);
+        }
         end = next.range.end;
         last += 1;
     }
-    (first.range.start..end, last)
+    let value = &text[start..end];
+    if find_in(value, b"||").is_some() || find_in(value, b" + ").is_some() {
+        walk.keep_joined(start, end);
+    }
+    Bare::Value(start..end, last)
 }
 
 #[cfg(test)]
@@ -2160,6 +2246,34 @@ mod tests {
                 "copy into t encryption = (k=a||b c=d + e f=$$g$$ h=\"i\")",
                 "copy into t encryption = (k=MASKED c=MASKED + MASKED f=$$********$$ h=MASKED)",
             ),
+            (
+                "create task t as select stage credentials=(k=||credentials=(k=||credentials=(k=||x",
+                "create task t as select stage credentials=(k=||credentials=(k=||credentials=(k=||x",
+            ),
+            (
+                "create task t as select stage credentials=(k=||credentials=(k=|| , j='v') x",
+                "create task t as select stage credentials=(k=||credentials=(k=|| , j='********') x",
+            ),
+            (
+                "create task t as select stage credentials=(k=a||b credentials=(k=c||d) , j=e)",
+                "create task t as select stage credentials=(k=a||b credentials=(k=c||d) , j=MASKED)",
+            ),
+            (
+                "create task t as select stage credentials=(k=credentials=(k=||x , j='v' ; z=1",
+                "create task t as select stage credentials=(k=credentials=(k=||x , j='********' ; z=1",
+            ),
+            (
+                "create task t as select stage credentials=(k=xcredentials=(k=||\"a b\"credentials=(k=||y) , j=w",
+                "create task t as select stage credentials=(k=xcredentials=(k=||\"a b\"credentials=(k=||y) , j=w",
+            ),
+            (
+                "create task t as select stage credentials=(k=||credentials=(k='v')||z , j=1",
+                "create task t as select stage credentials=(k=||credentials=(k='********')||z , j=1",
+            ),
+            (
+                "create task t as select stage credentials=(k=z\"a + b\"credentials=(k=1,j=2)",
+                "create task t as select stage credentials=(k=z\"a + b\"credentials=(k=MASKED,j=MASKED)",
+            ),
         ] {
             assert_eq!(redact_stored(text), kept, "{text}");
         }
@@ -2177,6 +2291,7 @@ mod tests {
             "credentials=(/* ",
             "credentials=(-- ",
             "credentials=(k='",
+            "credentials=(k=||",
         ] {
             let sql = format!("{head}{}", unit.repeat(1_000_000 / unit.len()));
             let kept = redact(&sql);
