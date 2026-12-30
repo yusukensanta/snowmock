@@ -171,6 +171,20 @@ pub use session::{SessionChange, SessionValue};
 pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
 pub use set_cells::{SET_CELL, mark_set_branches};
 pub use stage::{changes_rows_of_a_table, first_word};
+
+/// Whether `text` has a `$n`: not one in a string, a quoted name or a comment.
+/// A text that can't be read into words has none.
+#[must_use]
+pub fn writes_a_place(text: &str) -> bool {
+    literals::Tokenizer::new(text)
+        .tokenize()
+        .is_ok_and(|tokens| {
+            tokens.iter().any(|token| {
+                matches!(token, sqlparser::tokenizer::Token::Placeholder(name)
+                if staged::number(name).is_some())
+            })
+        })
+}
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use stored::{

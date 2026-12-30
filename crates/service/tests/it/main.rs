@@ -75,6 +75,7 @@ mod parse_ip;
 mod percentile_over;
 mod pipe;
 mod pivot_names;
+mod positions_in_functions;
 mod qualify;
 mod recorded;
 mod recorded_calls;
