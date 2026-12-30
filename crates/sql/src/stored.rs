@@ -304,7 +304,12 @@ fn read_policy(mut c: Cursor<'_>) -> Result<PolicyClauses, Clause> {
         // A body can be more than the parser reads, so it stays as written
         // where no clause follows it.
         let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) else {
-            break;
+            // But no `KEY = (...)`, which can be credentials.
+            c.pos = opening(&c, from, to).unwrap_or(from).saturating_sub(2);
+            match c.word_at(0) {
+                Some(key) if c.pos > from && c.peek_at(1) == Some(&Token::Eq) => return Err(key),
+                _ => break,
+            }
         };
         c.pos += 2;
         match (key.as_str(), c.word_at(0).as_deref()) {
@@ -358,15 +363,10 @@ fn lists_tags(mut c: Cursor<'_>, end: usize) -> bool {
     }
 }
 
-/// Where the text between `from` and the cursor, which is at its end, stops when
-/// `[WITH] TAG (...)` is left out behind it.
-fn before_tags(c: &mut Cursor<'_>, from: usize) -> usize {
-    let end = c.pos;
-    c.pos = end.saturating_sub(1);
-    if c.peek() != Some(&Token::RParen) {
-        return end;
-    }
-    c.pos = end;
+/// Where the bracket opens that closes in front of `to`, if one does.
+fn opening(c: &Cursor<'_>, from: usize, to: usize) -> Option<usize> {
+    let mut c = c.clone();
+    c.pos = to;
     let mut depth = 0_usize;
     while c.pos > from {
         c.pos -= 1;
@@ -376,9 +376,20 @@ fn before_tags(c: &mut Cursor<'_>, from: usize) -> usize {
             _ => {}
         }
         if depth == 0 {
-            break;
+            return (c.pos + 1 < to).then_some(c.pos);
         }
     }
+    None
+}
+
+/// Where the text between `from` and the cursor, which is at its end, stops when
+/// `[WITH] TAG (...)` is left out behind it.
+fn before_tags(c: &mut Cursor<'_>, from: usize) -> usize {
+    let end = c.pos;
+    let Some(open) = opening(c, from, end) else {
+        return end;
+    };
+    c.pos = open;
     let listed = lists_tags(c.clone(), end);
     let mut start = c.pos.saturating_sub(1);
     c.pos = start;
@@ -445,6 +456,12 @@ mod tests {
             ("{*} = tag(v)", "{*} = tag(v)", None, false),
             ("arr[0:1] || tag end", "arr[0:1] || tag end", None, false),
             ("(v)", "(v)", None, false),
+            (
+                "v = (select max(a) from t)",
+                "v = (select max(a) from t)",
+                None,
+                false,
+            ),
         ] {
             let want = (body.to_string(), comment.map(str::to_string), exempt);
             assert_eq!(behind(text), Ok(want), "{text}");
@@ -455,6 +472,8 @@ mod tests {
     fn clauses_that_a_policy_does_not_have_are_named() {
         for (text, clause) in [
             ("true with = 1", "WITH"),
+            ("v credentials = (aws_key_id = 'a')", "CREDENTIALS"),
+            ("v password = 'a'", "PASSWORD"),
             ("v comment = 'a' comment = 'b'", "COMMENT"),
             ("v, comment = 'b'", ","),
             ("v = 'a', comment = 'b'", ","),
