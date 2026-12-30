@@ -310,6 +310,34 @@ impl Session {
     }
 }
 
+/// The statements to run one by one, when `MULTI_STATEMENT_COUNT` asks for several:
+/// `None` for a request that runs as one statement, as each does with the default of 1.
+/// `0` takes any number; another count must be the number that there is. A lone
+/// statement is held to the count of its request only: one of the session would refuse
+/// also the `ALTER SESSION` that sets it back.
+fn parts(session: &Session, sql: &str, mode: Mode) -> SfResult<Option<Vec<String>>> {
+    const NAME: &str = "MULTI_STATEMENT_COUNT";
+    let count = snowmock_catalog::parameters::effective(&session.parameters, NAME)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1);
+    if count == 1 || mode != Mode::Execute {
+        return Ok(None);
+    }
+    let parts = snowmock_sql::script::statements(sql);
+    let asked = parts.len() > 1 || session.overridden.contains_key(NAME);
+    if count != 0 && parts.len() != count && asked && !parts.is_empty() {
+        return Err(SfError::new(
+            "000008",
+            "0A000",
+            format!(
+                "Actual statement count {} did not match the desired statement count {count}.",
+                parts.len()
+            ),
+        ));
+    }
+    Ok(Some(parts).filter(|parts| parts.len() > 1))
+}
+
 /// The effective `TIMEZONE` among session-level `parameters`: the value sent
 /// at login or set by `ALTER SESSION`, or the default.
 pub(crate) fn time_zone(parameters: &BTreeMap<String, String>) -> String {
@@ -402,6 +430,8 @@ pub struct Column {
 pub enum StatementKind {
     /// A query (`SELECT`).
     Select,
+    /// A request of several statements.
+    Multi,
     /// `INSERT`.
     Insert,
     /// `UPDATE`.
@@ -610,6 +640,9 @@ pub struct QueryOutcome {
     /// For a `PUT` or a `GET`: the transfer the driver is to make. The statement has no rows of its own then; the driver reports
     /// what it transferred.
     pub transfer: Option<Transfer>,
+    /// For a request of several statements: the query id and the kind of each, whose
+    /// results are read by their ids. Empty otherwise.
+    pub statements: Vec<(String, StatementKind)>,
 }
 
 /// Whether a statement runs or is only described (see [`Service::describe`]).
@@ -626,6 +659,9 @@ pub struct QueryError {
     pub error: SfError,
     /// Id of the failed query, when one was assigned.
     pub query_id: Option<String>,
+    /// Whether statements of the same request ran before the one that failed, so that
+    /// running the request again would change something twice.
+    pub after_others: bool,
 }
 
 impl From<SfError> for QueryError {
@@ -633,6 +669,7 @@ impl From<SfError> for QueryError {
         Self {
             error,
             query_id: None,
+            after_others: false,
         }
     }
 }
@@ -1195,6 +1232,7 @@ impl Service {
         let failed = |error| QueryError {
             error,
             query_id: Some(id.to_string()),
+            after_others: false,
         };
         let status = self.query_status(token, id)?;
         if let Some(QueryStatus::Failed(error)) = status {
@@ -1226,6 +1264,7 @@ impl Service {
             output_formats: output_formats(&session.parameters),
             autocommit: session.autocommit(),
             transfer: None,
+            statements: kept.statements.clone(),
         })
     }
 
@@ -1475,7 +1514,15 @@ impl Service {
             .map_err(|error| self.failed_early(session, error, mode))
             .and_then(|()| {
                 self.start_timeout(session, &admitted.cancel);
-                let done = self.run_in(session, turn, sql, binds, staged_at, mode);
+                let done = match parts(session, sql, mode) {
+                    Ok(None) => self.run_in(session, turn, sql, binds, staged_at, mode),
+                    Ok(Some(parts)) => {
+                        // Each takes the turn that it needs itself.
+                        drop(turn);
+                        self.run_parts(session, &parts, binds, staged_at)
+                    }
+                    Err(error) => Err(self.failed_early(session, error, mode)),
+                };
                 session.restore_parameters();
                 done
             });
@@ -1489,6 +1536,82 @@ impl Service {
             }
             failed
         })
+    }
+
+    /// Runs the statements of a request of several, one after the other, each as a
+    /// statement of its own with a query id of its own. The first that fails ends the
+    /// request with its error; what the ones before it did stays.
+    fn run_parts(
+        &self,
+        session: &mut Session,
+        parts: &[String],
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+    ) -> Result<QueryOutcome, QueryError> {
+        let query_id = session.next_id.take().unwrap_or_else(new_query_id);
+        let refused = |what: &str| QueryError {
+            error: SfError::not_supported(what),
+            query_id: Some(query_id.clone()),
+            after_others: false,
+        };
+        if !binds.is_empty() || staged_at.is_some() {
+            return Err(refused("bind variables in a request of several statements"));
+        }
+        let moves_files = |part: &String| {
+            let word = snowmock_sql::first_word(part);
+            matches!(word.as_deref(), Some("PUT" | "GET"))
+        };
+        if parts.iter().any(moves_files) {
+            return Err(refused("PUT or GET in a request of several statements"));
+        }
+        let mut statements = Vec::with_capacity(parts.len());
+        let ran = parts.iter().try_for_each(|part| {
+            let out = self.run_in(session, None, part, binds, None, Mode::Execute)?;
+            statements.push((out.query_id, out.kind));
+            Ok::<(), QueryError>(())
+        });
+        if let Err(failed) = ran {
+            let failed = Err(QueryError {
+                error: failed.error,
+                query_id: Some(query_id),
+                after_others: !statements.is_empty(),
+            });
+            self.keep_parent(session, &failed);
+            return failed;
+        }
+        let status = "Multiple statements executed successfully.";
+        let done = Ok(QueryOutcome {
+            query_id,
+            kind: StatementKind::Multi,
+            columns: vec![Column {
+                name: "multiple statement execution".to_string(),
+                ty: SfType::Varchar {
+                    length: 134_217_728,
+                },
+                nullable: false,
+            }],
+            rows: vec![vec![Value::text(status)]],
+            context: session.context.clone(),
+            finished_at: self.clock.now(),
+            scan: None,
+            bind_count: 0,
+            array_bind_supported: false,
+            time_zone: session.time_zone(),
+            output_formats: output_formats(&session.parameters),
+            autocommit: session.autocommit(),
+            transfer: None,
+            statements,
+        });
+        self.keep_parent(session, &done);
+        done
+    }
+
+    /// Keeps the answer of a request of several statements, whose status and result a
+    /// driver that didn't wait asks for by its id. It is no statement of the session:
+    /// `LAST_QUERY_ID` is that of the last one.
+    fn keep_parent(&self, session: &mut Session, done: &Result<QueryOutcome, QueryError>) {
+        self.results.keep(session, done, self.clock.now());
+        session.queries.pop();
     }
 
     /// Gives the statement that begins the time that `STATEMENT_TIMEOUT_IN_SECONDS`
@@ -1668,6 +1791,7 @@ impl Service {
         let failed = QueryError {
             error,
             query_id: Some(session.next_id.take().unwrap_or_else(new_query_id)),
+            after_others: false,
         };
         if mode == Mode::Execute {
             let failed = Err(failed.clone());
@@ -1859,6 +1983,7 @@ impl Service {
         let with_id = |error: SfError| QueryError {
             error,
             query_id: Some(query_id.clone()),
+            after_others: false,
         };
         // Parses the text once more if it has placeholders, so while a large
         // statement has its turn, and before the compiled one is held (#1227).
@@ -1954,6 +2079,7 @@ impl Service {
             output_formats: output_formats(&s.parameters),
             autocommit: s.autocommit(),
             transfer,
+            statements: Vec::new(),
         })
     }
 }

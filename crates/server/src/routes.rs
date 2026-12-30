@@ -304,7 +304,7 @@ fn settle(
 ) {
     if can_run_again(describe_only, outcome) {
         held.forget(request);
-    } else if outcome.is_err() {
+    } else if outcome.as_ref().is_err_and(|failed| !failed.after_others) {
         held.failed(request, id);
     }
 }

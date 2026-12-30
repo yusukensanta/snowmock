@@ -90,7 +90,7 @@ pub(crate) fn body_start(tokens: &[impl AsToken]) -> Option<usize> {
 }
 
 /// Whether the word at `at` is a `BEGIN` of a block, not of a transaction.
-fn opens_block(tokens: &[impl AsToken], at: usize) -> bool {
+pub(crate) fn opens_block(tokens: &[impl AsToken], at: usize) -> bool {
     word(tokens, at) == "BEGIN"
         && at + 1 < tokens.len()
         && !is_semicolon(tokens, at + 1)

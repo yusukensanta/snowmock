@@ -53,6 +53,7 @@ mod like_over_booleans;
 mod long_chains;
 mod long_values;
 mod merge;
+mod multi_statement;
 mod nan;
 mod nested_set_types;
 mod number_conversions;

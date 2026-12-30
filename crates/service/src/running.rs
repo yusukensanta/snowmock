@@ -139,6 +139,7 @@ impl Admitted {
         QueryError {
             error,
             query_id: Some(self.query_id.clone()),
+            after_others: false,
         }
     }
 }
