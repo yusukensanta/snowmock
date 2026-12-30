@@ -51,6 +51,7 @@ mod execute_immediate;
 mod explain;
 mod first_branch;
 mod flatten;
+mod from_values;
 mod functions;
 mod generic;
 mod getnextval;
