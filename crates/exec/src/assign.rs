@@ -35,6 +35,9 @@ pub struct Target {
     /// statement, which a semi-structured column reads as JSON (recorded
     /// 2026-12-27).
     pub constants: Vec<usize>,
+    /// Whether the lengths of its text columns are those of the query, as in a
+    /// `CREATE TABLE ... AS SELECT` without types.
+    pub lengths_of_query: bool,
 }
 
 impl From<Vec<ColumnSpec>> for Target {
@@ -44,6 +47,7 @@ impl From<Vec<ColumnSpec>> for Target {
             columns,
             defines: false,
             constants: Vec::new(),
+            lengths_of_query: false,
         }
     }
 }
@@ -366,6 +370,19 @@ pub(crate) fn failed(table: &str, column: &str, mut error: SfError) -> SfError {
 }
 
 impl Target {
+    /// Whether `value`, longer than the `length` of its column, goes there all
+    /// the same: `LOWER` makes `'İ'` two characters and keeps the length of its
+    /// argument, and Snowflake doesn't check a value whose type fits (recorded
+    /// 2026-12-30, #291). `field` is that of the query's column.
+    fn lowered(&self, field: &Field, value: &str, length: usize) -> bool {
+        let of_query = field.metadata().get(sized::LENGTH);
+        let fits = of_query.and_then(|n| n.parse::<usize>().ok());
+        // The dot above that a lower-case `İ` adds.
+        let grown = value.matches("i\u{307}").count();
+        (self.lengths_of_query || fits.is_some_and(|n| n <= length))
+            && value.chars().count().saturating_sub(grown) <= length
+    }
+
     /// `error` as Snowflake reports it for a value of `column`.
     fn failed(&self, column: &ColumnSpec, error: SfError) -> SfError {
         failed(&self.table, &column.name, error)
@@ -451,7 +468,7 @@ impl Target {
                 .as_string::<i32>()
                 .iter()
                 .flatten()
-                .find(|s| s.chars().count() > length)
+                .find(|s| s.chars().count() > length && !self.lowered(field, s, length))
             {
                 let error = SfError::new(
                     "100078",
@@ -811,6 +828,7 @@ mod tests {
             columns: cells.iter().map(|(ty, _, _)| column(*ty)).collect(),
             defines: false,
             constants: Vec::new(),
+            lengths_of_query: false,
         };
         let values: Vec<ArrayRef> = cells.iter().map(|(_, v, _)| Arc::clone(v)).collect();
         let texts: Vec<&str> = cells.iter().map(|(_, _, text)| *text).collect();
