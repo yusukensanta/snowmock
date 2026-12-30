@@ -778,14 +778,10 @@ invalid identifier 'LEVEL'
 
 > select id, level from ~t where level = 2 start with id = 1 connect by parent = prior id
 [{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2}]
-snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
-invalid identifier 'LEVEL'
 
 > select id, level from ~lw where level = 98 start with id = 1 connect by parent = prior id
 ERR 2025 42S21 SQL compilation error:
 duplicate column name 'LEVEL'
-snowmock: ERR 904 42000 SQL compilation error: error line 1 at position 0
-invalid identifier 'LEVEL'
 
 > select id, level from ~t start with id = 1 connect by upper(parent::varchar) = lower(prior id::varchar) and length(prior name) > 0 order by id
 [{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
@@ -1240,3 +1236,18 @@ snowmock: ERR SNOWMOCK-0001
 
 > with dp as (select id, parent, k as month from ~p) select id, month + 1 as month from dp where datediff(month, '2020-01-01'::date, '2020-02-01'::date) = 1 and id < 3 start with id = 1 connect by parent = prior id order by 1
 [{"ID":1,"MONTH":11},{"ID":2,"MONTH":21}]
+
+> CREATE TABLE ~lvl (id INT, parent INT, name VARCHAR(10))
+ok
+
+> INSERT INTO ~lvl VALUES (1,NULL,'root'),(2,1,'a'),(3,1,'b'),(4,2,'c'),(5,3,'d'),(6,4,'e')
+[{"#rows inserted":6}]
+
+> select id, level + 10 as level from ~lvl where level = 12 start with id = 1 connect by parent = prior id order by 1
+[{"ID":2,"LEVEL":12},{"ID":3,"LEVEL":12}]
+
+> select id, level from ~lvl where level > 1 and level < 4 and name <> 'b' or id = 1 start with id = 1 connect by parent = prior id order by 1
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3}]
+
+> select id, iff(level > 1, 'x', 'y') k, level from ~lvl where level = 3 or k = 'y' start with id = 1 connect by parent = prior id order by 1
+[{"ID":1,"K":"y","LEVEL":1},{"ID":4,"K":"x","LEVEL":3},{"ID":5,"K":"x","LEVEL":3}]

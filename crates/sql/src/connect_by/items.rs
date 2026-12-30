@@ -152,6 +152,34 @@ impl VisitorMut for Priors<'_> {
     }
 }
 
+/// Marks each `LEVEL` of `WHERE` that no table's name stands before, outside the
+/// queries in it, which have their own. An item of the list has that name.
+pub(super) fn mark_level(selection: &mut Expr) {
+    struct Level(usize);
+    impl VisitorMut for Level {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.0 == 0
+                && let Expr::Identifier(id) = expr
+                && canonical(id) == LEVEL
+            {
+                id.value = format!("{HIDDEN_COLUMN}{LEVEL}");
+                id.quote_style = id.quote_style.or(Some('"'));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = VisitMut::visit(selection, &mut Level(0));
+}
+
 /// `condition` with each `PRIOR` of an item's name reading the item.
 pub(super) fn read_priors(condition: &mut Expr, items: &[Item], table: &str) -> SfResult<()> {
     if items.is_empty() {

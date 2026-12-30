@@ -1563,6 +1563,25 @@ fn recursion(
     Ok(recursion)
 }
 
+/// Whether `WHERE` reads the list's item named `LEVEL`, and `000904` for a
+/// `LEVEL` there that it can't read.
+fn level_of_the_list(select: &Select, items: &[SelectItem], joined: bool) -> SfResult<bool> {
+    // `LEVEL` in `WHERE` is the table's column, or unknown, which the engine
+    // finds. Beside a list that reads the level, Snowflake reads the list's
+    // item named `LEVEL` there, whatever it is, and fails with `000904` without
+    // one (recorded 2026-12-30).
+    if !(select.selection.iter().any(reads_level) && items.iter().any(reads_level_column)) {
+        return Ok(false);
+    }
+    // Over a join the tables' columns aren't known, and a column `LEVEL` of one
+    // of them is `002025`.
+    let named = |i| name_of(i).is_some_and(|name| name == LEVEL);
+    if joined || !items.iter().any(named) {
+        return Err(invalid(LEVEL));
+    }
+    Ok(true)
+}
+
 /// Writes `query`, a SELECT with `CONNECT BY`, as a recursion.
 fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()> {
     let SetExpr::Select(select) = &*query.body else {
@@ -1635,12 +1654,7 @@ fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()
         })
         .collect::<SfResult<Vec<_>>>()?;
     let sorted_around = check_order(query, &items)?;
-    // `LEVEL` in `WHERE` is the table's column, or unknown, which the engine
-    // finds. Snowflake also reads the list's `LEVEL` there, or fails with
-    // `002025` beside a column of that name, which can't be told apart here.
-    if select.selection.iter().any(reads_level) && items.iter().any(reads_level_column) {
-        return Err(invalid(LEVEL));
-    }
+    let level_in_where = level_of_the_list(&select, &items, joined)?;
     exclude(&mut items, &carried);
 
     let mut condition = condition;
@@ -1649,6 +1663,11 @@ fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()
     let mut body = select;
     if let Some(selection) = &mut body.selection {
         items::mark_where(selection, &renaming, &table.alias)?;
+        // The item's name is marked as others are, to be `002025` beside a
+        // column of the table.
+        if level_in_where {
+            items::mark_level(selection);
+        }
     }
     body.projection = items;
     body.connect_by = Vec::new();
