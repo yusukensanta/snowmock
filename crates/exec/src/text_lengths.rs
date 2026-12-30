@@ -16,6 +16,7 @@
 //! | hashes and encodings | [`crate::encodings::length`] |
 //! | `TO_CHAR` | 134217728 |
 //! | `GREATEST`, `LEAST` | the longest argument's, as a `COALESCE` ([`crate::branches`]) |
+//! | `CASE`, `IFF`, `COALESCE`, `NVL`, `NVL2` | the longest branch's (#291) |
 //! | `NULLIF` | the same, but `VARCHAR(0)` for a `NULL` first argument |
 //! | `LPAD`, `RPAD`, `REPLACE`, `REPEAT`, `REGEXP_REPLACE`, `TRANSLATE` | 134217728 |
 //!
@@ -39,13 +40,13 @@ use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::Alias;
+use datafusion::logical_expr::expr::{Alias, Case};
 use datafusion::logical_expr::{
-    Aggregate, Expr, LogicalPlan, Operator, Projection, ScalarUDF, Values,
+    Aggregate, Expr, LogicalPlan, Operator, Projection, ScalarUDF, Values, lit,
 };
 
-use crate::outer_refs;
 use crate::widths::{self, Rule, Width};
+use crate::{iff, outer_refs, plan_widths, shift};
 
 /// The length of a result Snowflake gives no narrower bound.
 const UNBOUNDED: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
@@ -54,8 +55,15 @@ const UNBOUNDED: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
 const UNBOUNDED_BINARY: u32 = 67_108_864;
 
 /// `plan` with each string function's result length recorded, and with `lists`
-/// those of `VALUES` lists of constants ([`list_lengths`]).
-pub(crate) fn with_lengths(plan: LogicalPlan, lists: bool) -> Result<LogicalPlan> {
+/// those of `VALUES` lists of constants ([`list_lengths`]). With `conditionals`,
+/// each conditional of text is given its length again ([`conditional`]); a
+/// recursive step isn't, or one that returns itself grown would be as long as a
+/// string can be.
+pub(crate) fn with_lengths(
+    plan: LogicalPlan,
+    lists: bool,
+    conditionals: bool,
+) -> Result<LogicalPlan> {
     // A recursive step may grow past the anchor's length (see `plan_widths`).
     if plan.exists(|node| Ok(matches!(node, LogicalPlan::RecursiveQuery(_))))? {
         return Ok(plan);
@@ -73,7 +81,7 @@ pub(crate) fn with_lengths(plan: LogicalPlan, lists: bool) -> Result<LogicalPlan
                 let exprs = p
                     .expr
                     .into_iter()
-                    .map(|e| sized(&tag, e, &schema))
+                    .map(|e| sized(&tag, e, &schema, conditionals))
                     .collect();
                 LogicalPlan::Projection(Projection::try_new(exprs, p.input)?)
             }
@@ -94,11 +102,19 @@ pub(crate) fn with_lengths(plan: LogicalPlan, lists: bool) -> Result<LogicalPlan
                         // The set stays bare; its keys are tagged.
                         Expr::GroupingSet(_) if !grouping => e
                             .map_children(|key| {
-                                Ok(Transformed::yes(sized_if_safe(&tag, key, &schema)))
+                                Ok(Transformed::yes(sized_if_safe(
+                                    &tag,
+                                    key,
+                                    &schema,
+                                    conditionals,
+                                )))
                             })
                             .map(|t| t.data),
                         Expr::GroupingSet(_) => Ok(e),
-                        e => Ok(sized(&tag, e, &schema)),
+                        // A conditional has another length here than the one it
+                        // was planned with, and so would no longer be found.
+                        e if grouping => Ok(named(e, |e| with_tags(&tag, e, &schema, false))),
+                        e => Ok(sized(&tag, e, &schema, conditionals)),
                     })
                     .collect::<Result<_>>()?;
                 let calls = a
@@ -110,7 +126,7 @@ pub(crate) fn with_lengths(plan: LogicalPlan, lists: bool) -> Result<LogicalPlan
                         Expr::AggregateFunction(f)
                             if matches!(f.func.name(), "min" | "max" | "any_value") =>
                         {
-                            sized_if_safe(&tag, e, &schema)
+                            sized_if_safe(&tag, e, &schema, conditionals)
                         }
                         _ => e,
                     })
@@ -120,6 +136,7 @@ pub(crate) fn with_lengths(plan: LogicalPlan, lists: bool) -> Result<LogicalPlan
             LogicalPlan::Values(list) if lists => list_lengths(list)?,
             // A parent's schema is built from its inputs', so it is rebuilt
             // to carry the lengths up.
+            other if conditionals => plan_widths::as_wide(other.recompute_schema()?)?,
             other => other.recompute_schema()?,
         }))
     };
@@ -167,21 +184,40 @@ fn list_lengths(mut list: Values) -> Result<LogicalPlan> {
 /// [`sized`], but for an expression with `LOWER`, which can be longer than its
 /// argument (`'İ'` gives two characters): a `CREATE TABLE … AS` would refuse
 /// such a value where Snowflake takes it (recorded 2026-12-26).
-fn sized_if_safe(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema) -> Expr {
+fn sized_if_safe(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema, conditionals: bool) -> Expr {
     let lower = |e: &Expr| Ok(matches!(e, Expr::ScalarFunction(f) if f.name() == "lower"));
     if expr.exists(lower).unwrap_or(true) {
         return expr;
     }
-    sized(tag, expr, schema)
+    sized(tag, expr, schema, conditionals)
 }
 
-/// `expr` with each string function in it tagged, under the name it had.
-fn sized(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema) -> Expr {
-    let rewrite = |e: Expr| {
-        e.clone()
-            .transform_up(|node| Ok(tagged(tag, node, schema)))
-            .map_or((e, false), |t| (t.data, t.transformed))
-    };
+/// `expr` with each string function in it tagged and each conditional of text
+/// given its length if `conditionals`, under the name it had.
+fn sized(tag: &Arc<ScalarUDF>, expr: Expr, schema: &DFSchema, conditionals: bool) -> Expr {
+    named(expr, |e| with_tags(tag, e, schema, conditionals))
+}
+
+/// `expr` tagged, and whether that changed it. Conditionals are left as they
+/// are without `conditionals`.
+fn with_tags(
+    tag: &Arc<ScalarUDF>,
+    expr: Expr,
+    schema: &DFSchema,
+    conditionals: bool,
+) -> (Expr, bool) {
+    expr.clone()
+        .transform_up(|node| {
+            if conditionals && let Ok(Some(again)) = conditional(tag, &node, schema) {
+                return Ok(Transformed::yes(again));
+            }
+            Ok(tagged(tag, node, schema))
+        })
+        .map_or((expr, false), |t| (t.data, t.transformed))
+}
+
+/// `expr` rewritten, under the name it had.
+fn named(expr: Expr, rewrite: impl Fn(Expr) -> (Expr, bool)) -> Expr {
     match expr {
         Expr::Alias(Alias {
             expr,
@@ -221,6 +257,72 @@ fn tagged(tag: &Arc<ScalarUDF>, node: Expr, schema: &DFSchema) -> Transformed<Ex
         Ok(Some(width)) => Transformed::yes(widths::tag(tag, node, Some(width))),
         _ => Transformed::no(node),
     }
+}
+
+/// `node` with the length of its longest branch, if it is a `CASE`, `IFF`,
+/// `COALESCE`, `NVL` or `NVL2` of text. Those are typed while the statement is
+/// planned, when literals, string functions and `VALUES` lists don't have
+/// their lengths yet. `None` if it is no conditional that says a length.
+fn conditional(tag: &Arc<ScalarUDF>, node: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    // `IFF` has its length in a sized cast around its `CASE`, the others in a
+    // tag. A cast that was written is around neither.
+    let (value, iff, now) = match widths::tagged_length(node) {
+        Some((value, now)) => (value, false, now),
+        None => match node {
+            Expr::ScalarFunction(f) if f.name() == crate::sized::varchar_cast().name() => {
+                match f.args.as_slice() {
+                    [
+                        value @ Expr::Case(case),
+                        Expr::Literal(ScalarValue::Int64(Some(now)), _),
+                        ..,
+                    ] if is_iff(case) => (value, true, *now),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        },
+    };
+    let text = matches!(
+        value.type_of(schema)?,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+    );
+    if !text || matches!(value, Expr::Case(case) if shift::is_rewritten(case)) {
+        return Ok(None);
+    }
+    let Some(mut branches) = widths::branches(value) else {
+        return Ok(None);
+    };
+    let null = Expr::Literal(ScalarValue::Null, None);
+    if matches!(value, Expr::Case(case) if case.else_expr.is_none()) {
+        branches.push(&null);
+    }
+    let Some(Width::Text(length)) =
+        widths::widest(&branch_widths(&branches, schema)?, Rule::Conditional)
+    else {
+        return Ok(None);
+    };
+    // One that says it already stays as it is: a changed one has an alias.
+    if i64::from(length) == now {
+        return Ok(None);
+    }
+    Ok(Some(match node {
+        Expr::ScalarFunction(f) if iff => {
+            let mut f = f.clone();
+            if let Some(n) = f.args.get_mut(1) {
+                *n = lit(i64::from(length));
+            }
+            Expr::ScalarFunction(f)
+        }
+        _ => widths::tag(tag, value.clone(), Some(Width::Text(length))),
+    }))
+}
+
+/// Whether `case` is one that an `IFF` was planned as.
+fn is_iff(case: &Case) -> bool {
+    matches!(
+        case.when_then_expr.as_slice(),
+        [(when, _)] if matches!(&**when, Expr::ScalarFunction(f) if f.name() == iff::CONDITION)
+    )
 }
 
 /// The name and arguments of `expr`, if it is a call or `||`.

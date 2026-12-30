@@ -162,6 +162,31 @@ pub(crate) fn branches_cast(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
+/// `node`, over inputs already widened, with the lengths and scales that
+/// [`widest`] will give its columns, if it is a set operation or has a `LAG` or
+/// `LEAD`. Until then the engine gives a column one branch's, which can be
+/// narrower than the values.
+pub(crate) fn as_wide(node: LogicalPlan) -> Result<LogicalPlan> {
+    Ok(match node {
+        LogicalPlan::Union(union) => LogicalPlan::Union(Union {
+            schema: widened(&union.schema, |i| {
+                let inputs = union.inputs.iter();
+                inputs.map(|p| p.schema().field(i).as_ref()).collect()
+            })?,
+            inputs: union.inputs,
+        }),
+        LogicalPlan::Join(join) if set_operation(&join) => {
+            let schema = widened(&join.schema, |i| {
+                let (left, right) = (join.left.schema(), join.right.schema());
+                vec![left.field(i).as_ref(), right.field(i).as_ref()]
+            })?;
+            LogicalPlan::Join(Join { schema, ..join })
+        }
+        LogicalPlan::Window(window) => LogicalPlan::Window(window_widened(window)?),
+        other => other,
+    })
+}
+
 /// Whether `node` is one this pass rewrites.
 fn touched(node: &LogicalPlan) -> bool {
     match node {
