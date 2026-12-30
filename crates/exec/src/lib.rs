@@ -103,6 +103,7 @@ mod mixed_bytes;
 mod mixed_texts;
 mod names;
 mod nan;
+mod negated;
 mod now;
 mod null_args;
 mod number_format;
@@ -1607,6 +1608,8 @@ fn passes(
         .and_then(|p| as_text::exact_cells(p, columns, types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))
         .and_then(is_null::rewrite)
+        // Last: the steps before look for the comparisons themselves.
+        .and_then(negated::rewrite)
         .and_then(whole_counts::declare)
         .and_then(type_of::mark)
 }
