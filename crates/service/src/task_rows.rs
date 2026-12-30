@@ -1,6 +1,7 @@
 //! `SHOW TASKS` and `DESCRIBE TASK`, with Snowflake's columns (recorded
 //! 2026-12-27), and what `CREATE TASK` and `ALTER TASK ... SET` refuse of a
-//! task's predecessors. snowmock runs no task.
+//! task's predecessors and of `FINALIZE` (recorded 2026-12-30). snowmock runs
+//! no task.
 //!
 //! The predecessors, the condition and the body are read from the stored
 //! definition each time, so that nothing else has to be kept up with it.
@@ -83,6 +84,39 @@ pub(crate) fn shown(parts: &[&str]) -> String {
         }
     });
     parts.collect::<Vec<_>>().join(".")
+}
+
+/// `091469`: a finalizer has no task after it.
+pub(crate) fn finalizer_with_children(task: &ObjectKey) -> SfError {
+    SfError::new(
+        "091469",
+        "42601",
+        format!(
+            "Task {} cannot have children as a finalizer task.",
+            full_name(task)
+        ),
+    )
+}
+
+/// `091468`: a finalizer comes after no task.
+pub(crate) fn finalizer_with_predecessors(task: &ObjectKey) -> SfError {
+    SfError::new(
+        "091468",
+        "42601",
+        format!(
+            "Task {} cannot have predecessors as a finalizer task.",
+            full_name(task)
+        ),
+    )
+}
+
+/// `091470`: a finalizer has no schedule.
+fn scheduled_finalizer(task: &str) -> SfError {
+    SfError::new(
+        "091470",
+        "42601",
+        format!("Task {task} cannot have a schedule and be a finalizer task."),
+    )
 }
 
 fn quoted(text: &str) -> String {
@@ -274,8 +308,10 @@ impl CatalogExec<'_> {
             found.push((predecessor, written));
         }
         // A name that is taken is that error, which comes later (recorded).
-        if mode != CreateMode::Fail || self.store.object(key)?.is_none() {
-            self.check_root(key, properties, false)?;
+        let taken = mode == CreateMode::Fail && self.store.object(key)?.is_some();
+        if !taken {
+            let scheduled = properties.contains_key("SCHEDULE");
+            self.check_root(key, properties, scheduled, !found.is_empty(), false)?;
         }
         for (predecessor, written) in &found {
             if predecessor == key {
@@ -299,16 +335,97 @@ impl CatalogExec<'_> {
         if !found.is_empty() && properties.contains_key("SCHEDULE") {
             return Err(scheduled_and_after(&key.name));
         }
+        if taken {
+            return Ok(());
+        }
+        for (predecessor, _) in &found {
+            if self.is_finalizer(predecessor)? {
+                return Err(finalizer_with_children(predecessor));
+            }
+        }
+        // The task that is replaced is a root with a finalizer, and the new
+        // one is no root.
+        let non_root = !found.is_empty() || properties.contains_key("FINALIZE");
+        // An older version left `FINALIZE` of a dropped root: there is then
+        // nothing to replace.
+        let replaced = non_root && self.store.object(key)?.is_some();
+        if replaced && self.finalizer_of(key, key)?.is_some() {
+            return Err(SfError::new(
+                "091498",
+                "42601",
+                format!(
+                    "Cannot replace task {} with a non-root task because it has a finalizer \
+                     task. Please remove the finalizer task first.",
+                    full_name(key)
+                ),
+            ));
+        }
         Ok(())
     }
 
+    /// The tasks of the schema of `key`, or none where there is no such schema.
+    fn tasks_beside(&self, key: &ObjectKey) -> SfResult<Vec<CatalogObject>> {
+        let (database, schema) = (key.database.as_deref(), key.schema.as_deref());
+        let Some((d, s)) = database.zip(schema) else {
+            return Ok(Vec::new());
+        };
+        if self.store.schema(d, s)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.store.objects(&key.kind, database, schema)
+    }
+
+    /// The finalizer that `root` has, other than `but`.
+    pub(crate) fn finalizer_of(
+        &self,
+        root: &ObjectKey,
+        but: &ObjectKey,
+    ) -> SfResult<Option<ObjectKey>> {
+        let beside = self.tasks_beside(root)?;
+        let finalizes = |other: &&CatalogObject| {
+            other.key != *but
+                && other.properties.get("FINALIZE").is_some_and(|named| {
+                    !reads_two_ways(named, &beside)
+                        && root_named(named, &other.key, &beside)
+                            .is_some_and(|found| found.key == *root)
+                })
+        };
+        Ok(beside.iter().find(finalizes).map(|task| task.key.clone()))
+    }
+
+    /// Whether the task at `key` is the finalizer of a task beside it.
+    pub(crate) fn is_finalizer(&self, key: &ObjectKey) -> SfResult<bool> {
+        let beside = self.tasks_beside(key)?;
+        Ok(beside.iter().any(|task| {
+            task.key == *key
+                && task
+                    .properties
+                    .get("FINALIZE")
+                    .is_some_and(|named| root_named(named, key, &beside).is_some())
+        }))
+    }
+
+    /// Whether a task comes after the one at `key`.
+    fn has_followers(&self, key: &ObjectKey) -> SfResult<bool> {
+        let name = full_name(key);
+        for task in self.tasks_beside(key)? {
+            if task.key != *key && self.predecessor_names(&task)?.contains(&name) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// What `FINALIZE` of `key` refuses, in the order Snowflake looks (recorded
-    /// 2026-12-30). `altered` is an `ALTER`, which refuses a task that has a
-    /// finalizer of its own.
+    /// 2026-12-30). `scheduled` and `after` say what the task has, and
+    /// `altered` is an `ALTER`, which refuses a task that has a finalizer of
+    /// its own.
     fn check_root(
         &self,
         key: &ObjectKey,
         properties: &BTreeMap<String, String>,
+        scheduled: bool,
+        after: bool,
         altered: bool,
     ) -> SfResult<()> {
         let Some(named) = properties.get("FINALIZE") else {
@@ -343,18 +460,7 @@ impl CatalogExec<'_> {
                 ),
             ));
         };
-        // The finalizer that `task` has, other than the one of this statement.
-        let finalizer_of = |task: &ObjectKey| {
-            beside.iter().find(|other| {
-                other.key != *key
-                    && other.properties.get("FINALIZE").is_some_and(|named| {
-                        !reads_two_ways(named, &beside)
-                            && root_named(named, &other.key, &beside)
-                                .is_some_and(|root| root.key == *task)
-                    })
-            })
-        };
-        if altered && let Some(finalizer) = finalizer_of(key) {
+        if altered && let Some(finalizer) = self.finalizer_of(key, key)? {
             return Err(SfError::new(
                 "091788",
                 "55000",
@@ -362,7 +468,7 @@ impl CatalogExec<'_> {
                     "Task '{}' already has finalizer task '{}' and cannot itself be made a \
                      finalizer. Remove its finalizer first.",
                     full_name(key),
-                    full_name(&finalizer.key)
+                    full_name(&finalizer)
                 ),
             ));
         }
@@ -399,7 +505,13 @@ impl CatalogExec<'_> {
                 ),
             ));
         }
-        if finalizer_of(&root.key).is_some() {
+        if scheduled {
+            return Err(scheduled_finalizer(&shown(&[&key.name])));
+        }
+        if after {
+            return Err(finalizer_with_predecessors(key));
+        }
+        if self.finalizer_of(&root.key, key)?.is_some() {
             return Err(SfError::new(
                 "091472",
                 "42601",
@@ -408,6 +520,9 @@ impl CatalogExec<'_> {
                     shown(&[&root.key.name])
                 ),
             ));
+        }
+        if self.has_followers(key)? {
+            return Err(finalizer_with_children(key));
         }
         Ok(())
     }
@@ -452,17 +567,25 @@ impl CatalogExec<'_> {
             .is_some_and(|named| root_named(named, &task.key, &beside).is_some()))
     }
 
-    /// Refuses `ALTER TASK ... SET SCHEDULE` of a task with a predecessor, and
-    /// what `SET FINALIZE` refuses.
+    /// Refuses `ALTER TASK ... SET SCHEDULE` of a finalizer or of a task with
+    /// a predecessor, and what `SET FINALIZE` refuses.
     pub(crate) fn check_task_set(
         &self,
         task: &CatalogObject,
         properties: &BTreeMap<String, String>,
     ) -> SfResult<()> {
-        if task.key.kind == "TASK" {
-            self.check_root(&task.key, properties, true)?;
+        if task.key.kind != "TASK" {
+            return Ok(());
         }
-        let sets = task.key.kind == "TASK" && properties.contains_key("SCHEDULE");
+        let sets = properties.contains_key("SCHEDULE");
+        if properties.contains_key("FINALIZE") {
+            let scheduled = sets || task.properties.contains_key("SCHEDULE");
+            let after = !self.predecessor_names(task)?.is_empty();
+            self.check_root(&task.key, properties, scheduled, after, true)?;
+        }
+        if sets && self.is_finalizer(&task.key)? {
+            return Err(scheduled_finalizer(&shown(&[&task.key.name])));
+        }
         if sets && !self.predecessor_names(task)?.is_empty() {
             return Err(scheduled_and_after(&task.key.name));
         }
