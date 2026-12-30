@@ -231,6 +231,41 @@ fn names_a_place(query: &Query, quoted: bool) -> bool {
     .is_break()
 }
 
+/// The names that stand for the unqualified `$n` in `name`, over the joins of
+/// `frame`: `None` where they show no n-th column. `own` is whether the name
+/// sees all of them: not from a subquery, where a source can have the column's
+/// name too. Nor do the names in one of the sources see all of them.
+fn of_join(frame: &Frame, own: bool, name: &Ident, n: usize) -> SfResult<Option<Vec<Ident>>> {
+    let refused = |why: &str| {
+        SfError::not_supported(format!(
+            "'{}' over a join with USING or NATURAL{why}",
+            name.value
+        ))
+    };
+    let shown = frame
+        .shown
+        .as_ref()
+        .filter(|_| own && frame.limits.is_empty());
+    let Some(shown) = shown else {
+        return Err(refused(""));
+    };
+    let Some(column) = n.checked_sub(1).and_then(|at| shown.get(at)) else {
+        return Ok(None);
+    };
+    if column.taken {
+        return Err(refused(
+            ", of a column whose name an item of the SELECT has",
+        ));
+    }
+    let mut ids: Vec<Ident> = column.source.iter().cloned().collect();
+    ids.push(Ident::with_quote_and_span(
+        '"',
+        name.span,
+        column.name.clone(),
+    ));
+    Ok(Some(ids))
+}
+
 /// The `n` of a name `$n`.
 pub(crate) fn number(name: &str) -> Option<usize> {
     let digits = name.strip_prefix('$')?;
@@ -395,6 +430,165 @@ struct Frame {
     closed: bool,
     /// Whether a `USING` or `NATURAL` join makes columns of the sources one.
     merged: bool,
+    /// The columns that `*` then shows ([`joined`]), where they can be told.
+    shown: Option<Vec<Shown>>,
+}
+
+/// A column that the `*` over a join shows.
+#[derive(Clone)]
+struct Shown {
+    name: String,
+    /// The source to qualify it with, where its name alone won't do.
+    source: Option<Ident>,
+    /// Whether an item of the `SELECT` has its name ([`taken_names`]).
+    taken: bool,
+}
+
+/// The columns that `*` shows over the joins of `tables`, whose sources are
+/// `sources` in their order: the keys of each join, then the other columns of
+/// its left side, then those of its right side (recorded 2026-12-30, #743).
+/// The keys of a `NATURAL` join are in the order of the left side.
+///
+/// `None` wherever a column might not be the one that its name reads: a source
+/// whose columns aren't known or are renamed after its alias, two sources of one
+/// name, brackets around joins, another kind of join, a `$n` in an `ON`, a key
+/// whose name another column has too, and a join without keys after one with
+/// them, where Snowflake has `$n` as ambiguous.
+fn joined(tables: &TableWithJoins, sources: &[Source]) -> Option<Vec<Shown>> {
+    let columns = |source: &Source| match &source.columns {
+        Columns::Known(names) if !source.renamed && names.iter().all(|n| number(n).is_none()) => {
+            Some(
+                names
+                    .iter()
+                    .map(|name| Shown {
+                        name: name.clone(),
+                        source: source.name.clone(),
+                        taken: false,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+        _ => None,
+    };
+    if sources.len() != tables.joins.len() + 1 {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    if !sources
+        .iter()
+        .filter_map(|source| source.name.as_ref())
+        .all(|name| seen.insert(name.value.as_str()))
+    {
+        return None;
+    }
+    let mut shown = columns(sources.first()?)?;
+    // The keys so far: each is one column, which its name alone reads.
+    let mut merged: Vec<String> = Vec::new();
+    for (join, source) in tables.joins.iter().zip(&sources[1..]) {
+        let mut right = columns(source)?;
+        let plain = matches!(
+            join.join_operator,
+            JoinOperator::CrossJoin(_)
+                | JoinOperator::Join(_)
+                | JoinOperator::Inner(_)
+                | JoinOperator::Left(_)
+                | JoinOperator::LeftOuter(_)
+                | JoinOperator::Right(_)
+                | JoinOperator::RightOuter(_)
+                | JoinOperator::FullOuter(_)
+        );
+        if !plain {
+            return None;
+        }
+        if let Some(JoinConstraint::On(on)) = constraint(&join.join_operator)
+            && names_in(on)
+        {
+            return None;
+        }
+        let keys: Vec<String> = match constraint(&join.join_operator) {
+            Some(JoinConstraint::Using(names)) => {
+                names.iter().filter_map(|n| parts(n).pop()).collect()
+            }
+            Some(JoinConstraint::Natural) => shown
+                .iter()
+                .filter(|l| right.iter().any(|r| r.name == l.name))
+                .map(|l| l.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if keys.is_empty() && !merged.is_empty() {
+            return None;
+        }
+        let mut next: Vec<Shown> = keys
+            .iter()
+            .map(|name| Shown {
+                name: name.clone(),
+                source: None,
+                taken: false,
+            })
+            .collect();
+        shown.retain(|c| !keys.contains(&c.name));
+        right.retain(|c| !keys.contains(&c.name));
+        next.append(&mut shown);
+        next.append(&mut right);
+        shown = next;
+        merged.extend(keys);
+    }
+    for at in 0..shown.len() {
+        let name = shown[at].name.clone();
+        let alone = shown.iter().filter(|c| c.name == name).count() == 1;
+        if alone {
+            shown[at].source = None;
+        } else if merged.contains(&name) || shown[at].source.is_none() {
+            return None;
+        }
+    }
+    Some(shown)
+}
+
+/// Whether `on` names a column by its place.
+fn names_in(on: &Expr) -> bool {
+    visit_expressions(on, |expr| {
+        let id = match expr {
+            Expr::Identifier(id) => Some(id),
+            Expr::CompoundIdentifier(ids) => ids.last(),
+            _ => None,
+        };
+        if id.is_some_and(|id| number(&id.value).is_some()) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// The names that an item of `select` gives to something else than the column of
+/// that name. Such a name can read the item and not the column.
+fn taken_names(select: &Select) -> BTreeSet<String> {
+    let taken = select.projection.iter().filter_map(|item| match item {
+        SelectItem::ExprWithAlias { expr, alias }
+            if column_ref(expr).is_none_or(|column| column.value != alias.value) =>
+        {
+            Some(alias.value.clone())
+        }
+        _ => None,
+    });
+    taken.collect()
+}
+
+/// The `ON`, `USING` or `NATURAL` of a join.
+fn constraint(join: &JoinOperator) -> Option<&JoinConstraint> {
+    match join {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint) => Some(constraint),
+        _ => None,
+    }
 }
 
 impl Frame {
@@ -533,14 +727,7 @@ impl Merged {
             }
         }
         for join in &tables.joins {
-            let (JoinOperator::Join(constraint)
-            | JoinOperator::Inner(constraint)
-            | JoinOperator::Left(constraint)
-            | JoinOperator::LeftOuter(constraint)
-            | JoinOperator::Right(constraint)
-            | JoinOperator::RightOuter(constraint)
-            | JoinOperator::FullOuter(constraint)) = &join.join_operator
-            else {
+            let Some(constraint) = constraint(&join.join_operator) else {
                 continue;
             };
             match constraint {
@@ -946,12 +1133,25 @@ impl Resolver<'_> {
             }
             wildcards(select, &sources, &inputs, merged.using)?;
         }
+        let merged = merged.using || merged.natural;
+        let shown = match select.from.as_slice() {
+            [tables] if merged => joined(tables, &sources),
+            _ => None,
+        };
+        let taken = taken_names(select);
+        let shown = shown.map(|mut shown| {
+            for column in &mut shown {
+                column.taken = taken.contains(&column.name);
+            }
+            shown
+        });
         self.frames.push(Frame {
             sources,
             limits: Vec::new(),
             results: None,
             closed: false,
-            merged: merged.using || merged.natural,
+            merged,
+            shown,
         });
         self.check_items(select)
     }
@@ -1005,6 +1205,7 @@ impl Resolver<'_> {
         let special = field.is_some() || METADATA.contains(&name.value.as_str());
         let mut any = false;
         let mut lacking = false;
+        let innermost = self.frames.len().saturating_sub(1);
         for (at, frame) in self.frames.iter().enumerate().rev() {
             // After the SELECT, a name of the result comes first.
             if qualifier.is_none() && frame.results.iter().flatten().any(|r| *r == name.value) {
@@ -1018,11 +1219,11 @@ impl Resolver<'_> {
             any |= !sources.is_empty();
             // The places are those of the columns that `*` shows (recorded
             // 2026-12-26).
-            if frame.merged && qualifier.is_none() && field.is_some() {
-                return Err(SfError::not_supported(format!(
-                    "'{}' over a join with USING or NATURAL",
-                    name.value
-                )));
+            if let Some(n) = field.filter(|_| frame.merged && qualifier.is_none()) {
+                match of_join(frame, at == innermost, name, n)? {
+                    Some(ids) => return Ok(Some(ids)),
+                    None => continue,
+                }
             }
             let source = if let Some(q) = qualifier {
                 let Some(source) = sources.iter().find(|s| s.is(&q.value)) else {
@@ -1389,6 +1590,7 @@ impl VisitorMut for Resolver<'_> {
                 results: Some(names.clone()),
                 closed: true,
                 merged: false,
+                shown: None,
             });
         }
         ControlFlow::Continue(())
