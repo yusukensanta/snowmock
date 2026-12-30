@@ -28,6 +28,11 @@ impl CatalogExec<'_> {
                 *mode != CreateMode::Replace && self.store.schema(&database, &schema)?.is_some()
             }
             // A name written twice fails, whatever stands (recorded 2026-12-30).
+            create @ Compiled::CreateTable {
+                mode: CreateMode::Fail,
+                or_alter: true,
+                ..
+            } => self.alters_nothing(create),
             Compiled::CreateTable {
                 name,
                 mode,

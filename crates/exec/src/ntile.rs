@@ -19,9 +19,10 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Literal, lit};
-use snowmock_core::SfError;
+use snowmock_core::{SfError, SfType};
 
-use crate::int_args;
+use crate::variant::Kind;
+use crate::{int_args, mixed_bytes, now, sf_type_of, sized};
 
 /// `NTILE` as this module reads its argument, in place of the engine's.
 pub(crate) fn function() -> WindowUDF {
@@ -54,6 +55,22 @@ fn buckets(value: &ScalarValue) -> Result<i64> {
         return Err(DataFusionError::External(Box::new(error)));
     }
     Ok(count)
+}
+
+/// The type of `n` as Snowflake names it, if no number is read from it. A
+/// `VARIANT` is left to the engine.
+fn refused(n: &Field) -> Option<String> {
+    let ty = n.data_type();
+    if let Some(kind) = Kind::of(ty) {
+        return matches!(kind, Kind::Array | Kind::Object).then(|| kind.sf_type().to_string());
+    }
+    let ty = sf_type_of(ty).ok()?;
+    let ty = sized::with_length(now::with_scale(ty, n), n);
+    (!matches!(
+        ty,
+        SfType::Number { .. } | SfType::Float | SfType::Varchar { .. }
+    ))
+    .then(|| ty.to_string())
 }
 
 impl WindowUDFImpl for Ntile {
@@ -90,6 +107,13 @@ impl WindowUDFImpl for Ntile {
     }
 
     fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> {
+        // Snowflake refuses these when it compiles the statement, also over no
+        // rows.
+        if let [n] = args.input_fields()
+            && let Some(name) = refused(n)
+        {
+            return Err(mixed_bytes::invalid_arguments("NTILE", &name));
+        }
         self.inner.inner().field(args)
     }
 

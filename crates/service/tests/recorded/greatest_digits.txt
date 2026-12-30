@@ -1,0 +1,63 @@
+> SELECT SYSTEM$TYPEOF(GREATEST(1,2,3)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(1,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(1,0)"}]
+
+> SELECT SYSTEM$TYPEOF(LEAST(-5,100)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(3,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(3,0)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1.5,2)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(2,1)[SB1]"}]
+snowmock: [{"T":"NUMBER(2,1)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1,n)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(10,2)[SB1]"}]
+snowmock: [{"T":"NUMBER(10,2)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1234567,2)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(7,0)[SB4]"}]
+snowmock: [{"T":"NUMBER(7,0)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1,NULL)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(1,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(1,0)"}]
+
+> SELECT SYSTEM$TYPEOF(LEAST(2,100)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(3,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(3,0)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST_IGNORE_NULLS(1,2)) T FROM (SELECT 1::NUMBER(10,2) n)
+[{"T":"NUMBER(1,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(1,0)"}]
+
+> CREATE TABLE ~G AS SELECT GREATEST(1,2) X
+ok
+
+> UPDATE ~G SET X = 9
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> UPDATE ~G SET X = X + 100
+ERR 100046 22003 DML operation to table ~G failed on column X with error: Number out of representable range: type FIXED[SB1](1,0){nullable}, value 109
+
+> SELECT * FROM (SELECT GREATEST(1,2) c, 1 d) UNPIVOT(val FOR nm IN (c, d)) ORDER BY nm
+[{"NM":"C","VAL":2},{"NM":"D","VAL":1}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1::INT,2)) T FROM (SELECT 7::NUMBER(38,0) b, 7::NUMBER(5,0) m, 7::INT i)
+[{"T":"NUMBER(38,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(38,0)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1,b)) T FROM (SELECT 7::NUMBER(38,0) b, 7::NUMBER(5,0) m, 7::INT i)
+[{"T":"NUMBER(38,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(38,0)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1,m)) T FROM (SELECT 7::NUMBER(38,0) b, 7::NUMBER(5,0) m, 7::INT i)
+[{"T":"NUMBER(5,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(5,0)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1,i)) T FROM (SELECT 7::NUMBER(38,0) b, 7::NUMBER(5,0) m, 7::INT i)
+[{"T":"NUMBER(38,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(38,0)"}]
+
+> SELECT SYSTEM$TYPEOF(GREATEST(1,column1)) T FROM VALUES (7) GROUP BY column1
+[{"T":"NUMBER(1,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(38,0)"}]

@@ -190,6 +190,31 @@ fn clause_order(tokens: &[TokenWithSpan]) -> SfResult<()> {
     Ok(())
 }
 
+/// `FROM <table> RESAMPLE (USING …)`, which makes rows that the engine has no
+/// operator for. Without this the parser calls a valid query a syntax error.
+fn resample(tokens: &[TokenWithSpan]) -> SfResult<()> {
+    let mut words = tokens
+        .iter()
+        .map(|t| &t.token)
+        .filter(|t| !matches!(t, Token::Whitespace(_)));
+    let is = |token: &Token, word: &str| {
+        matches!(token, Token::Word(w)
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    };
+    let (mut before, mut last) = (None::<&Token>, None::<&Token>);
+    let found = words.any(|token| {
+        let found = before.is_some_and(|t| is(t, "resample"))
+            && last == Some(&Token::LParen)
+            && is(token, "using");
+        (before, last) = (last, Some(token));
+        found
+    });
+    if found {
+        return Err(SfError::not_supported("RESAMPLE"));
+    }
+    Ok(())
+}
+
 /// [`parse`], and what the statement has written behind its keys.
 ///
 /// # Errors
@@ -202,9 +227,13 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     let shape = Shape::of(&tokens);
     shape.check()?;
     clause_order(&tokens)?;
+    resample(&tokens)?;
     let optional = alter_actions::take(sql, &mut tokens)?;
     let mut keys = key_options::take(&mut tokens)?;
     keys.optional = optional;
+    // Before the pass that looks for the `FROM` of the select list.
+    crate::nth_from::rewrite(&mut tokens);
+    crate::directed_join::take(&mut tokens);
     qualify::without_from(&mut tokens);
     crate::sample::wrap_table_functions(&mut tokens);
     crate::from_values::wrap(&mut tokens);
@@ -483,7 +512,10 @@ pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    crate::nth_from::rewrite(&mut tokens);
+    crate::directed_join::take(&mut tokens);
     crate::from_values::wrap(&mut tokens);
+    crate::table_query::rewrite(&mut tokens);
     let mut expr = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_expr()

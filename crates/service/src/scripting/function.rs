@@ -146,7 +146,7 @@ impl Function {
             variables: variables::Variables::new(),
             queries: Vec::new(),
             statuses: Arc::default(),
-            running_file: false,
+            running_texts: crate::RunningTexts::default(),
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),

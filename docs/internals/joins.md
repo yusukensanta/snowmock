@@ -30,7 +30,7 @@ A subquery in `FROM` needs no alias, and nothing outside it sees its tables (rec
 Where a name is looked up (recorded 2026-12-24, #362), with `q` for `(SELECT * FROM a, b) q`:
 
 - `ORDER BY id` first looks at the output. A name that it has exactly once is that column, also when a wildcard gives it: `SELECT a.* FROM a, q ORDER BY id` and `SELECT x AS id FROM q ORDER BY id` work. A name that it has twice fails with `002028`, as in `SELECT a.*, b.* FROM a, b ORDER BY id`.
-- After an inner `USING` or `NATURAL` join, the right table's own column of a key **is** the left one, with its value and type, in every clause and subquery, in `b.*`, `OBJECT_CONSTRUCT(b.*)` and a later `ON`. Over `INT` and `VARCHAR` keys, `b.id` is the number 1 where `b` stores `'01'` (recorded 2026-12-26, #551, #582; `crates/service/tests/recorded/using_key_types.txt` and `group_keys.txt`). So `SELECT b.id, COUNT(*) FROM a JOIN b USING (id) GROUP BY id` runs. A plain `ON`, a `LEFT`, `RIGHT`, `FULL` or `ASOF` join keep each side's own value. `using.rs` puts the left key in the place of the right column. In a subquery with a table that would take the left key's name, it first gives that table another name (`one_key.rs`). `ROLLUP(a.id, b.id)` over such a key fails with `SNOWMOCK-0001`, where Snowflake has each row twice.
+- After an inner `USING` or `NATURAL` join, the right table's own column of a key **is** the left one, with its value and type, in every clause and subquery, in `b.*`, `OBJECT_CONSTRUCT(b.*)` and a later `ON`. Over `INT` and `VARCHAR` keys, `b.id` is the number 1 where `b` stores `'01'` (recorded 2026-12-26, #551, #582; `crates/service/tests/recorded/using_key_types.txt` and `group_keys.txt`). So `SELECT b.id, COUNT(*) FROM a JOIN b USING (id) GROUP BY id` runs. A plain `ON`, a `LEFT`, `RIGHT`, `FULL` or `ASOF` join keep each side's own value. `using.rs` puts the left key in the place of the right column. In a subquery with a table that would take the left key's name, it first gives that table another name (`one_key.rs`). `ROLLUP(a.id, b.id)` over such a key has each row twice, as on Snowflake (#1300).
 - `WHERE`, `GROUP BY` and `HAVING` look at `FROM` first: `SELECT a.* FROM a, q GROUP BY id, x` and `SELECT x AS id FROM q WHERE id = 1` fail with `002028`.
 - A CTE is known by its name in the query that defines it and in those inside it, and the one furthest out counts ([CTEs](ctes.md)). Two subqueries can each have a `w` of their own.
 - A date part without quotes is no name: `DATE_TRUNC(year, d1)`, `DATE_PART(year, d1)`, `DATEADD(day, 1, d1)`, `DATEDIFF(day, d1, d1)`, `LAST_DAY(d1, year)` and `EXTRACT(year FROM d1)` work over a subquery that repeats `year` and `day`. In `TRUNC(d1, year)`, `TIME_SLICE(d1, 1, day)` and `NEXT_DAY(d1, day)` it is one: these fail with `002028` there (recorded 2026-12-25). snowmock doesn't have `DATEADD`, `DATEDIFF` and `LAST_DAY` yet (`002139`).
@@ -55,6 +55,10 @@ The engine keeps the key columns of both sides and reads an unqualified name fro
 
 The columns of some sources aren't known to `snowmock-sql` (a table function, for one). Such a source can still be joined, but a statement whose meaning depends on its columns fails with `SNOWMOCK-0001` instead of guessing.
 
+### `ASOF JOIN` of `FLOAT`s
+
+Keys compare as `FLOAT`s do elsewhere: `NaN` matches `NaN`, `-0` matches `0` and NULL matches nothing. A `NUMBER` beside a `FLOAT` is compared as a `FLOAT`, in `ON` and in `MATCH_CONDITION`, so 2^53+1 matches 2^53 (recorded 2026-12-30). `coerce.rs` casts them, and as the engine takes no `FLOAT` as a key, `nan.rs` gives it each key's bits (#1300). Up to v0.23.0 a `FLOAT` key was `SNOWMOCK-0001`, and a `NUMBER` column beside a `FLOAT` one was compared as a `NUMBER(38,15)`: it missed such a match and failed on `NaN` with `100046`.
+
 ### `VALUES` behind a comma
 
 `FROM t, VALUES (1), (2)` is a join with the two rows, without parentheses around them, as in `FROM VALUES …` and `JOIN VALUES …`. The parser reads `VALUES` behind a comma as a reserved word and ends the list, so `from_values.rs` puts the rows in parentheses in the tokens; the text of the statement stays as typed. A comma and a table can follow only where the rows have an alias: without one Snowflake has a syntax error, and so does snowmock (recorded 2026-12-30, #1460).
@@ -62,6 +66,10 @@ The columns of some sources aren't known to `snowmock-sql` (a table function, fo
 ### `TABLE <name>`
 
 `TABLE t` is a query: it answers as `SELECT * FROM t`, with the same columns and types, alone or wherever a query stands (parentheses, `WITH`, set operations, a view, `CREATE TABLE … AS`, `INSERT`, `RESULTSET`, the pipe operator). `ORDER BY`, `LIMIT` and a set operator can follow the name; `WHERE`, an alias and `SAMPLE` are syntax errors (recorded 2026-12-30, #1464). The parser reads it in few places, with names of at most two parts, so `table_query.rs` writes `SELECT * FROM` in the tokens; the text of the statement stays as typed, also in `GET_DDL`.
+
+### `DIRECTED JOIN`
+
+`DIRECTED` asks Snowflake to join the tables in the order written, and changes no answer. It stands between `INNER`, `LEFT`, `RIGHT` or `FULL [OUTER]`, or `CROSS`, and `JOIN`, also behind `NATURAL`. A bare `DIRECTED JOIN`, `NATURAL DIRECTED JOIN`, `ASOF DIRECTED JOIN` and `DIRECTED` before the join type are syntax errors, and `FROM t directed JOIN u` names `t` `directed` (recorded 2026-12-30, #1462). `directed_join.rs` takes the word out of the tokens; the text of the statement stays as typed.
 
 ### The order of inner joins
 
@@ -156,7 +164,8 @@ The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sid
 
 ## Differences
 
-- **`NOT (x op ALL (…))` over constants** can keep a row with a `NULL` `x` on Snowflake, where the set comes from `VALUES` (`WITH u AS (SELECT column1 w FROM VALUES (1),(2))`, recorded 2026-12-30). The same set in a table drops the row there, as here (#1449).
+- In the `MATCH_CONDITION` of an `ASOF` join Snowflake sorts `-0` below `0`, so `-0 >= 0` finds nothing there (recorded 2026-12-30). snowmock can take another row there.
+- **`NULL op ALL (…)` over constants** is `FALSE` on Snowflake, and here when the set is a column of a `VALUES` of two or more literals, none `NULL` (recorded 2026-12-30, #1449), so a `NOT` over it keeps the row. A set that is computed, filtered or joined by `UNION` stays unknown here, where Snowflake can fold it to `FALSE` too.
 - **`NOT` over `= ANY` or `IN` of a subquery inside `CASE` or `IFF`** in a `WHERE` drops the unknown rows here and keeps them on Snowflake (`iff(k > 0, NOT (v = ANY (…)), FALSE)`, recorded 2026-12-30, #1450).
 - **The same over a left side that Snowflake knows to be `NULL` from the data,** such as `IFF(k > 0, NULL, v)` where every `k` is positive, matches no row on Snowflake and every row here.
 - **`NOT` over `= ANY` or `IN` of a subquery** in a `WHERE`: versions up to v0.22.0 answered as `NOT IN`, without the rows where the comparison is unknown, and `DELETE` and `UPDATE` with such a condition left those rows (#1438).

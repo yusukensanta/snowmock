@@ -2766,9 +2766,19 @@ impl<'a> Reader<'a> {
             return Err(self.unexpected(start));
         }
         self.at = end;
-        let queries = self.is(start, "SELECT") || self.is(start, "WITH");
+        // Of a chain of the pipe operator, only the last statement has an `INTO`.
+        let mut last = start;
+        loop {
+            let arrow = self.find(last, &|at| self.is_token(at, &Token::LongArrow));
+            // `find` also stops at a `;`, of which a body that is a block has many.
+            if arrow >= end || !self.is_token(arrow, &Token::LongArrow) {
+                break;
+            }
+            last = arrow + 1;
+        }
+        let queries = self.is(last, "SELECT") || self.is(last, "WITH");
         let into_at = if queries {
-            self.find(start, &|at| self.is(at, "INTO")).min(end)
+            self.find(last, &|at| self.is(at, "INTO")).min(end)
         } else {
             end
         };
@@ -2807,7 +2817,8 @@ impl<'a> Reader<'a> {
                 }
             }
             statement.text.replace_range(from..to, "");
-            if let Some(values) = columns(&statement.text)
+            let selects = pipe(&statement.text).and_then(|links| links.last().map(Link::outline));
+            if let Some(values) = columns(selects.as_deref().unwrap_or(&statement.text))
                 && values != into.len()
             {
                 return Err(into_mismatch(statement.place, values, into.len()));
@@ -2856,10 +2867,17 @@ impl<'a> Reader<'a> {
         if names || has_binds && !BINDS.iter().any(|word| self.is(start, word)) {
             return Ok(());
         }
-        match crate::compile(&statement.text) {
-            Err(e) if e.code == "001003" || e.code.starts_with("SNOWMOCK") => Err(e),
-            _ => Ok(()),
+        let texts = pipe(&statement.text).map_or_else(
+            || vec![statement.text.clone()],
+            |links| links.iter().map(Link::outline).collect(),
+        );
+        for text in texts {
+            match crate::compile(&text) {
+                Err(e) if e.code == "001003" || e.code.starts_with("SNOWMOCK") => return Err(e),
+                _ => {}
+            }
         }
+        Ok(())
     }
 }
 

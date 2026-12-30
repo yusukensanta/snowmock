@@ -71,7 +71,7 @@ impl Service {
         }
         // The statements of a file aren't held to what a block or a procedure
         // may not do, such as the rights of an owner.
-        if session.running_file || session.blocks > 0 {
+        if session.running_texts.file || session.blocks > 0 {
             let error = SfError::not_supported(
                 "EXECUTE IMMEDIATE FROM in a script file, a block or a procedure",
             );
@@ -81,7 +81,7 @@ impl Service {
             Ok(found) => found,
             Err(error) => return Err(self.failed_early(session, error, mode)),
         };
-        session.running_file = true;
+        session.running_texts.file = true;
         let mut last = Err(QueryError::from(SfError::internal("no statement")));
         // The request's query id is that of the last statement, whose result the
         // request has. One that fails before it leaves the id unused.
@@ -105,7 +105,7 @@ impl Service {
                 break;
             }
         }
-        session.running_file = false;
+        session.running_texts.file = false;
         last
     }
 

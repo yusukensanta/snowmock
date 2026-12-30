@@ -6,6 +6,7 @@
 //! engine names with its casts, wherever the statement writes it. Keys that are
 //! equal stay as they are: the engine groups by them once.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use crate::walk::{Visit, VisitMut, visit_expressions_mut};
@@ -49,6 +50,117 @@ fn body(of: &mut SetExpr, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_
         }
         _ => {}
     }
+}
+
+/// The most grouping sets that Snowflake takes from one `CUBE` or `ROLLUP`.
+const MOST_SETS: usize = 128;
+
+/// Writes a `ROLLUP` or `CUBE` that the engine can't read as the grouping sets
+/// that it stands for (#1300): one with a key twice, which the engine names
+/// once, or with several keys in brackets. One with a position is left as it is.
+pub(crate) fn write_out_sets(query: &mut Query, columns: &ColumnsOf<'_>) {
+    let _ = VisitMut::visit(query, &mut Sets { columns });
+}
+
+struct Sets<'a> {
+    columns: &'a ColumnsOf<'a>,
+}
+
+impl VisitorMut for Sets<'_> {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        sets_of(&mut query.body, self.columns);
+        ControlFlow::Continue(())
+    }
+}
+
+/// The selects of `body`, as [`body`] has them.
+fn sets_of(of: &mut SetExpr, columns: &ColumnsOf<'_>) {
+    match of {
+        SetExpr::Select(select) => {
+            let taken = Taken::of(&select.from, columns);
+            let items = &select.projection;
+            if let GroupByExpr::Expressions(by, _) = &mut select.group_by {
+                for expr in by {
+                    if let Some(sets) = grouping_sets(expr, items, &taken) {
+                        *expr = Expr::GroupingSets(sets);
+                    }
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            sets_of(left, columns);
+            sets_of(right, columns);
+        }
+        _ => {}
+    }
+}
+
+/// The grouping sets of a `ROLLUP` or `CUBE` that has to be written out.
+fn grouping_sets(expr: &Expr, items: &[SelectItem], taken: &Taken) -> Option<Vec<Vec<Expr>>> {
+    let (of, cube) = match expr {
+        Expr::Rollup(of) => (of, false),
+        Expr::Cube(of) => (of, true),
+        _ => return None,
+    };
+    let count = if cube {
+        u32::try_from(of.len())
+            .ok()
+            .and_then(|n| 1_usize.checked_shl(n))?
+    } else {
+        of.len() + 1
+    };
+    let keys = || of.iter().flatten();
+    let position = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, Value::Number(..)));
+    if count > MOST_SETS || keys().any(position) {
+        return None;
+    }
+    let written: Vec<&Expr> = keys().collect();
+    let named: Vec<Expr> = written
+        .iter()
+        .map(|key| alike(&expanded(key, items, taken)))
+        .collect();
+    // For each key, the first way of writing it.
+    let first: Vec<usize> = named
+        .iter()
+        .map(|key| named.iter().position(|k| one_key(k, key)))
+        .collect::<Option<_>>()?;
+    let twice = first.iter().enumerate().any(|(i, first)| *first != i);
+    if !twice && of.iter().all(|set| set.len() == 1) {
+        return None;
+    }
+    // Each set names each of its keys once, in one order: the engine counts the
+    // sets of the same keys apart, and plans wrongly if two of them are written
+    // differently.
+    let chosen = |take: &dyn Fn(usize) -> bool| -> Vec<Expr> {
+        let mut at = 0;
+        let mut ids = BTreeSet::<usize>::new();
+        for (i, set) in of.iter().enumerate() {
+            if take(i) {
+                ids.extend(&first[at..at + set.len()]);
+            }
+            at += set.len();
+        }
+        ids.into_iter().map(|id| written[id].clone()).collect()
+    };
+    Some(if cube {
+        (0..count)
+            .map(|bits| chosen(&|i| bits & (1 << i) != 0))
+            .collect()
+    } else {
+        (0..count).map(|first| chosen(&|i| i < first)).collect()
+    })
+}
+
+/// Whether two keys are one to the engine: written alike, or one column with and
+/// without its table's name.
+fn one_key(a: &Expr, b: &Expr) -> bool {
+    let of_table = |name: &Expr, full: &Expr| match (name, full) {
+        (Expr::Identifier(column), Expr::CompoundIdentifier(parts)) => parts.last() == Some(column),
+        _ => false,
+    };
+    a == b || of_table(a, b) || of_table(b, a)
 }
 
 /// The expressions that `group_by` groups by, those of its `ROLLUP`, `CUBE` and

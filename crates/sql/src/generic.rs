@@ -1236,7 +1236,14 @@ fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, Stri
 }
 
 /// The types whose `CREATE` is properties and tags and no text of their own.
-const PROPERTIES_ONLY: [&str; 2] = ["FILE FORMAT", "STAGE"];
+const PROPERTIES_ONLY: [&str; 6] = [
+    "FILE FORMAT",
+    "IMAGE REPOSITORY",
+    "NETWORK RULE",
+    "PASSWORD POLICY",
+    "SESSION POLICY",
+    "STAGE",
+];
 
 /// What can stand behind the properties of a [`PROPERTIES_ONLY`] object: tags,
 /// `COPY GRANTS` and more properties, which are returned. `001003` for anything else.
@@ -1272,7 +1279,21 @@ fn no_trailing_words(mut c: Cursor<'_>, ty: &str) -> SfResult<()> {
         }
         "WAREHOUSE" | "TASK" | "ALERT" if c.eat(&["SUSPEND"]) => &[],
         "TASK" | "ALERT" if c.eat(&["RESUME"]) => &[],
-        "DYNAMIC TABLE" if c.eat(&["SUSPEND"]) || c.eat(&["RESUME"]) => {
+        "COMPUTE POOL" | "SERVICE" if c.eat(&["SUSPEND"]) || c.eat(&["RESUME"]) => &[],
+        "EXTERNAL TABLE" if c.eat(&["REFRESH"]) => {
+            if matches!(
+                c.peek(),
+                Some(
+                    Token::SingleQuotedString(_)
+                        | Token::DollarQuotedString(_)
+                        | Token::Placeholder(_)
+                )
+            ) {
+                c.pos += 1;
+            }
+            &[]
+        }
+        "DYNAMIC TABLE" | "MATERIALIZED VIEW" if c.eat(&["SUSPEND"]) || c.eat(&["RESUME"]) => {
             c.eat(&["RECLUSTER"]);
             &[]
         }

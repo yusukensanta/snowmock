@@ -1882,7 +1882,7 @@
 - { id: 'sql.create_openflow_connector', kind: command, name: 'CREATE OPENFLOW CONNECTOR', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-openflow-connector', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_openflow_deployment', kind: command, name: 'CREATE OPENFLOW DEPLOYMENT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-openflow-deployment', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_openflow_runtime', kind: command, name: 'CREATE OPENFLOW RUNTIME', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-openflow-runtime', level: L1, crate: snowmock-catalog }
-- { id: 'sql.create_or_alter', kind: command, name: 'CREATE OR ALTER <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-or-alter', level: L0, crate: null }
+- { id: 'sql.create_or_alter', kind: command, name: 'CREATE OR ALTER <object>', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-or-alter', level: L1, crate: snowmock-service }
 - { id: 'sql.create_organization_account', kind: command, name: 'CREATE ORGANIZATION ACCOUNT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-organization-account', level: L1, crate: snowmock-catalog }
 - { id: 'sql.create_organization_listing', kind: command, name: 'CREATE ORGANIZATION LISTING', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-organization-listing', level: L0, crate: null }
 - { id: 'sql.create_organization_profile', kind: command, name: 'CREATE ORGANIZATION PROFILE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/create-organization-profile', level: L1, crate: snowmock-catalog }
