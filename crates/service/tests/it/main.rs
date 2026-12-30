@@ -19,6 +19,7 @@ mod clone_objects;
 mod clone_schema;
 mod clone_table;
 mod cluster_by;
+mod column_names;
 mod comment_containers;
 mod comments;
 mod comparison_types;

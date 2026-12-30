@@ -30,6 +30,7 @@ mod block_body;
 mod calls;
 mod clone;
 mod cluster;
+mod column_names;
 mod comment;
 mod computed_once;
 mod connect_by;
@@ -1112,10 +1113,13 @@ fn create_schema(options: schema_options::SchemaOptions) -> SfResult<Compiled> {
 /// - `000900` / `42601` for a text without a statement.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
 /// - `000002` / `0A000` for `FOR UPDATE`.
+/// - `002044` / `42601` for a written column name such as `"$1"`.
 /// - `001003` / `42000` for an unclosed `/*`, or `#`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
-    compile_read(sql, true)
+    let compiled = compile_read(sql, true)?;
+    column_names::check(&compiled)?;
+    Ok(compiled)
 }
 
 /// [`compile`], with the options of a `CREATE SCHEMA` still to be taken off the text
