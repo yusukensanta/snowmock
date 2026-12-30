@@ -15,6 +15,7 @@
 //! set: the parser upper-cases every user key.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 
@@ -66,6 +67,113 @@ fn span(properties: &BTreeMap<String, String>, key: &str) -> Option<(usize, usiz
     Some((start.parse().ok()?, end.parse().ok()?))
 }
 
+/// The words that are quoted as names, as recorded.
+const RESERVED: &[&str] = &[
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "BETWEEN",
+    "BY",
+    "CHECK",
+    "COLUMN",
+    "CONNECT",
+    "CONSTRAINT",
+    "CREATE",
+    "CURRENT",
+    "DELETE",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "EXISTS",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INCREMENT",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "LIKE",
+    "MINUS",
+    "NOT",
+    "NULL",
+    "OF",
+    "ON",
+    "OR",
+    "ORDER",
+    "PRIMARY",
+    "QUALIFY",
+    "REGEXP",
+    "REVOKE",
+    "RLIKE",
+    "ROW",
+    "ROWS",
+    "SAMPLE",
+    "SELECT",
+    "SET",
+    "SOME",
+    "START",
+    "TABLE",
+    "TABLESAMPLE",
+    "THEN",
+    "TO",
+    "TRIGGER",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "VALUES",
+    "WHENEVER",
+    "WHERE",
+    "WITH",
+];
+
+/// A name as a statement writes it: in quotes unless it can stand without.
+#[must_use]
+pub fn written_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let plain = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$');
+    if plain && !RESERVED.contains(&name) {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+/// A comment as the text of a view writes it: escaped as a Java string is, with
+/// a doubled `'` (recorded 2026-12-30). DEL stays as it is.
+fn escaped(comment: &str) -> String {
+    let mut out = String::with_capacity(comment.len());
+    for unit in comment.encode_utf16() {
+        match unit {
+            0x08 => out.push_str(r"\b"),
+            0x09 => out.push_str(r"\t"),
+            0x0a => out.push_str(r"\n"),
+            0x0c => out.push_str(r"\f"),
+            0x0d => out.push_str(r"\r"),
+            0x22 => out.push_str("\\\""),
+            0x27 => out.push_str("''"),
+            0x5c => out.push_str(r"\\"),
+            0x20..=0x7f => out.extend(char::from_u32(unit.into())),
+            _ => {
+                // Writing to a `String` doesn't fail.
+                let _ = write!(out, "\\u{unit:04X}");
+            }
+        }
+    }
+    out
+}
+
 /// The statement that created `view`, as `SHOW VIEWS` has it, or as
 /// `INFORMATION_SCHEMA.VIEWS` does (`in_schema`): its `COMMENT` clause has the
 /// comment the view has now, and is left out of the latter (recorded
@@ -81,8 +189,7 @@ pub fn view_text(view: &CatalogObject, in_schema: bool) -> Option<String> {
     };
     let clause = match &view.comment {
         Some(comment) if !in_schema => {
-            let comment = comment.replace('\\', r"\\").replace('\'', "''");
-            format!("comment = '{comment}' ")
+            format!("comment = '{}' ", escaped(comment))
         }
         _ => String::new(),
     };
@@ -99,15 +206,7 @@ pub fn rename_view_text(properties: &mut BTreeMap<String, String>, name: &str) {
     let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
         return;
     };
-    let plain = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '$');
-    let written = if plain {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    };
+    let written = written_name(name);
     let text = format!("{before}{written}{after}");
     let comment = span(properties, TEXT_COMMENT).map(|(from, to)| {
         // The clause is behind the name.
