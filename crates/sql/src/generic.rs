@@ -1132,8 +1132,11 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let mut properties = if ty.name == "SEQUENCE" {
             sequence_options(c, false)?
         } else {
-            properties(c)?
+            properties_of(c, ty.name)?
         };
+        if PROPERTIES_ONLY.contains(&ty.name) {
+            properties.extend(tags_and_properties(c.clone())?);
+        }
         if !modifiers.is_empty() {
             properties.insert("MODIFIERS".to_string(), modifiers.join(" "));
         }
@@ -1193,6 +1196,97 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             create
         })
     })())
+}
+
+/// The properties of a `CREATE` of `ty`. A warehouse and a resource monitor can have
+/// `WITH` before them.
+fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, String>> {
+    let mut after = c.clone();
+    // What can't be read as properties is kept as text, as it was before `WITH` was
+    // read (`EXTERNAL TABLE` has its own clauses there).
+    if !matches!(ty, "WAREHOUSE" | "RESOURCE MONITOR")
+        || !after.eat(&["WITH"])
+        || properties(&mut after).is_err()
+    {
+        return properties(c);
+    }
+    c.pos += 1;
+    let mut read = properties(c)?;
+    // Snowflake takes these two, which snowmock's warehouses don't have: they are
+    // left out, as everything behind `WITH` was.
+    read.retain(|key, value| {
+        !(key == "AUTO_SUSPEND" && value == "NULL"
+            || key == "WAREHOUSE_TYPE" && value.eq_ignore_ascii_case("ADAPTIVE"))
+    });
+    Ok(read)
+}
+
+/// The types whose `CREATE` is properties and tags and no text of their own.
+const PROPERTIES_ONLY: [&str; 2] = ["FILE FORMAT", "STAGE"];
+
+/// What can stand behind the properties of a [`PROPERTIES_ONLY`] object: tags,
+/// `COPY GRANTS` and more properties, which are returned. `001003` for anything else.
+fn tags_and_properties(mut c: Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
+    let mut more = BTreeMap::new();
+    while !matches!(c.peek(), None | Some(Token::SemiColon)) {
+        if c.eat(&["COPY", "GRANTS"]) {
+            continue;
+        }
+        let with = c.eat(&["WITH"]);
+        if c.word_at(0).as_deref() == Some("TAG") && c.peek_at(1) == Some(&Token::LParen) {
+            c.pos += 1;
+            c.group_text()?;
+        } else if c.word_at(0).is_some() && c.peek_at(1) == Some(&Token::Eq) {
+            more.extend(properties(&mut c)?);
+        } else {
+            c.pos -= usize::from(with);
+            return Err(c.unexpected());
+        }
+    }
+    Ok(more)
+}
+
+/// `001003` for words behind an action of `ALTER <ty>` that Snowflake's grammar has no
+/// place for (#1456, recorded 2026-12-30). Actions and types that aren't listed take any
+/// text.
+fn no_trailing_words(mut c: Cursor<'_>, ty: &str) -> SfResult<()> {
+    let has_properties = match ty {
+        "WAREHOUSE" if c.eat(&["ABORT", "ALL", "QUERIES"]) => &[][..],
+        "WAREHOUSE" if c.eat(&["RESUME"]) => {
+            c.eat(&["IF", "SUSPENDED"]);
+            &[]
+        }
+        "WAREHOUSE" | "TASK" | "ALERT" if c.eat(&["SUSPEND"]) => &[],
+        "TASK" | "ALERT" if c.eat(&["RESUME"]) => &[],
+        "DYNAMIC TABLE" if c.eat(&["SUSPEND"]) || c.eat(&["RESUME"]) => {
+            c.eat(&["RECLUSTER"]);
+            &[]
+        }
+        "DYNAMIC TABLE" if c.eat(&["REFRESH"]) => {
+            c.eat(&["COPY", "SESSION"]);
+            &[]
+        }
+        "PIPE" if c.eat(&["REFRESH"]) => &["PREFIX", "MODIFIED_AFTER"][..],
+        "STAGE" if c.eat(&["REFRESH"]) => &["SUBPATH"],
+        _ => return Ok(()),
+    };
+    while c
+        .word_at(0)
+        .is_some_and(|w| has_properties.contains(&w.as_str()))
+        && c.peek_at(1) == Some(&Token::Eq)
+    {
+        c.pos += 2;
+        if matches!(c.peek(), Some(Token::Placeholder(_))) {
+            c.pos += 1;
+        } else {
+            value(&mut c)?;
+        }
+    }
+    if matches!(c.peek(), None | Some(Token::SemiColon)) {
+        Ok(())
+    } else {
+        Err(c.unexpected())
+    }
 }
 
 /// The arguments that a `CREATE` of `ty` declares.
@@ -1764,6 +1858,7 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         {
             ObjectAlter::Task(change?)
         } else {
+            no_trailing_words(c.clone(), ty.name)?;
             ObjectAlter::Other(c.rest_text())
         };
         Ok(Compiled::AlterObject {

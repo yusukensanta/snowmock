@@ -77,6 +77,7 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 - A literal with an exponent whose value has more than 38 digits counts as `NUMBER(18,5)` (Snowflake: `NUMBER(38,0)`).
 - A branch cast that overflows the result type at planning time, such as `IFF(c, 99999999999999999999999999999999999999, 0.5)` (`NUMBER(38,1)`), fails with `100046` as Snowflake does, but whichever branch is taken: Snowflake fails only when that branch is taken (#176). A plain overflowing cast (`99999999999999999999999999999999999999::NUMBER(38,1)`) fails the same way.
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
+- The `001790` of a date and a whole number literal names `NUMBER(38,0)` where Snowflake names the literal's own type, `NUMBER(1,0)`.
 - `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).
 - Where `DECODE` evaluates a long first argument once, an argument that a later step retypes, such as a `TIMESTAMP_LTZ` in some conditionals, is refused with `SNOWMOCK-0001`.
 - `UPPER`, `||`, `GREATEST`, `LEAST` and `NULLIF` over a conditional have Snowflake's lengths ([casts](casts.md), #192). A string function without a recorded rule reports the engine's `VARCHAR(16777216)`, never narrower than the values.
