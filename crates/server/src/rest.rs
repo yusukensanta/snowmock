@@ -1,7 +1,8 @@
 //! The REST API (`/api/v2`, `docs/internals/rest-api.md`): a `GET` of a
 //! collection, and a `POST` of a definition as JSON. Databases, warehouses, schemas,
-//! tables, views and stages have more, in [`rest_objects`]. Each `POST` is one `CREATE`
-//! statement in the session of the token, so it does what the SQL does.
+//! tables, views and stages have more, in [`rest_objects`]. Each `POST` is one
+//! statement in the session of the token, a `CREATE` or an action on a warehouse,
+//! so it does what the SQL does.
 //!
 //! A field that snowmock doesn't turn into SQL is refused, not dropped.
 
@@ -579,6 +580,9 @@ fn action(path: &str, if_exists: Option<&str>) -> Option<SfResult<String>> {
     let Some(Resource::One(Kind::Warehouse, names)) = resource(object) else {
         return None;
     };
+    if !matches!(verb, "suspend" | "resume" | "use") {
+        return None;
+    }
     let name = names.join(".");
     let if_exists = match if_exists.map(|value| rest_objects::flag("ifExists", value)) {
         None => None,
@@ -595,8 +599,7 @@ fn action(path: &str, if_exists: Option<&str>) -> Option<SfResult<String>> {
         "resume" => Some(Ok(format!("ALTER WAREHOUSE {condition}{name} RESUME"))),
         // `USE` has no such words.
         "use" if if_exists.is_some() => Some(Err(SfError::not_supported("ifExists of :use"))),
-        "use" => Some(Ok(format!("USE WAREHOUSE {name}"))),
-        _ => None,
+        _ => Some(Ok(format!("USE WAREHOUSE {name}"))),
     }
 }
 
@@ -717,6 +720,7 @@ mod tests {
         assert_eq!(asked("warehouses/w:use", None).unwrap(), "USE WAREHOUSE w");
         assert!(action("warehouses/w:use", Some("true")).unwrap().is_err());
         assert!(action("warehouses/w:resume", Some("x")).unwrap().is_err());
+        assert!(action("warehouses/w:abort", Some("x")).is_none());
         for none in ["warehouses/w", "warehouses/w:abort", "warehouses/\"a:use\""] {
             assert!(action(none, None).is_none(), "{none}");
         }

@@ -196,7 +196,6 @@ def test_warehouse_actions(databases, conn):
         assert warehouse.fetch().state == "SUSPENDED"
 
         # `WarehouseResource` has no method for it.
-        databases.create(Database(name="rest_u"))
         warehouses._api.use_warehouse("rest_wc")
         with conn.cursor() as cur:
             assert cur.execute("SELECT CURRENT_WAREHOUSE()").fetchone() == ("REST_WC",)
