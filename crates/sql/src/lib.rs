@@ -44,6 +44,7 @@ mod ddl;
 mod ddl_text;
 mod default_value;
 mod describe_type;
+mod directed_join;
 mod distinct_order;
 mod dml;
 mod dml_errors;

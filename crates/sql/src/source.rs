@@ -73,6 +73,7 @@ impl<'a> Source<'a> {
         let mut tokens = Tokenizer::new(sql).tokenize_with_location().ok()?;
         // As the statement was parsed, or an item with one of these is not
         // found again, and no item of its list is named as written.
+        crate::directed_join::take(&mut tokens);
         crate::sample::wrap_table_functions(&mut tokens);
         crate::from_values::wrap(&mut tokens);
         crate::table_query::rewrite(&mut tokens);

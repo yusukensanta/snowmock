@@ -207,6 +207,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     keys.optional = optional;
     // Before the pass that looks for the `FROM` of the select list.
     crate::nth_from::rewrite(&mut tokens);
+    crate::directed_join::take(&mut tokens);
     qualify::without_from(&mut tokens);
     crate::sample::wrap_table_functions(&mut tokens);
     crate::from_values::wrap(&mut tokens);
@@ -485,7 +486,10 @@ pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    crate::nth_from::rewrite(&mut tokens);
+    crate::directed_join::take(&mut tokens);
     crate::from_values::wrap(&mut tokens);
+    crate::table_query::rewrite(&mut tokens);
     let mut expr = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_expr()
