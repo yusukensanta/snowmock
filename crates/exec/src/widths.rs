@@ -242,6 +242,17 @@ pub(crate) fn tag(udf: &Arc<ScalarUDF>, expr: Expr, width: Option<Width>) -> Exp
     udf.call(vec![expr, lit(ScalarValue::Int64(value))])
 }
 
+/// The value and length of `expr`, if it is a [`tag`] that records one.
+pub(crate) fn tagged_length(expr: &Expr) -> Option<(&Expr, i64)> {
+    match expr {
+        Expr::ScalarFunction(f) if f.func.name() == TAG => match f.args.as_slice() {
+            [value, Expr::Literal(ScalarValue::Int64(Some(length)), _)] => Some((value, *length)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `expr` without the [`tag`] around it.
 pub(crate) fn untagged(expr: &Expr) -> &Expr {
     match expr {
@@ -281,7 +292,7 @@ pub(crate) fn retagged(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<
 }
 
 /// The expressions whose value the conditional `expr` returns.
-fn branches(expr: &Expr) -> Option<Vec<&Expr>> {
+pub(crate) fn branches(expr: &Expr) -> Option<Vec<&Expr>> {
     match expr {
         Expr::Case(case) => {
             let thens = case.when_then_expr.iter().map(|(_, then)| then.as_ref());

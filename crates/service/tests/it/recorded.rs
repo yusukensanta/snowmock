@@ -360,6 +360,7 @@ recorded! {
     system_typeof
     timestamp_tz_casts
     try_cast_temporal
+    conditional_lengths
     timestamp_tz_columns
     scalar_subqueries
     star_arguments

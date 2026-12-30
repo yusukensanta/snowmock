@@ -1595,7 +1595,7 @@ fn passes(
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
         // Not an `INSERT`'s own list: its errors name unsized types (recorded 2026-12-27).
-        .and_then(|p| text_lengths::with_lengths(p, columns.is_empty()))
+        .and_then(|p| text_lengths::with_lengths(p, columns.is_empty(), true))
         .and_then(aggregates::retype)
         .and_then(|p| ltz::settle_texts(plan_widths::widest(p)?))
         .and_then(coerce::rewrite)
