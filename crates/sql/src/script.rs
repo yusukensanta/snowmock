@@ -2770,7 +2770,8 @@ impl<'a> Reader<'a> {
         let mut last = start;
         loop {
             let arrow = self.find(last, &|at| self.is_token(at, &Token::LongArrow));
-            if arrow >= end {
+            // `find` also stops at a `;`, of which a body that is a block has many.
+            if arrow >= end || !self.is_token(arrow, &Token::LongArrow) {
                 break;
             }
             last = arrow + 1;

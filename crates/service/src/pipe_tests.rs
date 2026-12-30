@@ -73,3 +73,48 @@ fn what_a_chain_in_a_block_cannot_do_is_said() {
     let why = message(&s, "call p()");
     assert!(why.contains("Unsupported statement type 'USE'"), "{why}");
 }
+
+/// A text that chains itself would nest until the stack is gone.
+#[test]
+fn a_text_that_chains_itself_ends() {
+    let s = two();
+    table(&s, "set v = 'select 1 ->> execute immediate $v'");
+    for sql in [
+        "execute immediate $v",
+        "execute immediate $$begin execute immediate $v; return 1; end$$",
+    ] {
+        let why = message(&s, sql);
+        assert!(why.contains("the pipe operator"), "{sql}: {why}");
+    }
+}
+
+#[test]
+fn a_chain_in_a_block_gets_round_no_check() {
+    let s = two();
+    for (name, chain) in [
+        (
+            "nested",
+            "select 1 ->> execute immediate ''''use schema public''''",
+        ),
+        ("begins", "begin ->> use schema public"),
+    ] {
+        table(
+            &s,
+            &format!(
+                "create procedure {name}() returns int language sql execute as owner as 'begin execute immediate ''{chain}''; return 1; end'"
+            ),
+        );
+        let why = message(&s, &format!("call {name}()"));
+        assert!(
+            why.contains("pipe operator") || why.contains("Unsupported statement type"),
+            "{name}: {why}"
+        );
+    }
+    for block in [
+        "begin execute immediate 'begin ->> insert into t values (5)'; return 1; end",
+        "begin execute immediate 'select 1 ->> execute immediate ''begin'''; return 1; end",
+    ] {
+        let why = message(&s, &format!("execute immediate $${block}$$"));
+        assert!(why.contains("pipe operator"), "{block}: {why}");
+    }
+}

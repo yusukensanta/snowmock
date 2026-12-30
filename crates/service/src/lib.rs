@@ -234,6 +234,8 @@ struct Session {
     blocks: usize,
     /// Whether the statements of a script file run.
     running_file: bool,
+    /// Whether the statements of the pipe operator that a text holds are running.
+    chaining_text: bool,
     /// Whether one of them is a procedure with the rights of its owner.
     owners_rights: bool,
     /// The session's transaction, open or not.
@@ -1168,6 +1170,7 @@ impl Service {
             queries: Vec::new(),
             statuses: Statuses::default(),
             running_file: false,
+            chaining_text: false,
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
@@ -1933,7 +1936,17 @@ impl Service {
         if let Some(chain) = text.as_deref()
             && snowmock_sql::script::pipe(chain).is_some()
         {
-            return self.run_chain(session, held, chain, binds, None, mode);
+            // A link that runs such a text again would nest until the stack is gone.
+            if session.chaining_text {
+                let error = SfError::not_supported(
+                    "the pipe operator in a text that a statement of the pipe operator runs",
+                );
+                return Err(self.failed_early(session, error, mode));
+            }
+            session.chaining_text = true;
+            let ran = self.run_chain(session, held, chain, binds, None, mode);
+            session.chaining_text = false;
+            return ran;
         }
         let sql = text.as_deref().unwrap_or(sql);
         snowmock_sql::check_binary_literals(sql)
