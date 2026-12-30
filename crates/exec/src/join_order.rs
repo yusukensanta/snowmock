@@ -19,9 +19,9 @@
 //! [`OrderJoins`] takes the rule's place. Each pair keeps its own treatment of NULLs.
 //! Apart from that, a tree whose pairs all fit the engine's order gets the joins that the
 //! engine gives it, unless it is small and has a key that can fail (see below). Its filters
-//! are written as before 56.1.0: two where the engine has one, the conditions of the joins
-//! in another order, and a pair that treats NULLs otherwise than the keys of its step in
-//! the join's filter, where the engine has it above the tree. A tree
+//! can differ from those of 56.1.0: two where the engine has one, the conditions of the
+//! joins in the order of 56.0.0, and a pair that treats NULLs otherwise than the keys of
+//! its step in the join's filter, where the engine has it above the tree. A tree
 //! that loses one gets the order with the fewest cross joins and then the fewest pairs left
 //! over, for which a filter above the tree is added. In it a key that can fail (`guard.rs`)
 //! comes after those that can't, since these may exclude the rows on which it fails.
@@ -181,7 +181,7 @@ fn order_tree(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
         .iter()
         .filter_map(|join| join.filter.clone())
         .collect();
-    // The engine had the last one second up to 56.1.0. It stays so: the order of the
+    // The engine had the last one second up to 56.0.0. It stays so: the order of the
     // conditions can decide which of them fails first.
     if let Some(others @ [_, ..]) = filters.get_mut(1..) {
         others.rotate_right(1);
@@ -1414,7 +1414,6 @@ mod tests {
         }
         let (same, lost) = *compare.seen.lock().unwrap();
         assert!(same > 1000 && lost > 50, "{same} {lost}");
-        eprintln!("COUNTS {same} {lost}");
     }
 
     /// The joins and filters of the optimized plan of `query`, top first.
