@@ -224,6 +224,11 @@ fn string(c: &mut Cursor<'_>) -> Option<String> {
     Some(text)
 }
 
+/// Whether `COMMENT =` comes next.
+fn is_comment(c: &Cursor<'_>) -> bool {
+    c.word_at(0).as_deref() == Some("COMMENT") && c.peek_at(1) == Some(&Token::Eq)
+}
+
 /// The values `'<value>', ...`, consumed: those that `into` doesn't have go to its end.
 fn values(c: &mut Cursor<'_>, into: &mut Vec<String>) -> Option<()> {
     let mut seen: HashSet<String> = into.iter().cloned().collect();
@@ -248,12 +253,14 @@ pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
         let mut clauses = TagClauses::default();
         if c.eat(&["ALLOWED_VALUES"]) {
             let mut allowed = Vec::new();
-            if !c.done() {
+            // Without a value also in front of a comment, as the text of a tag that
+            // lost its last one has it.
+            if !c.done() && !is_comment(&c) {
                 values(&mut c, &mut allowed).ok_or("ALLOWED_VALUES")?;
             }
             clauses.allowed = Some(allowed);
         }
-        if c.word_at(0).as_deref() == Some("COMMENT") && c.peek_at(1) == Some(&Token::Eq) {
+        if is_comment(&c) {
             c.pos += 2;
             clauses.comment = Some(string(&mut c).ok_or("COMMENT")?);
         }
@@ -345,16 +352,17 @@ fn with_body(definition: &str, body: &str) -> Option<String> {
         while c.next().ok_or("RETURNS")? != &Token::Arrow {}
         Ok(c.written_between(0, c.pos))
     });
-    let exempt = if old.exempt {
-        " EXEMPT_OTHER_POLICIES = TRUE"
-    } else {
-        ""
-    };
-    // A comment behind the body would hide what follows on its line.
-    let text = format!("{} {body}\n{exempt}", head.ok()?);
-    let text = text.trim_end().to_string();
-    let new = policy_clauses(&text).ok()?;
-    (new.body == body && new.exempt == old.exempt && new.comment.is_none()).then_some(text)
+    let bare = format!("{} {body}", head.ok()?);
+    // Read alone, so that no clause at its end is taken for a part of it.
+    let new = policy_clauses(&bare).ok()?;
+    if new.body != body || new.exempt || new.comment.is_some() {
+        return None;
+    }
+    if !old.exempt {
+        return Some(bare);
+    }
+    let text = format!("{bare} EXEMPT_OTHER_POLICIES = TRUE");
+    (policy_clauses(&text).ok()?.body == body).then_some(text)
 }
 
 /// Whether `text` is one whole expression.
@@ -621,14 +629,15 @@ mod tests {
         let new = body(text, "v + 1").unwrap();
         assert_eq!(
             new,
-            "as (v int) returns int -> v + 1\n EXEMPT_OTHER_POLICIES = TRUE"
+            "as (v int) returns int -> v + 1 EXEMPT_OTHER_POLICIES = TRUE"
         );
         assert_eq!(
             body(&new, "v").unwrap(),
-            "as (v int) returns int -> v\n EXEMPT_OTHER_POLICIES = TRUE"
+            "as (v int) returns int -> v EXEMPT_OTHER_POLICIES = TRUE"
         );
-        // A syntax error on Snowflake.
+        // Syntax errors on Snowflake.
         assert_eq!(body(text, "v comment = 'zz'"), None);
+        assert_eq!(body(text, "v with tag (t = 'n')"), None);
     }
 
     /// `DESCRIBE` reads it on the stack of a short statement.

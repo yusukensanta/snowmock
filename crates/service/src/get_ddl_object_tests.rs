@@ -436,6 +436,8 @@ fn a_tag_that_an_older_version_made_is_refused() {
     old.properties.remove(typed::AS_WRITTEN).unwrap();
     old.definition = Some("allowed_values 'it's'".into());
     store.update_object(&old.key.clone(), old).unwrap();
+    // Its text can't be trusted, so it isn't changed either.
+    run(&s, "alter tag t add allowed_values 'n'");
     let err = ddl(&s, "'tag', 't'").unwrap_err();
     assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
     assert!(err.message.contains("older version"), "{err}");
@@ -704,6 +706,19 @@ fn the_allowed_values_of_a_tag_are_altered() {
     run(&s, "create tag one allowed_values 'only'");
     run(&s, "alter tag one drop allowed_values 'only'");
     assert_eq!(text("one"), "create or replace tag ONE  allowed_values ;");
+    // Snowflake doesn't run this text, and snowmock does.
+    run(&s, "create tag g allowed_values 'q' comment = 'c3'");
+    run(&s, "alter tag g drop allowed_values 'q'");
+    let empty = "create or replace tag G  allowed_values COMMENT='c3'\n;";
+    assert_eq!(text("g"), empty);
+    run(&s, empty);
+    assert_eq!(text("g"), empty);
+    run(&s, "alter tag if exists g add allowed_values 'n'");
+    assert_eq!(
+        text("g"),
+        "create or replace tag G  allowed_values  'n' COMMENT='c3'\n;"
+    );
+    run(&s, "alter tag if exists nope add allowed_values 'n'");
 }
 
 /// Recorded on 2026-12-30.
@@ -723,6 +738,17 @@ fn the_body_of_a_policy_is_altered() {
     let (columns, row) = described(&s, "masking policy m1");
     assert_eq!(columns, ["name", "signature", "return_type", "body"]);
     assert_eq!(row[3], Value::Text("'z' || v".into()));
+    // The comment and the option stay.
+    run(
+        &s,
+        "create masking policy b as (v varchar) returns varchar -> v comment = 'k' exempt_other_policies = true",
+    );
+    run(&s, "alter masking policy b set body -> 'n' || v");
+    check(
+        &s,
+        "'policy', 'b'",
+        "create or replace masking policy B as (V VARCHAR) \nreturns VARCHAR ->\n'n' || v\nCOMMENT='k'\nEXEMPT_OTHER_POLICIES=TRUE\n;",
+    );
     run(
         &s,
         "create row access policy r1 as (v varchar) returns boolean -> v = 'it''s'",
