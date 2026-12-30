@@ -132,7 +132,7 @@ References: [CALL](https://docs.snowflake.com/en/sql-reference/sql/call), [Store
 - `FOR … IN REVERSE` with a bound that isn't whole is `SNOWMOCK-0001`; it isn't recorded.
 - **Limits**: a block stops after 1,000,000 steps with `SNOWMOCK-0001`, where Snowflake has only a time (`STATEMENT_TIMEOUT_IN_SECONDS`, two days if nothing is set, which snowmock [applies too](cancel.md)); texts inside each other end after 100 with Snowflake's `001796`; blocks and branches written in each other after 100, with `SNOWMOCK-0001`. Snowflake's limits aren't recorded.
 - Syntax errors name one place, where Snowflake can name several, and those of a statement in a block are snowmock's own, as everywhere.
-- **Not recorded**, because the SQL API doesn't show it: the `statementTypeId` (snowmock sends the inner statement's for a text and a `SELECT`'s for a block), `describe` (the inner statement's columns; one `VARCHAR` for a block), a driver's bind that is NULL as a text (snowmock: `092238`), and a driver's binds for a block (`092240` here, as for a `?` that has none).
+- **Not recorded**, because the SQL API doesn't show it: the `statementTypeId` of a text that is one statement (snowmock sends that statement's) and of a `CALL` (a `SELECT`'s; a block in `EXECUTE IMMEDIATE` has `0x9000`, recorded with a driver, and one without it is sent the same, which isn't recorded), `describe` (the inner statement's columns; one `VARCHAR` for a block), a driver's bind that is NULL as a text (snowmock: `092238`), and a driver's binds for a block (`092240` here, as for a `?` that has none).
 
 ## Try it
 

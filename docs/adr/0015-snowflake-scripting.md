@@ -89,7 +89,7 @@ The recorder of [ADR 0013](0013-transactions-undo-without-isolation.md) sits bel
 
 - One result per script, with the query id of the script. The statements in it aren't results of their own, so nothing changes in the protocol.
 - `describe` (a prepared script) runs nothing. It gives one `VARCHAR` column. What Snowflake sends isn't recorded.
-- The `statementTypeId` of a block and of a `CALL` isn't recorded, since the SQL API doesn't show it. A fixture of a driver's traffic is needed before step 2 is done: drivers choose by it what `execute` returns.
+- The `statementTypeId` of a block and of a `CALL` isn't recorded, since the SQL API doesn't show it (a driver recording of 2026-12-30 has `0x9000` for a block). A fixture of a driver's traffic is needed before step 2 is done: drivers choose by it what `execute` returns.
 - The Python connector's `execute_string`, SnowSQL and the Snowflake CLI cut a text at each `;` themselves, which is why people wrap blocks in `$$`. Both forms arrive as one statement.
 
 ## Steps

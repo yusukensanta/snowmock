@@ -425,7 +425,9 @@ impl Service {
         sql: &str,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
-        self.script(session, mode, |session| self.returned(session, sql, mode))
+        self.script(session, mode, StatementKind::Block, |session| {
+            self.returned(session, sql, mode)
+        })
     }
 
     /// Runs `script`, a block or the call of a procedure, as a statement of the session.
@@ -433,6 +435,7 @@ impl Service {
         &self,
         session: &mut Session,
         mode: Mode,
+        kind: StatementKind,
         script: impl FnOnce(&mut Session) -> SfResult<Returned> + Send,
     ) -> Result<QueryOutcome, QueryError> {
         let query_id = session.next_id.take().unwrap_or_else(new_query_id);
@@ -456,7 +459,7 @@ impl Service {
         let done = match done {
             Ok(Returned { columns, rows }) => Ok(QueryOutcome {
                 query_id,
-                kind: StatementKind::Script,
+                kind,
                 columns,
                 rows: match mode {
                     Mode::Execute => rows,
