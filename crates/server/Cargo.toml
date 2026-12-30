@@ -18,6 +18,7 @@ snowmock-catalog.workspace = true
 snowmock-storage.workspace = true
 snowmock-protocol.workspace = true
 snowmock-service.workspace = true
+snowmock-sql.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true

@@ -3234,6 +3234,7 @@ dependencies = [
  "snowmock-core",
  "snowmock-protocol",
  "snowmock-service",
+ "snowmock-sql",
  "snowmock-storage",
  "tokio",
  "tower",

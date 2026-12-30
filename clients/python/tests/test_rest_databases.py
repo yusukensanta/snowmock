@@ -1,4 +1,4 @@
-"""The REST API of databases, schemas, tables, views, stages, warehouses and tasks through `snowflake.core`, the official Python client."""
+"""The REST API of databases, schemas, tables, views, stages, warehouses, tasks, functions and procedures through `snowflake.core`, the official Python client."""
 
 from datetime import timedelta
 
@@ -247,6 +247,36 @@ def test_tasks(databases):
     with pytest.raises(NotFoundError):
         tasks["c"].drop()
     tasks["c"].drop(if_exists=True)
+
+
+def test_functions_and_procedures(databases, conn):
+    databases.create(Database(name="rest_r"))
+    with conn.cursor() as cur:
+        for sql in (
+            "create function rest_r.public.f(x number) returns varchar comment = 'it''s' as 'x::varchar'",
+            "create function rest_r.public.f(x varchar, y int default 1) returns table (a number) as 'select y'",
+            "create procedure rest_r.public.p(n number) returns varchar language sql as 'begin return n; end'",
+        ):
+            cur.execute(sql)
+    schema = databases["rest_r"].schemas["public"]
+    functions, procedures = schema.user_defined_functions, schema.procedures
+
+    assert names(functions.iter()) == ["F", "F"]
+    fetched = functions["f(NUMBER)"].fetch()
+    assert (fetched.name, fetched.comment, fetched.is_table_function) == ("F", "it's", False)
+    assert [(a.name, a.datatype) for a in fetched.arguments] == [("X", "NUMBER")]
+    assert functions["f(varchar, int)"].fetch().is_table_function
+    assert names(procedures.iter()) == ["P"]
+    assert procedures["p(NUMBER)"].fetch().execute_as == "OWNER"
+
+    with pytest.raises(NotFoundError):
+        functions["f(DATE)"].fetch()
+    functions["f(NUMBER)"].drop()
+    assert names(functions.iter()) == ["F"]
+    procedures["p(NUMBER)"].drop()
+    with pytest.raises(NotFoundError):
+        procedures["p(NUMBER)"].drop()
+    procedures["p(NUMBER)"].drop(if_exists=True)
 
 
 def test_stages(databases):

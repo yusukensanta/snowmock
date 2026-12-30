@@ -131,7 +131,7 @@ pub use functions::{
     CALL, ITEM, LIKE_ESCAPE, LIKE_PATTERN, NO_WINDOW, UNKNOWN, UNPIVOT, WINDOW, WINDOW_ONLY,
     is_function, unknown_function,
 };
-pub use generic::{ObjectAlter, routine_reference, unwritten_routine_clause};
+pub use generic::{ObjectAlter, returns_not_null, routine_reference, unwritten_routine_clause};
 pub use getnextval::PER_ROW;
 pub use group_keys::NAMED_KEY;
 pub use identifier_fn::{Given, Named, resolve_identifiers};

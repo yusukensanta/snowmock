@@ -799,7 +799,8 @@ pub(crate) fn is_temporary_view(view: &CatalogObject) -> bool {
 }
 
 /// Whether a view or a function is `SECURE`.
-pub(crate) fn is_secure(object: &CatalogObject) -> bool {
+#[must_use]
+pub fn is_secure(object: &CatalogObject) -> bool {
     object
         .properties
         .get("MODIFIERS")

@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use snowmock_catalog::constraint::is_alive;
-use snowmock_catalog::{CatalogObject, information_schema};
+use snowmock_catalog::{CatalogObject, Table, information_schema};
 use snowmock_core::civil::timestamp_text;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_sql::Compiled;
 
 use crate::Column;
+use crate::as_resource_routine;
 use crate::as_resource_stage;
 use crate::as_resource_table;
 use crate::as_resource_task;
@@ -33,6 +34,8 @@ enum Of {
     Stage,
     Task,
     Warehouse,
+    /// A function or a procedure.
+    Routine(&'static str),
 }
 
 /// One object of the rows of a `SHOW`.
@@ -193,8 +196,38 @@ impl CatalogExec<'_> {
         )
     }
 
+    /// The object of the table of a row, unless it is gone since the `SHOW`.
+    fn table_resource(
+        &self,
+        row: &Row<'_>,
+        tables: &mut BTreeMap<(String, String), Vec<Table>>,
+    ) -> SfResult<Option<String>> {
+        let (database, schema) = (row.text("database_name"), row.text("schema_name"));
+        let within = match tables.entry((database.to_string(), schema.to_string())) {
+            Entry::Occupied(within) => within.into_mut(),
+            Entry::Vacant(within) => {
+                within.insert(self.store.tables(Some(database), Some(schema))?)
+            }
+        };
+        // Another session may have dropped it since the `SHOW`.
+        let name = row.text("name");
+        let Some(found) = within.iter().find(|t| t.name == name) else {
+            return Ok(None);
+        };
+        let mut found = found.clone();
+        let mut keys = Vec::new();
+        for key in std::mem::take(&mut found.constraints) {
+            // One whose table is gone is no key any more.
+            if is_alive(self.store, &key)? {
+                keys.push(key);
+            }
+        }
+        found.constraints = keys;
+        Ok(Some(as_resource_table::table(row, &found)))
+    }
+
     /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS | STAGES | TASKS |
-    /// WAREHOUSES`: the rows of `shown`, that `SHOW`.
+    /// WAREHOUSES | PROCEDURES | USER FUNCTIONS`: the rows of `shown`, that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
         let of = match shown {
             Compiled::ShowDatabases(_) => Of::Database,
@@ -203,6 +236,8 @@ impl CatalogExec<'_> {
             Compiled::ShowObjects { ty, .. } if ty.name == "VIEW" => Of::View,
             Compiled::ShowObjects { ty, .. } if ty.name == "STAGE" => Of::Stage,
             Compiled::ShowObjects { ty, .. } if ty.name == "TASK" => Of::Task,
+            Compiled::ShowObjects { ty, .. } if ty.name == "FUNCTION" => Of::Routine("FUNCTION"),
+            Compiled::ShowObjects { ty, .. } if ty.name == "PROCEDURE" => Of::Routine("PROCEDURE"),
             Compiled::ShowObjects { ty, .. } if ty.name == "WAREHOUSE" => Of::Warehouse,
             _ => return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind")),
         };
@@ -213,6 +248,7 @@ impl CatalogExec<'_> {
         let mut views = BTreeMap::new();
         let mut stages = BTreeMap::new();
         let mut tasks = BTreeMap::new();
+        let mut routines = BTreeMap::new();
         let warehouses = match of {
             Of::Warehouse => self.store.objects("WAREHOUSE", None, None)?,
             _ => Vec::new(),
@@ -225,30 +261,10 @@ impl CatalogExec<'_> {
             let text = match of {
                 Of::Database => object(container(&row, false)),
                 Of::Schema => object(container(&row, true)),
-                Of::Table => {
-                    let (database, schema) = (row.text("database_name"), row.text("schema_name"));
-                    let within = match tables.entry((database.to_string(), schema.to_string())) {
-                        Entry::Occupied(within) => within.into_mut(),
-                        Entry::Vacant(within) => {
-                            within.insert(self.store.tables(Some(database), Some(schema))?)
-                        }
-                    };
-                    // Another session may have dropped it since the `SHOW`.
-                    let name = row.text("name");
-                    let Some(found) = within.iter().find(|t| t.name == name) else {
-                        continue;
-                    };
-                    let mut found = found.clone();
-                    let mut keys = Vec::new();
-                    for key in std::mem::take(&mut found.constraints) {
-                        // One whose table is gone is no key any more.
-                        if is_alive(self.store, &key)? {
-                            keys.push(key);
-                        }
-                    }
-                    found.constraints = keys;
-                    as_resource_table::table(&row, &found)
-                }
+                Of::Table => match self.table_resource(&row, &mut tables)? {
+                    Some(text) => text,
+                    None => continue,
+                },
                 Of::View => {
                     let (database, schema) = (row.text("database_name"), row.text("schema_name"));
                     let within = self.beside(&mut views, "VIEW", database, schema)?;
@@ -280,6 +296,18 @@ impl CatalogExec<'_> {
                     };
                     let after = self.predecessor_names(found)?;
                     as_resource_task::task(&row, found, &after, within)
+                }
+                Of::Routine(kind) => {
+                    let database = row.text("catalog_name");
+                    let schema = row.text("schema_name");
+                    let within = self.beside(&mut routines, kind, database, schema)?;
+                    // Gone since the `SHOW`, or an external or data metric
+                    // function, which the API lists elsewhere.
+                    let found = within.iter().find(|r| as_resource_routine::is_of(&row, r));
+                    let Some(found) = found.filter(|r| r.subtype.is_none()) else {
+                        continue;
+                    };
+                    as_resource_routine::routine(&row, found)
                 }
                 Of::Warehouse => {
                     let name = row.text("name");
