@@ -234,6 +234,10 @@ def test_tasks(databases):
 
     with pytest.raises(ConflictError):
         tasks.create(Task(name="a", definition="SELECT 1"))
+    # No task runs, so no action may look as if it did something.
+    for act in (tasks["a"].resume, tasks["a"].suspend, tasks["a"].execute):
+        with pytest.raises(NotFoundError):
+            act()
     tasks["c"].drop()
     with pytest.raises(NotFoundError):
         tasks["c"].fetch()

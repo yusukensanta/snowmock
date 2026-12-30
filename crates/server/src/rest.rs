@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -738,13 +739,24 @@ pub(crate) struct CreateQuery {
 pub(crate) async fn post(
     State(state): State<AppState>,
     Path(path): Path<String>,
-    Query(query): Query<CreateQuery>,
+    query: Result<Query<CreateQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let token = match session_token(&headers) {
         Ok(token) => token.to_string(),
         Err(e) => return failure(&e, None),
+    };
+    // What is not served is `404` whatever its parameters say, as `:execute`
+    // of a task with its `retryLast`.
+    let served =
+        matches!(resource(&path), Some(Resource::Collection(..))) || action(&path, None).is_some();
+    if !served {
+        return not_found(&path);
+    }
+    let query = match query {
+        Ok(Query(query)) => query,
+        Err(rejected) => return rejected.into_response(),
     };
     if let Some(sql) = action(&path, query.if_exists.as_deref()) {
         if query.create_mode.is_some() || query.kind.is_some() || query.copy_grants.is_some() {
