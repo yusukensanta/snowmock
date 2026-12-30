@@ -1325,6 +1325,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_refused_clone_clause_is_named_whole() {
+        for (clause, named) in [
+            ("clone d.s with managed access", "WITH MANAGED ACCESS"),
+            (
+                "clone d.s with managed access comment = 'c'",
+                "WITH MANAGED ACCESS",
+            ),
+            (
+                "clone d.s with managed access with tag (t = 'v')",
+                "WITH MANAGED ACCESS",
+            ),
+            ("with managed access clone d.s", "WITH MANAGED ACCESS"),
+            ("clone d.s with tag (t = 'v')", "WITH TAG"),
+        ] {
+            let sql = format!("create schema d.x {clause}");
+            let err = compile(&sql).unwrap_err();
+            assert_eq!(err.code, "SNOWMOCK-0001", "{sql}");
+            let message = format!("CLONE with {named} is not supported");
+            assert!(err.message.contains(&message), "{sql}: {err}");
+        }
+    }
+
     /// The words were taken out one pair at a time, a compile for each, so a
     /// long row of them ran out of stack and memory.
     #[test]
