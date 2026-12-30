@@ -309,8 +309,13 @@ def test_stages(databases):
     fetched = stages["a"].fetch()
     assert (fetched.name, fetched.kind, fetched.url, fetched.comment) == ("A", "PERMANENT", "", "it's")
     assert fetched.created_on is not None and fetched.owner
-    # What snowmock doesn't keep is not made up.
-    assert (fetched.directory_table, fetched.has_credentials, fetched.cloud) == (None, None, None)
+    assert (fetched.directory_table.enable, fetched.has_credentials, fetched.cloud) == (False, False, None)
+    assert stages["b"].fetch().cloud == "AWS"
+    # One made like a fetched one.
+    fetched.name = "c"
+    stages.create(fetched)
+    assert stages["c"].fetch().comment == "it's"
+    stages["c"].drop()
     assert names(stages.iter()) == ["A", "B"]
     assert stages["b"].fetch().url == "s3://snowmock-example-bucket/path/"
     assert names(stages.iter(like="b")) == ["B"]

@@ -618,6 +618,25 @@ fn statement(
             if let Some(url) = fields.text("url")?.filter(|url| !url.is_empty()) {
                 let _ = write!(after, " URL = {}", literal(&url));
             }
+            // A fetched stage has it, so a client that makes one like it
+            // sends it.
+            if let Some(table) = fields.take("directory_table") {
+                let mut table = Fields::new(table)?;
+                let enable = table.flag("enable")?.unwrap_or(false);
+                let refresh = table.flag("auto_refresh")?.unwrap_or(false);
+                // When the table is made; nothing is refreshed here.
+                table.flag("refresh_on_create")?;
+                table.done()?;
+                if enable || refresh {
+                    let word = |flag: bool| if flag { "TRUE" } else { "FALSE" };
+                    let _ = write!(
+                        after,
+                        " DIRECTORY = (ENABLE = {} AUTO_REFRESH = {})",
+                        word(enable),
+                        word(refresh)
+                    );
+                }
+            }
         }
     }
     if let Some(comment) = fields.text("comment")? {
@@ -992,6 +1011,20 @@ mod tests {
             r"CREATE STAGE d.p.s URL = 's3://b/it''s/'"
         );
         assert!(sql(Kind::Stage, &["d", "p"], json!({"name": "s", "kind": "X"})).is_err());
+        let fetched = |enable: bool| {
+            json!({"name": "s", "directory_table": {"enable": enable, "refresh_on_create": true,
+                "auto_refresh": false, "notification_integration": null}})
+        };
+        assert_eq!(
+            sql(Kind::Stage, &["d", "p"], fetched(false)).unwrap(),
+            "CREATE STAGE d.p.s"
+        );
+        assert_eq!(
+            sql(Kind::Stage, &["d", "p"], fetched(true)).unwrap(),
+            "CREATE STAGE d.p.s DIRECTORY = (ENABLE = TRUE AUTO_REFRESH = FALSE)"
+        );
+        let queue = json!({"name": "s", "directory_table": {"aws_sns_topic": "t"}});
+        assert!(sql(Kind::Stage, &["d", "p"], queue).is_err());
     }
 
     #[test]

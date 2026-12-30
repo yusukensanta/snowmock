@@ -411,20 +411,6 @@ fn a_view_that_cannot_be_read_does_not_stop_the_others() {
     );
 }
 
-/// The fields of a stage that snowmock gives. It keeps the options of a stage
-/// as text, and nothing of their defaults, so the others are left out
-/// (`docs/internals/rest-api.md`). The nested values of the recording are cut
-/// short, as they are not compared.
-const OF_A_STAGE: [&str; 7] = [
-    "name",
-    "kind",
-    "url",
-    "storage_integration",
-    "comment",
-    "created_on",
-    "owner_role_type",
-];
-
 #[test]
 fn stages_have_the_recorded_fields() {
     let (svc, token) = session();
@@ -433,7 +419,7 @@ fn stages_have_the_recorded_fields() {
         "create stage a comment = 'it''s'",
         "create stage e",
         r#"create stage "mixed Case" url = 's3://snowmock-example-bucket/path/'
-            file_format = (type = json) copy_options = (on_error = 'continue')"#,
+            file_format = (type = json) copy_options = (on_error = 'CONTINUE')"#,
     ] {
         svc.execute(&token, sql).unwrap();
     }
@@ -444,14 +430,69 @@ fn stages_have_the_recorded_fields() {
         .collect();
     assert_eq!(got.len(), recorded.len());
     for (got, recorded) in got.iter().zip(&recorded) {
-        let mut fields: Vec<&str> = got.keys().map(String::as_str).collect();
-        let mut expected: Vec<&str> = OF_A_STAGE.into_iter().chain(["owner"]).collect();
-        fields.sort_unstable();
-        expected.sort_unstable();
-        assert_eq!(fields, expected);
-        for field in OF_A_STAGE.into_iter().filter(|f| *f != "created_on") {
-            assert_eq!(got.get(field), recorded.get(field), "{field}");
+        let fields: Vec<&String> = got.keys().collect();
+        assert_eq!(fields, recorded.keys().collect::<Vec<_>>());
+        for (field, value) in recorded {
+            // Whose and when; and the recording of 2026-12-29 has only the
+            // type of the file format and one copy option.
+            if !["owner", "created_on", "file_format", "copy_options"].contains(&field.as_str()) {
+                assert_eq!(&got[field], value, "{field}");
+            }
         }
+        assert_eq!(got["file_format"]["type"], recorded["file_format"]["type"]);
+        assert_eq!(
+            got["copy_options"]["on_error"],
+            recorded["copy_options"]["on_error"]
+        );
+    }
+}
+
+/// The `file_format` and `copy_options` of each type, as recorded on 2026-12-30.
+#[test]
+fn a_stage_has_the_options_of_its_type() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create file format d.public.ff type = csv",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let copy = r#"{"on_error":"ABORT_STATEMENT","size_limit":null,"purge":false,"return_failed_only":false,"enforce_length":true,"truncatecolumns":false,"force":false}"#;
+    for line in include_str!("../recorded_resources/stage_formats.txt").lines() {
+        let (options, recorded) = line.split_once('\t').unwrap();
+        svc.execute(
+            &token,
+            &format!("create or replace stage d.public.s {options}"),
+        )
+        .unwrap();
+        let [got] = <[_; 1]>::try_from(resources(
+            &svc,
+            &token,
+            "show as resource stages in schema d.public",
+        ))
+        .unwrap();
+        let recorded: Json = serde_json::from_str(recorded).unwrap();
+        assert_eq!(got["file_format"], recorded, "{options}");
+        if !options.contains("copy_options") {
+            let copy: Json = serde_json::from_str(copy).unwrap();
+            assert_eq!(got["copy_options"], copy, "{options}");
+        }
+    }
+}
+
+#[test]
+fn a_stage_leaves_out_what_cannot_be_read_or_typed() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create stage d.public.s file_format = (skip_header = 'abc') \
+         copy_options = (size_limit = -1) directory = (enable)",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource stages in schema d.public");
+    for field in ["file_format", "copy_options", "directory_table"] {
+        assert!(!got[0].contains_key(field), "{field}");
     }
 }
 

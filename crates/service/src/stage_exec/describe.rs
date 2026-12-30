@@ -20,7 +20,7 @@ const MOST_PARENTHESES: usize = 1000;
 /// The list of options that the stage keeps under `key`, empty when it has
 /// none. `None` when the kept text can't be read, so that nothing is made up
 /// for it. A statement keeps any text in parentheses for some of these.
-fn options(stage: &CatalogObject, key: &str) -> Option<Options> {
+pub(crate) fn options(stage: &CatalogObject, key: &str) -> Option<Options> {
     let Some(text) = stage.properties.get(key) else {
         return Some(Vec::new());
     };
