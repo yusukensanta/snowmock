@@ -39,6 +39,7 @@ use snowmock_core::SfError;
 use crate::aggregates::{avg_type, coerced, operand};
 use crate::arith::MAX_PRECISION;
 use crate::sum::{self, Use, frame_overflow};
+use crate::summaries;
 
 /// The engine's `avg` with Snowflake's types for fixed-point numbers.
 pub(crate) fn function() -> AggregateUDF {
@@ -368,6 +369,11 @@ impl ExprPlanner for Planner {
         };
         let whole = (expr.order_by.is_empty() && frame.units == WindowFrameUnits::Range)
             || (unbounded(&frame.start_bound) && unbounded(&frame.end_bound));
+        if let WindowFunctionDefinition::AggregateUDF(f) = &expr.func_def
+            && let Some(shape) = summaries::windowed(f.name())
+        {
+            expr.func_def = WindowFunctionDefinition::AggregateUDF(Arc::new(shape));
+        }
         let function = match (avg, sum) {
             (true, _) if !cumulative => Some(&self.window),
             (_, true) if whole => Some(&self.total),

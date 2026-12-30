@@ -119,6 +119,59 @@ fn shapes() {
     ]);
 }
 
+/// Recorded 2026-12-30 (#1300): a shape of whole numbers is taken from the mean
+/// as `AVG` rounds it, which shows from the fifth digit on for a few of them; in
+/// a window from the mean as a window `AVG` cuts it, at three places.
+#[test]
+fn shapes_of_whole_numbers_use_the_mean_as_avg_gives_it() {
+    let (svc, token) = session();
+    let small = "(1), (1), (1), (2), (2), (3)";
+    let primes = "(10), (11), (13), (17), (19), (29), (31)";
+    let negative = "(-1), (-1), (-1), (-2), (-2), (-3)";
+    let grouped = [
+        (small, 0.857_318_929_868_139_9, -0.300_009_216_656),
+        (primes, 0.703_045_004_455_850_9, -1.236_060_348_256),
+        (negative, -0.857_318_929_868_139_9, -0.300_009_216_656),
+    ];
+    let windowed = [
+        (small, 0.860_994_999_821_752_4, -0.293_458_623_208),
+        (primes, 0.703_258_409_820_583_2, -1.235_774_526_645),
+    ];
+    let cases = (grouped.into_iter().map(|case| ("", case)))
+        .chain(windowed.into_iter().map(|case| ("over ()", case)))
+        .chain(
+            windowed
+                .into_iter()
+                .map(|case| ("over (partition by 1)", case)),
+        );
+    for (over, (values, skew, kurtosis)) in cases {
+        let sql =
+            format!("select skew(column1) {over}, kurtosis(column1) {over} from values {values}");
+        let row = &svc.execute(&token, &sql).unwrap().rows[0];
+        let [
+            Value::Float(s),
+            Value::Number {
+                unscaled,
+                scale: 12,
+            },
+        ] = row.as_slice()
+        else {
+            panic!("{sql}: {row:?}");
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let k = *unscaled as f64 / 1e12;
+        assert!((s - skew).abs() < 1e-10, "{sql}: {s} != {skew}");
+        assert!((k - kurtosis).abs() < 1e-10, "{sql}: {k} != {kurtosis}");
+    }
+    // Numbers with places are read against their exact mean.
+    let sql = "select skew(column1) from values (1.00), (1.00), (1.01)";
+    let row = &svc.execute(&token, sql).unwrap().rows[0];
+    let [Value::Float(s)] = row.as_slice() else {
+        panic!("{sql}: {row:?}");
+    };
+    assert!((s - 1.732_053_405_648_335_9).abs() < 1e-10, "{sql}: {s}");
+}
+
 /// Recorded values; the last digits of a shape follow the order of the sums.
 #[test]
 fn shapes_of_numbers_and_strings() {
