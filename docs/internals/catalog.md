@@ -107,7 +107,7 @@ Not verified against Snowflake: the statement type id of a clone (snowmock repor
 
 ## `CREATE SCHEMA … CLONE` and `CREATE DATABASE … CLONE`
 
-`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself. Everything that the clone has is created in one transaction of the metadata store: with a data directory, after a failure or a killed server none of it is there, and with `OR REPLACE` the old schema or database stays ([micro-partitions](micro-partitions.md#a-server-that-stops-while-a-statement-runs)). Calls of the store from other sessions wait until it is written.
+`CREATE [OR REPLACE] [TRANSIENT] { SCHEMA | DATABASE } [IF NOT EXISTS] name CLONE source`, with a `COMMENT` of its own. `clone.rs` in `snowmock-sql` reads it from tokens and refuses every other clause, because the parser would drop an `AT`. A property of a schema clone written twice in the same spelling is `001424` (recorded 2026-12-30, #1378; up to v0.21.0 the last `COMMENT` counted); a database clone keeps the last one, as that was not recorded. `clone_exec.rs` in `snowmock-service` reads the whole source before it creates anything, so a schema can be cloned over itself. Everything that the clone has is created in one transaction of the metadata store: with a data directory, after a failure or a killed server none of it is there, and with `OR REPLACE` the old schema or database stays ([micro-partitions](micro-partitions.md#a-server-that-stops-while-a-statement-runs)). Calls of the store from other sessions wait until it is written.
 
 Recorded 2026-12-26 for a schema:
 
@@ -182,6 +182,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 
 ## Differences
 
+- A `COMMENT` written before `CLONE` is taken. On Snowflake it is a syntax error (`001003`, recorded 2026-12-30).
 - A property of `CREATE SCHEMA` written in two spellings (`Comment = 'a' COMMENT = 'b'`) takes the first value. Snowflake takes one by the spellings, whatever their order: `COMMENT` before `comment` before `Comment` (recorded 2026-12-30). snowmock does not imitate that (#1342).
 - `DESCRIBE TABLE | VIEW … TYPE = COLUMNS` lists the columns, as without the clause, and another word is `001008`. The clause can be written more than once: the last one counts, and the first word that is none of the two is the error (recorded 2026-12-30; up to v0.21.0 two in a row were a syntax error, and a clause right behind a `;` was taken, which is a syntax error now). `TYPE = STAGE` lists the 32 properties of a table's stage with their defaults, and for a view its location alone (recorded 2026-12-28, #1194). A table's stage has no options here (`CREATE TABLE … STAGE_FILE_FORMAT` is a syntax error).
 - A `ROLLBACK`, or a write that began before `SET NOT NULL` or a lower precision, is not kept apart from the `ALTER` ([transactions](transactions.md#differences)). A NULL that comes back is found by queries, though the column says `NOT NULL`; a number too wide for the new precision fails the queries that read it.
