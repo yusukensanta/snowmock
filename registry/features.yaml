@@ -2345,7 +2345,7 @@
 - { id: 'sql.show_storage_lifecycle_policies', kind: command, name: 'SHOW STORAGE LIFECYCLE POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-storage-lifecycle-policies', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_streamlits', kind: command, name: 'SHOW STREAMLITS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-streamlits', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_streams', kind: command, name: 'SHOW STREAMS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-streams', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_tags', kind: command, name: 'SHOW TAGS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-tags', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_tags', kind: command, name: 'SHOW TAGS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-tags', level: L2, crate: snowmock-catalog, internals_note: docs/internals/generic-objects.md }
 - { id: 'sql.show_task_graphs', kind: command, name: 'SHOW TASK GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-task-graphs', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_tasks', kind: command, name: 'SHOW TASKS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-tasks', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_telemetry_event_definitions', kind: command, name: 'SHOW TELEMETRY EVENT DEFINITIONS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-telemetry-event-definitions', level: L0, crate: null }
