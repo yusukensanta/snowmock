@@ -1697,6 +1697,30 @@ impl Service {
         snowmock_sql::redact(sql)
     }
 
+    /// [`Self::redacted`], unless only that makes the statement a right one.
+    fn clean<'a>(
+        &self,
+        sql: &'a str,
+        session: &Session,
+        binds: &BTreeMap<usize, Bind>,
+    ) -> SfResult<std::borrow::Cow<'a, str>> {
+        let named = |sql: &str| {
+            let named = stage_exec::named(sql, binds, &session.variables)
+                .ok()
+                .flatten();
+            named.map_or_else(|| sql.to_string(), |(sql, _)| sql)
+        };
+        let clean = self.redacted(sql);
+        if matches!(clean, std::borrow::Cow::Owned(_))
+            && let Some(error) = on_stack(stack_size(sql), || {
+                snowmock_sql::refused_as_written(sql, named)
+            })?
+        {
+            return Err(error);
+        }
+        Ok(clean)
+    }
+
     /// Runs one statement, of a client or of a block, in a session that is locked.
     fn run_in(
         &self,
@@ -1713,7 +1737,9 @@ impl Service {
             .map_err(|error| self.failed_early(session, error, mode))?;
         // The secrets of a stage go before anything reads the text, so that nothing
         // can keep or repeat them (ADR 0017).
-        let clean = self.redacted(sql);
+        let clean = self
+            .clean(sql, session, binds)
+            .map_err(|error| self.failed_early(session, error, mode))?;
         let sql = clean.as_ref();
         // Staged binds are many, so reading them is part of a large statement.
         // The session first: a statement that waits for the one before it in its session
@@ -1735,7 +1761,11 @@ impl Service {
         let text = immediate::text(sql, binds, &session.variables)
             .map_err(|error| self.failed_early(session, error, mode))?;
         // Also when `EXECUTE IMMEDIATE` found the text in a variable.
-        let text = text.as_deref().map(|text| self.redacted(text));
+        let text = (text
+            .as_deref()
+            .map(|text| self.clean(text, session, binds))
+            .transpose())
+        .map_err(|error| self.failed_early(session, error, mode))?;
         let sql = text.as_deref().unwrap_or(sql);
         snowmock_sql::check_binary_literals(sql)
             .map_err(|error| self.failed_early(session, error, mode))?;

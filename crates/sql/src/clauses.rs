@@ -15,9 +15,10 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use snowmock_catalog::object_types;
+use snowmock_core::SfError;
 
 use crate::generic::{MODIFIERS, is_secret};
-use crate::redact::HIDDEN_LITERAL;
+use crate::redact::{HIDDEN_LITERAL, redact_texts};
 
 /// The words of an expression that a value can follow.
 const JOINING: &[&str] = &[
@@ -451,6 +452,13 @@ impl Scan<'_> {
         ((assigned || bare) && there).then_some(value)
     }
 
+    /// Whether every token from `at` to `end` is a minus sign.
+    fn all_minus(&self, at: usize, end: usize) -> bool {
+        self.tokens[at..end]
+            .iter()
+            .all(|t| &self.text[t.from..t.to] == "-")
+    }
+
     /// Behind the value that begins at `at`, with all that is no clause of its own:
     /// `abc-1`, `'a' || v`, `f('a')`.
     fn value_end(&self, at: usize) -> usize {
@@ -468,6 +476,9 @@ impl Scan<'_> {
             // A word goes with `||`, or with the mark that it touches. A `?` at
             // the start is a value itself.
             let joined = mark == "|"
+                || mark == "."
+                // `- 1`, with any number of marks.
+                || mark == "-" && self.all_minus(at, end)
                 || matches!(last.kind, Kind::Other | Kind::Colon)
                     && last.to == next.from
                     && (mark != "?" || end - 1 > at);
@@ -621,6 +632,26 @@ fn masked(text: &str, mut found: Vec<Range<usize>>) -> String {
     }
     out.push_str(&text[done..]);
     out
+}
+
+/// The error of a statement that is wrong as it was written and isn't without the
+/// secrets among its clauses: a string that doesn't end has an end then. The statement
+/// must not run. The text of its own error can hold a secret. `named` puts names for
+/// `IDENTIFIER(…)`.
+pub fn refused_as_written(sql: &str, named: impl Fn(&str) -> String) -> Option<SfError> {
+    let Cow::Owned(clean) = redact_clauses_of(sql) else {
+        return None;
+    };
+    let read = |sql: &str| {
+        let sql = &named(sql);
+        crate::check_binary_literals(sql)?;
+        crate::compile(sql).map(drop)
+    };
+    // The clauses of a stage are masked in another way, which can make them right.
+    let error = read(&redact_texts(sql)).err()?;
+    read(&clean).ok()?;
+    let text = "SQL compilation error:\nsyntax error in the value of a password, key or token.";
+    Some(SfError::new(&error.code, &error.sqlstate, text))
 }
 
 /// The statement without the values of the secret-like keys among its clauses, if it
@@ -859,6 +890,10 @@ mod tests {
             (
                 "create user u password = 'a' || ~",
                 "create user u password = #",
+            ),
+            (
+                "create user u password = - ^ b = 1",
+                "create user u password = # b = 1",
             ),
             (
                 "create user u password = a?^ b = ?",
@@ -1176,6 +1211,60 @@ mod tests {
         let text = "as (v string) returns string -> v = 'it's' password = 'x' comment = 'c'";
         let kept = redact_kept("MASKING POLICY", text, false);
         assert_eq!(kept, text.replace("'x'", HIDDEN));
+    }
+
+    /// Masking must not make a statement right that isn't (#1400).
+    #[test]
+    fn what_is_refused_stays_refused() {
+        let secret = format!("dummy{}", std::process::id());
+        for clause in [
+            "password = '~",
+            "password = $$~",
+            "password = \"~",
+            "password = '~' /* c",
+            "password = '~' \"c",
+            "password = '~' || 'c",
+            "password = ('~'",
+            "credentials = (a = '~'",
+            "credentials = (a = '~",
+            "a = (password = '~'",
+            "a = (password = '~",
+            "a = (credentials = (b = '~')",
+            "password = ? '~'",
+            "password = $~",
+            "password = @~",
+            "password = {'~'}",
+            "password = x'~'",
+            "password = = '~'",
+            "password = - '~",
+        ] {
+            for head in [
+                "create user u",
+                "alter user u set",
+                "create secret s type = password",
+                "create stream s on table t",
+                "create masking policy p as (v string) returns string -> v",
+                "create view v",
+                "create task k",
+            ] {
+                let sql = format!("{head} {}", clause.replace('~', &secret));
+                let clean = redact_clauses_of(&sql);
+                assert!(!clean.contains(&secret), "{clean}");
+                let binary = crate::check_binary_literals(&sql).err();
+                let error = binary.or(crate::compile(&sql).err());
+                let refused =
+                    refused_as_written(&sql, str::to_string).or(crate::compile(&clean).err());
+                assert_eq!(
+                    error.map(|e| e.code),
+                    refused.as_ref().map(|e| e.code.clone()),
+                    "{sql} -> {clean}"
+                );
+                assert!(
+                    refused.is_none_or(|e| !e.message.contains(&secret)),
+                    "{sql}"
+                );
+            }
+        }
     }
 
     #[test]

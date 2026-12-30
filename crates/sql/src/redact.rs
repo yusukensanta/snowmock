@@ -36,7 +36,8 @@ pub fn redact(sql: &str) -> Cow<'_, str> {
     }
 }
 
-fn redact_texts(sql: &str) -> Cow<'_, str> {
+/// [`redact`] without the clauses of generic objects.
+pub(crate) fn redact_texts(sql: &str) -> Cow<'_, str> {
     let program = makes_a_program(sql);
     let masked = apply(
         sql,
