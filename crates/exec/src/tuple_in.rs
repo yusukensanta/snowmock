@@ -27,6 +27,7 @@ use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use snowmock_core::SfError;
 
+use crate::boolean_numbers;
 use crate::instants::{is_ntz_or_ltz, ltz_type};
 use crate::ltz::{input_schema, map_named, meet};
 use crate::timestamp_tz::is_timestamp_tz;
@@ -178,6 +179,16 @@ fn written_out(expr: &Expr, schema: &DFSchema, time_zone: &str) -> Result<Option
     else {
         return Ok(None);
     };
+    // Not written out with a `BOOLEAN` beside a number: its comparisons would then
+    // be read pair by pair (`boolean_numbers`), and Snowflake reads each column
+    // of the list alike.
+    for item in &items {
+        for (a, b) in values.iter().zip(*item) {
+            if boolean_numbers::mixed(&a.type_of(schema)?, &b.type_of(schema)?) {
+                return Ok(None);
+            }
+        }
+    }
     if !writable(values, &items, schema)? {
         return Ok(None);
     }

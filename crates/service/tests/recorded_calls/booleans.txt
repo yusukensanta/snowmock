@@ -12,7 +12,6 @@ EQUAL_NULL(u, n) => ERR 100038 22018 Numeric value 'ab' is not recognized
 EQUAL_NULL(d, '2024-05-17') => ["true","false","false"] BOOLEAN[SB1]
 EQUAL_NULL(t, d) => ["false","true","true"] BOOLEAN[SB1]
 EQUAL_NULL(o, 1) => ["true","false","false"] BOOLEAN[SB1]
-snowmock: ERR SNOWMOCK-0001
 EQUAL_NULL(o, 'yes') => ["true","false","false"] BOOLEAN[SB1]
 EQUAL_NULL(v, v) => ["true","true","true"] BOOLEAN[SB1]
 EQUAL_NULL(v, 1) => ["false","false","false"] BOOLEAN[SB1]
