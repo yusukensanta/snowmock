@@ -420,6 +420,25 @@ fn take(counts: &mut BTreeMap<Vec<u8>, usize>, item: &Json) -> bool {
     }
 }
 
+/// The values that are in both, as often as in the one that has fewer of them.
+/// Their order, and their form where equal ones differ (`1` and `1.0::float`),
+/// are those of the longer array, of the second when both are as long;
+/// `undefined` comes last (recorded 2026-12-30).
+fn intersection(first: Vec<Json>, second: Vec<Json>) -> Vec<Json> {
+    let (longer, shorter) = if first.len() > second.len() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let mut left = counts(&shorter);
+    let (missing, mut both): (Vec<Json>, Vec<Json>) = longer
+        .into_iter()
+        .filter(|item| take(&mut left, item))
+        .partition(|item| *item == Json::Undefined);
+    both.extend(missing);
+    both
+}
+
 /// Each value once, where it came first; `undefined` last.
 fn distinct(items: Vec<Json>) -> Vec<Json> {
     let mut seen = BTreeSet::new();
@@ -628,10 +647,8 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
             )
         }
         "array_intersection" => {
-            let list = next!(items);
-            let mut other = counts(&next!(items));
-            let both = list.into_iter().filter(|item| take(&mut other, item));
-            array(sorted(both.collect(), true, false))
+            let (first, second) = (next!(items), next!(items));
+            array(intersection(first, second))
         }
         "arrays_overlap" => {
             let list = next!(items);

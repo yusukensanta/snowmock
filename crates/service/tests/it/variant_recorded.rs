@@ -367,6 +367,20 @@ fn functions_over_arrays() {
             "select array_intersection(array_construct(1,2,2,3), array_construct(2,2,3,4)), array_intersection(array_construct('b','a',null), array_construct(null,'a','b')), array_except(array_construct('b','a',null,'b'), array_construct('b')), arrays_overlap([1,2], [2]), arrays_overlap([1], array_construct('1'))",
             r#"[2,2,3]|["a","b",undefined]|["a",undefined,"b"]|T|F"#,
         ),
+        // Recorded 2026-12-30: ARRAY_INTERSECTION has the order, and the values, of
+        // the longer array (the second of two of one length), SQL NULLs last.
+        (
+            "select array_intersection([3,1,1], [3,1,1]), array_intersection([3,1,2,1,3], [1,3,3]), array_intersection([1,2,3], [3,2,1]), array_intersection([1,2,3,0], [3,2,1]), array_intersection([1,2], [9,8,7,2,1]), array_intersection([1,1,1,1,2], [2,3,1])",
+            "[3,1,1]|[3,1,3]|[3,2,1]|[1,2,3]|[2,1]|[1,2]",
+        ),
+        (
+            "select array_intersection(array_construct(null,1,2,null,3), array_construct(3,null,2)), array_intersection([parse_json('null'),null,1], [1,null,parse_json('null')]), array_intersection([null], [parse_json('null')]), array_intersection(array_construct(null,null), array_construct(null,1,null))",
+            "[2,3,undefined]|[1,null,undefined]|[]|[undefined,undefined]",
+        ),
+        (
+            "select typeof(array_intersection([1.0::float], [1,7])[0]), typeof(array_intersection([1,7], [1.0::float])[0]), typeof(array_intersection([1], [1.0::float])[0])",
+            r#""INTEGER"|"INTEGER"|"DOUBLE""#,
+        ),
         (
             "select array_max([]), array_min(array_construct(null)), array_max(array_construct(1,'a')), array_min(array_construct(parse_json('null'), 1)), array_max(array_construct(parse_json('null'), 1))",
             r#"-|-|"a"|1|null"#,
