@@ -763,3 +763,53 @@ fn the_body_of_a_policy_is_altered() {
         "create or replace row access policy R1 as (V VARCHAR) \nreturns BOOLEAN ->\nv <> 'it''s'\n;",
     );
 }
+
+/// Masking gives a string that doesn't end an end, and must not make the statement a
+/// right one (#1400).
+#[test]
+fn a_secret_that_does_not_end_is_refused() {
+    let s = session();
+    let secret = format!("dummy{}", std::process::id());
+    run(&s, "create user u0");
+    for (sql, code) in [
+        (format!("create user u1 password = '{secret}"), "001003"),
+        (format!("alter user u0 set password = $${secret}"), "001003"),
+        (format!("create user u1 password = \"{secret}"), "001003"),
+        (
+            format!("create user u1 password = '{secret}' /* c"),
+            "001003",
+        ),
+        (
+            format!("create user u1 password = ? comment = '{secret}'"),
+            "001003",
+        ),
+        (format!("create user u1 password = x'{secret}'"), "001832"),
+        (
+            format!("create user identifier('u1') password = ('{secret}'"),
+            "001003",
+        ),
+        (
+            format!("create user identifier('u1') password = $v comment = '{secret}'"),
+            "001003",
+        ),
+        (
+            format!("create catalog integration i a = (oauth_client_secret = '{secret}'"),
+            "001003",
+        ),
+        (
+            format!("execute immediate $$create user u1 password = '{secret}$$"),
+            "001003",
+        ),
+        (
+            format!("begin execute immediate 'create user u1 password = ''{secret}'; end"),
+            "001003",
+        ),
+    ] {
+        let error = s.0.execute(&s.1, &sql).unwrap_err().error;
+        assert_eq!(error.code, code, "{sql}: {error}");
+        assert!(!error.message.contains(&secret), "{error}");
+    }
+    let users = s.0.execute(&s.1, "show users like 'u1'").unwrap();
+    assert_eq!(users.rows.len(), 0);
+    run(&s, &format!("create user u1 password = '{secret}'"));
+}
