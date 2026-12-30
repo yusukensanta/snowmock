@@ -3520,6 +3520,8 @@ pub struct SqlQuery {
     /// The query, or a view put into it, has `$n`. Told before
     /// normalisation, which writes it like a column named `"$n"`.
     pub(crate) places: bool,
+    /// The same for a quoted `"$n"`.
+    pub(crate) quoted_places: bool,
 }
 
 impl SqlQuery {
@@ -3537,6 +3539,7 @@ impl SqlQuery {
         flatten::number_binds(&mut query, sql);
         crate::cte_names::settle(&mut query);
         let places = crate::staged::has_places(&query);
+        let quoted_places = crate::staged::has_quoted_places(&query);
         let staged = places || crate::staged::reads(&query);
         let _ = VisitMut::visit(
             &mut query,
@@ -3554,6 +3557,7 @@ impl SqlQuery {
             ctes: BTreeSet::new(),
             short: Vec::new(),
             places,
+            quoted_places,
         };
         query.note_ctes();
         query
