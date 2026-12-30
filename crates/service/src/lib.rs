@@ -70,6 +70,9 @@ mod info_schema;
 mod nth_from_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod pipe_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod pivot_tests;
 mod queue;
 #[cfg(test)]
@@ -1926,6 +1929,12 @@ impl Service {
             .map(|text| self.clean(text, session, binds))
             .transpose())
         .map_err(|error| self.failed_early(session, error, mode))?;
+        // The text that `EXECUTE IMMEDIATE` runs can chain statements too.
+        if let Some(chain) = text.as_deref()
+            && snowmock_sql::script::pipe(chain).is_some()
+        {
+            return self.run_chain(session, held, chain, binds, None, mode);
+        }
         let sql = text.as_deref().unwrap_or(sql);
         snowmock_sql::check_binary_literals(sql)
             .map_err(|error| self.failed_early(session, error, mode))?;
