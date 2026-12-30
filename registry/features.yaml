@@ -2018,7 +2018,7 @@
 - { id: 'sql.desc_snapshot_policy', kind: command, name: 'DESCRIBE SNAPSHOT POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-snapshot-policy', level: L0, crate: null }
 - { id: 'sql.desc_snapshot_set', kind: command, name: 'DESCRIBE SNAPSHOT SET', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-snapshot-set', level: L0, crate: null }
 - { id: 'sql.desc_specification', kind: command, name: 'DESCRIBE SPECIFICATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-specification', level: L0, crate: null }
-- { id: 'sql.desc_stage', kind: command, name: 'DESCRIBE STAGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-stage', level: L2, crate: snowmock-service, internals_note: docs/internals/stages.md }
+- { id: 'sql.desc_stage', kind: command, name: 'DESCRIBE STAGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-stage', level: L2, crate: snowmock-catalog, internals_note: docs/internals/stages.md }
 - { id: 'sql.desc_storage_lifecycle_policy', kind: command, name: 'DESCRIBE STORAGE LIFECYCLE POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-storage-lifecycle-policy', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_stream', kind: command, name: 'DESCRIBE STREAM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-stream', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_streamlit', kind: command, name: 'DESCRIBE STREAMLIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-streamlit', level: L1, crate: snowmock-catalog }

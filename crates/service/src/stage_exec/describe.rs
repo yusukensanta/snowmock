@@ -241,7 +241,7 @@ mod tests {
             assert_eq!(listed(&odd, "STAGE_LOCATION"), ["URL="]);
         }
         let odd = stage(&[("FILE_FORMAT", "(FORMAT_NAME = '\"a' b\"')")]);
-        assert!(listed(&odd, "STAGE_FILE_FORMAT").is_empty());
+        assert_eq!(listed(&odd, "STAGE_FILE_FORMAT"), Vec::<String>::new());
         assert_eq!(listed(&odd, "STAGE_COPY_OPTIONS").len(), 7);
     }
 
