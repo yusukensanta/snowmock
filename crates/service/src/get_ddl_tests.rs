@@ -405,6 +405,31 @@ fn a_cloned_schema() {
     );
 }
 
+/// Recorded on 2026-12-30 (#730).
+#[test]
+fn a_temporary_file_format() {
+    let s = session();
+    run(
+        &s,
+        "create temporary file format tff type = csv skip_header = 1 comment = 'c'",
+    );
+    run(&s, "create temp file format tff2 type = json");
+    check(
+        &s,
+        "'file_format', 'tff'",
+        "CREATE OR REPLACE TEMPORARY FILE FORMAT TFF\n\tSKIP_HEADER = 1\nCOMMENT='c'\n;",
+    );
+    check(
+        &s,
+        "'file_format', 'tff2'",
+        "CREATE OR REPLACE TEMPORARY FILE FORMAT TFF2\n\tTYPE = JSON\n\tNULL_IF = ()\n;",
+    );
+    round_trip(&s, "'file_format', 'tff'", &[]);
+    // Where it goes in the text of its schema isn't recorded.
+    let err = ddl(&s, "'schema', 's'").unwrap_err();
+    assert!(err.message.contains("TEMPORARY"), "{}", err.message);
+}
+
 #[test]
 fn what_is_refused() {
     let s = session();
