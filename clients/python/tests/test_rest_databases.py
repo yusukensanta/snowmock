@@ -188,6 +188,29 @@ def test_warehouses(databases):
             warehouses[name].drop(if_exists=True)
 
 
+def test_warehouse_actions(databases, conn):
+    warehouses = databases.root.warehouses
+    warehouses.create(Warehouse(name="rest_wc", initially_suspended="true"))
+    try:
+        warehouse = warehouses["rest_wc"]
+        warehouse.resume()
+        assert warehouse.fetch().state == "STARTED"
+        warehouse.suspend()
+        assert warehouse.fetch().state == "SUSPENDED"
+
+        # `WarehouseResource` has no method for it.
+        warehouses._api.use_warehouse("rest_wc")
+        with conn.cursor() as cur:
+            assert cur.execute("SELECT CURRENT_WAREHOUSE()").fetchone() == ("REST_WC",)
+
+        with pytest.raises(NotFoundError):
+            warehouses["rest_missing"].resume()
+        warehouses["rest_missing"].resume(if_exists=True)
+        warehouses["rest_missing"].suspend(if_exists=True)
+    finally:
+        warehouses["rest_wc"].drop(if_exists=True)
+
+
 def test_tasks(databases):
     databases.create(Database(name="rest_k"))
     tasks = databases["rest_k"].schemas["public"].tasks

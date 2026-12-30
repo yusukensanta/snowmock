@@ -7,21 +7,21 @@
 
 use std::collections::BTreeMap;
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
 use snowmock_core::{SfError, SfResult};
 
-use crate::rest::{Kind, Resource, failure, invalid, literal, not_found, resource, run, text};
+use crate::rest::{
+    Kind, Resource, failure, invalid, literal, not_found, resource, run, status, text,
+};
 use crate::routes::{AppState, session_token};
 
 /// The parameters of a request, as the query string has them.
 pub(crate) type Parameters = BTreeMap<String, String>;
 
 /// A parameter that is `true` or `false`; the Python client writes `True`.
-fn flag(name: &str, value: &str) -> SfResult<bool> {
+pub(crate) fn flag(name: &str, value: &str) -> SfResult<bool> {
     value
         .to_ascii_lowercase()
         .parse()
@@ -193,13 +193,7 @@ pub(crate) async fn delete(
         Ok(sql) => sql,
         Err(e) => return failure(&e, None),
     };
-    match run(state, token, sql).await {
-        Ok(out) => {
-            let status = out.rows.first().and_then(|row| row.first()).and_then(text);
-            Json(json!({"status": status})).into_response()
-        }
-        Err(e) => failure(&e.error, e.query_id.as_deref()),
-    }
+    status(state, token, sql).await
 }
 
 #[cfg(test)]
