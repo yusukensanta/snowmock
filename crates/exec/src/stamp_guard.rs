@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::Decimal128Array;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use arrow::array::{AsArray as _, Decimal128Array};
+use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -357,6 +357,10 @@ pub(crate) fn check_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
 /// each timestamp, which hold every year (#1193). A frame with months or years needs the
 /// engine's own timestamp, which ends in 2262. It comes after a `TIMESTAMP_TZ` key is made
 /// its instant.
+///
+/// A `DATE` key is counted too where an interval has a time, as its midnight:
+/// the engine would drop all but the days of the interval (#1418, recorded
+/// 2026-12-30).
 pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     let offset = |bound: &WindowFrameBound| match bound {
         WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) => !v.is_null(),
@@ -369,6 +373,7 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
         let schema = input_schema(&node)?;
         // The windows of a node share their sort key, so they count alike.
         let mut all_counted = true;
+        let mut timed = false;
         node.apply_expressions(|e| {
             e.apply(|e| {
                 if let Expr::WindowFunction(call) = e
@@ -377,6 +382,7 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
                 {
                     all_counted &= counted(&frame.start_bound).is_some()
                         && counted(&frame.end_bound).is_some();
+                    timed |= has_time(&frame.start_bound) || has_time(&frame.end_bound);
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
@@ -393,17 +399,27 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
                         .zip(counted(&frame.end_bound))
                         .filter(|_| all_counted);
                     for key in &mut call.params.order_by {
-                        let Some(own) = engines_type(&key.expr.type_of(&schema)?) else {
+                        let ty = key.expr.type_of(&schema)?;
+                        let own = engines_type(&ty);
+                        let date = ty == DataType::Date32 && timed;
+                        if own.is_none() && !date {
                             continue;
-                        };
+                        }
                         let value = std::mem::take(&mut key.expr);
                         key.expr = if let Some((start, end)) = &counted {
                             let frame = &call.params.window_frame;
                             call.params.window_frame =
                                 WindowFrame::new_bounds(frame.units, start.clone(), end.clone());
                             ScalarUDF::new_from_impl(Nanoseconds::new()).call(vec![value])
-                        } else {
+                        } else if let Some(own) = own {
                             ltz::plain(value, own)
+                        } else if counted.is_some() {
+                            value
+                        } else {
+                            // Beside a frame of months: timestamps of whole
+                            // seconds take the time, and hold every date.
+                            let seconds = DataType::Timestamp(TimeUnit::Second, None);
+                            Expr::Cast(Cast::new(Box::new(value), seconds))
                         };
                         changed = true;
                     }
@@ -415,8 +431,23 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
+/// The nanoseconds of a day.
+const DAY: i128 = 86_400_000_000_000;
+
 /// The type of a count of nanoseconds: whole, and wide enough for every timestamp.
 const NANOSECONDS: DataType = DataType::Decimal128(38, 0);
+
+/// Whether the interval of `bound` has a part below a day.
+fn has_time(bound: &WindowFrameBound) -> bool {
+    let (WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v)) = bound else {
+        return false;
+    };
+    let interval = DataType::Interval(IntervalUnit::MonthDayNano);
+    matches!(
+        v.cast_to(&interval),
+        Ok(ScalarValue::IntervalMonthDayNano(Some(i))) if i.nanoseconds != 0
+    )
+}
 
 /// `bound` in nanoseconds, if its interval has no months: those aren't of one length.
 fn counted(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
@@ -430,8 +461,7 @@ fn counted(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
         let ScalarValue::IntervalMonthDayNano(Some(interval)) = interval else {
             return None;
         };
-        let nanos =
-            i128::from(interval.days) * 86_400_000_000_000 + i128::from(interval.nanoseconds);
+        let nanos = i128::from(interval.days) * DAY + i128::from(interval.nanoseconds);
         (interval.months == 0).then_some(ScalarValue::Decimal128(Some(nanos), 38, 0))
     };
     Some(match bound {
@@ -441,7 +471,8 @@ fn counted(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
     })
 }
 
-/// The nanoseconds since 1970 of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`.
+/// The nanoseconds since 1970 of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`, or of
+/// the midnight of a `DATE`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Nanoseconds {
     signature: Signature,
@@ -473,7 +504,13 @@ impl ScalarUDFImpl for Nanoseconds {
             return internal_err!("{} takes one value", self.name());
         };
         let array = value.to_array(args.number_rows)?;
-        let out: Decimal128Array = instants::values(&array)?.collect();
+        let out: Decimal128Array = match array.as_primitive_opt::<Date32Type>() {
+            Some(days) => days
+                .iter()
+                .map(|day| day.map(|day| i128::from(day) * DAY))
+                .collect(),
+            None => instants::values(&array)?.collect(),
+        };
         Ok(ColumnarValue::Array(Arc::new(
             out.with_data_type(NANOSECONDS),
         )))
