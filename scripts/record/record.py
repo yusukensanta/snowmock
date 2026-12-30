@@ -424,8 +424,11 @@ def connect(args, **extra):
     )
     if passphrase:
         named["private_key_file_pwd"] = passphrase
-    if args.connection:
-        return snowflake.connector.connect(connection_name=args.connection, **named)
+    # The connector reads the default connection only when it is given no option
+    # at all, so the name set in the environment is passed like --connection.
+    name = args.connection or os.environ.get("SNOWFLAKE_DEFAULT_CONNECTION_NAME")
+    if name:
+        return snowflake.connector.connect(connection_name=name, **named)
     if os.environ.get("SNOWFLAKE_ACCOUNT"):
         options = {key: os.environ[env] for key, env in ENV_OPTIONS.items() if os.environ.get(env)}
         return snowflake.connector.connect(**options, **common)
