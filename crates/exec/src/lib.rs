@@ -1574,6 +1574,7 @@ fn passes(
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
         .and_then(ltz::typed_unions)
+        .and_then(stamp_guard::check_try_casts)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
         .and_then(|p| typed_texts::rewrite(p, &time.time_zone))
