@@ -445,6 +445,7 @@ fn columns_and_keys(
         .iter()
         .map(column)
         .collect::<SfResult<Vec<_>>>()?;
+    ct.columns.iter().try_for_each(column_defaults)?;
     let mut constraints: Vec<NewConstraint> = Vec::new();
     for (def, column) in ct.columns.iter().zip(&columns) {
         constraints.extend(inline_constraints(def, &column.name, keys)?);
@@ -808,6 +809,36 @@ fn single(names: &[ObjectName], max_parts: usize) -> SfResult<ObjName> {
             "dropping several objects in one statement",
         )),
     }
+}
+
+/// `000904` for a context function without parentheses in a DEFAULT of a column
+/// of `CREATE TABLE` or of an argument of a routine (recorded on Snowflake
+/// 2026-12-30, #729).
+pub(crate) fn no_bare_context_function(expr: &Expr) -> SfResult<()> {
+    let mut bare = None;
+    let _ = crate::walk::visit_expressions(expr, |e| match e {
+        Expr::Identifier(id)
+            if id.quote_style.is_none() && crate::ContextFunction::needs_parentheses(&id.value) =>
+        {
+            bare = Some(id.value.to_ascii_uppercase());
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    });
+    bare.map_or(Ok(()), |name| {
+        let message = format!(
+            "SQL compilation error: error line 0 at position 0\ninvalid identifier '{name}'"
+        );
+        Err(SfError::new("000904", "42000", message))
+    })
+}
+
+/// [`no_bare_context_function`] of each DEFAULT of a column.
+fn column_defaults(def: &sqlparser::ast::ColumnDef) -> SfResult<()> {
+    def.options.iter().try_for_each(|opt| match &opt.option {
+        ColumnOption::Default(expr) => no_bare_context_function(expr),
+        _ => Ok(()),
+    })
 }
 
 /// The column of `ALTER TABLE ... ADD COLUMN`, checked.

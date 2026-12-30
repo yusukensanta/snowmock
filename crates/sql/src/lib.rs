@@ -227,20 +227,27 @@ pub enum ContextFunction {
 }
 
 impl ContextFunction {
-    /// The older ones, which snowmock also takes without parentheses.
+    /// Only `CURRENT_USER` goes without them (recorded on Snowflake).
     fn may_omit_parentheses(self) -> bool {
-        matches!(
-            self,
-            Self::Version
-                | Self::Account
-                | Self::User
-                | Self::Role
-                | Self::SecondaryRoles
-                | Self::Warehouse
-                | Self::Database
-                | Self::Schema
-                | Self::Session
-        )
+        self == Self::User
+    }
+
+    /// Whether `name` is one that a version up to v0.21.0 took bare and that
+    /// Snowflake doesn't.
+    pub(crate) fn needs_parentheses(name: &str) -> bool {
+        Self::from_name(name).is_some_and(|f| {
+            matches!(
+                f,
+                Self::Version
+                    | Self::Account
+                    | Self::Role
+                    | Self::SecondaryRoles
+                    | Self::Warehouse
+                    | Self::Database
+                    | Self::Schema
+                    | Self::Session
+            )
+        })
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {

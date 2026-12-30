@@ -301,3 +301,52 @@ fn errors_stay_errors() {
         assert!(err.is_err(), "{sql}");
     }
 }
+
+/// Recorded on Snowflake 2026-12-30 (#729): only `CURRENT_USER` and the date
+/// and time functions go without parentheses.
+#[test]
+fn a_bare_name_is_no_context_function() {
+    let (service, token) = session();
+    let run = |sql: &str| service.execute(&token, sql).map_err(|e| e.error.code);
+    for name in [
+        "current_version",
+        "current_account",
+        "current_role",
+        "current_secondary_roles",
+        "current_warehouse",
+        "current_database",
+        "current_schema",
+        "current_session",
+    ] {
+        for sql in [
+            format!("select {name}"),
+            format!("select {name}, 1"),
+            format!("select 1 where {name} = 'x'"),
+            format!("set v = {name}"),
+            format!("create table bare (b varchar default {name})"),
+            format!("create table bare (b varchar default upper({name}))"),
+            format!("create view bare_view as select {name} a"),
+            format!(
+                "create procedure bare(a varchar default {name}) returns varchar \
+                 language sql as 'begin return a; end'"
+            ),
+            format!("begin return {name}; end"),
+        ] {
+            assert_eq!(run(&sql).err().as_deref(), Some("000904"), "{sql}");
+        }
+        // With parentheses, or quoted as a column of that name.
+        assert!(run(&format!("select {name}()")).is_ok(), "{name}");
+        let column = name.to_ascii_uppercase();
+        let sql = format!("select {name} from (select 1 as \"{column}\")");
+        assert!(run(&sql).is_ok(), "{sql}");
+    }
+    for (name, ty) in [
+        ("current_user", "varchar"),
+        ("current_date", "date"),
+        ("current_timestamp", "timestamp_ltz"),
+    ] {
+        assert!(run(&format!("select {name}")).is_ok(), "{name}");
+        let sql = format!("create table d_{name} (b {ty} default {name})");
+        assert!(run(&sql).is_ok(), "{sql}");
+    }
+}
