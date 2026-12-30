@@ -28,23 +28,11 @@ impl CatalogExec<'_> {
                 *mode != CreateMode::Replace && self.store.schema(&database, &schema)?.is_some()
             }
             // A name written twice fails, whatever stands (recorded 2026-12-30).
-            // `CREATE OR ALTER` commits only where it changes a table: not
-            // where it is refused or finds nothing to do (recorded 2026-12-30).
-            Compiled::CreateTable {
-                name,
+            create @ Compiled::CreateTable {
                 mode: CreateMode::Fail,
-                kind,
-                columns,
-                constraints,
-                comment,
                 or_alter: true,
-            } => {
-                let definition = (columns.clone(), constraints.clone());
-                match self.changes_to(name, *kind, definition, comment.as_deref()) {
-                    Ok(changes) => changes.is_some_and(|c| c.is_empty()),
-                    Err(_) => true,
-                }
-            }
+                ..
+            } => self.alters_nothing(create),
             Compiled::CreateTable {
                 name,
                 mode,

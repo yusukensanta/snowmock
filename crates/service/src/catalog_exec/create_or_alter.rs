@@ -6,7 +6,7 @@
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind};
 use snowmock_catalog::{ColumnDef, Table, TableKind, TableSettings, sequence};
 use snowmock_core::{SfError, SfResult};
-use snowmock_sql::{NewConstraint, ObjName, TableChange};
+use snowmock_sql::{Compiled, NewConstraint, ObjName, TableChange};
 
 use super::{CatalogExec, Output, SUCCESS, written_twice};
 
@@ -24,6 +24,27 @@ impl CatalogExec<'_> {
             None => Ok(None),
             Some(changes) if changes.is_empty() => Ok(Some(Output::status(SUCCESS))),
             Some(changes) => self.alter_table(name, false, changes).map(Some),
+        }
+    }
+
+    /// Whether a `CREATE OR ALTER` of a table that exists needs no commit: it
+    /// is refused or finds nothing to change (recorded 2026-12-30).
+    pub(super) fn alters_nothing(&self, create: &Compiled) -> bool {
+        let Compiled::CreateTable {
+            name,
+            kind,
+            columns,
+            constraints,
+            comment,
+            ..
+        } = create
+        else {
+            return false;
+        };
+        let definition = (columns.clone(), constraints.clone());
+        match self.changes_to(name, *kind, definition, comment.as_deref()) {
+            Ok(changes) => changes.is_some_and(|c| c.is_empty()),
+            Err(_) => true,
         }
     }
 
