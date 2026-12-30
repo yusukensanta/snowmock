@@ -111,7 +111,7 @@ fn name_of(f: &Function) -> Option<&Ident> {
 /// - `001080` for a `*` over nothing but a `GENERATOR`;
 /// - `002014` for a `SEQn` in a `VALUES` list.
 pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
-    match statement.visit(&mut Check) {
+    match statement.visit(&mut Check::default()) {
         ControlFlow::Break(e) => Err(e),
         ControlFlow::Continue(()) => Ok(()),
     }
@@ -120,7 +120,11 @@ pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
 /// The functions that count rows.
 const COUNTERS: &[&str] = &["SEQ1", "SEQ2", "SEQ4", "SEQ8"];
 
-struct Check;
+#[derive(Default)]
+struct Check {
+    /// Where the `SELECT`s that sample a `GENERATOR` begin.
+    wrappers: Vec<Location>,
+}
 
 impl Visitor for Check {
     type Break = SfError;
@@ -158,10 +162,25 @@ impl Visitor for Check {
         })
     }
 
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<SfError> {
+        if let Some(select) = crate::sample::is_wrapper(factor) {
+            self.wrappers.push(select.select_token.0.span.start);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<SfError> {
+        if self.wrappers.contains(&select.select_token.0.span.start) {
+            return ControlFlow::Continue(());
+        }
+        // A sampled `GENERATOR` has no column either.
+        let without_columns = |relation: &TableFactor| {
+            is_generator(relation) || crate::sample::is_wrapper(relation).is_some()
+        };
         let only_generators = !select.from.is_empty()
             && select.from.iter().all(|from| {
-                is_generator(&from.relation) && from.joins.iter().all(|j| is_generator(&j.relation))
+                without_columns(&from.relation)
+                    && from.joins.iter().all(|j| without_columns(&j.relation))
             });
         let all_columns = |item: &SelectItem| {
             matches!(
