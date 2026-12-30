@@ -373,6 +373,11 @@ fn is_expression(text: &str) -> bool {
     read.is_ok_and(|expr| !matches!(expr, Expr::Tuple(_)))
 }
 
+/// [`is_expression`] with the stack that `text` needs.
+pub(crate) fn is_whole_expression(text: &str) -> bool {
+    stack::on_stack(stack_size(text), || is_expression(text)).unwrap_or(false)
+}
+
 /// The clauses of a policy: `AS (<name> <type>, ...) RETURNS <type> -> <body>
 /// [COMMENT = '<text>' [,]] [EXEMPT_OTHER_POLICIES = { TRUE | FALSE }]
 /// [[WITH] TAG (...)]`. The tags aren't written (recorded 2026-12-30).
