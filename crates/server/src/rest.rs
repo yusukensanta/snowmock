@@ -14,6 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
+use snowmock_catalog::parameters::session_parameter;
 use snowmock_core::{SfError, SfResult, Value as Cell};
 use snowmock_service::{QueryError, QueryOutcome};
 
@@ -31,6 +32,7 @@ pub(crate) enum Kind {
     Table,
     View,
     Stage,
+    Task,
 }
 
 impl Kind {
@@ -44,6 +46,7 @@ impl Kind {
             "tables" => Self::Table,
             "views" => Self::View,
             "stages" => Self::Stage,
+            "tasks" => Self::Task,
             _ => return None,
         })
     }
@@ -53,7 +56,7 @@ impl Kind {
         match self {
             Self::Database | Self::Warehouse | Self::Role => 0,
             Self::Schema => 1,
-            Self::Table | Self::View | Self::Stage => 2,
+            Self::Table | Self::View | Self::Stage | Self::Task => 2,
         }
     }
 
@@ -66,6 +69,7 @@ impl Kind {
             Self::Table => "TABLE",
             Self::View => "VIEW",
             Self::Stage => "STAGE",
+            Self::Task => "TASK",
         }
     }
 }
@@ -118,6 +122,9 @@ pub(crate) fn resource(path: &str) -> Option<Resource> {
         }
         ["databases", database, "schemas", schema, "stages", stage] => {
             return one(Kind::Stage, &[database, schema, stage]);
+        }
+        ["databases", database, "schemas", schema, "tasks", task] => {
+            return one(Kind::Task, &[database, schema, task]);
         }
         ["databases", database, "schemas", schema, "views", view] => {
             return one(Kind::View, &[database, schema, view]);
@@ -315,6 +322,122 @@ fn column(value: Value) -> SfResult<String> {
     Ok(text)
 }
 
+/// A schedule as `SCHEDULE` writes it.
+fn schedule(value: Value) -> SfResult<String> {
+    let mut fields = Fields::new(value)?;
+    let kind = fields.text("schedule_type")?.unwrap_or_default();
+    let text = match kind.as_str() {
+        "CRON_TYPE" => {
+            let expression = fields.text("cron_expr")?;
+            let zone = fields.text("timezone")?;
+            let (Some(expression), Some(zone)) = (expression, zone) else {
+                return Err(invalid("a cron schedule needs cron_expr and timezone"));
+            };
+            format!("USING CRON {expression} {zone}")
+        }
+        "MINUTES_TYPE" => {
+            let minutes = fields.number("minutes")?;
+            let minutes = minutes.ok_or_else(|| invalid("a schedule needs minutes"))?;
+            match fields.number("seconds")?.unwrap_or(0) {
+                0 => format!("{minutes} MINUTE"),
+                seconds => {
+                    let all = minutes.checked_mul(60).and_then(|m| m.checked_add(seconds));
+                    format!("{} SECONDS", all.ok_or_else(|| invalid("minutes"))?)
+                }
+            }
+        }
+        other => return Err(invalid(format!("schedule_type {other}"))),
+    };
+    fields.done()?;
+    Ok(literal(&text))
+}
+
+/// The properties of a task, and the clauses after its comment.
+fn task(fields: &mut Fields) -> SfResult<(String, String)> {
+    let mut properties = String::new();
+    if let Some(warehouse) = fields.text("warehouse")? {
+        let _ = write!(properties, " WAREHOUSE = {}", identifier(warehouse)?);
+    }
+    if let Some(value) = fields.take("schedule") {
+        let _ = write!(properties, " SCHEDULE = {}", schedule(value)?);
+    }
+    if let Some(config) = fields.take("config") {
+        let _ = write!(properties, " CONFIG = {}", literal(&config.to_string()));
+    }
+    for name in [
+        "user_task_timeout_ms",
+        "suspend_task_after_num_failures",
+        "task_auto_retry_attempts",
+    ] {
+        if let Some(value) = fields.number(name)? {
+            let _ = write!(properties, " {} = {value}", name.to_ascii_uppercase());
+        }
+    }
+    if let Some(value) = fields.flag("allow_overlapping_execution")? {
+        let _ = write!(properties, " ALLOW_OVERLAPPING_EXECUTION = {value}");
+    }
+    for name in [
+        "error_integration",
+        "user_task_managed_initial_warehouse_size",
+    ] {
+        if let Some(value) = fields.text(name)? {
+            let name = name.to_ascii_uppercase();
+            let _ = write!(properties, " {name} = {}", literal(&value));
+        }
+    }
+    if let Some(parameters) = fields.take("session_parameters") {
+        for (name, value) in Fields::new(parameters)?.0 {
+            // Only the parameters of a session, so that none of these is
+            // another property under this field.
+            let parameter = session_parameter(&name)?.name;
+            let value = match value {
+                Value::String(text) => literal(&text),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Number(number) => number.to_string(),
+                _ => return Err(invalid(format!("the value of {parameter}"))),
+            };
+            let _ = write!(properties, " {parameter} = {value}");
+        }
+    }
+    let mut last = String::new();
+    let predecessors = fields.list("predecessors")?;
+    if !predecessors.is_empty() {
+        let _ = write!(last, " AFTER {}", identifiers(predecessors)?);
+    }
+    if let Some(root) = fields.text("finalize")? {
+        let _ = write!(last, " FINALIZE = {}", identifier(root)?);
+    }
+    if let Some(condition) = fields.text("condition")? {
+        let _ = write!(last, " WHEN {condition}");
+    }
+    let definition = fields.text("definition")?;
+    let definition = definition.ok_or_else(|| invalid("a task needs a definition"))?;
+    let _ = write!(last, " AS {definition}");
+    Ok((properties, last))
+}
+
+/// The properties of a warehouse.
+fn warehouse(fields: &mut Fields) -> SfResult<String> {
+    let mut after = String::new();
+    for name in ["warehouse_size", "warehouse_type", "scaling_policy"] {
+        if let Some(value) = fields.text(name)? {
+            let name = name.to_ascii_uppercase();
+            let _ = write!(after, " {name} = {}", literal(&value));
+        }
+    }
+    for name in ["auto_suspend", "min_cluster_count", "max_cluster_count"] {
+        if let Some(value) = fields.number(name)? {
+            let _ = write!(after, " {} = {value}", name.to_ascii_uppercase());
+        }
+    }
+    for name in ["auto_resume", "initially_suspended"] {
+        if let Some(value) = fields.flag(name)? {
+            let _ = write!(after, " {} = {value}", name.to_ascii_uppercase());
+        }
+    }
+    Ok(after)
+}
+
 /// The words before the type of object for its `kind`.
 fn transient(kind: Kind, value: Option<String>) -> SfResult<&'static str> {
     let value = value.unwrap_or_default().to_ascii_uppercase();
@@ -365,7 +488,10 @@ fn statement(
         return Err(SfError::not_supported("the kind of this type of object"));
     }
     let mut after = String::new();
+    // What a task has after its comment.
+    let mut last = String::new();
     match kind {
+        Kind::Task => (after, last) = task(&mut fields)?,
         Kind::Table => {
             let columns = fields.list("columns")?;
             if columns.is_empty() {
@@ -400,24 +526,7 @@ fn statement(
                 let _ = write!(after, " ({})", columns.join(", "));
             }
         }
-        Kind::Warehouse => {
-            for name in ["warehouse_size", "warehouse_type", "scaling_policy"] {
-                if let Some(value) = fields.text(name)? {
-                    let name = name.to_ascii_uppercase();
-                    let _ = write!(after, " {name} = {}", literal(&value));
-                }
-            }
-            for name in ["auto_suspend", "min_cluster_count", "max_cluster_count"] {
-                if let Some(value) = fields.number(name)? {
-                    let _ = write!(after, " {} = {value}", name.to_ascii_uppercase());
-                }
-            }
-            for name in ["auto_resume", "initially_suspended"] {
-                if let Some(value) = fields.flag(name)? {
-                    let _ = write!(after, " {} = {value}", name.to_ascii_uppercase());
-                }
-            }
-        }
+        Kind::Warehouse => after = warehouse(&mut fields)?,
         Kind::Schema => {
             // Managed access isn't kept, so only its absence can be asked for.
             if fields.flag("managed_access")? == Some(true) {
@@ -447,6 +556,7 @@ fn statement(
         let query = query.ok_or_else(|| invalid("a view needs a query"))?;
         let _ = write!(after, " AS {query}");
     }
+    after.push_str(&last);
     fields.done()?;
     let (replace, keep) = match mode {
         CreateMode::Error => ("", ""),
@@ -556,7 +666,8 @@ pub(crate) async fn get(
             | Kind::Schema
             | Kind::Table
             | Kind::View
-            | Kind::Stage),
+            | Kind::Stage
+            | Kind::Task),
             above,
         )) => return rest_objects::list(state, token, kind, &above, parameters).await,
         Some(Resource::Collection(kind, above)) => (kind, above),
@@ -649,6 +760,7 @@ mod tests {
         assert_eq!(resource("databases/d/tables/"), None);
         assert_eq!(resource("databases/d;x/schemas"), None);
         assert_eq!(resource("tasks"), None);
+        assert_eq!(resource("databases/d/schemas/s/streams/x"), None);
         assert_eq!(
             resource("warehouses/w"),
             Some(Resource::One(Kind::Warehouse, vec!["w".to_string()]))
@@ -696,6 +808,38 @@ mod tests {
             r"CREATE STAGE d.p.s URL = 's3://b/it''s/'"
         );
         assert!(sql(Kind::Stage, &["d", "p"], json!({"name": "s", "kind": "X"})).is_err());
+    }
+
+    #[test]
+    fn a_task_is_one_statement_of_its_fields() {
+        let task = json!({"name": "t", "warehouse": "w", "comment": "c",
+            "schedule": {"schedule_type": "MINUTES_TYPE", "minutes": 1, "seconds": 30},
+            "config": {"k": "it's"}, "session_parameters": {"timezone": "UTC", "USE_CACHED_RESULT": false},
+            "user_task_timeout_ms": 5, "allow_overlapping_execution": true,
+            "predecessors": ["a", "\"b c\""], "condition": "1 = 1", "definition": "SELECT 1"});
+        assert_eq!(
+            sql(Kind::Task, &["d", "s"], task).unwrap(),
+            "CREATE TASK d.s.t WAREHOUSE = w SCHEDULE = '90 SECONDS' CONFIG = '{\"k\":\"it''s\"}' \
+             USER_TASK_TIMEOUT_MS = 5 ALLOW_OVERLAPPING_EXECUTION = true USE_CACHED_RESULT = false \
+             TIMEZONE = 'UTC' COMMENT = 'c' AFTER a, \"b c\" WHEN 1 = 1 AS SELECT 1"
+        );
+        let cron = json!({"name": "t", "definition": "SELECT 1", "schedule":
+            {"schedule_type": "CRON_TYPE", "cron_expr": "0 9 * * *", "timezone": "UTC"}});
+        assert_eq!(
+            sql(Kind::Task, &["d", "s"], cron).unwrap(),
+            "CREATE TASK d.s.t SCHEDULE = 'USING CRON 0 9 * * * UTC' AS SELECT 1"
+        );
+        for refused in [
+            json!({"name": "t"}),
+            json!({"name": "t", "definition": "SELECT 1", "session_parameters": {"WAREHOUSE": "w"}}),
+            json!({"name": "t", "definition": "SELECT 1", "warehouse": "w x"}),
+            json!({"name": "t", "definition": "SELECT 1", "target_completion_interval": {}}),
+        ] {
+            assert!(
+                sql(Kind::Task, &["d", "s"], refused.clone()).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

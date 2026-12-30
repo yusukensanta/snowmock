@@ -49,8 +49,9 @@ fn called(kind: Kind) -> String {
 fn listing(kind: Kind, above: &[String], mut parameters: Parameters) -> SfResult<String> {
     let mut pattern = String::new();
     let mut sql = String::new();
-    // What `true` would add: what was dropped, and of a table what depends on it.
-    for name in ["history", "deep"] {
+    // What `true` would add: what was dropped, and of a table what depends on it;
+    // or leave out: the tasks that come after another.
+    for name in ["history", "deep", "rootOnly"] {
         if let Some(value) = parameters.remove(name)
             && flag(name, &value)?
         {
@@ -164,8 +165,8 @@ fn drop_statement(object: (&str, &str), mut parameters: Parameters) -> SfResult<
     let if_exists = if given("ifExists")? { "IF EXISTS " } else { "" };
     let (keyword, name) = object;
     let restrict = if given("restrict")? { " RESTRICT" } else { "" };
-    // `DROP WAREHOUSE` has no such word.
-    if keyword == "WAREHOUSE" && !restrict.is_empty() {
+    // `DROP WAREHOUSE` and `DROP TASK` have no such word.
+    if ["WAREHOUSE", "TASK"].contains(&keyword) && !restrict.is_empty() {
         return Err(SfError::not_supported("the parameter restrict=true"));
     }
     match parameters.keys().next() {
