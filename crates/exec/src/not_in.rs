@@ -3,20 +3,20 @@
 //! the row or of any row of the query is `NULL` and none matches. Standard SQL
 //! compares part by part, which keeps `(NULL, 2) NOT IN ((1, 1))`.
 //!
+//! A query that reads the outer row is compared as in standard SQL.
+//!
 //! In a SELECT list it is left to the engine, which gives the standard's answer,
 //! as Snowflake does where it runs it.
 
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::InSubquery;
 use datafusion::logical_expr::{
     BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, lit,
 };
-
-use crate::set_subqueries;
 
 /// The parts of a tuple, or the value itself.
 fn parts(expr: &Expr) -> Vec<&Expr> {
@@ -73,55 +73,37 @@ fn absent(value: Expr, column: Expr, of: &InSubquery) -> Result<Expr> {
     )))
 }
 
-/// The `NOT IN`s that `e` stands for: one for each query of a correlated `UNION`
-/// (#1021), since the engine takes a projection over the union no more than the
-/// union itself. The conditions hold for all of them together if they hold for
-/// each.
-fn each_query(e: &InSubquery) -> Result<Vec<InSubquery>> {
-    let mut queries = Vec::new();
-    match set_subqueries::rewritten(&Expr::InSubquery(e.clone()))? {
-        Some(split) => {
-            split.apply(|expr| {
-                if let Expr::InSubquery(one) = expr {
-                    queries.push(one.clone());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-        }
-        None => queries.push(e.clone()),
-    }
-    Ok(queries)
-}
-
 /// `(a, b) NOT IN (query)`: the engine's comparison, which is right where no
 /// part is `NULL`, and a condition for each side that can hold one. Both are
 /// true if the query gives no row. The comparison stays as written, so that what
 /// refuses it still does.
 fn tuple_not_in(e: &InSubquery, schema: &DFSchema) -> Result<Option<Expr>> {
     let values = parts(&e.expr);
-    if values.len() < 2 {
+    // A query that reads the outer row is answered as in standard SQL.
+    if values.len() < 2 || !e.subquery.outer_ref_columns.is_empty() {
         return Ok(None);
     }
-    // The engine plans no subquery on the left of a second `NOT IN`.
-    let check_values = !values.iter().any(|v| has_query(v)) && any_nullable(&values, schema)?;
+    let query = e.subquery.subquery.as_ref();
+    let results = outputs(query);
+    let results: Vec<&Expr> = results.iter().collect();
+    if values.len() != results.len() {
+        return Ok(None);
+    }
     let mut conditions = Vec::new();
-    for one in each_query(e)? {
-        let query = one.subquery.subquery.as_ref();
-        let results = outputs(query);
-        let results: Vec<&Expr> = results.iter().collect();
-        if values.len() != results.len() {
-            return Ok(None);
-        }
-        if check_values && let Some(value_is_null) = has_null(&values) {
-            // No row of the query, for a value with a `NULL` part.
-            conditions.push(absent(value_is_null, lit(true), &one)?);
-        }
-        if any_nullable(&results, query.schema())?
-            && let Some(result_is_null) = has_null(&results)
-        {
-            // No row of the query with a `NULL` part.
-            conditions.push(absent(lit(true), result_is_null, &one)?);
-        }
+    // The engine plans no subquery on the left of a second `NOT IN`, and
+    // Snowflake keeps the standard's answer beside one that reads the outer row.
+    if !values.iter().any(|v| has_query(v))
+        && any_nullable(&values, schema)?
+        && let Some(value_is_null) = has_null(&values)
+    {
+        // No row of the query, for a value with a `NULL` part.
+        conditions.push(absent(value_is_null, lit(true), e)?);
+    }
+    if any_nullable(&results, query.schema())?
+        && let Some(result_is_null) = has_null(&results)
+    {
+        // No row of the query with a `NULL` part.
+        conditions.push(absent(lit(true), result_is_null, e)?);
     }
     Ok(conditions
         .into_iter()

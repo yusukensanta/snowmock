@@ -44,3 +44,43 @@ ok
 
 > SELECT id, b FROM ~o ORDER BY id
 [{"B":0,"ID":1},{"B":2,"ID":2},{"B":null,"ID":3},{"B":null,"ID":4}]
+
+> CREATE TABLE ~nt (id INT, a INT, b INT)
+ok
+
+> INSERT INTO ~nt VALUES (1,1,1),(2,1,NULL),(3,NULL,NULL),(4,5,6)
+[{"#rows inserted":4}]
+
+> CREATE TABLE ~nn (c INT, d INT)
+ok
+
+> INSERT INTO ~nn VALUES (1,1),(NULL,8)
+[{"#rows inserted":2}]
+
+> SELECT 'a' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b) NOT IN (SELECT c, d FROM ~nn)
+  UNION ALL SELECT 'b' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b) NOT IN (SELECT c, d FROM ~nn WHERE c IS NULL)
+  UNION ALL SELECT 'c' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b) NOT IN (SELECT c, d FROM ~nn WHERE d = 1)
+  UNION ALL SELECT 'd' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b, id) NOT IN (SELECT c, d, 9 FROM ~nn)
+  ORDER BY k
+[{"K":"a","R":""},{"K":"b","R":""},{"K":"c","R":"4"},{"K":"d","R":""}]
+
+> SELECT id FROM ~nt AS t WHERE (a, b) NOT IN (SELECT c, d FROM ~nn AS n WHERE n.d >= t.id OR t.id = 4) ORDER BY id
+[{"ID":4}]
+
+> CREATE TABLE ~cq (g VARCHAR, c INT, d INT)
+ok
+
+> INSERT INTO ~cq VALUES ('nullc',NULL,8),('nulld',8,NULL),('both',NULL,NULL),('same_c',5,NULL),('same_d',NULL,6),('other',1,1),('match',5,6),('nulld_diff_c',1,NULL)
+[{"#rows inserted":8}]
+
+> SELECT g FROM (SELECT column1 AS g, column2 AS a, column3 AS b FROM VALUES ('nullc',5,6),('nulld',5,6),('both',5,6),('same_c',5,6),('same_d',5,6),('other',5,6),('match',5,6),('nulld_diff_c',5,6),('empty',5,6)) AS o
+  WHERE (a, b) NOT IN (SELECT c, d FROM ~cq AS q WHERE q.g = o.g) ORDER BY g
+[{"G":"empty"},{"G":"nullc"},{"G":"nulld"},{"G":"nulld_diff_c"},{"G":"other"}]
+
+> SELECT g FROM (SELECT column1 AS g, column2 AS a, column3 AS b FROM VALUES ('nullc',NULL,6),('nulld',5,NULL),('other',NULL,NULL),('empty',NULL,6),('same_d',NULL,6),('match',5,NULL),('nulld_diff_c',5,NULL)) AS o
+  WHERE (a, b) NOT IN (SELECT c, d FROM ~cq AS q WHERE q.g = o.g) ORDER BY g
+[{"G":"empty"},{"G":"nullc"},{"G":"nulld"},{"G":"nulld_diff_c"}]
+
+> SELECT g FROM (SELECT column1 AS g, column2 AS a FROM VALUES ('nullc',5),('nulld',5),('other',5),('match',5),('empty',NULL),('other2',NULL)) AS o
+  WHERE a NOT IN (SELECT c FROM ~cq AS q WHERE q.g = o.g) ORDER BY g
+[{"G":"empty"},{"G":"nulld"},{"G":"other"},{"G":"other2"}]
