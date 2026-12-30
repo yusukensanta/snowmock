@@ -37,6 +37,9 @@ mod default_type_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod detect_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod directed_join_tests;
 mod explain;
 #[cfg(test)]
 mod explain_tests;

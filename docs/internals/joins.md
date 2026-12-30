@@ -63,6 +63,10 @@ The columns of some sources aren't known to `snowmock-sql` (a table function, fo
 
 `TABLE t` is a query: it answers as `SELECT * FROM t`, with the same columns and types, alone or wherever a query stands (parentheses, `WITH`, set operations, a view, `CREATE TABLE … AS`, `INSERT`, `RESULTSET`, the pipe operator). `ORDER BY`, `LIMIT` and a set operator can follow the name; `WHERE`, an alias and `SAMPLE` are syntax errors (recorded 2026-12-30, #1464). The parser reads it in few places, with names of at most two parts, so `table_query.rs` writes `SELECT * FROM` in the tokens; the text of the statement stays as typed, also in `GET_DDL`.
 
+### `DIRECTED JOIN`
+
+`DIRECTED` asks Snowflake to join the tables in the order written, and changes no answer. It stands between `INNER`, `LEFT`, `RIGHT` or `FULL [OUTER]`, or `CROSS`, and `JOIN`, also behind `NATURAL`. A bare `DIRECTED JOIN`, `NATURAL DIRECTED JOIN`, `ASOF DIRECTED JOIN` and `DIRECTED` before the join type are syntax errors, and `FROM t directed JOIN u` names `t` `directed` (recorded 2026-12-30, #1462). `directed_join.rs` takes the word out of the tokens; the text of the statement stays as typed.
+
 ### The order of inner joins
 
 The engine takes a tree of inner, comma and cross joins apart and joins the inputs again (`eliminate_cross_join`): always the first one left that has an `=` with those before it, or else the first one left. Up to DataFusion 56.0.0 that lost conditions, and `snowmock-exec` (`join_order.rs`) has its own version of the rule (#361):
