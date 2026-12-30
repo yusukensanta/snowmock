@@ -2517,7 +2517,14 @@ impl CatalogExec<'_> {
                     }
                     upload.source_compression = found.to_lowercase();
                 }
-                other => return Err(SfError::not_supported(format!("the PUT option {other}"))),
+                // These four are all that `PUT` has (recorded 2026-12-30).
+                other => {
+                    return Err(SfError::new(
+                        "001006",
+                        "22023",
+                        format!("SQL compilation error:\ninvalid parameter '{other}'"),
+                    ));
+                }
             }
         }
         Ok(upload)
@@ -4001,8 +4008,8 @@ pub(crate) mod tests {
             "001008"
         );
         assert_eq!(
-            f.error("PUT file:///a.csv @s color = red").code,
-            "SNOWMOCK-0001"
+            f.error("PUT file:///a.csv @s color = red").message,
+            "SQL compilation error:\ninvalid parameter 'COLOR'"
         );
         f.run("create stage ext url = 's3://bucket/path/'");
         assert_eq!(f.error("PUT file:///a.csv @ext").code, "SNOWMOCK-0001");
