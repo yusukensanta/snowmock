@@ -41,6 +41,7 @@ mod distinct_order;
 mod dml_full_names;
 mod double_dot;
 mod early_formats;
+mod empty_batches;
 mod escapes;
 mod failed_copy_numbers;
 mod from_values;
