@@ -178,9 +178,13 @@ fn quoted_value(text: &str) -> String {
 pub(crate) fn tag_ddl(tag: &CatalogObject, full: bool) -> SfResult<String> {
     let clauses = tag_clauses(definition(tag, &[])?).map_err(|c| left_out(tag, &c))?;
     let mut out = format!("create or replace tag {} ", own_name(tag, full));
-    if !clauses.allowed.is_empty() {
-        let allowed: Vec<String> = clauses.allowed.iter().map(|v| quoted_value(v)).collect();
-        let _ = write!(out, " allowed_values  {} ", allowed.join(" , "));
+    if let Some(allowed) = clauses.allowed {
+        // Each value has a blank on both sides (recorded).
+        let allowed: Vec<String> = allowed
+            .iter()
+            .map(|v| format!(" {} ", quoted_value(v)))
+            .collect();
+        let _ = write!(out, " allowed_values {}", allowed.join(","));
     }
     // The comment that it has now, not the one of its text.
     if let Some(comment) = tag.comment.as_deref().filter(|c| !c.is_empty()) {
