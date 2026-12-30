@@ -323,8 +323,8 @@ mod tests {
         }
     }
 
-    /// Recorded 2026-12-30, but for the last three, for which the recording role lacks a
-    /// privilege.
+    /// Recorded 2026-12-30, but for a policy that exists and for `PROPAGATE`, for which the
+    /// recording role lacks a privilege.
     #[test]
     fn alter_tag() {
         for (want, actions) in [
@@ -357,6 +357,8 @@ mod tests {
                     "refresh",
                     "swap with t2",
                     "rename to t9 foo",
+                    // Snowflake's page has it without a name.
+                    "unset data movement policy",
                 ][..],
             ),
             (
@@ -398,6 +400,8 @@ mod tests {
                     "add allowed_values 'b';",
                     "set masking policy d.s.mp",
                     "unset masking policy d.s.mp",
+                    "set data movement policy d.s.p force",
+                    "unset data movement policy d.s.p",
                     "set propagate = on_dependency",
                 ],
             ),
