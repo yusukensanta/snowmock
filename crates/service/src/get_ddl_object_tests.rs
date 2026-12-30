@@ -660,6 +660,12 @@ fn a_schema_with_tags_and_policies() {
     ] {
         assert!(full.contains(name), "{full}");
     }
+    // Two that Snowflake can't have side by side.
+    run(&s, "create masking policy p_b as (v int) returns int -> v");
+    let err = ddl(&s, "'schema', 'x'").unwrap_err();
+    assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
+    run(&s, "drop masking policy p_b");
+    check(&s, "'schema', 'x'", want);
     // One that can't be written makes the whole of it refused.
     run(&s, "alter masking policy p_a set body -> 'y'");
     let err = ddl(&s, "'schema', 'x'").unwrap_err();

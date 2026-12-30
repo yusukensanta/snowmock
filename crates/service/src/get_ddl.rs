@@ -162,6 +162,12 @@ const UNSUPPORTED: &[&str] = &[
     "WAREHOUSE",
 ];
 
+/// Snowflake doesn't have two policies of one name, whatever their kinds
+/// (recorded 2026-12-30), and snowmock can.
+fn shared_name() -> SfError {
+    SfError::not_supported("GET_DDL of a policy where a policy of another kind has its name")
+}
+
 impl CatalogExec<'_> {
     /// `GET_DDL('<kind>', '<name>' [, <full names>])`.
     pub(crate) fn get_ddl(&mut self, kind: &str, name: &str, full: bool) -> SfResult<String> {
@@ -264,9 +270,7 @@ impl CatalogExec<'_> {
             [] => Ok(typed::POLICIES[0]),
             [kind] if typed::POLICIES.contains(&kind) => Ok(kind),
             [kind] => Err(SfError::not_supported(format!("GET_DDL of a {kind}"))),
-            _ => Err(SfError::not_supported(
-                "GET_DDL of a policy where a policy of another kind has its name",
-            )),
+            _ => Err(shared_name()),
         }
     }
 
@@ -435,6 +439,9 @@ impl CatalogExec<'_> {
             policies.extend(self.store.objects(kind, Some(database), Some(name))?);
         }
         policies.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        if policies.windows(2).any(|p| p[0].key.name == p[1].key.name) {
+            return Err(shared_name());
+        }
         for policy in &policies {
             out.push('\n');
             out.push_str(&policy_ddl(policy, full)?);
