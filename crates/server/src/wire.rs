@@ -29,7 +29,6 @@ pub(crate) fn session_parameters(
     time_zone: &str,
     output_formats: &[(&'static str, String)],
     autocommit: bool,
-    client: Client,
 ) -> Vec<NameValue> {
     let mut parameters = vec![
         NameValue::new("TIMEZONE", time_zone),
@@ -42,9 +41,9 @@ pub(crate) fn session_parameters(
     ];
     let formats = output_formats.iter();
     parameters.extend(formats.map(|(name, value)| NameValue::new(*name, value.as_str())));
-    if client == Client::Jdbc {
-        parameters.push(NameValue::new("AUTOCOMMIT", autocommit));
-    }
+    // The Python connector leaves an open transaction alone at the end of a
+    // `with` block only when this says that autocommit is on (#1358).
+    parameters.push(NameValue::new("AUTOCOMMIT", autocommit));
     parameters
 }
 
@@ -200,7 +199,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
 }
 
 /// Builds the JSON result for a finished (or described) statement.
-pub(crate) fn query_response(out: &QueryOutcome, client: Client) -> QueryResponseData {
+pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
     let statement_type_id = statement_type_id(out.kind);
     let mut data = QueryResponseData::json(
         out.query_id.clone(),
@@ -218,8 +217,7 @@ pub(crate) fn query_response(out: &QueryOutcome, client: Client) -> QueryRespons
         session_info(&out.context),
         out.finished_at.as_micros() / 1000,
     );
-    data.parameters =
-        session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client);
+    data.parameters = session_parameters(&out.time_zone, &out.output_formats, out.autocommit);
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
     data
@@ -253,7 +251,7 @@ pub(crate) fn upload_response(
         },
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client),
+        parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,
@@ -367,7 +365,7 @@ pub(crate) fn download_response(
         }),
         query_id: out.query_id.clone(),
         statement_type_id: statement_type_id(out.kind),
-        parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client),
+        parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
         final_warehouse_name: session.warehouse_name,

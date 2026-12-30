@@ -698,7 +698,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_report_the_session_s_autocommit_to_jdbc() {
+    async fn responses_report_the_session_s_autocommit() {
         async fn answer(app: &Router, client: &str, token: &str, uri: &str, body: Value) -> Value {
             let req = Request::post(uri)
                 .header("User-Agent", client)
@@ -715,13 +715,23 @@ mod tests {
             found.map_or(Value::Null, |p| p["value"].clone())
         };
         let app = app();
-        let jdbc = "JDBC/4.4.2 (Linux 6.8) JAVA/21.0.2";
-        for (sent, expected) in [(json!({}), true), (json!({"AUTOCOMMIT": false}), false)] {
+        let clients = [
+            "JDBC/4.4.2 (Linux 6.8) JAVA/21.0.2",
+            "PythonConnector/4.8.1 (Linux-6.8) CPython/3.12.3",
+            "PythonConnector/5.4.0 (Linux-6.8) CPython/3.12.3",
+            "Go/2.4.0 (linux-amd64) gc/go1.25",
+            "JavaScript/3.5.0 (linux-6.8) NodeJS/22.0.0",
+        ];
+        let cases = [(json!({}), true), (json!({"AUTOCOMMIT": false}), false)];
+        for (client, (sent, expected)) in clients
+            .into_iter()
+            .flat_map(|client| cases.clone().map(|case| (client, case)))
+        {
             let login = json!({"data": {
                 "LOGIN_NAME": "alice", "PASSWORD": "x", "SESSION_PARAMETERS": sent
             }});
             let uri = "/session/v1/login-request?requestId=1";
-            let res = answer(&app, jdbc, "", uri, login).await;
+            let res = answer(&app, client, "", uri, login).await;
             // A boolean: the driver casts it to one.
             assert_eq!(autocommit(&res), expected, "{res}");
             let token = res["data"]["token"].as_str().unwrap().to_string();
@@ -732,10 +742,8 @@ mod tests {
                 ("alter session set autocommit = true", true),
             ] {
                 let body = json!({"sqlText": text});
-                let res = answer(&app, jdbc, &token, uri, body.clone()).await;
-                assert_eq!(autocommit(&res), expected, "{text}: {res}");
-                let res = answer(&app, "PythonConnector/5.4.0", &token, uri, body).await;
-                assert_eq!(autocommit(&res), Value::Null, "{text}: {res}");
+                let res = answer(&app, client, &token, uri, body).await;
+                assert_eq!(autocommit(&res), expected, "{client} {text}: {res}");
             }
         }
     }
