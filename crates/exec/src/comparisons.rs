@@ -12,17 +12,19 @@
 use crate::instants::is_ntz_or_ltz;
 use crate::typing::{IsBytes as _, TypeOf as _};
 use arrow::datatypes::DataType;
-use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, NullEquality};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator, binary_expr};
+use datafusion::logical_expr::{
+    Expr, LogicalPlan, Operator, WindowFunctionDefinition, binary_expr,
+};
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::SfError;
 
 use crate::date_compare;
 use crate::ltz::{self, input_schema};
-use crate::mixed_bytes::{type_name, unlike};
+use crate::mixed_bytes::{type_name, unlike, unlike_columns};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::variant::Kind;
 
@@ -71,6 +73,39 @@ fn compare(a: Family, b: Family) -> bool {
             (Text, _) | (_, Text) => true,
             _ => pair(Number, Boolean) || pair(Date, Timestamp),
         }
+}
+
+/// Fails with `001038` when `values`, what a conditional or a column of a set
+/// operation gives, have a date, a time or a timestamp beside a number or a boolean:
+/// the first of either kind decides what is expected (#1373).
+pub(crate) fn dated_numbers<'a>(
+    values: impl IntoIterator<Item = &'a Expr>,
+    schema: &DFSchema,
+) -> Result<()> {
+    let mut first: Option<(&Expr, bool)> = None;
+    for value in values {
+        let Some(dated) = dated(&value.type_of(schema)?) else {
+            continue;
+        };
+        match first {
+            None => first = Some((value, dated)),
+            Some((expected, kind)) if kind != dated => {
+                return Err(unlike(expected, value, schema)?);
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether `ty` is a date, a time or a timestamp, or else a number or a boolean.
+/// `None` for another type.
+pub(crate) fn dated(ty: &DataType) -> Option<bool> {
+    match family(ty)? {
+        Family::Date | Family::Time | Family::Timestamp => Some(true),
+        Family::Number | Family::Boolean => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether the engine's type of `expr` is Snowflake's: arithmetic and `CASE`
@@ -188,7 +223,24 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 .when_then_expr
                 .iter()
                 .try_for_each(|(when, _)| pair(value, when, schema)),
-            None => Ok(()),
+            // `LAG` or `LEAD` with a default that isn't a literal, whose value is the `ELSE`.
+            None => match c.else_expr.as_deref() {
+                Some(value @ Expr::Column(column))
+                    if column.name.starts_with(crate::shift::VALUE) =>
+                {
+                    let defaults = c.when_then_expr.iter().map(|(_, then)| then.as_ref());
+                    dated_numbers(std::iter::once(value).chain(defaults), schema)
+                }
+                _ => Ok(()),
+            },
+        },
+        Expr::WindowFunction(f) => match (&f.fun, f.params.args.as_slice()) {
+            (WindowFunctionDefinition::WindowUDF(udf), [value, _, default])
+                if matches!(udf.name(), "lag" | "lead") =>
+            {
+                dated_numbers([value, default], schema)
+            }
+            _ => Ok(()),
         },
         Expr::SetComparison(q) => {
             let query = &q.subquery.subquery;
@@ -348,6 +400,44 @@ impl ExprPlanner for Planner {
     }
 }
 
+/// Fails with `001790` when the branches of a set operation have a column that is a
+/// date, a time or a timestamp in one and a number or a boolean in another (#1373).
+fn set_columns(node: &LogicalPlan) -> Result<()> {
+    let branches: Vec<&LogicalPlan> = match node {
+        LogicalPlan::Union(union) => union.inputs.iter().map(AsRef::as_ref).collect(),
+        // `EXCEPT` and `INTERSECT`, in which NULLs are equal.
+        LogicalPlan::Join(join) if join.null_equality == NullEquality::NullEqualsNull => {
+            vec![&join.left, &join.right]
+        }
+        _ => return Ok(()),
+    };
+    let Some(columns) = branches.first().map(|b| b.schema().fields().len()) else {
+        return Ok(());
+    };
+    for index in 0..columns {
+        let mut first: Option<(&LogicalPlan, bool)> = None;
+        for &branch in &branches {
+            let fields = branch.schema().fields();
+            let Some(kind) = fields.get(index).and_then(|f| dated(f.data_type())) else {
+                continue;
+            };
+            match first {
+                None => first = Some((branch, kind)),
+                Some((before, other)) if other != kind => {
+                    let column =
+                        |p: &LogicalPlan| Expr::Column(p.schema().columns()[index].clone());
+                    return Err(unlike_columns(
+                        (&column(before), before.schema()),
+                        (&column(branch), branch.schema()),
+                    )?);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fails with Snowflake's error for a statement that compares what it can't.
 pub(crate) fn check(plan: &LogicalPlan) -> Result<()> {
     if !has_narrow(plan)? {
@@ -358,12 +448,13 @@ pub(crate) fn check(plan: &LogicalPlan) -> Result<()> {
         // `EXCEPT` and `INTERSECT` are joins too, of columns that need not match
         // as a comparison's.
         if let LogicalPlan::Join(join) = node
-            && join.null_equality == datafusion::common::NullEquality::NullEqualsNothing
+            && join.null_equality == NullEquality::NullEqualsNothing
         {
             for (left, right) in &join.on {
                 pair(left, right, &schema)?;
             }
         }
+        set_columns(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
                 check_expr(e, &schema)?;

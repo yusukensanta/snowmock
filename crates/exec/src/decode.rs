@@ -27,7 +27,7 @@ use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExp
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, binary_expr,
+    ScalarUDFImpl, Signature, Volatility, binary_expr, lit,
 };
 use snowmock_core::SfError;
 
@@ -103,7 +103,8 @@ impl Planner {
         let marker = Arc::new(branches::marker());
         let call = RawScalarExpr {
             func: marker,
-            args: vec![case],
+            // Marked as `DECODE`'s, which is not typed from the right.
+            args: vec![case, lit(false)],
         };
         let body = match self.case.plan_scalar(call, schema)? {
             PlannerResult::Planned(body) => body,
