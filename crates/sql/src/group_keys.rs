@@ -146,7 +146,12 @@ impl Visitor for OverRows {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if let Expr::Function(function) = expr {
-            self.0 |= function.over.is_some() || crate::aliases::is_aggregate(function);
+            // Two aggregates have a name of snowmock's own by now.
+            let renamed = ["snowmock_listagg", "snowmock_percentile_disc"];
+            let name = function.name.to_string();
+            self.0 |= function.over.is_some()
+                || renamed.contains(&name.as_str())
+                || crate::aliases::is_aggregate(function);
         }
         ControlFlow::Continue(())
     }

@@ -221,5 +221,11 @@ fn positions_in_grouping_sets() {
             "select i + 1, count(*) from t group by rollup(1) order by 1, 2",
             "2, 1; 3, 2; NULL, 3",
         ),
+        // An aggregate is no key: the statement stays as it was.
+        (
+            "select listagg(a) within group (order by a), count(*) from t group by rollup(1) \
+             order by 1, 2",
+            "xxy, 3; xxy, 3",
+        ),
     ]);
 }
