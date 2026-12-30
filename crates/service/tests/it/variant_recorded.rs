@@ -379,7 +379,7 @@ fn functions_over_arrays() {
         ),
         (
             "select typeof(array_intersection([1.0::float], [1,7])[0]), typeof(array_intersection([1,7], [1.0::float])[0]), typeof(array_intersection([1], [1.0::float])[0])",
-            r#""INTEGER"|"INTEGER"|"DOUBLE""#,
+            "INTEGER|INTEGER|DOUBLE",
         ),
         (
             "select array_max([]), array_min(array_construct(null)), array_max(array_construct(1,'a')), array_min(array_construct(parse_json('null'), 1)), array_max(array_construct(parse_json('null'), 1))",
