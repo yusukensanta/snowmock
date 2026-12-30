@@ -104,6 +104,11 @@ mod tests {
         assert_eq!(query(sql), Ok(vec![vec![Value::Null; 2]]));
         let sql = "select collation(max(x)) from (values ('a'), (null)) t(x)";
         assert_eq!(query(sql), Ok(vec![vec![Value::Null]]));
+        // Declared nullable, or a client refuses the NULL.
+        let engine = crate::Engine::new(PartitionStore::in_memory());
+        let at = Timestamp::from_micros(0);
+        let result = engine.query("select collation('a')", vec![], at).unwrap();
+        assert!(result.columns[0].nullable);
         for (sql, code) in [
             ("select collation()", "000938"),
             ("select collation('a', 'b')", "000939"),

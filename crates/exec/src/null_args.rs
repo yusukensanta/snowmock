@@ -48,6 +48,7 @@ const KEEP: &[&str] = &[
     "get",
     "iff",
     "decode",
+    "collation",
     // A state of no values has no percentile.
     "approx_percentile_estimate",
     "snowmock_",
