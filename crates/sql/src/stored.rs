@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use snowmock_catalog::routine::{self, Parameter};
 use snowmock_core::stack;
+use sqlparser::ast::Expr;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
@@ -252,7 +253,9 @@ pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
 /// Whether `text` is one whole expression.
 fn is_expression(text: &str) -> bool {
     // What follows an expression is no error on its own, but it is in brackets.
-    crate::limits::parse_expr(&format!("({text}\n)")).is_ok()
+    // Several with commas are a tuple there.
+    let read = crate::limits::parse_expr(&format!("({text}\n)"));
+    read.is_ok_and(|expr| !matches!(expr, Expr::Tuple(_)))
 }
 
 /// The clauses of a policy: `AS (<name> <type>, ...) RETURNS <type> -> <body>
