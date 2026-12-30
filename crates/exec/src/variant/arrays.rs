@@ -747,13 +747,19 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
                 ));
             }
             let mut out: Vec<(String, Json)> = Vec::new();
+            let mut names = BTreeSet::new();
             for (name, value) in keys.into_iter().zip(list) {
                 let value = match value {
                     Json::Undefined => Json::Null,
                     value => value,
                 };
                 match name {
-                    Json::String(name) => out.push((name, value)),
+                    Json::String(name) => {
+                        if !names.insert(name.clone()) {
+                            return Err(duplicate_key(&name));
+                        }
+                        out.push((name, value));
+                    }
                     Json::Undefined => {}
                     _ => {
                         return Err(SfError::new(

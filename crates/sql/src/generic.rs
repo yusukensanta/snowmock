@@ -402,6 +402,13 @@ pub(crate) fn arguments(c: &mut Cursor<'_>, named: bool) -> SfResult<Arguments> 
         };
         let ty_text = &with_one_blank(ty_text);
         if named {
+            // One that doesn't parse fails where it is read.
+            if let Some(expr) = default
+                .as_deref()
+                .and_then(|text| crate::limits::parse_expr(text.trim()).ok())
+            {
+                crate::ddl::no_bare_context_function(&expr)?;
+            }
             parameters.push(Parameter {
                 name: Ident::normalize(name).as_str().to_string(),
                 ty: ty_text.clone(),

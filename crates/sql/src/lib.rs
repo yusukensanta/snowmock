@@ -227,20 +227,27 @@ pub enum ContextFunction {
 }
 
 impl ContextFunction {
-    /// The older ones, which snowmock also takes without parentheses.
+    /// Only `CURRENT_USER` goes without them (recorded on Snowflake).
     fn may_omit_parentheses(self) -> bool {
-        matches!(
-            self,
-            Self::Version
-                | Self::Account
-                | Self::User
-                | Self::Role
-                | Self::SecondaryRoles
-                | Self::Warehouse
-                | Self::Database
-                | Self::Schema
-                | Self::Session
-        )
+        self == Self::User
+    }
+
+    /// Whether `name` is one that a version up to v0.21.0 took bare and that
+    /// Snowflake doesn't.
+    pub(crate) fn needs_parentheses(name: &str) -> bool {
+        Self::from_name(name).is_some_and(|f| {
+            matches!(
+                f,
+                Self::Version
+                    | Self::Account
+                    | Self::Role
+                    | Self::SecondaryRoles
+                    | Self::Warehouse
+                    | Self::Database
+                    | Self::Schema
+                    | Self::Session
+            )
+        })
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
@@ -1061,6 +1068,35 @@ fn only_one(mut statements: Vec<Statement>) -> SfResult<Statement> {
     Ok(statements.remove(0))
 }
 
+/// A `CREATE SCHEMA` with options that were taken off its text.
+fn create_schema(options: schema_options::SchemaOptions) -> SfResult<Compiled> {
+    if let Some(name) = options.duplicate {
+        return Err(SfError::new(
+            "001424",
+            "22023",
+            format!("SQL compilation error:\nduplicate property '{name}';"),
+        ));
+    }
+    if let Some(option) = options.unkept {
+        return Err(SfError::not_supported(format!(
+            "CREATE SCHEMA with {option}"
+        )));
+    }
+    // Not again: that would take them one by one, in quadratic time.
+    let mut compiled = compile_read(&options.rest, false)?;
+    if let Compiled::CreateSchema {
+        transient,
+        comment,
+        retention_days,
+        ..
+    } = &mut compiled
+    {
+        (*transient, *comment) = (options.transient, options.comment);
+        *retention_days = options.retention_days;
+    }
+    Ok(compiled)
+}
+
 /// Compiles one SQL statement.
 ///
 /// # Errors
@@ -1071,6 +1107,12 @@ fn only_one(mut statements: Vec<Statement>) -> SfResult<Statement> {
 /// - `001003` / `42000` for an unclosed `/*`, or `#`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
+    compile_read(sql, true)
+}
+
+/// [`compile`], with the options of a `CREATE SCHEMA` still to be taken off the text
+/// if `schema_options`.
+fn compile_read(sql: &str, schema_options: bool) -> SfResult<Compiled> {
     // Before anything reads the text: none of it runs when this refuses it.
     lexical::check(sql)?;
     let unscoped = lexical::without_scoped(sql);
@@ -1079,24 +1121,8 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
     // `database..name` for every reader that follows.
     let written = double_dot::written_out(sql);
     let sql = written.as_deref().unwrap_or(sql);
-    if let Some(options) = schema_options::take(sql) {
-        if let Some(option) = options.unkept {
-            return Err(SfError::not_supported(format!(
-                "CREATE SCHEMA with {option}"
-            )));
-        }
-        let mut compiled = compile(&options.rest)?;
-        if let Compiled::CreateSchema {
-            transient,
-            comment,
-            retention_days,
-            ..
-        } = &mut compiled
-        {
-            (*transient, *comment) = (options.transient, options.comment);
-            *retention_days = options.retention_days;
-        }
-        return Ok(compiled);
+    if schema_options && let Some(options) = schema_options::take(sql) {
+        return create_schema(options);
     }
     if let Some(compiled) = describe_type::compile(sql) {
         return compiled;

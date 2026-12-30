@@ -446,6 +446,15 @@ impl Server {
         token
     }
 
+    /// The answer of the statement that `url` sends, also when it took long.
+    async fn answered(&self, token: &str, url: &str, body: Value) -> Value {
+        let answer = self.post(url, token, body).await;
+        match answer["data"]["getResultUrl"].as_str() {
+            Some(result) => parsed(&self.result(result, token).await),
+            None => answer,
+        }
+    }
+
     async fn rows(&self, token: &str) -> Value {
         let answer = parsed(&self.whole(token, "select count(*) from d.public.t").await);
         answer["data"]["rowset"][0][0].clone()
@@ -517,26 +526,90 @@ fn a_request_that_is_sent_again_after_it_ran_has_the_same_outcome() {
     });
 }
 
-/// Without the mark, and from another session, the same `requestId` is another request.
+/// From another session the same `requestId` is another request.
 #[test]
-fn only_a_request_that_says_it_was_sent_before_is_not_run() {
+fn a_request_of_another_session_runs() {
     run(async {
         let server = Server::new();
         let token = server.with_table().await;
         let other = server.login("alice").await;
-        for (token, again) in [(&token, false), (&token, false), (&other, true)] {
-            let answer = parsed(
-                &Server::send(
-                    &server.direct,
-                    Request::post(request("r", again)),
-                    token,
-                    &json!({ "sqlText": INSERT }).to_string(),
-                )
-                .await,
-            );
-            assert_eq!(answer["success"], true, "{answer}");
+        let body = json!({ "sqlText": INSERT });
+        for (token, again) in [(&token, false), (&other, false), (&other, true)] {
+            server
+                .answered(token, &request("r", again), body.clone())
+                .await;
         }
-        assert_eq!(server.rows(&token).await, "3");
+        assert_eq!(server.rows(&token).await, "2");
+    });
+}
+
+/// As recorded (#1359): one that was sent without the mark runs nothing either.
+#[test]
+fn a_request_without_the_mark_runs_its_statement_once() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let body = json!({ "sqlText": INSERT });
+        let first = server
+            .answered(&token, &request("r", false), body.clone())
+            .await;
+        let again = server.answered(&token, &request("r", false), body).await;
+        assert_eq!(
+            again["data"]["queryId"], first["data"]["queryId"],
+            "{again}"
+        );
+        assert_eq!(server.rows(&token).await, "1");
+
+        // Another statement or other binds under the same id aren't recorded: they run.
+        let other = json!({ "sqlText": "insert into d.public.t values (2)" });
+        server.answered(&token, &request("r", false), other).await;
+        let bound = |v: &str| {
+            json!({ "sqlText": "insert into d.public.t values (?)",
+                    "bindings": {"1": {"type": "FIXED", "value": v}} })
+        };
+        for value in ["3", "3", "4"] {
+            server
+                .answered(&token, &request("b", false), bound(value))
+                .await;
+        }
+        assert_eq!(server.rows(&token).await, "4");
+    });
+}
+
+/// While the first one runs, too.
+#[test]
+fn a_request_without_the_mark_waits_for_the_one_that_runs() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let held = server.held(&token).await;
+        let url = server.start(&token, INSERT, "r").await;
+        let again = server
+            .post(&request("r", false), &token, json!({ "sqlText": INSERT }))
+            .await;
+        assert_eq!(again["data"]["getResultUrl"], url.as_str(), "{again}");
+        drop(held);
+        server.result(&url, &token).await;
+        assert_eq!(server.rows(&token).await, "1");
+    });
+}
+
+/// What Snowflake does after a failed one isn't recorded: it runs.
+#[test]
+fn a_request_without_the_mark_runs_again_after_a_failure() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let body = json!({"sqlText": "insert into d.public.later values (1)"});
+        let failed = server
+            .answered(&token, &request("f", false), body.clone())
+            .await;
+        assert_eq!(failed["success"], false, "{failed}");
+        server
+            .whole(&token, "create table d.public.later (a int)")
+            .await;
+        let again = server.answered(&token, &request("f", false), body).await;
+        assert_eq!(again["success"], true, "{again}");
     });
 }
 
@@ -581,5 +654,20 @@ fn a_result_that_was_too_large_to_keep_is_not_made_again() {
         assert_eq!(send(false).await["success"], true);
         let answer = send(true).await;
         assert_eq!(answer["code"], "SNOWMOCK-0005", "{answer}");
+    });
+}
+
+/// A request that only describes asks for something else than one that runs.
+#[test]
+fn a_describe_is_not_a_resend_of_the_run() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        server
+            .answered(&token, &request("r", false), json!({ "sqlText": INSERT }))
+            .await;
+        let body = json!({ "sqlText": INSERT, "describeOnly": true });
+        let described = server.answered(&token, &request("r", false), body).await;
+        assert_eq!(described["data"]["rowset"], json!([]), "{described}");
     });
 }

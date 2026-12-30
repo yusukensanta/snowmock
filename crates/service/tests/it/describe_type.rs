@@ -63,11 +63,6 @@ fn type_columns_describes_the_columns() {
         "SQL compilation error:\ninvalid value [nonsense] for parameter 'TYPE'"
     );
     stage_of_tables_and_views(&run);
-    let twice = "desc table d.public.r type = columns type = columns";
-    match run(twice) {
-        Ok(o) => panic!("{:?}", o.rows),
-        Err(e) => assert_eq!(e.code, "001003"),
-    }
     // A table of that name is no clause.
     run("create table d.public.type (x int)").unwrap();
     run("use schema d.public").unwrap();
@@ -130,4 +125,49 @@ fn stage_of_tables_and_views(run: &dyn Fn(&str) -> Result<QueryOutcome, SfError>
     }
     let error = run("desc table d.public.nope type = stage").err().unwrap();
     assert_eq!(error.code, "002003");
+}
+
+/// Repeated clauses (recorded 2026-12-30, #1342).
+#[test]
+fn a_repeated_type_is_read_and_the_last_one_counts() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let token = svc
+        .login(&credentials, &RequestedContext::default())
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| svc.execute(&token, sql).map_err(|e| e.error);
+    run("create database d").unwrap();
+    run("create table d.public.r (id int)").unwrap();
+    let rows = |clauses: &str| {
+        let sql = format!("desc table d.public.r {clauses}");
+        run(&sql).unwrap().rows.len()
+    };
+    assert_eq!(rows("type=columns type=columns"), 1);
+    assert_eq!(rows("type=columns type=stage"), 32);
+    assert_eq!(rows("TYPE=stage Type=columns;"), 1);
+    assert_eq!(rows(&"type=columns ".repeat(20_000)), 1);
+    let error = |clauses: &str| {
+        let sql = format!("desc table d.public.r {clauses}");
+        run(&sql).err().unwrap()
+    };
+    // The first value that is none is named.
+    for (clauses, value) in [
+        ("type=one type=two", "one"),
+        ("type=columns type=bogus", "bogus"),
+    ] {
+        let error = error(clauses);
+        assert_eq!(error.code, "001008", "{clauses}");
+        assert!(error.message.contains(&format!("[{value}]")), "{clauses}");
+    }
+    assert_eq!(error("type=columns; type=columns").code, "001003");
+    // Two statements stay two statements.
+    let two = run("desc table d.public.r; desc table d.public.r type=columns");
+    assert_eq!(two.err().unwrap().code, "000008");
+    assert_eq!(error(&"type=columns; ".repeat(20_000)).code, "001003");
 }

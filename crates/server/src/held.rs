@@ -4,7 +4,8 @@
 //! Snowflake answers such a request with the code `333334` and a `getResultUrl`, which the
 //! driver asks until the statement has ended. A driver that gets no answer at all sends the
 //! request again after a while, with the same `requestId` and a mark that it is a retry.
-//! Such a request runs nothing: it gets the answer of the first one.
+//! Such a request runs nothing: it gets the answer of the first one. So does one without
+//! the mark that has the same statement and binds, unless the first one failed (#1359).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,6 +131,11 @@ struct Claim {
     /// Whether the request that made it said that it was sent before. Then the first
     /// one may still come, without the mark.
     by_resent: bool,
+    /// A hash of its statement and binds, which one without the mark must have too.
+    content: u64,
+    /// Whether it ended in an error: one without the mark then runs, as what Snowflake
+    /// does with it isn't recorded.
+    failed: bool,
 }
 
 impl Entries {
@@ -209,21 +215,30 @@ impl Held {
 
     /// Remembers that `request` runs `query_id`, unless it ran a statement before: then
     /// gives that one's query id, and nothing is to run. `resent`: the request says that
-    /// it was sent before. One that doesn't runs even if its `requestId` was seen,
-    /// except when the one that was seen said so: the two came in the wrong order.
-    pub(crate) fn claim(&self, request: &Request, query_id: &str, resent: bool) -> Option<String> {
+    /// it was sent before. One that doesn't runs although its `requestId` was seen if
+    /// its `content` is another one or the first failed, except when the one that was
+    /// seen said so: the two came in the wrong order.
+    pub(crate) fn claim(
+        &self,
+        request: &Request,
+        query_id: &str,
+        resent: bool,
+        content: u64,
+    ) -> Option<String> {
         if request.1.len() > LONGEST_REMEMBERED {
             return None;
         }
         let mut entries = self.entries();
         if let Some(claim) = entries.seen.get(request)
-            && (resent || claim.by_resent)
+            && (resent || claim.by_resent || (claim.content == content && !claim.failed))
         {
             return Some(claim.query_id.clone());
         }
         let claim = Claim {
             query_id: query_id.to_string(),
             by_resent: resent,
+            content,
+            failed: false,
         };
         if entries.seen.insert(request.clone(), claim).is_none() {
             entries.order.push_back(request.clone());
@@ -260,6 +275,15 @@ impl Held {
             answer: receiver,
         };
         (running, waiter)
+    }
+
+    /// Notes that the statement `query_id` that `request` ran has failed.
+    pub(crate) fn failed(&self, request: &Request, query_id: &str) {
+        if let Some(claim) = self.entries().seen.get_mut(request)
+            && claim.query_id == query_id
+        {
+            claim.failed = true;
+        }
     }
 
     /// Forgets `request`: what it ran can run again.

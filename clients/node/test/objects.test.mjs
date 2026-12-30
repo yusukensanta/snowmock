@@ -32,7 +32,7 @@ describe("generic objects", () => {
   });
 
   it("resolves schema-level objects against the current schema", async () => {
-    expect(await status("create stage landing url = 's3://bucket/path/'")).toBe("Stage LANDING successfully created.");
+    expect(await status("create stage landing url = 's3://bucket/path/'")).toBe("Stage area LANDING successfully created.");
     const stages = await query(conn, "show stages in schema e2e_objects.public");
     expect(stages.rows.map((r) => [r.name, r.database_name, r.schema_name])).toEqual([
       ["LANDING", "E2E_OBJECTS", "PUBLIC"],
