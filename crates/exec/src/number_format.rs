@@ -61,12 +61,13 @@ pub(crate) enum Digits {
         exponent: bool,
     },
     /// `TM9`, or with `exponent` `TME`.
-    Minimal {
-        exponent: bool,
-    },
+    Minimal { exponent: bool },
     Hex {
         most: usize,
         least: usize,
+        /// Whether the digit of each place is written in lower case, from
+        /// the first.
+        lower: Vec<bool>,
     },
 }
 
@@ -150,7 +151,6 @@ impl Elements<'_> {
         let c = match c {
             'g' | 'G' => ',',
             'd' | 'D' => '.',
-            'x' => 'X',
             c => c,
         };
         if c == '.' {
@@ -273,7 +273,9 @@ pub(crate) fn parse(text: &str, double: bool, writing: bool) -> Result<Format, R
     }
     let digits = match found.minimal {
         Some(exponent) => Digits::Minimal { exponent },
-        None if found.digits.contains('X') => hex(text, &found.digits, found.exponent, double)?,
+        None if found.digits.contains(['x', 'X']) => {
+            hex(text, &found.digits, found.exponent, double)?
+        }
         None => decimal(text, &found.digits, found.exponent)?,
     };
     Ok(Format {
@@ -303,7 +305,20 @@ fn hex(text: &str, digits: &str, exponent: bool, double: bool) -> Result<Digits,
     }
     let most = digits.len();
     let least = digits.find('0').map_or(1, |at| most - at);
-    Ok(Digits::Hex { most, least })
+    // A `0` has the case of the next `X` to its right.
+    let mut case = false;
+    let mut lower: Vec<bool> = digits
+        .chars()
+        .rev()
+        .map(|c| {
+            if c != '0' {
+                case = c == 'x';
+            }
+            case
+        })
+        .collect();
+    lower.reverse();
+    Ok(Digits::Hex { most, least, lower })
 }
 
 fn decimal(text: &str, digits: &str, exponent: bool) -> Result<Digits, Refused> {
@@ -506,7 +521,7 @@ impl Format {
     fn number(&self, text: &mut Cursor<'_>, double: bool) -> Option<Read> {
         let digit = |c: char| c.is_ascii_digit();
         match &self.digits {
-            Digits::Hex { most, least } => {
+            Digits::Hex { most, least, .. } => {
                 let digits = text.while_(|c| c.is_ascii_hexdigit());
                 if digits.len() < *least || digits.len() > (*most).min(32) {
                     return None;
