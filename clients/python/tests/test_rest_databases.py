@@ -294,6 +294,10 @@ def test_a_routine_that_cannot_be_shown_is_not_missing(databases, conn):
     assert shown.value.status == 400 and "SNOWMOCK-0001" in shown.value.body
     with pytest.raises(NotFoundError):
         functions["no_handler(varchar)"].fetch()
+    # It can still be dropped.
+    functions["no_handler(int)"].drop()
+    with pytest.raises(NotFoundError):
+        functions["no_handler(int)"].fetch()
 
 
 def test_stages(databases):
