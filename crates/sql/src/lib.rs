@@ -452,10 +452,11 @@ pub enum ColumnAction {
     DropNotNull,
     /// `DROP DEFAULT`.
     DropDefault,
-    /// `SET DEFAULT …`, with whether it reads a sequence.
+    /// `SET DEFAULT …`.
     SetDefault {
-        /// Whether the new default is a sequence's next value.
-        sequence: bool,
+        /// The sequence, when the new default is its next value and nothing
+        /// else.
+        sequence: Option<ObjName>,
     },
     /// `[SET DATA] TYPE <type>`, or the type alone.
     SetType {

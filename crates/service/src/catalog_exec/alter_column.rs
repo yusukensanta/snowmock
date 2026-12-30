@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use snowmock_catalog::{ColumnDef, PartitionMeta, Table};
 use snowmock_core::{SfError, SfResult, SfType};
-use snowmock_sql::{ColumnAction, ColumnAlter};
+use snowmock_sql::{ColumnAction, ColumnAlter, ObjName};
 
 /// Makes the changes, and returns the status for a statement in which one had
 /// nothing to do: that of the last such change (recorded 2026-12-28).
@@ -13,6 +13,7 @@ pub(super) fn alter_columns(
     table: &mut Table,
     partitions: &[PartitionMeta],
     changes: Vec<ColumnAlter>,
+    sequence_default: &dyn Fn(&ObjName) -> Option<String>,
 ) -> SfResult<Option<String>> {
     let mut named = BTreeSet::new();
     let mut idle = Vec::new();
@@ -88,17 +89,22 @@ pub(super) fn alter_columns(
                     ));
                 }
             }
+            // Only a column that reads a sequence gets another default, and only
+            // another sequence that is there (recorded 2026-12-30).
             ColumnAction::SetDefault { sequence } => {
-                // A column that reads a sequence can get another one, which
-                // isn't recorded.
-                if sequence && found.default.as_deref().is_some_and(reads_sequence) {
-                    return Err(SfError::not_supported("ALTER COLUMN ... SET DEFAULT"));
-                }
-                return Err(SfError::new(
-                    "000002",
-                    "0A000",
-                    "Unsupported feature 'Alter Column Set Default'.",
-                ));
+                let new = found
+                    .default
+                    .as_deref()
+                    .filter(|d| reads_sequence(d))
+                    .and_then(|_| sequence_default(sequence.as_ref()?));
+                let Some(new) = new else {
+                    return Err(SfError::new(
+                        "000002",
+                        "0A000",
+                        "Unsupported feature 'Alter Column Set Default'.",
+                    ));
+                };
+                found.default = Some(new);
             }
             ColumnAction::SetType { ty, declared } => {
                 if ty != found.ty {
@@ -141,6 +147,23 @@ fn has_null(column: &ColumnDef, partitions: &[PartitionMeta]) -> bool {
             // Only a constant is known not to be NULL.
             None => !column.default.as_deref().is_some_and(is_constant),
         })
+}
+
+/// Whether a default is digits, with a sign and a point at most, and no more
+/// decimals than a column of `ty` keeps: one that is rounded could need a
+/// digit more before the point.
+fn is_number(default: &str, ty: SfType) -> bool {
+    let SfType::Number { scale, .. } = ty else {
+        return false;
+    };
+    let digits = default.strip_prefix('-').unwrap_or(default);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    !whole.is_empty()
+        && fraction.len() <= usize::from(scale)
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
 }
 
 /// Whether a default is a number, a text or a boolean as written.
@@ -202,10 +225,8 @@ fn check_type(column: &ColumnDef, to: SfType, partitions: &[PartitionMeta]) -> S
             }
             Ok(())
         }
-        // Another scale of a time, or length of a binary: not recorded.
-        _ if std::mem::discriminant(&from) == std::mem::discriminant(&to) => Err(
-            SfError::not_supported(format!("ALTER COLUMN from {from} to {to}")),
-        ),
+        // Also another scale of a time or length of a binary (recorded
+        // 2026-12-30).
         _ => refused("002108", String::new()),
     }
 }
@@ -221,10 +242,18 @@ fn all_fit(column: &ColumnDef, digits: usize, partitions: &[PartitionMeta]) -> S
     for partition in partitions.iter().filter(|p| p.row_count > 0) {
         let Some(stats) = stats(column, partition) else {
             // Rows from before the column hold its default.
-            if column.default.is_some() {
-                return Err(SfError::not_supported(
-                    "ALTER COLUMN to a lower precision of a column added with a default",
-                ));
+            match column.default.as_deref() {
+                None => {}
+                Some(number) if is_number(number, column.ty) => {
+                    if !fits(number) {
+                        return Ok(false);
+                    }
+                }
+                Some(_) => {
+                    return Err(SfError::not_supported(
+                        "ALTER COLUMN to a lower precision of a column added with a default",
+                    ));
+                }
             }
             continue;
         };

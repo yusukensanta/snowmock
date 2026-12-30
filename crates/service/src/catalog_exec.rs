@@ -2349,7 +2349,10 @@ impl CatalogExec<'_> {
         for change in changes {
             match change {
                 TableChange::AlterColumns(columns) => {
-                    status = alter_column::alter_columns(&mut table, &partitions, columns)?;
+                    status =
+                        alter_column::alter_columns(&mut table, &partitions, columns, &|name| {
+                            self.sequence_default(name)
+                        })?;
                 }
                 TableChange::AddColumn {
                     mut column,

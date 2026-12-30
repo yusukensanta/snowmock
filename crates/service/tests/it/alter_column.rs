@@ -324,3 +324,90 @@ fn a_default_that_may_be_null_counts_as_null() {
     s.rows("alter table b add column k int default 3");
     assert_eq!(s.status("alter column k set not null"), DONE);
 }
+
+/// Recorded 2026-12-30: no part of a time or a binary type changes.
+#[test]
+fn the_scale_of_a_time_and_the_length_of_a_binary_stay() {
+    let s = Session::new();
+    s.rows("create table p (t time(3), b binary(10), ts timestamp_ntz(3))");
+    for (alter, change) in [
+        ("t type time(9)", "T from type TIME(3) to TIME(9)"),
+        ("t type time(0)", "T from type TIME(3) to TIME(0)"),
+        ("b type binary(20)", "B from type BINARY(10) to BINARY(20)"),
+        ("b type binary(5)", "B from type BINARY(10) to BINARY(5)"),
+        (
+            "ts type timestamp_ntz(9)",
+            "TS from type TIMESTAMP_NTZ(3) to TIMESTAMP_NTZ(9)",
+        ),
+    ] {
+        assert_eq!(
+            s.error(&format!("alter table p alter column {alter}")),
+            (
+                "002108".into(),
+                format!("SQL compilation error: cannot change column {change}\n")
+            ),
+            "{alter}"
+        );
+    }
+}
+
+/// Recorded 2026-12-30: a column that reads a sequence can get another one;
+/// every other `SET DEFAULT` is refused, also with a sequence that isn't there.
+#[test]
+fn a_sequence_default_can_get_another_sequence() {
+    let s = Session::new();
+    for sql in [
+        "create sequence one",
+        "create sequence hundred start = 100",
+        "create table q (a int, n int default one.nextval, k int default 1)",
+        "insert into q (a) values (1)",
+    ] {
+        s.rows(sql);
+    }
+    assert_eq!(
+        s.rows("alter table q alter column n set default (hundred.nextval)"),
+        [DONE]
+    );
+    s.rows("insert into q (a) values (2)");
+    assert_eq!(s.rows("select n from q order by a"), ["1e-0", "100e-0"]);
+    let default = "select column_default from information_schema.columns \
+                   where table_name = 'Q' and column_name = 'N'";
+    assert_eq!(s.rows(default), ["D.PUBLIC.HUNDRED.NEXTVAL"]);
+    for alter in [
+        "n set default 5",
+        "n set default one.nextval + 1",
+        "n set default nothing.nextval",
+        "k set default one.nextval",
+        "a set default one.nextval",
+    ] {
+        assert_eq!(
+            s.error(&format!("alter table q alter column {alter}")).0,
+            "000002",
+            "{alter}"
+        );
+    }
+    assert_eq!(s.rows(default), ["D.PUBLIC.HUNDRED.NEXTVAL"]);
+    for more in ["not null", "comment 'c'", "drop not null"] {
+        let alter = format!("alter table q alter column n set default one.nextval {more}");
+        assert_eq!(s.error(&alter).0, "000002", "{alter}");
+    }
+    // A quote in a quoted name is not read as another name.
+    s.rows(r#"create sequence "a""b" start = 7"#);
+    s.rows(r#"create sequence "a""""b" start = 9"#);
+    s.rows(r#"alter table q alter column n set default "a""""b".nextval"#);
+    s.rows("insert into q (a) values (3)");
+    assert_eq!(s.rows("select n from q where a = 3"), ["9e-0"]);
+}
+
+/// Recorded 2026-12-30: the rows from before an added column count with its
+/// default.
+#[test]
+fn the_precision_of_an_added_column_is_lowered_by_its_default() {
+    let s = Session::new();
+    s.rows("alter table b add column n number(10,0) default 500, g number(10,2) default -5.5");
+    let (code, message) = s.error("alter table b alter column n type number(2,0)");
+    assert_eq!(code, "040051", "{message}");
+    assert_eq!(s.status("alter column n type number(3,0)"), DONE);
+    assert_eq!(s.status("alter column g type number(3,2)"), DONE);
+    assert_eq!(s.rows("select n, g from b"), ["500e-0,-550e-2"]);
+}
