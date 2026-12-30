@@ -1480,7 +1480,7 @@ impl Service {
         let session = queue::unless_cancelled(&admitted.cancel, queue::lock(&open))
             .map_err(|error| admitted.failed(error))??;
         self.run_locked(
-            admitted, session, None, sql, binds, staged_at, mode, parameters,
+            admitted, session, None, false, sql, binds, staged_at, mode, parameters,
         )
     }
 
@@ -1504,10 +1504,16 @@ impl Service {
         } else {
             Mode::Execute
         };
-        // Its thread is given back when the statement has ended.
-        let (admitted, session, turn, _thread) = queued.into_parts();
+        let queue::Parts {
+            admitted,
+            session,
+            turn,
+            timed,
+            // Its thread is given back when the statement has ended.
+            places: _places,
+        } = queued.into_parts();
         self.run_locked(
-            &admitted, session, turn, sql, binds, staged_at, mode, parameters,
+            &admitted, session, turn, timed, sql, binds, staged_at, mode, parameters,
         )
     }
 
@@ -1517,6 +1523,8 @@ impl Service {
         admitted: &Admitted,
         mut session: tokio::sync::OwnedMutexGuard<Session>,
         turn: Option<Turn<'static>>,
+        // Whether the statement timeout began while the request waited.
+        timed: bool,
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
         staged_at: Option<&str>,
@@ -1535,7 +1543,9 @@ impl Service {
             .and_then(|()| session.override_parameters(parameters))
             .map_err(|error| self.failed_early(session, error, mode))
             .and_then(|()| {
-                self.start_timeout(session, &admitted.cancel);
+                if !timed {
+                    self.start_timeout(session, &admitted.cancel);
+                }
                 let done = match parts(session, sql, mode) {
                     Ok(None) => self.run_in(session, turn, sql, binds, staged_at, mode),
                     Ok(Some(parts)) => {
@@ -1636,6 +1646,23 @@ impl Service {
         session.queries.pop();
     }
 
+    /// [`Self::start_timeout`] for a request that is about to wait for a writer's place,
+    /// so that the wait counts, as that for its table does. False when a parameter of the
+    /// request is refused, which the statement then says when it runs.
+    fn start_timeout_early(
+        &self,
+        session: &mut Session,
+        parameters: &[(String, String)],
+        cancel: &snowmock_core::Cancel,
+    ) -> bool {
+        if session.override_parameters(parameters).is_err() {
+            return false;
+        }
+        self.start_timeout(session, cancel);
+        session.restore_parameters();
+        true
+    }
+
     /// Gives the statement that begins the time that `STATEMENT_TIMEOUT_IN_SECONDS`
     /// leaves it: the session's value, with that of the request, or the warehouse's if
     /// that is shorter.
@@ -1685,6 +1712,14 @@ impl Service {
         ) || snowmock_sql::script::is_block(sql)
             || snowmock_sql::script::is_with_call(sql);
         staged_at.is_some() || !takes_none && (is_large_bound(binds) || is_large(sql))
+    }
+
+    /// Whether a request changes rows of a table that is there, by its first words, so
+    /// that it may wait for another such statement in the middle. It only picks the thread
+    /// that the statement runs on ([`Self::queue`]), never what it answers.
+    #[must_use]
+    pub fn is_write_request(&self, sql: &str) -> bool {
+        snowmock_sql::changes_rows_of_a_table(sql)
     }
 
     /// `sql` without the secrets of stages (ADR 0017).

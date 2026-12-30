@@ -83,7 +83,7 @@ impl Server {
 
     async fn held(&self, token: &str) -> Queued {
         let admitted = self.service.admit(token, None).unwrap();
-        let queue = Arc::clone(&self.service).queue(admitted, token.to_string(), 0, false);
+        let queue = Arc::clone(&self.service).queue(admitted, token.to_string(), 0, false, None);
         queue.await.unwrap()
     }
 

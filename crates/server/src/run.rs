@@ -42,7 +42,16 @@ pub(crate) async fn statement(
 ) -> Result<QueryOutcome, QueryError> {
     let large =
         service.is_large_request(&request.sql, &request.binds, request.staged_at.as_deref());
-    let queue = Arc::clone(&service).queue(admitted, request.token.clone(), request.bytes, large);
+    let writes = !request.describe_only && service.is_write_request(&request.sql);
+    let token = request.token.clone();
+    let bytes = request.bytes;
+    let parameters = writes.then(|| request.parameters.clone());
+    let queueing = Arc::clone(&service);
+    let queue = async move {
+        queueing
+            .queue(admitted, token, bytes, large, parameters.as_deref())
+            .await
+    };
     let mut queue = Box::pin(tokio::task::unconstrained(queue));
     // Here, not in the task, which may start later than that of a request that came later:
     // the statements of a session run in the order in which they came.
@@ -61,8 +70,9 @@ fn failed(error: impl std::fmt::Display) -> SfError {
     SfError::internal(format!("statement task failed: {error}"))
 }
 
-/// Runs a statement that has waited: a large one on a thread of its own, so that it never
-/// waits for one of the threads that the others share, which can be waiting for it.
+/// Runs a statement that has waited: a large one and one that changes rows on a thread of
+/// their own, so that they neither wait for one of the threads that the others share,
+/// which can be waiting for them, nor take one while they wait for a table.
 async fn on_thread(
     service: Arc<Service>,
     open: Statement,
@@ -93,7 +103,7 @@ async fn on_thread(
         let job = Arc::clone(&job);
         let result = Arc::clone(&result);
         std::thread::Builder::new()
-            .name("snowmock-large".into())
+            .name("snowmock-own".into())
             .stack_size(stack::ORDINARY)
             .spawn(move || {
                 stack::this_is_ordinary();

@@ -19,6 +19,7 @@ use tower::ServiceExt as _;
 
 #[derive(Clone)]
 struct Server {
+    clock: Arc<VirtualClock>,
     service: Arc<Service>,
     app: Router,
 }
@@ -29,10 +30,16 @@ impl Server {
     }
 
     fn with_catalog(catalog: Arc<dyn MetadataStore>) -> Self {
-        let clock = VirtualClock::starting_at(Timestamp::from_micros(1_700_000_000_000_000));
-        let service = Arc::new(Service::with_catalog(Arc::new(clock), catalog));
+        let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+            1_700_000_000_000_000,
+        )));
+        let service = Arc::new(Service::with_catalog(Arc::clone(&clock) as _, catalog));
         let app = crate::router(Arc::clone(&service));
-        Self { service, app }
+        Self {
+            clock,
+            service,
+            app,
+        }
     }
 
     async fn post(&self, uri: &str, token: &str, body: Value) -> Value {
@@ -74,7 +81,7 @@ impl Server {
         large: bool,
     ) -> impl Future<Output = Result<Queued, QueryError>> + use<> {
         let admitted = self.service.admit(token, None).unwrap();
-        Arc::clone(&self.service).queue(admitted, token.to_string(), bytes, large)
+        Arc::clone(&self.service).queue(admitted, token.to_string(), bytes, large, None)
     }
 
     /// Sends `sql` and doesn't wait for the answer.
@@ -318,5 +325,200 @@ fn a_login_that_waits_for_the_store_holds_no_worker() {
         for login in logins {
             login.await.unwrap();
         }
+    });
+}
+
+/// Two statements that wait for their table used to take the two shared threads (#1220).
+#[test]
+fn statements_that_wait_for_a_table_take_no_shared_thread() {
+    run(async {
+        let server = Server::new();
+        let token = server.login().await;
+        server.sql(&token, "create database d").await;
+        server.sql(&token, "create table d.public.t (a int)").await;
+        server
+            .sql(&token, "insert into d.public.t values (0)")
+            .await;
+        // Holds the table while it waits.
+        let slow = "update d.public.t set a = a + 1 where system$wait(3) is not null";
+        let mut sent = vec![server.send(&token, slow)];
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for _ in 0..4 {
+            let token = server.login().await;
+            sent.push(server.send(&token, "update d.public.t set a = a + 1"));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let other = server.login().await;
+        assert_eq!(server.sql(&other, "select 1").await, json!([["1"]]));
+        assert!(!sent[0].is_finished(), "the select waited for the writers");
+        for statement in sent {
+            statement.await.unwrap();
+        }
+        let rows = server.sql(&other, "select a from d.public.t").await;
+        assert_eq!(rows, json!([["5"]]));
+    });
+}
+
+/// Takes all the places of the statements that change rows, each with a session.
+async fn all_writer_places(server: &Server) -> Vec<Queued> {
+    let mut held = Vec::new();
+    for _ in 0..WRITER_PLACES {
+        let token = server.login().await;
+        let admitted = server.service.admit(&token, None).unwrap();
+        let queue = Arc::clone(&server.service).queue(admitted, token, 0, false, Some(&[]));
+        held.push(queue.await.unwrap());
+    }
+    held
+}
+
+/// As the service has it.
+const WRITER_PLACES: usize = 256;
+
+impl Server {
+    /// Waits until `count` requests wait for a writer's place.
+    async fn waiting_for_writer(&self, count: usize) {
+        while self.service.waiting_for_writer() != count {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The answer to `sql`, however it ends, without waiting for it.
+    fn start(&self, token: &str, uri: &str, body: Value) -> JoinHandle<Value> {
+        let (server, token, uri) = (self.clone(), token.to_string(), uri.to_string());
+        tokio::spawn(async move { server.post(&uri, &token, body).await })
+    }
+
+    /// A session with a table of one row `0`, and its id.
+    async fn with_table(&self) -> (String, String) {
+        let token = self.login().await;
+        self.sql(&token, "create database d").await;
+        self.sql(&token, "create table d.public.t (n int)").await;
+        self.sql(&token, "insert into d.public.t values (0)").await;
+        let id = self.sql(&token, "select current_session()").await;
+        (token, id[0][0].as_str().unwrap().to_string())
+    }
+}
+
+const UPDATE: &str = "update d.public.t set n = n + 1";
+const QUERY: &str = "/queries/v1/query-request";
+
+#[test]
+fn a_statement_that_waits_for_a_writers_place_can_be_cancelled() {
+    run(async {
+        let server = Server::new();
+        let (token, session) = server.with_table().await;
+        let held = all_writer_places(&server).await;
+        let other = server.login().await;
+
+        // By `SYSTEM$CANCEL_ALL_QUERIES` of another session.
+        let sent = server.start(&token, QUERY, json!({ "sqlText": UPDATE }));
+        server.waiting_for_writer(1).await;
+        let cancel = format!("select system$cancel_all_queries({session})");
+        assert_eq!(server.sql(&other, &cancel).await, json!([["1 cancelled."]]));
+        let answer = sent.await.unwrap();
+        assert_eq!(answer["code"], "000604", "{answer}");
+        // It is the last statement of its session, as one that waited for its table.
+        let last = server.sql(&token, "select last_query_id()").await;
+        assert_eq!(last[0][0], answer["data"]["queryId"]);
+
+        // By the abort request of a driver.
+        let uri = format!("{QUERY}?requestId=abc");
+        let sent = server.start(&token, &uri, json!({ "sqlText": UPDATE }));
+        server.waiting_for_writer(1).await;
+        let abort = json!({ "requestId": "abc", "sqlText": UPDATE });
+        server
+            .post("/queries/v1/abort-request", &token, abort)
+            .await;
+        assert_eq!(sent.await.unwrap()["code"], "000604");
+
+        server.waiting_for_writer(0).await;
+        drop(held);
+        let rows = server.sql(&token, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["0"]]));
+    });
+}
+
+#[test]
+fn the_wait_for_a_writers_place_counts_toward_the_statement_timeout() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        let held = all_writer_places(&server).await;
+        // Of the session, and then of the request alone.
+        for (alter, parameters) in [
+            (
+                Some("alter session set statement_timeout_in_seconds = 5"),
+                json!({}),
+            ),
+            (None, json!({ "STATEMENT_TIMEOUT_IN_SECONDS": 5 })),
+        ] {
+            let token = server.login().await;
+            if let Some(alter) = alter {
+                server.sql(&token, alter).await;
+            }
+            let body = json!({ "sqlText": UPDATE, "parameters": parameters });
+            let sent = server.start(&token, QUERY, body);
+            server.waiting_for_writer(1).await;
+            server.clock.advance_micros(6_000_000);
+            server.service.expire_statements();
+            let answer = sent.await.unwrap();
+            assert_eq!(answer["code"], "000630", "{answer}");
+        }
+        drop(held);
+        let rows = server.sql(&token, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["0"]]));
+    });
+}
+
+/// As before, a logout waits for the statement that runs or waits in its session.
+#[test]
+fn a_closed_session_gives_its_place_back() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        let held = all_writer_places(&server).await;
+        let closing = server.login().await;
+        let sent = server.start(&closing, QUERY, json!({ "sqlText": UPDATE }));
+        server.waiting_for_writer(1).await;
+        let closed = server.start(&closing, "/session?delete=true", json!({}));
+        drop(held);
+        assert_eq!(sent.await.unwrap()["success"], true);
+        assert_eq!(closed.await.unwrap()["success"], true);
+        let rows = server.sql(&token, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["1"]]));
+        // Every place is free again.
+        drop(all_writer_places(&server).await);
+    });
+}
+
+#[test]
+fn a_statement_that_fails_gives_its_place_back() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        for _ in 0..=WRITER_PLACES {
+            let body = json!({ "sqlText": "update d.public.none set n = 1" });
+            let answer = server.post(QUERY, &token, body).await;
+            assert_eq!(answer["code"], "002003", "{answer}");
+        }
+        drop(all_writer_places(&server).await);
+    });
+}
+
+#[test]
+fn no_update_of_many_sessions_is_lost() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        let mut sent = Vec::new();
+        for _ in 0..300 {
+            let token = server.login().await;
+            sent.push(server.send(&token, UPDATE));
+        }
+        for statement in sent {
+            statement.await.unwrap();
+        }
+        let rows = server.sql(&token, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["300"]]));
     });
 }
