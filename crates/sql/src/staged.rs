@@ -447,17 +447,23 @@ struct Shown {
     hidden: bool,
 }
 
-/// What [`nth_of`] puts after the first of repeated columns: the control
-/// character of `REPEAT` twice, which no name that someone writes has.
-const FIRST: &str = "\u{1f}\u{1f}";
+/// Added to the line of an identifier that a place wrote for the first of
+/// repeated columns: the check for ambiguous names passes it over. The mark is
+/// not in the name, so it can't be taken for one that someone wrote.
+const BY_PLACE: u64 = 1 << 63;
 
-/// The engine name that `$n`, written `name`, reads of a source with `names`;
-/// `None` where a column has that name, or there is no `n`th one. Where the
-/// source has its column's name more than once, the place says which is meant,
-/// so the reference is not ambiguous (recorded 2026-12-30, #743): a repeat is
-/// read by its engine name, and the first one by its name with [`FIRST`], which
-/// [`unmark_places`] takes off after the check for ambiguous names.
-fn nth_of(names: &[String], n: usize, name: &String) -> Option<String> {
+/// Whether [`Resolver::column`] wrote `id` for a place among repeated columns.
+pub(crate) fn is_by_place(id: &Ident) -> bool {
+    id.span.start.line & BY_PLACE != 0
+}
+
+/// The engine name that `$n`, written `name`, reads of a source with `names`,
+/// and whether it is the first of a name the source has more than once; `None`
+/// where a column has the name `$n`, or there is no `n`th one. Where a name is
+/// repeated, the place says which column is meant, so the reference is not
+/// ambiguous (recorded 2026-12-30, #743): a repeat is read by its engine name,
+/// and the first one by its own name, marked [`BY_PLACE`].
+fn nth_of(names: &[String], n: usize, name: &String) -> Option<(String, bool)> {
     if names.contains(name) {
         return None;
     }
@@ -465,31 +471,12 @@ fn nth_of(names: &[String], n: usize, name: &String) -> Option<String> {
     let shown = column_name(nth);
     let same = |name: &&String| column_name(name) == shown;
     if names.iter().filter(same).count() < 2 {
-        return Some(nth.clone());
+        return Some((nth.clone(), false));
     }
-    let count = names.iter().take(n).filter(same).count();
-    Some(match count {
-        1 => format!("{shown}{FIRST}"),
-        _ => repeat_name(shown.to_string(), count),
+    Some(match names.iter().take(n).filter(same).count() {
+        1 => (shown.to_string(), true),
+        count => (repeat_name(shown.to_string(), count), false),
     })
-}
-
-/// Gives the first of repeated columns, which [`nth_of`] marked, its engine
-/// name back.
-pub(crate) fn unmark_places(query: &mut Query) {
-    let unmark = |id: &mut Ident| {
-        if let Some(name) = id.value.strip_suffix(FIRST) {
-            id.value = name.to_string();
-        }
-    };
-    let _ = crate::walk::visit_expressions_mut(query, |expr| {
-        match expr {
-            Expr::Identifier(id) => unmark(id),
-            Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(unmark),
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
 }
 
 /// The columns that `$n` counts over the joins of `tables`, whose sources are
@@ -1363,6 +1350,7 @@ impl Resolver<'_> {
                 }
             };
             self.check_reachable(at, source, &written())?;
+            let mut first_of_repeats = false;
             let column = match &source.columns {
                 Columns::Staged(_) if field.is_some_and(|n| n > MAX_FIELD) => {
                     return Err(no_such_field(field, &name.value, &written(), start));
@@ -1379,13 +1367,20 @@ impl Resolver<'_> {
                     field.map_or_else(|| name.value.clone(), |n| format!("${n}"))
                 }
                 Columns::Known(names) => match field.and_then(|n| nth_of(names, n, &name.value)) {
-                    Some(nth) => nth,
+                    Some((nth, first)) => {
+                        first_of_repeats = first;
+                        nth
+                    }
                     None => return Ok(None),
                 },
                 Columns::Unknown => return Ok(None),
             };
             let mut ids: Vec<Ident> = source.name.iter().cloned().collect();
-            ids.push(Ident::with_quote_and_span('"', name.span, column));
+            let mut span = name.span;
+            if first_of_repeats {
+                span.start.line |= BY_PLACE;
+            }
+            ids.push(Ident::with_quote_and_span('"', span, column));
             return Ok(Some(ids));
         }
         // The `ORDER BY` of a set operation has no sources.

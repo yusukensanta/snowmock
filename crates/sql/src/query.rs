@@ -3736,7 +3736,6 @@ impl SqlQuery {
         let _ = crate::sample::rewrite(&mut sampled.query, &self.ctes);
         let mut query = sampled.rendered(resolve, columns, &budget);
         let _ = crate::unnamed::hide_inner_names(&mut query, columns, &budget);
-        crate::staged::unmark_places(&mut query);
         sql_text(query)
     }
 
@@ -3802,7 +3801,6 @@ impl SqlQuery {
         for name in crate::ambiguous::check(&query, columns)? {
             crate::one_key::rename_table(&mut query, &name);
         }
-        crate::staged::unmark_places(&mut query);
         Ok(sql_text(query))
     }
 
