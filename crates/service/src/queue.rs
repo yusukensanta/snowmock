@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::{Either, select};
-use snowmock_core::{Cancel, SfError, SfResult};
+use snowmock_core::{Cancel, SfError, SfResult, Timestamp};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::gate::Turn;
@@ -99,6 +99,18 @@ impl Waiting {
     }
 }
 
+impl Waiting {
+    /// Counts a request that was counted before and let go, whatever waits now.
+    fn again(count: &Arc<Count>, bytes: usize) -> Self {
+        count.requests.fetch_add(1, Ordering::SeqCst);
+        count.bytes.fetch_add(bytes, Ordering::SeqCst);
+        Self {
+            count: Arc::clone(count),
+            bytes,
+        }
+    }
+}
+
 impl Drop for Waiting {
     fn drop(&mut self) {
         self.count.requests.fetch_sub(1, Ordering::SeqCst);
@@ -130,8 +142,8 @@ pub struct Queued {
     turn: Option<Turn<'static>>,
     thread: Option<OwnedSemaphorePermit>,
     writer: Option<OwnedSemaphorePermit>,
-    /// Whether its statement timeout has begun already, while it waited.
-    timed: bool,
+    /// How long it waited for a writer's place, in microseconds.
+    waited: i64,
 }
 
 /// What [`Queued::into_parts`] gives.
@@ -139,7 +151,7 @@ pub(crate) struct Parts {
     pub(crate) admitted: Admitted,
     pub(crate) session: OwnedMutexGuard<Session>,
     pub(crate) turn: Option<Turn<'static>>,
-    pub(crate) timed: bool,
+    pub(crate) waited: i64,
     /// The places of its thread, which the caller keeps while it uses one.
     pub(crate) places: [Option<OwnedSemaphorePermit>; 2],
 }
@@ -157,7 +169,7 @@ impl Queued {
             admitted: self.admitted,
             session: self.session,
             turn: self.turn,
-            timed: self.timed,
+            waited: self.waited,
             places: [self.thread, self.writer],
         }
     }
@@ -206,14 +218,15 @@ impl Service {
         let got = or_cancelled(&cancel, self.session_place(&token, bytes)).await;
         // Only a cancelled request is a statement that failed, with its id.
         let (mut session, mut waiting) = got.map_err(|error| admitted.failed(error))??;
-        let (mut held, mut timed) = (None, false);
+        let (mut held, mut waited) = (None, 0);
         if let Some(parameters) = writes {
             if let Ok(place) = Arc::clone(&self.queue.writers).try_acquire_owned() {
                 held = Some(place);
             } else {
-                drop(waiting.take());
-                timed = self.start_timeout_early(&mut session, parameters, &cancel);
-                let _counted = ForWriter::new(&self.queue.for_writer);
+                let counted = waiting.take().is_some();
+                let since = self.clock.now();
+                let timed = self.time_the_wait(&mut session, parameters, &cancel);
+                let in_line = ForWriter::new(&self.queue.for_writer);
                 let place = Arc::clone(&self.queue.writers).acquire_owned();
                 match or_cancelled(&cancel, place).await {
                     Ok(place) => {
@@ -225,6 +238,17 @@ impl Service {
                         return Err(self.failed_early(&mut session, error, Mode::Execute));
                     }
                 }
+                drop(in_line);
+                waited = self.clock.now().as_micros() - since.as_micros();
+                // What a large one still waits for doesn't count, as before: its time
+                // goes on when it begins.
+                if let Some(seconds) = timed {
+                    cancel.set_deadline(Timestamp::from_micros(i64::MAX), seconds);
+                }
+                // One that was counted stays so, and isn't refused for it now.
+                if counted && large {
+                    waiting = Some(Waiting::again(&self.queue.count, bytes));
+                }
             }
         }
         let got = or_cancelled(&cancel, self.large_places(bytes, large, waiting)).await;
@@ -235,7 +259,7 @@ impl Service {
             turn,
             thread,
             writer: held,
-            timed,
+            waited,
         })
     }
 

@@ -481,6 +481,8 @@ fn a_closed_session_gives_its_place_back() {
         let sent = server.start(&closing, QUERY, json!({ "sqlText": UPDATE }));
         server.waiting_for_writer(1).await;
         let closed = server.start(&closing, "/session?delete=true", json!({}));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!sent.is_finished() && !closed.is_finished());
         drop(held);
         assert_eq!(sent.await.unwrap()["success"], true);
         assert_eq!(closed.await.unwrap()["success"], true);
@@ -520,5 +522,69 @@ fn no_update_of_many_sessions_is_lost() {
         }
         let rows = server.sql(&token, "select n from d.public.t").await;
         assert_eq!(rows, json!([["300"]]));
+    });
+}
+
+/// The turn of a large statement is waited for without its time running, also when it
+/// waited for a writer's place before (#1220).
+#[test]
+fn the_wait_for_a_turn_does_not_count_after_that_for_a_writers_place() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        server
+            .sql(&token, "alter session set statement_timeout_in_seconds = 5")
+            .await;
+        let mut held = all_writer_places(&server).await;
+        let mut turns = Vec::new();
+        for _ in 0..3 {
+            let token = server.login().await;
+            turns.push(server.queue(&token, 0, true).await.unwrap());
+        }
+        let ones = ["1"; 200].join(" + ");
+        let update = format!("{UPDATE} where n < {ones}");
+        let sent = server.start(&token, QUERY, json!({ "sqlText": update }));
+        server.waiting_for_writer(1).await;
+        // Of the 5 seconds, 4 go by before the place is free.
+        server.clock.advance_micros(4_000_000);
+        held.pop();
+        server.waiting_for_writer(0).await;
+        // And these, waiting for the turn, are not counted.
+        server.clock.advance_micros(60_000_000);
+        server.service.expire_statements();
+        drop(turns);
+        let answer = sent.await.unwrap();
+        assert_eq!(answer["success"], true, "{answer}");
+    });
+}
+
+/// The warehouse's time isn't watched while the request waits, but it counts.
+#[test]
+fn a_statement_whose_warehouse_time_went_by_in_the_wait_does_nothing() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        server
+            .sql(
+                &token,
+                "create warehouse w statement_timeout_in_seconds = 5",
+            )
+            .await;
+        server.sql(&token, "use warehouse w").await;
+        let mut held = all_writer_places(&server).await;
+        let sent = server.start(&token, QUERY, json!({ "sqlText": UPDATE }));
+        server.waiting_for_writer(1).await;
+        server.clock.advance_micros(6_000_000);
+        held.pop();
+        let answer = sent.await.unwrap();
+        assert_eq!(answer["code"], "000630", "{answer}");
+        server
+            .sql(
+                &token,
+                "alter warehouse w unset statement_timeout_in_seconds",
+            )
+            .await;
+        let rows = server.sql(&token, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["0"]]));
     });
 }
