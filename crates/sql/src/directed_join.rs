@@ -42,3 +42,17 @@ pub(crate) fn take(tokens: &mut Vec<TokenWithSpan>) {
         tokens.remove(place);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// A policy body is read as an expression alone.
+    #[test]
+    fn an_expression_reads_these_queries_too() {
+        for sql in [
+            "exists (select 1 from a inner directed join b on a.k = b.k) or v = 'x'",
+            "exists (table t) or v = 'x'",
+        ] {
+            assert!(crate::limits::parse_expr(sql).is_ok(), "{sql}");
+        }
+    }
+}

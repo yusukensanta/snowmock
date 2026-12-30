@@ -486,7 +486,9 @@ pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    crate::directed_join::take(&mut tokens);
     crate::from_values::wrap(&mut tokens);
+    crate::table_query::rewrite(&mut tokens);
     let mut expr = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_expr()
