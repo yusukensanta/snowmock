@@ -590,6 +590,9 @@ fn frame_intervals(spec: &mut WindowSpec) {
                 *text = format!("{text} {}", text_of(&unit.value))
                     .trim_end()
                     .to_string();
+                if let Some(engine) = crate::window_frames::engine_text(text) {
+                    *text = engine;
+                }
             }
             *bound.as_mut() = Expr::Interval(sqlparser::ast::Interval {
                 value: Box::new(value),
