@@ -1,4 +1,4 @@
-//! A `NOT` in a filter over `= ANY` or `IN` of a subquery keeps every row for
+//! A `NOT` in a condition over `= ANY` or `IN` of a subquery keeps every row for
 //! which the comparison isn't `TRUE`, as Snowflake does (#1438). That is the
 //! `NOT EXISTS` of the rows that match, not `NOT IN`.
 //!
@@ -9,27 +9,89 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::expr::{InSubquery, SetComparison, SetQuantifier};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{BinaryExpr, Case, Expr, Filter, LogicalPlan, Operator, lit};
+use datafusion::logical_expr::{BinaryExpr, Case, Expr, JoinType, LogicalPlan, Operator, lit};
 
-/// The plan with those comparisons of every `WHERE`, `HAVING` and `QUALIFY`
-/// read as `FALSE` where they are unknown.
+use crate::iff;
+
+/// The plan with those comparisons of every condition read as `FALSE` where they
+/// are unknown: of a `WHERE`, `HAVING`, `QUALIFY` and `JOIN … ON`, and of each
+/// `WHEN` and `IFF` wherever it is (#1450).
 ///
-/// Only under `NOT`, and `AND` and `OR` below it: `ALL`, `NOT IN`, a select
-/// list and `(x = ANY …) IS NULL` keep the unknown answer (recorded
-/// 2026-12-30).
+/// Only under `NOT`, and `AND` and `OR` below it: `ALL`, `NOT IN`, a value such
+/// as that of a select list, of an argument or of a `CASE` result, and
+/// `(x = ANY …) IS NULL` keep the unknown answer (recorded 2026-12-30). Snowflake
+/// drops a `CASE` whose condition it finds always true, also from the statistics
+/// of a table, and reads its result as the condition around it; snowmock keeps
+/// the `CASE`.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|plan| match of_literals(plan)? {
-        LogicalPlan::Filter(filter) => {
-            let predicate = two_valued(filter.predicate.clone(), false);
-            if predicate == filter.predicate {
-                return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+    plan.transform_up_with_subqueries(|plan| {
+        let plan = of_literals(plan)?;
+        let names = NamePreserver::new(&plan);
+        let whens = plan.map_expressions(|expr| {
+            let name = names.save(&expr);
+            expr.transform_up(|e| Ok(when_conditions(e)))
+                .map(|t| t.update_data(|e| name.restore(e)))
+        })?;
+        let mut changed = whens.transformed;
+        let plan = match whens.data {
+            LogicalPlan::Filter(mut filter) => {
+                let predicate = two_valued(filter.predicate.clone(), false);
+                changed |= predicate != filter.predicate;
+                filter.predicate = predicate;
+                LogicalPlan::Filter(filter)
             }
-            Filter::try_new(predicate, filter.input)
-                .map(|f| Transformed::yes(LogicalPlan::Filter(f)))
+            // The engine plans no `IS TRUE` over a correlated subquery in the
+            // condition of an outer join, so that stays as it was.
+            LogicalPlan::Join(mut join)
+                if join.join_type == JoinType::Inner
+                    || !join.filter.as_ref().is_some_and(correlated) =>
+            {
+                let filter = join.filter.clone().map(|f| two_valued(f, false));
+                changed |= filter != join.filter;
+                join.filter = filter;
+                LogicalPlan::Join(join)
+            }
+            other => other,
+        };
+        if changed {
+            plan.recompute_schema().map(Transformed::yes)
+        } else {
+            Ok(Transformed::no(plan))
         }
-        other => Ok(Transformed::no(other)),
     })
     .map(|t| t.data)
+}
+
+/// Whether `expr` has a subquery that reads the row around it.
+fn correlated(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(matches!(
+            e,
+            Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::SetComparison(SetComparison { subquery, .. })
+                if !subquery.outer_ref_columns.is_empty()
+        ))
+    })
+    .unwrap_or(false)
+}
+
+/// A `CASE WHEN`, which `IFF` is too, with its conditions read so.
+fn when_conditions(expr: Expr) -> Transformed<Expr> {
+    let Expr::Case(mut case) = expr else {
+        return Transformed::no(expr);
+    };
+    let mut changed = false;
+    // With an operand, a `WHEN` is a value that is compared with it.
+    if case.expr.is_none() {
+        for (when, _) in &mut case.when_then_expr {
+            let read = two_valued(when.as_ref().clone(), false);
+            if read != **when {
+                **when = read;
+                changed = true;
+            }
+        }
+    }
+    Transformed::new_transformed(Expr::Case(case), changed)
 }
 
 /// `plan` with each `ALL` over a set of literals, in a filter or a SELECT list,
@@ -139,6 +201,7 @@ fn literals_without_null(plan: &LogicalPlan, at: usize) -> bool {
     }
 }
 
+/// `expr`, a condition or a part of one, under a `NOT` if `negated`.
 fn two_valued(expr: Expr, negated: bool) -> Expr {
     match expr {
         Expr::Not(inner) => Expr::Not(Box::new(two_valued(*inner, true))),
@@ -151,6 +214,13 @@ fn two_valued(expr: Expr, negated: bool) -> Expr {
             op,
             Box::new(two_valued(*right, negated)),
         )),
+        // The condition of an `IFF` is passed through this function.
+        Expr::ScalarFunction(mut f) if f.name() == iff::CONDITION => {
+            if let Some(condition) = f.args.first_mut() {
+                *condition = two_valued(std::mem::take(condition), negated);
+            }
+            Expr::ScalarFunction(f)
+        }
         e if negated && of_many_rows(&e) => whether_true(e),
         other => other,
     }
