@@ -108,7 +108,7 @@ impl Columns {
 
     /// Adds the columns that only the right side of a set operation `BY NAME` has.
     /// Neither side can have a name twice (recorded 2026-12-26).
-    fn join_by_name(&mut self, right: Self) -> SfResult<()> {
+    pub(crate) fn join_by_name(&mut self, right: Self) -> SfResult<()> {
         let mut names = self.names.iter().chain(&right.names);
         if let Some((name, _)) = names.find(|(_, repeated)| **repeated) {
             return Err(fail(name));

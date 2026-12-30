@@ -30,7 +30,8 @@ use crate::ambiguous::{Check, Columns, Found, Source, date_part, fail, output, t
 use crate::limits;
 use crate::merge::{is_volatile, repeats_in_a_row};
 use crate::query::{
-    ColumnsOf, HIDDEN, canon_ident, column_name, has_new_values, parts, refers_to, repeat_name,
+    ColumnsOf, HIDDEN, canon_ident, column_name, has_new_values, is_by_name, parts, refers_to,
+    repeat_name,
 };
 use crate::sequence::NEXTVAL_FUNCTION;
 
@@ -167,6 +168,8 @@ enum Clause {
     Rows,
     Where,
     On,
+    /// `HAVING` and `QUALIFY`, which are only looked at.
+    Checked,
 }
 
 struct Aliases<'a> {
@@ -200,12 +203,21 @@ impl Aliases<'_> {
     ) -> SfResult<Columns> {
         let columns = match body {
             SetExpr::Select(select) => self.select(select)?,
-            SetExpr::SetOperation { left, right, .. } => {
-                let columns = self.body(left, None, None)?;
+            SetExpr::SetOperation {
+                left,
+                right,
+                set_quantifier,
+                ..
+            } => {
+                let mut columns = self.body(left, None, None)?;
                 if let Some(alias) = recursive {
                     self.check.define(alias, &columns);
                 }
-                self.body(right, None, None)?;
+                let right = self.body(right, None, None)?;
+                // `BY NAME` adds the columns that only this side has.
+                if is_by_name(*set_quantifier) {
+                    columns.join_by_name(right)?;
+                }
                 columns
             }
             SetExpr::Query(query) => self.query(query, None)?,
@@ -268,6 +280,9 @@ impl Aliases<'_> {
                 *item = SelectItem::ExprWithAlias { expr, alias };
             }
         }
+        // The engine reads an alias here, but takes one of two that have its name.
+        self.replace(&mut select.having, &aliases, &sources, Clause::Checked)?;
+        self.replace(&mut select.qualify, &aliases, &sources, Clause::Checked)?;
         for tables in &mut select.from {
             self.conditions(tables, &aliases, &sources)?;
         }
@@ -443,6 +458,9 @@ impl Replace<'_> {
         }
         if named.next().is_some() {
             return Err(fail(name));
+        }
+        if self.clause == Clause::Checked {
+            return Ok(None);
         }
         let mut kind = Kind::default();
         let _ = Visit::visit(&alias.expr, &mut kind);
