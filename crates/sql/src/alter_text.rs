@@ -77,7 +77,8 @@ const ACTIONS: &[&str] = &[
 /// has none. A word that only other types have is taken.
 pub(crate) fn check_action(mut c: Cursor<'_>, ty: &ObjectType, name: &ObjName) -> SfResult<()> {
     let is_action = |word: &str| ACTIONS.contains(&word);
-    // A user and a warehouse can have no name there: `ALTER WAREHOUSE SUSPEND`.
+    // The name can be left out (`ALTER WAREHOUSE SUSPEND`), and a type that snowmock
+    // doesn't have can be read as one: `ALTER SNAPSHOT SET s ...`.
     if name.0.len() == 1 && is_action(name.last()) {
         return Ok(());
     }
@@ -91,7 +92,9 @@ pub(crate) fn check_action(mut c: Cursor<'_>, ty: &ObjectType, name: &ObjName) -
             c.next();
             crate::generic::name(&mut c, 3)?;
         }
-        return if c.eat(&["REFRESH"]) {
+        let refresh = c.eat(&["REFRESH"]);
+        c.eat(&["COPY", "SESSION"]);
+        return if refresh && at_end(&c) {
             Ok(())
         } else {
             Err(c.unexpected())
@@ -556,6 +559,9 @@ mod tests {
             "dynamic table a, b foo",
             "dynamic table a, b suspend",
             "dynamic table a,",
+            "dynamic table a, b refresh foo",
+            // Snowflake's page has it there.
+            "external table e if exists add partition (a = 'x') location 'y'",
             "stage a, b refresh",
             "task a, b resume",
             "snapshot policy p foo",
