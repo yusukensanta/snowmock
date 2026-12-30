@@ -213,7 +213,10 @@ impl CatalogExec<'_> {
         if mode == CreateMode::IfNotExists && self.store.object(key)?.is_some() {
             return Ok(());
         }
-        self.check_root(key, properties)?;
+        // A name that is taken is that error, which comes later (recorded).
+        if mode != CreateMode::Fail || self.store.object(key)?.is_none() {
+            self.check_root(key, properties)?;
+        }
         let Some(Ok(clauses)) = definition.map(task_clauses) else {
             return Ok(());
         };
@@ -262,9 +265,15 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// Whether `task` is known to have no predecessor.
+    fn is_root(&self, task: &CatalogObject) -> SfResult<bool> {
+        let definition = task.definition.as_deref().unwrap_or_default();
+        Ok(task_clauses(definition).is_ok() && self.predecessor_names(task)?.is_empty())
+    }
+
     /// `091479` where the `FINALIZE` of `key` names a root of another schema
-    /// (recorded 2026-12-30). A name that is no task, or one with a
-    /// predecessor, is taken as it is (#1386).
+    /// (recorded 2026-12-30). A name that is no task, one with a predecessor,
+    /// or one whose clauses can't be read, is taken as it is (#1386).
     fn check_root(&self, key: &ObjectKey, properties: &BTreeMap<String, String>) -> SfResult<()> {
         let Some(named) = properties.get("FINALIZE") else {
             return Ok(());
@@ -305,7 +314,7 @@ impl CatalogExec<'_> {
             return Ok(());
         }
         match self.store.object(&other)? {
-            Some(root) if self.predecessor_names(&root)?.is_empty() => Err(SfError::new(
+            Some(root) if self.is_root(&root)? => Err(SfError::new(
                 "091479",
                 "42601",
                 format!(
