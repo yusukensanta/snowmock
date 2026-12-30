@@ -51,6 +51,7 @@ mod tests {
         for sql in [
             "exists (select 1 from a inner directed join b on a.k = b.k) or v = 'x'",
             "exists (table t) or v = 'x'",
+            "v in (select nth_value(a, 1) from last over (order by a) from t)",
         ] {
             assert!(crate::limits::parse_expr(sql).is_ok(), "{sql}");
         }
