@@ -325,6 +325,12 @@ fn number_cast(expr: &Expr) -> Option<(&Expr, Target, bool)> {
         Stamp::Tz => None,
     };
     match expr {
+        Expr::ScalarFunction(f) if f.func.name() == timestamp_tz::NAME => {
+            let [value, _, try_] = f.args.as_slice() else {
+                return None;
+            };
+            Some((value, Target::Tz, *try_ == lit(true)))
+        }
         Expr::Cast(c) => {
             let target = of(c.field.data_type())?;
             // The engine plans a 64-bit integer as seconds.
@@ -364,20 +370,27 @@ pub(crate) fn number_width(expr: &Expr, schema: &DFSchema) -> Result<Option<Widt
     let Some((value, target, _)) = cast.and_then(number_cast) else {
         return Ok(None);
     };
+    // A `TIMESTAMP_TZ` has its scale in its field already.
+    if target == Target::Tz {
+        return Ok(None);
+    }
     let ty = value.type_of(schema)?;
-    Ok(
-        (ty.is_integer() || matches!(ty, DataType::Decimal128(..))).then(|| {
-            let scale = places(&ty).min(9);
-            match target {
-                Target::Ltz => Width::Ltz(scale),
-                _ => Width::Ntz(scale),
-            }
-        }),
-    )
+    Ok(is_whole_number(&ty).then(|| {
+        let scale = places(&ty).min(9);
+        match target {
+            Target::Ltz => Width::Ltz(scale),
+            _ => Width::Ntz(scale),
+        }
+    }))
+}
+
+/// Whether `ty` is a `NUMBER`, which a cast reads as seconds since 1970.
+fn is_whole_number(ty: &DataType) -> bool {
+    ty.is_integer() || matches!(ty, DataType::Decimal128(..))
 }
 
 /// How many decimal places a number of type `ty` has.
-fn places(ty: &DataType) -> u8 {
+pub(crate) fn places(ty: &DataType) -> u8 {
     match ty {
         DataType::Decimal128(_, scale) => u8::try_from(*scale).unwrap_or(0),
         _ => 0,
@@ -387,9 +400,10 @@ fn places(ty: &DataType) -> u8 {
 /// `plan` with each written cast of a number to a timestamp made as
 /// `TO_TIMESTAMP` makes it: in seconds, with the number's scale. A `FLOAT` has
 /// no such cast, and no number has a `TRY_CAST` (recorded on Snowflake 10.44 on
-/// 2026-12-25, #301). It comes first, as other rewrites add casts that count
-/// nanoseconds.
-pub(crate) fn from_numbers(plan: LogicalPlan) -> Result<LogicalPlan> {
+/// 2026-12-25, #301; for `TIMESTAMP_TZ` on 2026-12-30, #225, where
+/// [`crate::stamp_guard::check_casts`] refuses a `FLOAT`). It comes first, as
+/// other rewrites add casts that count nanoseconds.
+pub(crate) fn from_numbers(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
     rewrite(
         plan,
         false,
@@ -408,7 +422,7 @@ pub(crate) fn from_numbers(plan: LogicalPlan) -> Result<LogicalPlan> {
                 return Ok(Transformed::no(e));
             };
             let ty = value.type_of(schema)?;
-            if !ty.is_numeric() {
+            if !ty.is_numeric() || (target == Target::Tz && !is_whole_number(&ty)) {
                 return Ok(Transformed::no(e));
             }
             if ty.is_floating() && !try_ {
@@ -419,7 +433,8 @@ pub(crate) fn from_numbers(plan: LogicalPlan) -> Result<LogicalPlan> {
                 );
                 return Err(sf(SfError::new("001007", "22023", message)));
             }
-            epoch(target, try_, value.clone(), None, schema).map(Transformed::yes)
+            let value = value.clone();
+            epoch(target, try_, value, None, time_zone, schema).map(Transformed::yes)
         },
     )
 }
@@ -557,7 +572,14 @@ impl Planner {
             return Err(untried(&value, schema, &target.type_name(9)));
         }
         if whole {
-            return epoch(target, try_, value, second.as_ref(), schema);
+            return epoch(
+                target,
+                try_,
+                value,
+                second.as_ref(),
+                &self.time_zone,
+                schema,
+            );
         }
         let Some(format) = second else {
             return Ok(convert(target, try_, value, &self.time_zone));
@@ -660,6 +682,7 @@ fn epoch(
     try_: bool,
     value: Expr,
     scale: Option<&Expr>,
+    time_zone: &str,
     schema: &DFSchema,
 ) -> Result<Expr> {
     let function = target.function();
@@ -705,21 +728,29 @@ fn epoch(
     if try_ {
         return Err(untried(&value, schema, &target.type_name(result)));
     }
-    if target == Target::Tz {
-        return Err(sf(SfError::not_supported(format!(
-            "{function} of a number"
-        ))));
-    }
     if scale.is_some() && places > 0 {
         let what = format!("{function} of a number with decimal places and a scale");
         return Err(sf(SfError::not_supported(what)));
     }
+    // A `TIMESTAMP_TZ` is the instant with the offset that the session's zone
+    // has then, as that of a `TIMESTAMP_LTZ` (recorded, #225).
+    let counted = if target == Target::Tz {
+        Target::Ltz
+    } else {
+        target
+    };
     let epoch = ScalarUDF::from(Epoch {
-        target,
+        target: counted,
         unit,
         signature: Signature::any(1, Volatility::Immutable),
     });
-    Ok(target.scaled(epoch.call(vec![value]), result))
+    let at = epoch.call(vec![value]);
+    Ok(if target == Target::Tz {
+        let zoned = timestamp_tz::function(time_zone);
+        zoned.call(vec![at, lit(i64::from(result)), lit(false)])
+    } else {
+        target.scaled(at, result)
+    })
 }
 
 /// Each argument as an array of the rows, and whether all are constants.

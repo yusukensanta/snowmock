@@ -139,6 +139,59 @@ fn written(value: &Expr, schema: &DFSchema) -> Result<String> {
     Ok(format!("{function}({inner})"))
 }
 
+/// Refuses a cast of a `BOOLEAN`, `TIME` or `FLOAT` to `TIMESTAMP_TZ`, the
+/// call `cast` here, as Snowflake does (recorded 2026-12-30, #225).
+fn refuse_zoned(cast: &ScalarFunction, schema: &DFSchema) -> Result<()> {
+    let [value, scale, try_] = cast.args.as_slice() else {
+        return Ok(());
+    };
+    let ty = value.type_of(schema)?;
+    if !(ty == DataType::Boolean || ty.is_floating() || matches!(ty, DataType::Time64(_))) {
+        return Ok(());
+    }
+    let value = source(value, schema)?;
+    let written = if *try_ == datafusion::logical_expr::lit(true) {
+        format!("TRY_CAST({value})")
+    } else {
+        let Expr::Literal(scale, _) = scale else {
+            return internal_err!("{} takes a constant scale", timestamp_tz::NAME);
+        };
+        format!("CAST({value} AS TIMESTAMP_TZ({scale}))")
+    };
+    let message =
+        format!("SQL compilation error:\ninvalid type [{written}] for parameter 'TO_TIMESTAMP_TZ'");
+    let error = SfError::new("001007", "22023", message);
+    Err(DataFusionError::External(Box::new(error)))
+}
+
+/// `value` as that error writes it: Snowflake names a cast to `TIME` or `FLOAT`
+/// after its function.
+fn source(value: &Expr, schema: &DFSchema) -> Result<String> {
+    let function = match value {
+        // The scale that a cast to `TIME` adds is no part of what is written.
+        Expr::ScalarFunction(f) if f.func.name() == "snowmock_time_scale" => {
+            return f.args.first().map_or_else(
+                || internal_err!("snowmock_time_scale takes two arguments"),
+                |inner| source(inner, schema),
+            );
+        }
+        Expr::Cast(c) => match c.field.data_type() {
+            DataType::Time64(_) => Some(("TO_TIME", c.expr.as_ref())),
+            ty if ty.is_floating() => Some(("TO_DOUBLE", c.expr.as_ref())),
+            // `TRUE::BOOLEAN` is `TRUE`.
+            ty if *ty == c.expr.type_of(schema)? => return source(&c.expr, schema),
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok(match function {
+        Some((name, inner)) => format!("{name}({})", source(inner, schema)?),
+        None if matches!(value, Expr::Column(_) | Expr::Literal(..)) => mixed_bytes::written(value),
+        // As a function's name is written.
+        None => mixed_bytes::written(value).to_ascii_uppercase(),
+    })
+}
+
 /// Refuses each written cast of a timestamp to a type that Snowflake has no cast to.
 /// It comes before the engine adds casts of its own.
 pub(crate) fn check_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -147,6 +200,12 @@ pub(crate) fn check_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
         let schema = input_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
+                if let Expr::ScalarFunction(f) = e
+                    && f.func.name() == timestamp_tz::NAME
+                {
+                    refuse_zoned(f, &schema)?;
+                    return Ok(TreeNodeRecursion::Continue);
+                }
                 let (value, to, try_) = match e {
                     Expr::Cast(c) => (c.expr.as_ref(), c.field.data_type().clone(), false),
                     Expr::TryCast(c) => (c.expr.as_ref(), c.field.data_type().clone(), true),

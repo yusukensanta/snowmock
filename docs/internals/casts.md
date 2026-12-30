@@ -162,6 +162,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - A `DATE` compared with a timestamp is its midnight: it is before `2020-01-01 10:00:00` of the same day and equals only `00:00:00`. `9999-12-31` compares with any timestamp (recorded 2026-12-26, #528).
   - `NULLIF` has its first argument's type: over a `TIMESTAMP_LTZ` and a `DATE` it is `TIMESTAMP_LTZ`, the other way round `DATE` (and `TIMESTAMP_NTZ` for a `TIMESTAMP_NTZ` first).
   - Only strings, dates and `TIMESTAMP_NTZ` take the session zone. An integer counts seconds since 1970, however large (`1716000000` is `2024-05-18 11:40:00 +0900`, `1716000000000` a date in year 56347), a `NUMBER` keeps its fraction, and a `FLOAT` fails with `001007`. The same holds for `TIMESTAMP_NTZ` (recorded 2026-12-25, #301): `5.5::TIMESTAMP_NTZ` is `1970-01-01 00:00:05.500`. The result has the number's scale, whatever scale the cast names, and `TRY_CAST` of a number fails with `001065`. The cast is `TO_TIMESTAMP` of the number.
+  - To `TIMESTAMP_TZ` a number is that instant with the offset the session's zone has then, so `1::TIMESTAMP_TZ` in Los Angeles is `1969-12-31 16:00:01 -0800` (recorded 2026-12-30, #225; `tests/recorded/timestamp_tz_casts.txt`). A `BOOLEAN`, `TIME` or `FLOAT` fails with `001007` when the statement is compiled, also under `TRY_CAST`.
   - `IN`, `NOT IN`, `= ANY`, `<> ALL` and `>= ALL` over a subquery, and a scalar subquery, compare instants in the same way.
   - A string beside a `TIMESTAMP_LTZ` in `GREATEST`, `LEAST`, `COALESCE`, `IFF`, `CASE`, `DECODE` or `NVL2` is read in the session zone, and the result is `TIMESTAMP_LTZ`. `NULLIF('2024-05-18', l)` returns the string as written, a `VARCHAR`.
   - The text a `TIMESTAMP_LTZ` writes, with ` Z` for UTC, reads back as a `DATE` and as each timestamp type, and not as a `TIME` (`100108`).
@@ -344,7 +345,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - Of the functions with a format string (#355):
   - A `%` in a format to write fails with `SNOWMOCK-0001`. Snowflake writes `%-y` for `%Y` and `%-y-03` for `%Y-%m`.
   - Snowflake leaves `FF9` empty for `1969-12-31 23:59:59.999999999`, though not `FF3` (recorded once); snowmock writes the digits.
-  - `TO_TIMESTAMP(1.5, 3)` and `TO_TIMESTAMP_TZ` of a number fail with `SNOWMOCK-0001`.
+  - `TO_TIMESTAMP(1.5, 3)` and `TO_TIMESTAMP_TZ(1.5, 3)` fail with `SNOWMOCK-0001`.
   - `TRY_TO_DATE(NULL)` is `NULL`; Snowflake rejects the literal (`001065`).
   - `TWO_DIGIT_CENTURY_START` has no effect.
   - In a `VALUES` list with one row, `TO_TIMESTAMP(5)` and `5.5::TIMESTAMP_NTZ` have scale 9, where Snowflake gives 0 and 1 (recorded). `002023` names scale 9 for such a cell, too.

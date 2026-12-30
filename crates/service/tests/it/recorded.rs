@@ -357,6 +357,7 @@ recorded! {
     sums
     syntax_refused
     system_typeof
+    timestamp_tz_casts
     timestamp_tz_columns
     scalar_subqueries
     star_arguments
