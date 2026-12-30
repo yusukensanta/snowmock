@@ -119,6 +119,78 @@ fn shapes() {
     ]);
 }
 
+/// Recorded 2026-12-30 (#1300): a shape of numbers is taken from the mean as
+/// `AVG` rounds it, which shows from the fifth digit on for a few whole numbers.
+#[test]
+fn shapes_use_the_mean_as_avg_rounds_it() {
+    let (svc, token) = session();
+    let small = "(1), (1), (1), (2), (2), (3)";
+    let primes = "(10), (11), (13), (17), (19), (29), (31)";
+    let negative = "(-1), (-1), (-1), (-2), (-2), (-3)";
+    let cases = [
+        (
+            small,
+            "column1",
+            0.857_318_929_868_139_9,
+            -0.300_009_216_656,
+        ),
+        (
+            small,
+            "column1::number(12,2)",
+            0.857_321_391_541_089,
+            -0.300_000_033_281,
+        ),
+        (
+            small,
+            "column1::number(12,4)",
+            0.857_321_409_792_207,
+            -0.300_000_000_353,
+        ),
+        (
+            small,
+            "column1::number(20,8)",
+            0.857_321_409_974_081_6,
+            -0.300_000_000_026,
+        ),
+        (
+            primes,
+            "column1",
+            0.703_045_004_455_850_9,
+            -1.236_060_348_256,
+        ),
+        (
+            primes,
+            "column1::number(12,4)",
+            0.703_045_213_435_527_4,
+            -1.236_060_096_122,
+        ),
+        (
+            negative,
+            "column1",
+            -0.857_318_929_868_139_9,
+            -0.300_009_216_656,
+        ),
+    ];
+    for (values, value, skew, kurtosis) in cases {
+        let sql = format!("select skew({value}), kurtosis({value}) from values {values}");
+        let row = &svc.execute(&token, &sql).unwrap().rows[0];
+        let [
+            Value::Float(s),
+            Value::Number {
+                unscaled,
+                scale: 12,
+            },
+        ] = row.as_slice()
+        else {
+            panic!("{sql}: {row:?}");
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let k = *unscaled as f64 / 1e12;
+        assert!((s - skew).abs() < 1e-10, "{sql}: {s} != {skew}");
+        assert!((k - kurtosis).abs() < 1e-10, "{sql}: {k} != {kurtosis}");
+    }
+}
+
 /// Recorded values; the last digits of a shape follow the order of the sums.
 #[test]
 fn shapes_of_numbers_and_strings() {

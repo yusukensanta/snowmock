@@ -515,7 +515,8 @@ impl Group {
     }
 
     /// Each value's distance from the mean, all in one unit, and for numbers of
-    /// scale `s` the variance in that unit as Snowflake rounds it.
+    /// scale `s` the variance in that unit as Snowflake rounds it. Numbers have
+    /// the mean as `AVG` rounds it too, which shows in a shape of a few values.
     fn distances(&self) -> Result<(Vec<f64>, Option<f64>)> {
         let values = self.owned()?;
         let DataType::Decimal128(_, scale) = self.ty else {
@@ -524,25 +525,42 @@ impl Group {
             let mean = floats.iter().sum::<f64>() / floats.len() as f64;
             return Ok((floats.into_iter().map(|v| v - mean).collect(), None));
         };
-        let values = values.as_primitive::<Decimal128Type>();
+        let values: Vec<_> = values
+            .as_primitive::<Decimal128Type>()
+            .iter()
+            .flatten()
+            .map(i256::from_i128)
+            .collect();
         // Exact: `n * x - sum`, in the values' own unit times `n`.
         let n = i256::from_i128(values.len() as i128);
         let sum = values
             .iter()
-            .flatten()
-            .fold(i256::ZERO, |sum, v| sum.wrapping_add(i256::from_i128(v)));
-        let far: Vec<_> = values
+            .fold(i256::ZERO, |sum, v| sum.wrapping_add(*v));
+        let exact: Vec<_> = values
             .iter()
-            .flatten()
-            .map(|v| i256::from_i128(v).wrapping_mul(n).wrapping_sub(sum))
+            .map(|v| v.wrapping_mul(n).wrapping_sub(sum))
             .collect();
         let float = |v: i256| v.to_string().parse::<f64>().unwrap_or(f64::NAN);
-        let variance = rounded_variance(&far, scale).map(|(rounded, places)| {
-            #[allow(clippy::cast_precision_loss)]
-            let unit = far.len() as f64 * 10_f64.powi(i32::from(scale));
-            float(rounded) / 10_f64.powi(places) * unit * unit
-        });
-        Ok((far.into_iter().map(float).collect(), variance))
+        let variance = rounded_variance(&exact, scale);
+        let (far, unit) = match rounded_mean(sum, n, scale) {
+            Some((mean, places)) => {
+                let finer = i256::from_i128(10)
+                    .wrapping_pow(u32::try_from(places - i32::from(scale)).unwrap_or(0));
+                let far = values
+                    .iter()
+                    .map(|v| float(v.wrapping_mul(finer).wrapping_sub(mean)));
+                (far.collect(), 10_f64.powi(places))
+            }
+            // Numbers too large for it are read against their exact mean.
+            None => {
+                #[allow(clippy::cast_precision_loss)]
+                let unit = exact.len() as f64 * 10_f64.powi(i32::from(scale));
+                (exact.into_iter().map(float).collect(), unit)
+            }
+        };
+        let variance =
+            variance.map(|(rounded, places)| float(rounded) / 10_f64.powi(places) * unit * unit);
+        Ok((far, variance))
     }
 
     /// The skew or the excess kurtosis of a sample.
@@ -644,6 +662,23 @@ fn rounded_variance(far: &[i256], scale: i8) -> Option<(i256, i32)> {
     let half = denominator.checked_div(i256::from_i128(2))?;
     let rounded = numerator.checked_add(half)?.checked_div(denominator)?;
     Some((rounded, i32::from(places)))
+}
+
+/// The mean of `count` values of `scale` places that add up to `sum`, rounded to
+/// the places that Snowflake's `AVG` has, and how many those are.
+fn rounded_mean(sum: i256, count: i256, scale: i8) -> Option<(i256, i32)> {
+    let places = scale.max(scale.saturating_add(6).min(12));
+    let finer = i256::from_i128(10).checked_pow(u32::try_from(places - scale).ok()?)?;
+    let numerator = sum.checked_mul(finer)?;
+    // Half a unit goes away from zero.
+    let half = count.checked_div(i256::from_i128(2))?;
+    let half = if numerator < i256::ZERO {
+        half.checked_neg()?
+    } else {
+        half
+    };
+    let mean = numerator.checked_add(half)?.checked_div(count)?;
+    Some((mean, i32::from(places)))
 }
 
 /// A value as an element of an array, and where it stands among others.
