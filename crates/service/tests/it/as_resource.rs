@@ -481,11 +481,17 @@ fn warehouses_have_the_recorded_fields() {
         .filter(|f| !DEPRECATED_OF_A_WAREHOUSE.contains(&f.as_str()))
         .collect();
     assert_eq!(got.keys().collect::<Vec<_>>(), expected);
-    // The times are the run's, and no warehouse is a user's default here.
-    for field in expected
-        .into_iter()
-        .filter(|f| !["created_on", "resumed_on", "updated_on", "is_default"].contains(&f.as_str()))
-    {
+    // The times and the role are the run's, and no warehouse is a user's default here.
+    for field in expected.into_iter().filter(|f| {
+        ![
+            "created_on",
+            "resumed_on",
+            "updated_on",
+            "is_default",
+            "owner",
+        ]
+        .contains(&f.as_str())
+    }) {
         assert_eq!(got.get(field), recorded.get(field), "{field}");
     }
 }
