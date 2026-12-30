@@ -26,6 +26,7 @@ use datafusion::common::plan_err;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
+use datafusion::logical_expr::ExprSchemable as _;
 use datafusion::logical_expr::expr::{
     Alias, Case, Cast, NullTreatment, WindowFunction, WindowFunctionParams,
 };
@@ -38,8 +39,12 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_expr::PhysicalExpr;
 
+use crate::format_funcs::scale_of;
 use crate::iff;
+use crate::instants::is_ntz_or_ltz;
 use crate::ltz;
+use crate::now::SCALE;
+use crate::timestamp_tz::{self, is_timestamp_tz};
 use crate::widths::{self, Rule, Width};
 
 /// The start of the name that the shift without its default has.
@@ -100,6 +105,17 @@ impl WindowUDFImpl for Shift {
         if args.input_fields().is_empty() {
             return plan_err!("{} takes at least 1 argument", self.name());
         }
+        // Beside a `TIMESTAMP_TZ` default the value becomes one, with the
+        // finer of the two scales (recorded 2026-12-30, #918).
+        if let [value, _, default] = args.input_fields()
+            && zones(value.data_type(), default.data_type())
+        {
+            let scale = scale_of(value).max(scale_of(default));
+            let mut metadata = default.metadata().clone();
+            metadata.insert(SCALE.to_string(), scale.to_string());
+            let field = Field::clone(default).with_name(args.name());
+            return Ok(Arc::new(field.with_metadata(metadata).with_nullable(true)));
+        }
         // What a string or a lower type is beside a timestamp ([`crate::typed_texts`],
         // [`rewrite`]). The engine doesn't know that one becomes the other.
         if let [value, _, default] = args.input_fields()
@@ -123,6 +139,12 @@ impl WindowUDFImpl for Shift {
     fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect {
         self.inner.inner().limit_effect(args)
     }
+}
+
+/// Whether a value of type `value` becomes a `TIMESTAMP_TZ` beside a default of
+/// type `default`.
+fn zones(value: &DataType, default: &DataType) -> bool {
+    is_timestamp_tz(default) && (is_ntz_or_ltz(value) || *value == DataType::Date32)
 }
 
 /// The types that `LAG` and `LEAD` read their value and their default as.
@@ -194,12 +216,12 @@ fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
 
 /// `plan` with each `LAG` and `LEAD` whose default is not a literal planned
 /// as a `CASE` over the shift and a marker shift.
-pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
+pub(crate) fn rewrite(plan: LogicalPlan, time_zone: &str) -> Result<LogicalPlan> {
     let tag = Arc::new(widths::tag_function());
     plan.transform_up_with_subqueries(|node| match node {
-        LogicalPlan::Window(window) if window.window_expr.iter().any(needs_rewrite) => {
-            Ok(Transformed::yes(window_rewritten(&tag, &window)?))
-        }
+        LogicalPlan::Window(window) if window.window_expr.iter().any(needs_rewrite) => Ok(
+            Transformed::yes(window_rewritten(&tag, &window, time_zone)?),
+        ),
         other => Ok(Transformed::no(other)),
     })
     .map(|t| t.data)
@@ -232,6 +254,7 @@ fn needs_rewrite(expr: &Expr) -> bool {
 fn window_rewritten(
     tag: &Arc<datafusion::logical_expr::ScalarUDF>,
     window: &Window,
+    time_zone: &str,
 ) -> Result<LogicalPlan> {
     let input = window.input.schema().clone();
     let offset = input.fields().len();
@@ -270,6 +293,15 @@ fn window_rewritten(
             Width::of_expr(if text { &value } else { &default }, &input)?,
         ];
         ltz::to_highest(&mut [&mut value, &mut default], &input)?;
+        if zones(&of_value, &of_default) {
+            let scale = scale_of(value.to_field(&input)?.1.as_ref())
+                .max(scale_of(default.to_field(&input)?.1.as_ref()));
+            let cast = timestamp_tz::function(time_zone);
+            for side in [&mut value, &mut default] {
+                let args = vec![std::mem::take(side), lit(i64::from(scale)), lit(false)];
+                *side = cast.call(args);
+            }
+        }
         let (value, default) = (&value, &default);
         let with = |args: Vec<Expr>| {
             Expr::WindowFunction(Box::new(WindowFunction {
