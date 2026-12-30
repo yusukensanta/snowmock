@@ -285,14 +285,6 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
                 literal => literal,
             })
         }
-        // A plain number would be a NUMBER, and the bind is a FLOAT (#1362).
-        SfType::Float => match v {
-            Value::Float(f) if f.is_finite() => Ok(BindLiteral::Cast {
-                text: Some(format!("{f:?}")),
-                ty: "FLOAT".to_string(),
-            }),
-            v => literal(v),
-        },
         _ => literal(v),
     }
 }
@@ -309,6 +301,21 @@ fn cell_literal(bind: &Bind, row: Option<usize>, in_values: bool) -> SfResult<Bi
         }
         literal => literal,
     })
+}
+
+/// `literal` of `bind` for a statement that inserts into a semi-structured column: a
+/// `VARIANT` holds a `REAL` bind as a `DOUBLE`, so the number is cast (#1362).
+/// Elsewhere it stays a plain number, which `LIMIT`, `SAMPLE` and others need.
+fn kept_float(bind: &Bind, literal: BindLiteral) -> BindLiteral {
+    match literal {
+        BindLiteral::Number(text) if bind.typed.is_none() && bind.bind_type == "REAL" => {
+            BindLiteral::Cast {
+                text: Some(text),
+                ty: "FLOAT".to_string(),
+            }
+        }
+        literal => literal,
+    }
 }
 
 /// What a session answers to context functions: their values, and the roles in
@@ -988,7 +995,7 @@ impl CatalogExec<'_> {
 
     /// Fills in an INSERT's placeholders: one row per element when the binds
     /// are arrays (bulk INSERT), otherwise as scalars.
-    fn bound_rows(&self, source: &SqlQuery) -> SfResult<SqlQuery> {
+    fn bound_rows(&self, source: &SqlQuery, semi_structured: bool) -> SfResult<SqlQuery> {
         let source = &self.with_variables(source)?;
         let lengths: Vec<usize> = self
             .binds
@@ -996,8 +1003,16 @@ impl CatalogExec<'_> {
             .filter_map(|b| b.array.as_ref().map(Vec::len))
             .collect();
         let in_values = source.is_values();
+        let inserted = |bind: &Bind, row, in_values| {
+            let literal = cell_literal(bind, row, in_values)?;
+            Ok(if semi_structured {
+                kept_float(bind, literal)
+            } else {
+                literal
+            })
+        };
         let Some(&rows) = lengths.first() else {
-            return self.bound_by(source, &|bind| cell_literal(bind, None, in_values));
+            return self.bound_by(source, &|bind| inserted(bind, None, in_values));
         };
         if lengths.iter().any(|&n| n != rows) {
             return Err(SfError::new(
@@ -1011,7 +1026,7 @@ impl CatalogExec<'_> {
                 .binds
                 .get(&pos)
                 .ok_or_else(|| placeholder.missing_bind())?;
-            cell_literal(bind, Some(row), true)
+            inserted(bind, Some(row), true)
         })?;
         self.with_results(bound)
     }
@@ -1611,10 +1626,18 @@ impl CatalogExec<'_> {
         how: &Rows,
     ) -> SfResult<Output> {
         let positions = column_positions(&found.0, columns)?;
-        let (bound, held_rows) = match self.held_values(&found.0, &positions, &source)? {
-            Some((query, held)) => (query, Some(held)),
-            None => (self.bound_rows(&source)?, None),
-        };
+        let (bound, held_rows) =
+            if let Some((query, held)) = self.held_values(&found.0, &positions, &source)? {
+                (query, Some(held))
+            } else {
+                let semi_structured = positions.iter().any(|&p| {
+                    matches!(
+                        found.0.columns[p].ty,
+                        SfType::Variant | SfType::Object | SfType::Array
+                    )
+                });
+                (self.bound_rows(&source, semi_structured)?, None)
+            };
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.
         let bound = self.with_sequences(&bound, None).unwrap_or(bound);

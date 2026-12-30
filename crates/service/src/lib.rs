@@ -11115,17 +11115,21 @@ mod tests {
         let run = |sql: &str, ty: &str, value: &str| {
             svc.execute_with_binds(&token, sql, &[(1, Bind::new(ty, Some(value)))].into())
         };
-        // A REAL bind is a FLOAT, in a table statement too.
+        // A REAL bind goes into a VARIANT as a DOUBLE.
         run("insert into t (v) values (?)", "REAL", "1.5").unwrap();
-        run("insert into t (s) select ?", "REAL", "1.005").unwrap();
-        run("insert into t (n) values (?)", "REAL", "1.005").unwrap();
+        run("insert into t (v) select ?", "REAL", "2.5").unwrap();
         let out = svc
-            .execute(
-                &token,
-                "select max(typeof(v)), max(s), max(n)::varchar from t",
-            )
+            .execute(&token, "select min(typeof(v)), max(typeof(v)) from t")
             .unwrap();
-        assert_eq!(out.rows[0], ["DOUBLE", "1.005", "1.00"].map(Value::text));
+        assert_eq!(out.rows[0], ["DOUBLE", "DOUBLE"].map(Value::text));
+        // Where a number must be a constant, it still is one.
+        run(
+            "select percentile_disc(?) within group (order by n) from t",
+            "REAL",
+            "0.5",
+        )
+        .unwrap();
+        run("select * from t sample (?)", "REAL", "50").unwrap();
         // A BINARY bind has the length of its value.
         for sql in ["select system$typeof(?)", "select system$typeof(?) from t"] {
             let out = run(sql, "BINARY", "00FF").unwrap();
