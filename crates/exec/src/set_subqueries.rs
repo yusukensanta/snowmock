@@ -45,7 +45,7 @@ impl OptimizerRule for SplitUnions {
 }
 
 /// `expr` without the order and the `UNION` of its query, if it has one of them.
-fn rewritten(expr: &Expr) -> Result<Option<Expr>> {
+pub(crate) fn rewritten(expr: &Expr) -> Result<Option<Expr>> {
     let (query, exists) = match expr {
         Expr::Exists(e) => (&e.subquery, true),
         Expr::InSubquery(e) => (&e.subquery, false),
