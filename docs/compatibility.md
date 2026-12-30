@@ -156,7 +156,7 @@ How far each Snowflake command and function is supported is tracked in `registry
   - Up to v0.14.13 `COUNT` of a `VARIANT` counted JSON `null` as a value, without an error.
   - Up to v0.14.13 `ARRAY_CONSTRUCT_COMPACT` left JSON `null` out, without an error. Snowflake keeps it.
   - An `INSERT` of a string into a `VARIANT` column fails with `002023`, as on Snowflake: use `PARSE_JSON` or `::VARIANT` in an `INSERT … SELECT`. An `UPDATE` or a `MERGE` reads a string constant as JSON and refuses any other string.
-  - Not supported (`SNOWMOCK-0001`): `ARRAY_AGG(…) WITHIN GROUP (…) OVER (…)`.
+  - Not supported (`SNOWMOCK-0001`): `ARRAY_AGG(…) WITHIN GROUP (…) OVER (…)`. `ANY` and `ALL` of a subquery work over two `VARIANT`s, but not over an `OBJECT`, an `ARRAY` or a `VARIANT` beside another type, nor over a correlated subquery with an aggregate, a window or a `LIMIT` (#1424); `(v, k) IN (SELECT …)` with such a value is refused too.
   - An exact number of more than about 17 digits is compared with a double digit by digit, where Snowflake compares doubles. JSON can nest 1,000 levels deep. The expression inside some messages (`001007`, `002014`) isn't always Snowflake's text.
 - Not supported yet (`SNOWMOCK-0001`):
   - in a `MERGE`: a window function in a value, an aggregate in the values of an `INSERT`, a random value or a sequence in a clause's condition, and with a `WHEN NOT MATCHED` clause a subquery in `ON` that depends on the source ([merge](internals/merge.md));

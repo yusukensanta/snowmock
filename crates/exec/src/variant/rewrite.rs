@@ -38,7 +38,8 @@ use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
 use datafusion::logical_expr::expr::{
-    Between, Cast, InList, InSubquery, NullTreatment, ScalarFunction, Sort, WindowFunction,
+    Between, Cast, InList, InSubquery, NullTreatment, ScalarFunction, SetComparison, Sort,
+    WindowFunction,
 };
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{
@@ -449,6 +450,42 @@ fn in_subquery(e: &InSubquery, schema: &DFSchema, zone: &str) -> Result<Option<E
     ))))
 }
 
+/// `x <op> ANY (SELECT y …)` or `ALL` of two `VARIANT`s, as the same over
+/// their keys. Of a `VARIANT` and another type it stays refused.
+fn set_comparison(e: &SetComparison, schema: &DFSchema) -> Result<Option<Expr>> {
+    let inner = e.subquery.subquery.schema();
+    let Some((qualifier, field)) = inner.iter().next() else {
+        return Ok(None);
+    };
+    if kind(&e.expr, schema)? != Some(Kind::Variant)
+        || Kind::of(field.data_type()) != Some(Kind::Variant)
+    {
+        return Ok(None);
+    }
+    // Of the outer row, these lose the row that an aggregate over no rows
+    // gives, and aren't looked after elsewhere (#1424).
+    let per_row = |p: &LogicalPlan| {
+        matches!(
+            p,
+            LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_) | LogicalPlan::Window(_)
+        )
+    };
+    if !e.subquery.outer_ref_columns.is_empty() && e.subquery.subquery.exists(|p| Ok(per_row(p)))? {
+        return Ok(None);
+    }
+    let y = Expr::Column(Column::from((qualifier, field)));
+    let plan = LogicalPlanBuilder::from(e.subquery.subquery.as_ref().clone())
+        // Under a name that no column of the outer query has.
+        .project([key_call(y).alias("$set_comparison")])?
+        .build()?;
+    Ok(Some(Expr::SetComparison(SetComparison::new(
+        Box::new(key_call(e.expr.as_ref().clone())),
+        e.subquery.with_plan(Arc::new(plan)),
+        e.op,
+        e.quantifier,
+    ))))
+}
+
 /// `expr` with the session's time zone in the calls that a comparison put in it.
 fn zoned(expr: Expr, zone: &str) -> Result<Expr> {
     let zoned = expr.transform(|mut e| {
@@ -597,6 +634,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         Expr::Between(b) => between(b, schema, zone)?,
         Expr::InList(list) => in_list(list, schema)?,
         Expr::InSubquery(e) => in_subquery(e, schema, zone)?,
+        Expr::SetComparison(e) => set_comparison(e, schema)?,
         Expr::Like(like) | Expr::SimilarTo(like) => {
             let both = [like.expr.as_ref().clone(), like.pattern.as_ref().clone()];
             if with_binary(&both, schema) {
