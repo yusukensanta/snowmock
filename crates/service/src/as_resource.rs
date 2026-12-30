@@ -16,6 +16,7 @@ use crate::Column;
 use crate::as_resource_stage;
 use crate::as_resource_table;
 use crate::as_resource_view;
+use crate::as_resource_warehouse;
 use crate::catalog_exec::{CatalogExec, Output};
 
 /// The one column.
@@ -29,6 +30,7 @@ enum Of {
     Table,
     View,
     Stage,
+    Warehouse,
 }
 
 /// One object of the rows of a `SHOW`.
@@ -168,8 +170,8 @@ fn container(row: &Row<'_>, of_a_schema: bool) -> Vec<(&'static str, String)> {
 }
 
 impl CatalogExec<'_> {
-    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS | STAGES`: the rows of `shown`,
-    /// that `SHOW`.
+    /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS | STAGES | WAREHOUSES`: the
+    /// rows of `shown`, that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
         let of = match shown {
             Compiled::ShowDatabases(_) => Of::Database,
@@ -177,6 +179,7 @@ impl CatalogExec<'_> {
             Compiled::ShowTables { .. } => Of::Table,
             Compiled::ShowObjects { ty, .. } if ty.name == "VIEW" => Of::View,
             Compiled::ShowObjects { ty, .. } if ty.name == "STAGE" => Of::Stage,
+            Compiled::ShowObjects { ty, .. } if ty.name == "WAREHOUSE" => Of::Warehouse,
             _ => return Err(SfError::internal("SHOW AS RESOURCE of an unknown kind")),
         };
         let listed = self.run(shown)?;
@@ -185,6 +188,10 @@ impl CatalogExec<'_> {
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut stages = BTreeMap::new();
+        let warehouses = match of {
+            Of::Warehouse => self.store.objects("WAREHOUSE", None, None)?,
+            _ => Vec::new(),
+        };
         for values in &listed.rows {
             let row = Row {
                 columns: &listed.columns,
@@ -251,6 +258,14 @@ impl CatalogExec<'_> {
                         continue;
                     };
                     as_resource_stage::stage(&row, found)
+                }
+                Of::Warehouse => {
+                    let name = row.text("name");
+                    // Gone since the `SHOW`.
+                    let Some(found) = warehouses.iter().find(|w| w.key.name == name) else {
+                        continue;
+                    };
+                    as_resource_warehouse::warehouse(&row, found)
                 }
             };
             rows.push(vec![Value::Text(text)]);

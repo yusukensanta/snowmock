@@ -1,4 +1,4 @@
-"""The REST API of databases, schemas, tables, views and stages through `snowflake.core`, the official Python client."""
+"""The REST API of databases, schemas, tables, views, stages and warehouses through `snowflake.core`, the official Python client."""
 
 import pytest
 from snowflake.core import CreateMode, Root
@@ -8,6 +8,7 @@ from snowflake.core.schema import Schema
 from snowflake.core.stage import Stage
 from snowflake.core.table import PrimaryKey, Table, TableColumn
 from snowflake.core.view import View, ViewColumn
+from snowflake.core.warehouse import Warehouse
 
 
 @pytest.fixture
@@ -159,6 +160,29 @@ def test_views(databases):
     with pytest.raises(NotFoundError):
         views["a"].drop()
     views["a"].drop(if_exists=True)
+
+
+def test_warehouses(databases):
+    warehouses = databases.root.warehouses
+    warehouses.create(Warehouse(name="rest_wa", warehouse_size="SMALL", auto_suspend=60, comment="it's"))
+    warehouses.create(Warehouse(name="rest_wb", initially_suspended="true"))
+    try:
+        fetched = warehouses["rest_wa"].fetch()
+        assert (fetched.name, fetched.warehouse_size, fetched.auto_suspend) == ("REST_WA", "Small", 60)
+        assert (fetched.auto_resume, fetched.state, fetched.comment) == ("true", "STARTED", "it's")
+        assert fetched.statement_timeout_in_seconds == 172800 and fetched.created_on is not None
+        assert names(warehouses.iter(like="rest_w%")) == ["REST_WA", "REST_WB"]
+        assert warehouses["rest_wb"].fetch().state == "SUSPENDED"
+
+        warehouses["rest_wa"].drop()
+        with pytest.raises(NotFoundError):
+            warehouses["rest_wa"].fetch()
+        with pytest.raises(NotFoundError):
+            warehouses["rest_wa"].drop()
+        warehouses["rest_wa"].drop(if_exists=True)
+    finally:
+        for name in ("rest_wa", "rest_wb"):
+            warehouses[name].drop(if_exists=True)
 
 
 def test_stages(databases):

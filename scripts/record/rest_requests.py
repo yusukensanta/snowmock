@@ -93,7 +93,7 @@ def call(conn: Any, method: str, path: str, body: dict[str, Any] | None, roles: 
 
 
 def rest(rec: Any, db: str, system_roles: set[str]) -> None:
-    """The requests about databases, schemas, tables, views and stages. `db` is the run's
+    """The requests about databases, schemas, tables, views, stages and warehouses. `db` is the run's
     database, in which two schemas, a table, a view and a stage are made; its name begins that
     of two more databases."""
     a, b, missing = f"{db}_REST1", f"{db}_REST2", f"{db}_REST3"
@@ -117,6 +117,7 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
     stages = f"databases/{db}/schemas/PUBLIC/stages"
     for number, name in enumerate((a, missing), 1):
         rec.hide(f"{name}_G", f"REC_G{number}")
+    rec.hide(f"{missing}_W", "REC_W3")
     stage = {"name": f"{a}_G", "comment": "recorded"}
     rec.hide(f"{db}_REST", "REC_REST")
     mine = f"like={db}_REST%25"
@@ -178,6 +179,11 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
         ("DELETE", f"{stages}/{missing}_G", None),
         ("DELETE", f"{stages}/{missing}_G?ifExists=true", None),
         ("DELETE", f"{stages}/{a}_G", None),
+        # Read only: a warehouse belongs to the account.
+        ("GET", f"warehouses/{missing}_W", None),
+        ("GET", f"warehouses?like={missing}_W", None),
+        ("DELETE", f"warehouses/{missing}_W", None),
+        ("DELETE", f"warehouses/{missing}_W?ifExists=true", None),
     ]
     for method, path, body in requests:
         line: dict[str, Any] = {"method": method, "path": path, "sent": body}

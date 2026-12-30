@@ -1,8 +1,8 @@
-//! Listing, reading and dropping databases, schemas, tables, views and stages. Each request is
+//! Listing, reading and dropping databases, warehouses, schemas, tables, views and stages. Each request is
 //! one statement in the session of the token: `SHOW AS RESOURCE …` or `DROP …`.
 //! Creating one is [`crate::rest::post`].
 //!
-//! `above` is what a collection is in: nothing for the databases, a database
+//! `above` is what a collection is in: nothing for the databases and warehouses, a database
 //! for its schemas, a database and a schema for their tables, views and stages.
 
 use std::collections::BTreeMap;
@@ -162,15 +162,19 @@ fn drop_statement(object: (&str, &str), mut parameters: Parameters) -> SfResult<
             .map_or(Ok(false), |value| flag(key, &value))
     };
     let if_exists = if given("ifExists")? { "IF EXISTS " } else { "" };
-    let restrict = if given("restrict")? { " RESTRICT" } else { "" };
     let (keyword, name) = object;
+    let restrict = if given("restrict")? { " RESTRICT" } else { "" };
+    // `DROP WAREHOUSE` has no such word.
+    if keyword == "WAREHOUSE" && !restrict.is_empty() {
+        return Err(SfError::not_supported("the parameter restrict=true"));
+    }
     match parameters.keys().next() {
         None => Ok(format!("DROP {keyword} {if_exists}{name}{restrict}")),
         Some(name) => Err(SfError::not_supported(format!("the parameter {name}"))),
     }
 }
 
-/// `DELETE /api/v2/…`: drops a database, a schema, a table, a view or a stage.
+/// `DELETE /api/v2/…`: drops one object.
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -240,5 +244,7 @@ mod tests {
             "DROP DATABASE IF EXISTS d"
         );
         assert!(drop_statement(("SCHEMA", "d.s"), parameters(&[("ifExists", "x")])).is_err());
+        let asked = parameters(&[("restrict", "true")]);
+        assert!(drop_statement(("WAREHOUSE", "w"), asked).is_err());
     }
 }

@@ -455,11 +455,69 @@ fn stages_have_the_recorded_fields() {
     }
 }
 
+/// Snowflake has these as `null` for its own warehouses too, or they are
+/// deprecated; snowmock leaves the latter out.
+const DEPRECATED_OF_A_WAREHOUSE: [&str; 2] = ["warehouse_credit_limit", "target_statement_size"];
+
+#[test]
+fn warehouses_have_the_recorded_fields() {
+    let (svc, token) = session();
+    svc.execute(
+        &token,
+        "create warehouse rec_wh warehouse_size = 'xsmall' generation = '2' auto_suspend = 60
+             enable_query_acceleration = true initially_suspended = true",
+    )
+    .unwrap();
+    // The recorded one was the session's.
+    svc.execute(&token, "use warehouse rec_wh").unwrap();
+    let got = resources(&svc, &token, "show as resource warehouses like 'rec_wh'");
+    let recorded: Map<String, Json> =
+        serde_json::from_str(include_str!("../recorded_resources/warehouses.jsonl")).unwrap();
+    let [got] = got.as_slice() else {
+        panic!("{got:?}")
+    };
+    let expected: Vec<&String> = recorded
+        .keys()
+        .filter(|f| !DEPRECATED_OF_A_WAREHOUSE.contains(&f.as_str()))
+        .collect();
+    assert_eq!(got.keys().collect::<Vec<_>>(), expected);
+    // The times are the run's, and no warehouse is a user's default here.
+    for field in expected
+        .into_iter()
+        .filter(|f| !["created_on", "resumed_on", "updated_on", "is_default"].contains(&f.as_str()))
+    {
+        assert_eq!(got.get(field), recorded.get(field), "{field}");
+    }
+}
+
+#[test]
+fn a_warehouse_has_what_its_statement_set() {
+    let (svc, token) = session();
+    svc.execute(
+        &token,
+        "create warehouse w comment = 'it''s' resource_monitor = m statement_timeout_in_seconds = 60
+             max_concurrency_level = 2",
+    )
+    .unwrap();
+    let got = resources(&svc, &token, "show as resource warehouses like 'w'");
+    let got = &got[0];
+    for (field, value) in [
+        ("comment", Json::from("it's")),
+        ("resource_monitor", Json::from("M")),
+        ("statement_timeout_in_seconds", Json::from(60)),
+        ("statement_queued_timeout_in_seconds", Json::from(0)),
+        ("max_concurrency_level", Json::from(2)),
+        ("state", Json::from("STARTED")),
+    ] {
+        assert_eq!(got[field], value, "{field}");
+    }
+}
+
 #[test]
 fn what_is_not_served_is_refused() {
     let (svc, token) = session();
     for (sql, code) in [
-        ("show as resource warehouses", "SNOWMOCK-0001"),
+        ("show as resource roles", "SNOWMOCK-0001"),
         // Snowflake has no `TERSE` here (recorded 2026-12-28).
         ("show terse as resource databases", "001003"),
     ] {
