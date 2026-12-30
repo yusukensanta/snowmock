@@ -180,15 +180,13 @@ pub(crate) fn describe_stage(stage: &CatalogObject) -> ShowResult {
     }
 }
 
-/// The value of `key` in the kept list `list`; `None` when the list can't be
-/// read.
-fn in_list(stage: &CatalogObject, list: &str, key: &str) -> Option<Option<String>> {
+/// The value of `key` in the kept list `list`, in upper case, empty when the
+/// list doesn't have it; `None` when the list can't be read.
+fn in_list(stage: &CatalogObject, list: &str, key: &str) -> Option<String> {
     let options = options(stage, list)?;
     Some(match found(&options, key) {
-        Some(OptionValue::Word(value) | OptionValue::Text(value)) => {
-            Some(value.to_ascii_uppercase())
-        }
-        _ => None,
+        Some(OptionValue::Word(value) | OptionValue::Text(value)) => value.to_ascii_uppercase(),
+        _ => String::new(),
     })
 }
 
@@ -215,7 +213,7 @@ fn show_row(stage: &CatalogObject) -> Vec<Value> {
     } else {
         in_list(stage, "ENCRYPTION", "TYPE").map(|encryption| {
             let mut kind = "INTERNAL".to_string();
-            if encryption.as_deref() == Some("SNOWFLAKE_SSE") {
+            if encryption == "SNOWFLAKE_SSE" {
                 kind.push_str(" NO CSE");
             }
             if temporary {
@@ -224,8 +222,7 @@ fn show_row(stage: &CatalogObject) -> Vec<Value> {
             kind
         })
     };
-    let enabled = in_list(stage, "DIRECTORY", "ENABLE")
-        .map(|enabled| yes(enabled.as_deref() == Some("TRUE")));
+    let enabled = in_list(stage, "DIRECTORY", "ENABLE").map(|enabled| yes(enabled == "TRUE"));
     vec![
         Value::timestamp_ltz(stage.created_on),
         Value::text(&stage.key.name),
