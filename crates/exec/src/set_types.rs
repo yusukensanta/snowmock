@@ -10,7 +10,9 @@ use datafusion::execution::session_state::SessionState;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{DataFrame, SessionContext};
 use snowmock_core::SfError;
-use snowmock_sql::{BranchColumn, set_operation_queries, wrap_first_branches};
+use snowmock_sql::{
+    BranchColumn, name_window_in_qualify, set_operation_queries, wrap_first_branches,
+};
 
 use crate::tz_sets::{self, Mistyped};
 use crate::{engine_error, order_by_all, recursive_retry, variant};
@@ -24,6 +26,17 @@ pub(crate) async fn parsed(
         Err(e) => variant::plan_again(ctx, sql, e).await,
         planned => planned,
     };
+    if let Err(error) = &planned
+        && error
+            .to_string()
+            .contains("QUALIFY clause requires window functions")
+        && let Some(next) = name_window_in_qualify(sql)
+    {
+        planned = match order_by_all::sql(ctx, &next).await {
+            Err(e) => variant::plan_again(ctx, &next, e).await,
+            planned => planned,
+        };
+    }
     // One column only: Snowflake types the columns together, so with two the
     // types could depend on which one the engine refused first (#750).
     if let Err(error) = &planned

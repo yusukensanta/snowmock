@@ -71,6 +71,7 @@ mod pivot_values;
 mod placeholder;
 mod print;
 mod qualify;
+pub use qualify::name_window_in_qualify;
 mod query;
 mod recursion_types;
 mod redact;

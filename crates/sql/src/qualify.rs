@@ -7,9 +7,12 @@
 
 use std::ops::ControlFlow;
 
-use crate::walk::Visit;
+use crate::walk::{Visit, VisitMut};
+use crate::{limits, print};
 use snowmock_core::SfError;
-use sqlparser::ast::{Expr, Query, Select, SetExpr, Spanned, Visitor};
+use sqlparser::ast::{
+    BinaryOperator, Expr, Query, Select, SelectItem, SetExpr, Spanned, Value, Visitor, VisitorMut,
+};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
@@ -202,6 +205,102 @@ fn without_window(select: &Select) -> Option<&Expr> {
     let qualify = select.qualify.as_ref()?;
     let found = has_window(qualify, true) || has_window(&select.projection, false);
     (!found).then_some(qualify)
+}
+
+/// The first window function of the select list that isn't in a subquery.
+fn window_of(projection: &[SelectItem]) -> Option<Expr> {
+    struct First {
+        found: Option<Expr>,
+        inside: usize,
+    }
+    impl Visitor for First {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.inside += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.inside -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(f) if f.over.is_some() && self.inside == 0 => {
+                    self.found = Some(expr.clone());
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let mut first = First {
+        found: None,
+        inside: 0,
+    };
+    // Breaks at the first one.
+    let _ = projection
+        .iter()
+        .try_for_each(|item| item.visit(&mut first));
+    first.found
+}
+
+/// `sql`, the text for the engine, with a window function of the select list
+/// named in each `QUALIFY` that has none, in a condition that is always TRUE.
+/// The engine looks for one in the `QUALIFY` alone, so it refuses `QUALIFY x = 1`
+/// beside `ROW_NUMBER() OVER (…)`, which Snowflake runs (#1343). `None` if there
+/// is no such `QUALIFY`.
+#[must_use]
+pub fn name_window_in_qualify(sql: &str) -> Option<String> {
+    struct Name(bool);
+    impl Name {
+        fn body(&mut self, body: &mut SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    let Some(qualify) = &select.qualify else {
+                        return;
+                    };
+                    if has_window(qualify, false) {
+                        return;
+                    }
+                    let Some(window) = window_of(&select.projection) else {
+                        return;
+                    };
+                    let always = Expr::BinaryOp {
+                        left: Box::new(Expr::IsNull(Box::new(window))),
+                        op: BinaryOperator::Or,
+                        right: Box::new(Expr::value(Value::Boolean(true))),
+                    };
+                    select.qualify = Some(Expr::BinaryOp {
+                        left: Box::new(Expr::Nested(Box::new(qualify.clone()))),
+                        op: BinaryOperator::And,
+                        right: Box::new(Expr::Nested(Box::new(always))),
+                    });
+                    self.0 = true;
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.body(left);
+                    self.body(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl VisitorMut for Name {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            self.body(&mut query.body);
+            ControlFlow::Continue(())
+        }
+    }
+    let mut statements = limits::parse(sql).ok()?;
+    let mut statement = statements.pop().filter(|_| statements.is_empty())?;
+    let mut name = Name(false);
+    let _ = VisitMut::visit(&mut statement, &mut name);
+    name.0.then(|| print::sql_text(statement))
 }
 
 /// `000992` for a `QUALIFY` in a query without a window function, at the
