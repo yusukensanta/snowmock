@@ -4,7 +4,8 @@
 //! `$` stand before the first digit that shows, and a number with too many
 //! digits is `#`s (recorded on Snowflake 2026-12-26,
 //! `crates/service/tests/it/number_formats_written.rs`). A `FLOAT` is written
-//! from its 16 significant digits, and a zero keeps its sign (2026-12-27).
+//! from its 16 significant digits, and a zero keeps its sign (2026-12-27). A
+//! `NUMBER` is also written in hexadecimal, with `X`s (2026-12-30).
 //! Forms that aren't recorded are refused.
 
 use std::sync::Arc;
@@ -60,7 +61,9 @@ fn parse(text: &str, kind: &str) -> Result<Option<Written>> {
         return Err(unknown(text));
     }
     let written = Written { format, filled };
-    if !written.recorded() || !spelled(&bare) {
+    // Of a `FLOAT` in hexadecimal too little is recorded.
+    let float_hex = kind == "REAL" && matches!(written.format.digits, Digits::Hex { .. });
+    if !written.recorded() || !spelled(&bare) || float_hex {
         return Err(unknown(text));
     }
     Ok(Some(written))
@@ -114,13 +117,21 @@ impl Written {
             Digits::Minimal { exponent } => {
                 !exponent && !format.blank && before.is_empty() && after.is_empty()
             }
-            Digits::Hex { .. } => false,
+            // Past 32 places only spaces are recorded, up to 36 places.
+            Digits::Hex { least, lower, .. } => {
+                let sign = |i: &Item| *i == Item::Sign;
+                let narrow = *least <= 32 && lower.len() <= 64;
+                narrow && !format.blank && before.iter().all(sign) && after.iter().all(sign)
+            }
         }
     }
 
     /// The number `unscaled` × 10^-`scale` in this format. `minus` is the sign
     /// of a `FLOAT`, which a zero has too.
     fn write(&self, unscaled: i128, scale: u32, minus: bool) -> Option<String> {
+        if let Digits::Hex { least, lower, .. } = &self.format.digits {
+            return self.write_hex(unscaled, scale, *least, lower);
+        }
         let Digits::Decimal {
             most,
             least,
@@ -216,6 +227,64 @@ impl Written {
 }
 
 impl Written {
+    /// `unscaled` × 10^-`scale`, rounded half away from zero, in the places
+    /// of an `X` format. Without `S` a negative number is its two's
+    /// complement, of 32 digits at most.
+    fn write_hex(
+        &self,
+        unscaled: i128,
+        scale: u32,
+        least: usize,
+        lower: &[bool],
+    ) -> Option<String> {
+        let unit = 10_u128.checked_pow(scale)?;
+        let value = unscaled.unsigned_abs();
+        let magnitude = value / unit + u128::from(value % unit >= unit - unit / 2 && scale > 0);
+        let signed = [&self.format.before, &self.format.after]
+            .iter()
+            .any(|items| items.contains(&Item::Sign));
+        let places = lower.len();
+        let width = places.min(32);
+        let limit = u32::try_from(4 * width)
+            .ok()
+            .and_then(|bits| 1_u128.checked_shl(bits));
+        let digits = if limit.is_some_and(|limit| magnitude >= limit) {
+            None
+        } else if unscaled < 0 && magnitude > 0 && !signed {
+            // `limit` is 2^128 for 32 places, which wraps to zero.
+            Some(limit.unwrap_or(0).wrapping_sub(magnitude))
+        } else {
+            Some(magnitude)
+        };
+        let body: String = match digits {
+            None => "#".repeat(places),
+            Some(digits) => {
+                let text = format!("{digits:X}");
+                let text = format!("{text:0>least$}");
+                let skipped = places.checked_sub(text.len())?;
+                text.chars()
+                    .zip(&lower[skipped..])
+                    .map(|(c, lower)| if *lower { c.to_ascii_lowercase() } else { c })
+                    .collect()
+            }
+        };
+        let sign = if unscaled < 0 { "-" } else { "+" };
+        let before = self.format.before.contains(&Item::Sign);
+        let after = self.format.after.contains(&Item::Sign);
+        let mut out = String::new();
+        if !self.filled {
+            out.push_str(&" ".repeat(places.saturating_sub(body.len())));
+        }
+        if before {
+            out.push_str(sign);
+        }
+        out.push_str(&body);
+        if after {
+            out.push_str(sign);
+        }
+        Some(out)
+    }
+
     /// `x` in this format: its 16 significant digits, written as a number's. A
     /// value too large for the format, or none at all, fills it with `#`s.
     fn write_float(&self, x: f64) -> Option<String> {
