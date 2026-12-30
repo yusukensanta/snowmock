@@ -401,47 +401,74 @@ fn in_list(list: &InList, schema: &DFSchema) -> Result<Option<Expr>> {
     Ok(joined(equal, Operator::Or).map(|e| negated(e, list.negated)))
 }
 
-/// `x IN (SELECT y …)` where one of the two is semi-structured.
+/// `x IN (SELECT y …)` where one of the two is semi-structured, or
+/// `(x, …) IN (SELECT y, … …)` where a pair of parts is.
 ///
-/// The comparison sees `y` under a name that no column of the outer query has:
-/// `a IN (SELECT a …)` is about two columns.
+/// The comparison sees each `y` under a name that no column of the outer query
+/// has: `a IN (SELECT a …)` is about two columns.
 fn in_subquery(e: &InSubquery, schema: &DFSchema, zone: &str) -> Result<Option<Expr>> {
     const INNER: &str = "$in_subquery";
     let inner = e.subquery.subquery.schema();
-    let Some((qualifier, field)) = inner.iter().next() else {
-        return Ok(None);
+    let parts: &[Expr] = match e.expr.as_ref() {
+        Expr::ScalarFunction(f)
+            if f.func.name() == "struct" && f.args.len() == inner.iter().count() =>
+        {
+            &f.args
+        }
+        one => std::slice::from_ref(one),
     };
-    let (x, y) = (kind(&e.expr, schema)?, Kind::of(field.data_type()));
-    if (x.is_some() && is_binary(field.data_type()))
-        || (y.is_some() && is_binary(&e.expr.type_of(schema)?))
-    {
-        return Err(mixed_bytes::unlike_query(
-            &e.expr,
-            schema,
-            &e.subquery.subquery,
+    let mut compared = Vec::with_capacity(parts.len());
+    let mut results = Vec::with_capacity(parts.len());
+    let mut changed = false;
+    for (part, (qualifier, field)) in parts.iter().zip(inner.iter()) {
+        let (x, y) = (kind(part, schema)?, Kind::of(field.data_type()));
+        if (x.is_some() && is_binary(field.data_type()))
+            || (y.is_some() && is_binary(&part.type_of(schema)?))
+        {
+            return Err(mixed_bytes::unlike_query(
+                part,
+                schema,
+                &e.subquery.subquery,
+            )?);
+        }
+        let named = Field::new(INNER, field.data_type().clone(), true);
+        let mut both = schema.clone();
+        both.merge(&DFSchema::from_unqualified_fields(
+            vec![named].into(),
+            HashMap::new(),
         )?);
+        let stand_in = Column::new_unqualified(INNER);
+        let y_column = Column::from((qualifier, field));
+        let Some((x_new, y_new)) = sides(part, &Expr::Column(stand_in.clone()), &both)? else {
+            // A semi-structured pair that has no comparison stays refused.
+            if x.is_some() || y.is_some() {
+                return Ok(None);
+            }
+            compared.push(part.clone());
+            results.push(Expr::Column(y_column));
+            continue;
+        };
+        changed = true;
+        let y_new = y_new.transform(|e| {
+            Ok(match e {
+                Expr::Column(c) if c == stand_in => {
+                    Transformed::yes(Expr::Column(y_column.clone()))
+                }
+                e => Transformed::no(e),
+            })
+        })?;
+        compared.push(x_new);
+        results.push(zoned(y_new.data, zone)?.alias(field.name().clone()));
     }
-    let named = Field::new(INNER, field.data_type().clone(), true);
-    let mut both = schema.clone();
-    both.merge(&DFSchema::from_unqualified_fields(
-        vec![named].into(),
-        HashMap::new(),
-    )?);
-    let stand_in = Column::new_unqualified(INNER);
-    let Some((x, new)) = sides(&e.expr, &Expr::Column(stand_in.clone()), &both)? else {
+    if !changed {
         return Ok(None);
+    }
+    let x = match compared.as_slice() {
+        [one] => one.clone(),
+        _ => datafusion::functions::core::expr_fn::r#struct(compared),
     };
-    let y = Column::from((qualifier, field));
-    let new = new.transform(|e| {
-        Ok(match e {
-            Expr::Column(c) if c == stand_in => Transformed::yes(Expr::Column(y.clone())),
-            e => Transformed::no(e),
-        })
-    })?;
-    let new = zoned(new.data, zone)?;
-    let name = field.name().clone();
     let plan = LogicalPlanBuilder::from(e.subquery.subquery.as_ref().clone())
-        .project([new.alias(name)])?
+        .project(results)?
         .build()?;
     Ok(Some(Expr::InSubquery(InSubquery::new(
         Box::new(x),

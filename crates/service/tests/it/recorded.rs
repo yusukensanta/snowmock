@@ -367,6 +367,7 @@ recorded! {
     subquery_in_branch
     subquery_joins
     not_in_nulls
+    variant_tuple_in
     top
     ungrouped_columns
     union_by_name
