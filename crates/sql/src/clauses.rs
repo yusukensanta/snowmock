@@ -782,16 +782,18 @@ fn before_clauses(text: &str, tokens: &[Token], values: &[Range<usize>]) -> bool
         if broken {
             return false;
         }
-        let kind = |at: usize| tokens.get(at).map(|t| t.kind);
-        match kind(behind) {
-            Some(Kind::Word | Kind::Quoted) => {
-                // `KEY =`, `TAG (` or `WITH TAG (`.
-                matches!(kind(behind + 1), Some(Kind::Assign | Kind::Open))
-                    || kind(behind + 2) == Some(Kind::Open)
-            }
-            Some(Kind::Text | Kind::Other | Kind::Colon) => false,
-            _ => true,
+        let is = |at: usize, kind: Kind| tokens.get(at).is_some_and(|t| t.kind == kind);
+        let name = |at: usize| is(at, Kind::Word) || is(at, Kind::Quoted);
+        let mut at = behind;
+        while is(at, Kind::Close) {
+            at += 1;
         }
+        // `KEY =`, `TAG (` or `WITH TAG (`.
+        at >= tokens.len()
+            || is(at, Kind::Semicolon)
+            || is(at, Kind::Comma) && name(at + 1) && is(at + 2, Kind::Assign)
+            || name(at)
+                && (is(at + 1, Kind::Assign) || is(at + 1, Kind::Open) || is(at + 2, Kind::Open))
     })
 }
 
@@ -1161,6 +1163,8 @@ mod tests {
         for body in [
             "v = 'say 'hi' token = 5' then 'a' else 'b' end",
             "v = 'say 'hi' token = 5' or v = 'x'",
+            "v = 'a 'b' token = 5, x' then 'a' end",
+            "v = 'the 'b' password = c)' then 'a' end",
         ] {
             let text = format!("as (v string) returns string -> case when {body}");
             assert_eq!(redact_kept("MASKING POLICY", &text, false), text);

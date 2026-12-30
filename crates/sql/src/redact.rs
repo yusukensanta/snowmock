@@ -1326,7 +1326,7 @@ struct Key {
 /// The places to replace, and with what.
 type Found = Vec<(Range<usize>, &'static str)>;
 
-/// How deep the brackets of a joined part are read. It keeps the time in bounds where
+/// How deep the brackets of an expression are read. It keeps the time in bounds where
 /// each bracket holds another key.
 const DEEPEST: usize = 100;
 
@@ -1345,57 +1345,62 @@ fn lettered(text: &str, code: &[&Token], at: usize) -> Option<Range<usize>> {
     one.then(|| letter.range.start..(string.range.end + 1).min(text.len()))
 }
 
-/// The strings in what `||` can join at `at`, such as `'…'`, `:v`, `v::string`,
-/// `f('…')` or `(…)`, and the index behind it.
-fn joined_part(text: &str, code: &[&Token], mut at: usize) -> Option<(Found, usize)> {
-    let is = |i: usize, mark: &str| is_mark(text, code, i, mark);
+/// The strings of the expression that begins or goes on at `from`, and the index behind
+/// it: a comma, a `;`, a bracket that it doesn't open or the next `KEY =`. `None` when
+/// its brackets are too deep.
+fn expression(text: &str, code: &[&Token], from: usize) -> Option<(Found, usize)> {
     let mut found = Found::new();
-    // The mark of a variable: `:v`.
-    at += usize::from(is(at, ":"));
-    let mut depth = 0;
-    loop {
-        let token = code.get(at)?;
+    let mut depth = 0_usize;
+    let mut at = from;
+    while let Some(token) = code.get(at) {
+        let part = &text[token.range.clone()];
         if let Some(range) = lettered(text, code, at) {
             found.push((range, HIDDEN_LITERAL));
-            at += 1;
-        } else if token.kind == Kind::Text {
-            if !token.range.is_empty() {
-                found.push((token.range.clone(), HIDDEN));
-            }
-        } else if is(at, "(") || is(at, "[") {
-            depth += 1;
-        } else if is(at, ")") || is(at, "]") {
-            depth = usize::checked_sub(depth, 1)?;
-        } else if token.kind == Kind::Mark && depth == 0 {
-            return None;
+            at += 2;
+            continue;
         }
-        at += 1;
+        match token.kind {
+            Kind::Text if !token.range.is_empty() => found.push((token.range.clone(), HIDDEN)),
+            Kind::Word if part.eq_ignore_ascii_case("CASE") => depth += 1,
+            Kind::Word if part.eq_ignore_ascii_case("END") => {
+                let Some(outside) = depth.checked_sub(1) else {
+                    break;
+                };
+                depth = outside;
+            }
+            Kind::Word if depth == 0 && is_mark(text, code, at + 1, "=") => break,
+            Kind::Mark => match part {
+                "(" | "[" => depth += 1,
+                ")" | "]" => {
+                    let Some(outside) = depth.checked_sub(1) else {
+                        break;
+                    };
+                    depth = outside;
+                }
+                "," if depth == 0 => break,
+                ";" => break,
+                _ => {}
+            },
+            _ => {}
+        }
         if depth > DEEPEST {
             return None;
         }
-        if depth > 0 || is(at, "(") || is(at, "[") {
-            continue;
-        }
-        // `v.a`, `v:a`, `v::string`
-        let more = at;
-        while is(at, ":") || is(at, ".") {
-            at += 1;
-        }
-        if at == more {
-            return Some((found, at));
-        }
+        at += 1;
     }
+    Some((found, at))
 }
 
-/// Adds the strings that `||` joins to a value, from the token `at` on, and gives the
+/// Adds the strings that `||` joins to a value that ends in front of `at`, and gives the
 /// index behind the last part. What else is joined, such as a variable, stays.
-fn joined_to(text: &str, code: &[&Token], mut at: usize, found: &mut Found) -> usize {
-    while is_mark(text, code, at, "|") && is_mark(text, code, at + 1, "|") {
-        let Some((strings, end)) = joined_part(text, code, at + 2) else {
-            break;
-        };
+fn joined_to(text: &str, code: &[&Token], at: usize, found: &mut Found) -> usize {
+    let bar = |i: usize| is_mark(text, code, i, "|");
+    if bar(at)
+        && bar(at + 1)
+        && let Some((strings, end)) = expression(text, code, at)
+    {
         found.extend(strings);
-        at = end;
+        return end;
     }
     at
 }
@@ -1414,12 +1419,15 @@ fn value_of(
     while key.secret && (is(at, "=") || is(at, ">")) {
         at += 1;
     }
-    if secret
-        && let Some((strings, end)) = joined_part(text, code, at)
-        && (key.of_statement && is(end, "|") || key.secret && end > at + 1 && !strings.is_empty())
+    // A function, a variable or brackets with something joined to it: `:v || '…'`.
+    let call = is(at + 1, "(") && code.get(at).is_some_and(|t| t.kind == Kind::Word);
+    if (call && secret || key.of_statement)
+        && let Some((strings, end)) = expression(text, code, at)
+        && (call || (at..end).any(|i| is(i, "|") && is(i + 1, "|")))
+        && !strings.is_empty()
     {
         found.extend(strings);
-        return Some(joined_to(text, code, end, found));
+        return Some(end);
     }
     if is(at, "(") {
         let mut read = code;
@@ -2065,6 +2073,18 @@ mod tests {
                 format!("{set} v::string || o:a.b[0]::string(5) || '********'"),
             ),
             (
+                format!(
+                    "{set} ? || '{a}' || -1 || case when x = 1 then 'c' end || 'd' collate 'e' || '{b}' b = 'c'"
+                ),
+                format!(
+                    "{set} ? || '********' || -1 || case when x = 1 then '********' end || '********' collate '********' || '********' b = 'c'"
+                ),
+            ),
+            (
+                format!("{set} concat('{a}', '{b}'), comment = 'c'"),
+                format!("{set} concat('********', '********'), comment = 'c'"),
+            ),
+            (
                 format!("{set} x'00' || '{b}'"),
                 format!("{set} '********' || '********'"),
             ),
@@ -2085,6 +2105,9 @@ mod tests {
         hides(&redact_for_log(&nested));
         let block = format!("begin create user u password = '{a}'||'{b}'; end");
         hides(&redact_for_log(&block));
+        let bare =
+            format!("create stage s credentials = (aws_key_id = {a} aws_secret_key = '{b}')");
+        hides(&redact_for_log(&bare));
         // Brackets that hold brackets are read once and again only so deep.
         let deep = format!("{set} f({}", "password = f(".repeat(50_000));
         assert_eq!(redact(&deep), deep);
