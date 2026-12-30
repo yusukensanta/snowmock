@@ -108,6 +108,7 @@ mod nan;
 mod negated;
 mod not_in;
 mod now;
+mod ntile;
 mod null_args;
 mod number_format;
 mod number_funcs;
@@ -1352,6 +1353,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     for function in events::functions().into_iter().chain(shift::functions()) {
         SessionContext::register_udwf(ctx, function);
     }
+    SessionContext::register_udwf(ctx, ntile::function());
     for function in collecting::functions() {
         SessionContext::register_udaf(ctx, function);
     }
