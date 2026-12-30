@@ -588,6 +588,13 @@ impl SqliteStore {
     }
 
     /// Starts one method's changes.
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(
+            clippy::unused_self,
+            reason = "with test-util it reads the hooks of this catalog"
+        )
+    )]
     fn begin<'c>(&self, conn: &'c Connection) -> SfResult<Transaction<'c>> {
         #[cfg(feature = "test-util")]
         {
