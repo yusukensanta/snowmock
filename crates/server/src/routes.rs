@@ -5,6 +5,7 @@
 //! Request bodies arrive gzip-compressed; the router's decompression layer
 //! takes care of that before these handlers run.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use std::future::{Future as _, poll_fn};
@@ -222,9 +223,7 @@ pub(crate) async fn query(
         bytes,
     };
     let (query_id, user) = (admitted.query_id().to_string(), admitted.user().to_string());
-    if let Some(sent_as) = &sent_as
-        && let Some(first) = state.held.claim(sent_as, &query_id, query.is_resent())
-    {
+    if let Some(first) = ran_before(&state.held, sent_as.as_ref(), &query_id, &query, &request) {
         drop((admitted, open));
         return resent(&state, client, token, &first, detaches, async_exec).await;
     }
@@ -253,10 +252,8 @@ pub(crate) async fn query(
             Poll::Ready(outcome) => outcome,
             Poll::Pending => statement.await,
         };
-        if let Some(sent_as) = sent_as
-            && can_run_again(describe_only, &outcome)
-        {
-            held.forget(&sent_as);
+        if let Some(sent_as) = sent_as {
+            settle(&held, &sent_as, &id, describe_only, &outcome);
         }
         if let Err(e) = &outcome {
             service.failed_unrun(&sender, &id, &e.error);
@@ -297,6 +294,21 @@ async fn waited(
     }
 }
 
+/// Notes what became of the statement `id` that `request` ran, for one that is sent again.
+fn settle(
+    held: &Held,
+    request: &held::Request,
+    id: &str,
+    describe_only: bool,
+    outcome: &Result<QueryOutcome, QueryError>,
+) {
+    if can_run_again(describe_only, outcome) {
+        held.forget(request);
+    } else if outcome.is_err() {
+        held.failed(request, id);
+    }
+}
+
 /// Whether a request whose statement ended with `outcome` changed nothing that running it
 /// again would change twice: it only described, it moves files, or it never ran.
 fn can_run_again(describe_only: bool, outcome: &Result<QueryOutcome, QueryError>) -> bool {
@@ -304,6 +316,27 @@ fn can_run_again(describe_only: bool, outcome: &Result<QueryOutcome, QueryError>
         Ok(out) => describe_only || out.transfer.is_some(),
         Err(e) => ["SNOWMOCK-0003", "390111"].contains(&e.error.code.as_str()),
     }
+}
+
+/// The statement that `sent_as` ran before, if nothing is to run now.
+fn ran_before(
+    held: &Held,
+    sent_as: Option<&held::Request>,
+    query_id: &str,
+    query: &QueryQuery,
+    request: &run::Request,
+) -> Option<String> {
+    held.claim(sent_as?, query_id, query.is_resent(), content_of(request))
+}
+
+/// A hash of what a request asks to run: its statement and its binds.
+fn content_of(request: &run::Request) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (&request.sql, &request.staged_at, request.describe_only).hash(&mut hasher);
+    for (position, bind) in &request.binds {
+        (position, &bind.bind_type, &bind.value, &bind.array).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The answer to a request that was sent before and ran `query_id`: nothing runs.
