@@ -335,6 +335,8 @@ pub enum TextAlter {
     AddValues(Vec<String>),
     /// `DROP ALLOWED_VALUES '<value>', ...`
     DropValues(Vec<String>),
+    /// `SET ALLOWED_VALUES '<value>', ...`, in place of those that it has.
+    SetValues(Vec<String>),
     /// `UNSET ALLOWED_VALUES`
     UnsetValues,
     /// `SET BODY -> <expression>`, as written.
@@ -355,17 +357,19 @@ pub(crate) fn text_alter(c: &mut Cursor<'_>, policy: bool) -> Option<TextAlter> 
     } else if at.eat(&["UNSET", "ALLOWED_VALUES"]) {
         TextAlter::UnsetValues
     } else {
-        let add = at.eat(&["ADD", "ALLOWED_VALUES"]);
-        if !add && !at.eat(&["DROP", "ALLOWED_VALUES"]) {
+        let change = match at.word_at(0)?.as_str() {
+            "ADD" => TextAlter::AddValues,
+            "DROP" => TextAlter::DropValues,
+            "SET" => TextAlter::SetValues,
+            _ => return None,
+        };
+        at.next();
+        if !at.eat(&["ALLOWED_VALUES"]) {
             return None;
         }
         let mut listed = Vec::new();
         values(&mut at, &mut listed)?;
-        if add {
-            TextAlter::AddValues(listed)
-        } else {
-            TextAlter::DropValues(listed)
-        }
+        change(listed)
     };
     if !at.done() {
         return None;
@@ -391,6 +395,7 @@ pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
     let others = others.join(" ");
     let values = match change {
         TextAlter::Body(_) | TextAlter::UnsetValues => return Some(others),
+        TextAlter::SetValues(values) => values.clone(),
         TextAlter::AddValues(added) => {
             let mut values = read.allowed.unwrap_or_default();
             let seen: HashSet<String> = values.iter().cloned().collect();

@@ -26,7 +26,7 @@ use snowmock_exec::ScanStats;
 use snowmock_sql::{
     ClusterKey, ColumnComment, Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter,
     ParamScope, SecondaryRoles, ShowScope, TableChange, TableOptions, TextAlter, UseTarget,
-    altered_text,
+    altered_text, tag_columns,
 };
 
 use crate::data_exec::{Rows, no_such_table};
@@ -1775,8 +1775,11 @@ impl CatalogExec<'_> {
                         object.comment = None;
                     } else {
                         object.properties.remove(&k);
-                        // `ALLOWED_VALUES` stays in the text.
-                        left_as_it_was(&mut object);
+                        // One behind the values of a tag stays in the text.
+                        let text = object.definition.as_deref().unwrap_or_default();
+                        if tag_columns(text).others.iter().any(|other| other.key == k) {
+                            left_as_it_was(&mut object);
+                        }
                     }
                 }
             }
@@ -1785,7 +1788,9 @@ impl CatalogExec<'_> {
             ObjectAlter::Other(action) => {
                 if key.kind != "WAREHOUSE" || !self.warehouse_state(&mut object, &action) {
                     // Other runtime actions have no effect (generic objects are L1).
-                    if !left_as_it_was(&mut object) {
+                    // The tags of a policy are no part of its text (recorded 2026-12-30).
+                    let of_tags = typed::POLICIES.contains(&key.kind.as_str());
+                    if of_tags || !left_as_it_was(&mut object) {
                         return Ok(Output::status(SUCCESS));
                     }
                 }

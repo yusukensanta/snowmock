@@ -372,14 +372,15 @@ fn a_tag_after_alter() {
 #[test]
 fn a_tag_after_an_alter_that_is_not_applied_is_refused() {
     for change in [
-        "add allowed_values z",
-        "set allowed_values = 'z'",
         "set masking policy p",
         "set propagate = on_dependency",
         "unset propagate",
     ] {
         let s = session();
-        run(&s, "create tag t allowed_values 'a', 'b'");
+        run(
+            &s,
+            "create tag t allowed_values 'a', 'b' propagate = on_data_movement",
+        );
         run(&s, &format!("alter tag t {change}"));
         let err = ddl(&s, "'tag', 't'").unwrap_err();
         assert_eq!(err.code, "SNOWMOCK-0001", "{change}: {err}");
@@ -575,9 +576,6 @@ fn a_policy_that_is_not_there_or_cant_be_written() {
     assert_eq!(err.code, "002003", "{err}");
     let missing = "Policy 'D.S.NOPE' does not exist or not authorized.";
     assert!(err.message.contains(missing), "{err}");
-    // An error on Snowflake. It has no effect here, so the text isn't sure.
-    run(&s, "create masking policy a as (v int) returns int -> v");
-    run(&s, "alter masking policy a set body -> v comment = 'zz'");
     // Snowflake doesn't let two kinds share a name.
     run(&s, "create masking policy b as (v int) returns int -> v");
     run(
@@ -588,7 +586,7 @@ fn a_policy_that_is_not_there_or_cant_be_written() {
         &s,
         "create aggregation policy e as () returns aggregation_constraint -> no_aggregation_constraint()",
     );
-    for name in ["a", "b", "e"] {
+    for name in ["b", "e"] {
         let err = ddl(&s, &format!("'policy', '{name}'")).unwrap_err();
         assert_eq!(err.code, "SNOWMOCK-0001", "{name}: {err}");
     }
@@ -719,14 +717,35 @@ fn a_policy_with_a_long_body() {
     assert_eq!(row[3], Value::Text(body));
 }
 
-/// Its text is not what Snowflake has, so `DESCRIBE` answers as v0.22.0 did.
+/// Recorded on 2026-12-30.
 #[test]
-fn describe_of_a_policy_after_an_alter_without_effect() {
+fn the_tags_of_a_policy_are_no_part_of_its_text() {
     let s = session();
     run(&s, "create masking policy m as (v int) returns int -> v");
-    run(&s, "alter masking policy m set tag t = 'x'");
-    let (columns, _) = described(&s, "masking policy m");
-    assert_eq!(columns, ["property", "value"]);
+    let text =
+        "create or replace masking policy M as (V NUMBER(38,0)) \nreturns NUMBER(38,0) ->\nv\n;";
+    check(&s, "'policy', 'm'", text);
+    for tags in ["set tag t = 'x', d.s.u = 'y'", "unset tag t, d.s.u"] {
+        run(&s, &format!("alter masking policy m {tags}"));
+        check(&s, "'policy', 'm'", text);
+        let (columns, _) = described(&s, "masking policy m");
+        assert_eq!(columns, ["name", "signature", "return_type", "body"]);
+    }
+}
+
+/// Recorded on 2026-12-30.
+#[test]
+fn a_tag_with_values_that_were_set() {
+    let s = session();
+    run(&s, "create tag t allowed_values 'a' comment = 'c'");
+    run(&s, "alter tag t set allowed_values 'z'");
+    let text = "create or replace tag T  allowed_values  'z' COMMENT='c'\n;";
+    check(&s, "'tag', 't'", text);
+    run(&s, "alter tag t unset propagate");
+    check(&s, "'tag', 't'", text);
+    let err = s.0.execute(&s.1, "alter tag t foo").unwrap_err().error;
+    assert_eq!(err.code, "001003");
+    check(&s, "'tag', 't'", text);
 }
 
 /// Recorded on 2026-12-30: tags first and policies last, those of both kinds together
@@ -769,7 +788,7 @@ fn a_schema_with_tags_and_policies() {
     run(&s, "drop masking policy p_b");
     check(&s, "'schema', 'x'", want);
     // One that can't be written makes the whole of it refused.
-    run(&s, "alter masking policy p_a set tag a_tag = 'y'");
+    run(&s, "alter tag a_tag set masking policy p_a");
     let err = ddl(&s, "'schema', 'x'").unwrap_err();
     assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
 }
