@@ -4,12 +4,12 @@
 
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     Expr, Spanned, Value, Visitor, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
 };
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token};
 
 use crate::walk::Visit;
 
@@ -81,9 +81,7 @@ impl Check<'_> {
 
     /// Where the first bound of the frame begins that has the offset at `offset`.
     fn first_bound(&self, offset: Location) -> Option<Location> {
-        let tokens = Tokenizer::new(&SnowflakeDialect {}, self.sql)
-            .tokenize_with_location()
-            .ok()?;
+        let tokens = Tokenizer::new(self.sql).tokenize_with_location().ok()?;
         let mut first = None;
         let mut opens = false;
         for token in &tokens {

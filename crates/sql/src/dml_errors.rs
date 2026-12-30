@@ -5,10 +5,10 @@
 //! tokens tell where. They are read again only then. All of it is recorded
 //! from Snowflake (`crates/service/tests/recorded/`).
 
+use crate::literals::Tokenizer;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{Expr, Function, Ident, OrderBySort, WindowType};
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 
 use crate::lexical;
 use crate::names::canon;
@@ -29,7 +29,7 @@ impl Tokens {
     pub(crate) fn of(sql: &str) -> Self {
         let sql = lexical::blank_paths(sql);
         Self(
-            Tokenizer::new(&SnowflakeDialect {}, &sql)
+            Tokenizer::new(&sql)
                 .tokenize_with_location()
                 .unwrap_or_default()
                 .into_iter()

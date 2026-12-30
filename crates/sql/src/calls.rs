@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use crate::walk::{Visit, VisitMut, visit_expressions, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult, SfType};
 use sqlparser::ast::{
@@ -28,8 +29,7 @@ use sqlparser::ast::{
     TableAliasColumnDef, TableFactor, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
     WildcardAdditionalOptions, With,
 };
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::Token;
 
 use crate::functions::{self, is_function};
 use crate::names::{ObjName, canon};
@@ -1033,9 +1033,9 @@ impl FunctionBody {
 /// Snowflake takes too (recorded 2026-12-26).
 #[must_use]
 pub fn is_script(text: &str) -> bool {
-    use sqlparser::tokenizer::{Token, Tokenizer};
-    let dialect = sqlparser::dialect::SnowflakeDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, text).tokenize() else {
+    use crate::literals::Tokenizer;
+    use sqlparser::tokenizer::Token;
+    let Ok(tokens) = Tokenizer::new(text).tokenize() else {
         return false;
     };
     let first = tokens.iter().find(|t| !matches!(t, Token::Whitespace(_)));
@@ -1134,7 +1134,7 @@ fn without_select(query: &mut Query) {
 /// Whether `text` reads the directory table of a stage, which the parser takes for a
 /// function of a bind variable.
 fn reads_directory(text: &str) -> bool {
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize() else {
+    let Ok(tokens) = Tokenizer::new(text).tokenize() else {
         return false;
     };
     let tokens: Vec<_> = tokens

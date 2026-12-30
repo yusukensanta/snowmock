@@ -2,8 +2,8 @@
 //! not read. snowflake-sqlalchemy reflects columns with it (#871). It can be written
 //! more than once, and then the last one counts (recorded 2026-12-30, #1342).
 
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use crate::literals::Tokenizer;
+use sqlparser::tokenizer::Token;
 
 use snowmock_core::{SfError, SfResult};
 
@@ -35,7 +35,7 @@ fn take(sql: &str) -> Option<SfResult<(String, bool)>> {
     if !crate::lexical::mentions(sql, "desc") {
         return None;
     }
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
+    let tokens = Tokenizer::new(sql).tokenize().ok()?;
     let at: Vec<usize> = (0..tokens.len())
         .filter(|i| !matches!(tokens[*i], Token::Whitespace(_)))
         .collect();

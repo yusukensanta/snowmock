@@ -8,11 +8,11 @@
 
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use crate::walk::visit_expressions;
 use snowmock_core::SfError;
 use sqlparser::ast::{Expr, Statement, Value as AstValue};
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token};
 
 /// A bind placeholder as written, and where it is in the statement text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub(crate) fn may_hold(sql: &str) -> bool {
     if !sql.contains(['?', ':']) {
         return false;
     }
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize() else {
+    let Ok(tokens) = Tokenizer::new(sql).tokenize() else {
         return true;
     };
     let mut tokens = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_)));

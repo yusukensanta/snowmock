@@ -5,11 +5,11 @@
 
 use std::collections::HashSet;
 
+use crate::literals::Tokenizer;
 use snowmock_catalog::routine::{self, Parameter};
 use snowmock_core::stack;
 use sqlparser::ast::Expr;
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Span, Token, Tokenizer};
+use sqlparser::tokenizer::{Span, Token};
 
 use crate::ObjName;
 use crate::ddl_text::quoted_comment;
@@ -94,7 +94,7 @@ fn with_cursor<T>(
     text: &str,
     read: impl FnOnce(Cursor<'_>) -> Result<T, Clause>,
 ) -> Result<T, Clause> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location();
+    let tokens = Tokenizer::new(text).tokenize_with_location();
     let (tokens, spans): (Vec<Token>, Vec<Span>) = tokens
         .map_err(|_| "text".to_string())?
         .into_iter()

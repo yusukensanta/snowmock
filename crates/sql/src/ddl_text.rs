@@ -1,21 +1,19 @@
 //! Pieces of the text that `GET_DDL` writes, from what a statement stored.
 
+use crate::literals::Tokenizer;
 use sqlparser::ast::{
     BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     UnaryOperator, Value,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Token, Whitespace};
 
 /// What follows the `AS` of a `CREATE VIEW`, as written, with the `;` that
 /// ends it. `None` when the text has no such word.
 #[must_use]
 pub fn view_tail(statement: &str) -> Option<String> {
-    let dialect = SnowflakeDialect {};
-    let tokens = Tokenizer::new(&dialect, statement)
-        .tokenize_with_location()
-        .ok()?;
+    let tokens = Tokenizer::new(statement).tokenize_with_location().ok()?;
     let mut depth = 0_usize;
     let at = tokens.iter().find(|t| match &t.token {
         Token::LParen => {
@@ -33,7 +31,7 @@ pub fn view_tail(statement: &str) -> Option<String> {
     })?;
     let from = offset(statement, at.span.end.line, at.span.end.column)?;
     let mut tail = statement.get(from..)?.trim_end().to_string();
-    let last = Tokenizer::new(&dialect, &tail).tokenize().ok();
+    let last = Tokenizer::new(&tail).tokenize().ok();
     match last.as_ref().and_then(|tokens| tokens.last()) {
         Some(Token::SemiColon) => {}
         Some(Token::Whitespace(Whitespace::SingleLineComment { .. })) => tail.push_str("\n;"),
@@ -46,9 +44,7 @@ pub fn view_tail(statement: &str) -> Option<String> {
 /// catalog keeps with the query when it follows the column list.
 #[must_use]
 pub fn view_head_comment(definition: &str) -> Option<String> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, definition)
-        .tokenize()
-        .ok()?;
+    let tokens = Tokenizer::new(definition).tokenize().ok()?;
     let mut tokens = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_)));
     let mut depth = 0_usize;
     while let Some(token) = tokens.next() {

@@ -1029,6 +1029,7 @@ fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> Session
         .with_analyzer_rule(Arc::new(on_subqueries::Rule))
         .with_analyzer_rule(Arc::new(nan::Rule::new()))
         .with_analyzer_rule(Arc::new(stamp_guard::Rule))
+        .with_analyzer_rule(Arc::new(bitwise::Widths))
 }
 
 /// The engine's logical rules, with snowmock's.

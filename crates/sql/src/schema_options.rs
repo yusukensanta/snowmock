@@ -10,8 +10,8 @@
 
 use std::collections::BTreeSet;
 
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use crate::literals::Tokenizer;
+use sqlparser::tokenizer::Token;
 
 /// A `CREATE SCHEMA` without those words, and what they said.
 pub(crate) struct SchemaOptions {
@@ -27,7 +27,7 @@ pub(crate) struct SchemaOptions {
 
 /// `None` for any other statement, and for one that has none of these.
 pub(crate) fn take(sql: &str) -> Option<SchemaOptions> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
+    let tokens = Tokenizer::new(sql).tokenize().ok()?;
     let at: Vec<usize> = (0..tokens.len())
         .filter(|i| !matches!(tokens[*i], Token::Whitespace(_)))
         .collect();

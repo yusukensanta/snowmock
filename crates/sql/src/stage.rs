@@ -600,7 +600,11 @@ impl<'a> Scanner<'a> {
             Some(Tok::Word { text, quoted }) => {
                 // A word may be a qualified name (`FORMAT_NAME = db.schema.fmt`).
                 let written = |text: String, quoted: bool| {
-                    if quoted { format!("\"{text}\"") } else { text }
+                    if quoted {
+                        format!("\"{}\"", text.replace('"', "\"\""))
+                    } else {
+                        text
+                    }
                 };
                 let mut parts = vec![written(text, quoted)];
                 while self.peek_char() == Some('.') {
@@ -726,6 +730,29 @@ pub fn list_items(text: &str) -> SfResult<Vec<String>> {
             Ok(items)
         }
         _ => Err(syntax("expected a list in parentheses")),
+    }
+}
+
+/// Whether kept text is a `NULL_IF` list and not one string in parentheses,
+/// as `(x)`. A list starts with a string or is `()`. snowmock also keeps a
+/// number or `NULL` as an item; Snowflake refuses those, as it does any bare
+/// word (recorded 2026-12-30).
+#[must_use]
+pub fn is_null_if_list(text: &str) -> bool {
+    let mut s = Scanner {
+        text,
+        pos: 0,
+        stored: true,
+        binds: 0,
+        depth: 0,
+    };
+    if !matches!(s.next(), Ok(Some(Tok::LParen))) {
+        return false;
+    }
+    match s.next() {
+        Ok(Some(Tok::Str(_) | Tok::Number(_) | Tok::RParen)) => true,
+        Ok(Some(Tok::Word { text, quoted })) => !quoted && text.eq_ignore_ascii_case("NULL"),
+        _ => false,
     }
 }
 
@@ -1226,6 +1253,25 @@ pub fn first_word(sql: &str) -> Option<String> {
             quoted: false,
         })) => Some(text.to_ascii_uppercase()),
         _ => None,
+    }
+}
+
+/// Whether `sql` begins as `UPDATE`, `DELETE`, `MERGE` or `INSERT OVERWRITE`: it
+/// rewrites rows, and takes turns with the others that do so to the same table.
+#[must_use]
+pub fn changes_rows_of_a_table(sql: &str) -> bool {
+    let mut scanner = Scanner::new(sql);
+    let mut word = || match scanner.next() {
+        Ok(Some(Tok::Word {
+            text,
+            quoted: false,
+        })) => Some(text.to_ascii_uppercase()),
+        _ => None,
+    };
+    match word().as_deref() {
+        Some("UPDATE" | "DELETE" | "MERGE") => true,
+        Some("INSERT") => word().as_deref() == Some("OVERWRITE"),
+        _ => false,
     }
 }
 
@@ -1809,6 +1855,36 @@ mod tests {
         ];
         for error in too_deep {
             assert!(error.to_string().contains("50 levels"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_words_tests {
+    use super::changes_rows_of_a_table;
+
+    #[test]
+    fn statements_that_rewrite_rows_are_known_by_their_first_words() {
+        for sql in [
+            "update t set a = 1",
+            "  -- why\n /* and */ DELETE from t",
+            "Merge into t using s on 1 when matched then delete",
+            "insert overwrite into t select 1",
+        ] {
+            assert!(changes_rows_of_a_table(sql), "{sql}");
+        }
+        // These run on a shared thread, as before.
+        for sql in [
+            "insert into t values (1)",
+            "select 'update'",
+            "begin update t set a = 1; end",
+            "execute immediate 'delete from t'",
+            "call p()",
+            "\"UPDATE\"",
+            "",
+            "'",
+        ] {
+            assert!(!changes_rows_of_a_table(sql), "{sql}");
         }
     }
 }

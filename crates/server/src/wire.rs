@@ -160,8 +160,9 @@ pub(crate) fn binds(
 /// value recorded for the common case; see `docs/internals/catalog.md`.
 fn statement_type_id(kind: StatementKind) -> u32 {
     match kind {
-        // A block's own isn't recorded; it has rows, as a SELECT has.
-        StatementKind::Select | StatementKind::Script => statement_type::SELECT,
+        // A CALL's own isn't recorded; it has rows, as a SELECT has.
+        StatementKind::Select | StatementKind::Call => statement_type::SELECT,
+        StatementKind::Block => statement_type::BLOCK,
         StatementKind::Multi => statement_type::MULTI_STATEMENT,
         StatementKind::Insert => statement_type::INSERT,
         StatementKind::MultiInsert => statement_type::MULTI_TABLE_INSERT,
@@ -262,7 +263,6 @@ pub(crate) fn upload_response(
             ..stage_info(&upload.location, base, client)
         },
         query_id: out.query_id.clone(),
-        statement_type_id: statement_type_id(out.kind),
         parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,
@@ -376,7 +376,6 @@ pub(crate) fn download_response(
                 .collect()
         }),
         query_id: out.query_id.clone(),
-        statement_type_id: statement_type_id(out.kind),
         parameters: session_parameters(&out.time_zone, &out.output_formats, out.autocommit),
         final_database_name: session.database_name,
         final_schema_name: session.schema_name,

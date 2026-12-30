@@ -24,13 +24,13 @@ use sqlparser::ast::{
     TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, Value, Visitor, VisitorMut,
 };
 
+use crate::literals::Tokenizer;
 use crate::names::ObjName;
 use crate::query::{SqlQuery, column_ref, parts};
 use crate::stage::source::mark;
 use crate::{generic, limits, select};
-use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::Token;
 
 /// Stops at a source that is neither a name nor a query.
 struct Computed;
@@ -125,7 +125,7 @@ pub fn check_view_start(definition: &str) -> SfResult<()> {
     let Ok((_, text)) = generic::view_parts(definition) else {
         return Ok(());
     };
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, &text).tokenize() else {
+    let Ok(tokens) = Tokenizer::new(&text).tokenize() else {
         return Ok(());
     };
     let unexpected = |found: &str| {

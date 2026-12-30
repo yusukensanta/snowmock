@@ -1480,6 +1480,7 @@ impl CatalogExec<'_> {
         let positions = (0..table.columns.len()).collect();
         let target = Target {
             defines: has_types,
+            lengths_of_query: !has_types,
             constants: if has_types { constants } else { Vec::new() },
             ..written_table(&target)
         };
@@ -2071,6 +2072,7 @@ fn written_table(input: &TableInput) -> Target {
         columns: input.columns.clone(),
         defines: false,
         constants: Vec::new(),
+        lengths_of_query: false,
     }
 }
 

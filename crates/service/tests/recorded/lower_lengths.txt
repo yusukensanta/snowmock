@@ -1,0 +1,17 @@
+> CREATE OR REPLACE TABLE ~W AS SELECT LOWER(column1) c FROM VALUES ('İ')
+ok
+
+> INSERT INTO ~W SELECT LOWER('İ')
+[{"#rows inserted":1}]
+
+> INSERT INTO ~W SELECT c FROM ~W
+[{"#rows inserted":2}]
+
+> SELECT c, LENGTH(c) n, SPLIT_PART(SYSTEM$TYPEOF(c), '[', 1) t FROM ~W LIMIT 1
+[{"C":"i̇","N":2,"T":"VARCHAR(1)"}]
+
+> INSERT INTO ~W SELECT 'i̇'
+ERR 100078 22000 DML operation to table ~W failed on column C with error: String 'i̇' is too long and would be truncated
+
+> INSERT INTO ~W SELECT 'ab'
+ERR 100078 22000 DML operation to table ~W failed on column C with error: String 'ab' is too long and would be truncated

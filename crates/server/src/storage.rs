@@ -317,14 +317,24 @@ mod tests {
 
     #[tokio::test]
     async fn statement_type_ids_of_file_statements() {
-        // Only `LIST`'s is recorded; see docs/internals/stages.md.
+        // Recorded for PUT, GET, LIST and REMOVE; see docs/internals/stages.md.
         let app = app();
         let token = session(&app).await;
+        // A transfer that the driver is to make has none.
+        for text in ["PUT file:///tmp/a.csv @s", "GET @s file:///tmp/out"] {
+            if text.starts_with("GET") {
+                let put = sql(&app, &token, "PUT file:///tmp/a.csv @s").await;
+                let stage = put["data"]["stageInfo"]["location"].as_str().unwrap();
+                let path = format!("/storage/{stage}/a.csv");
+                assert_eq!(upload(&app, &path, b"x", &[]).await, StatusCode::OK);
+            }
+            let res = sql(&app, &token, text).await;
+            assert!(res["data"]["command"].is_string(), "{text}: {res}");
+            assert_eq!(res["data"].get("statementTypeId"), None, "{text}: {res}");
+        }
         for (text, id) in [
-            ("PUT file:///tmp/a.csv @s", 0x7102),
             ("LIST @s", 0x4400),
-            ("GET @s file:///tmp/out", 0x7101),
-            ("REMOVE @s", 0x7104),
+            ("REMOVE @s", 0),
             ("COPY INTO t FROM @s", 0x3600),
         ] {
             let res = sql(&app, &token, text).await;

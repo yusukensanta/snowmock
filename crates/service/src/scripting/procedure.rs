@@ -12,7 +12,7 @@ use snowmock_sql::{Compiled, Given, ObjName, resolve_identifiers};
 
 use super::{Returned, Returns, Run, Scope, TEXT, Variable, not_the_owners};
 use crate::function_calls::{self, Procedure};
-use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session};
+use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
 
 impl Service {
     /// Runs the `CALL` in `sql`, or gives its shape.
@@ -23,7 +23,7 @@ impl Service {
         binds: &BTreeMap<usize, Bind>,
         mode: Mode,
     ) -> Result<QueryOutcome, QueryError> {
-        self.script(session, mode, |session| {
+        self.script(session, mode, StatementKind::Call, |session| {
             let call = script::call(sql)?;
             self.answer_of(session, &call, binds, mode, false)
         })
@@ -241,7 +241,7 @@ impl Service {
             }
             // The request's query id is the whole statement's, not the call's.
             let own = session.next_id.take();
-            let out = self.script(session, mode, |session| {
+            let out = self.script(session, mode, StatementKind::Call, |session| {
                 self.answer_of(session, &found.call, &BTreeMap::new(), mode, true)
             });
             session.next_id = own;
@@ -383,9 +383,12 @@ impl Run<'_> {
         }
         let service = self.service;
         let out = service
-            .script(self.session, Mode::Execute, |session| {
-                service.answer_of(session, call, &binds, Mode::Execute, false)
-            })
+            .script(
+                self.session,
+                Mode::Execute,
+                StatementKind::Call,
+                |session| service.answer_of(session, call, &binds, Mode::Execute, false),
+            )
             .map_err(|failed| failed.error)?;
         self.affected = super::Affected::Nothing;
         Ok(out)

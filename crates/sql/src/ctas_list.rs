@@ -3,9 +3,9 @@
 
 use std::iter::Peekable;
 
+use crate::literals::Tokenizer;
 use sqlparser::ast::Ident;
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use crate::ddl::after_comments;
 use crate::names::canon;
@@ -181,9 +181,7 @@ pub(crate) fn ctas_list(sql: &str) -> Option<CtasList> {
     if !starts_with_create {
         return None;
     }
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
-        .tokenize_with_location()
-        .ok()?;
+    let tokens = Tokenizer::new(sql).tokenize_with_location().ok()?;
     let mut rest = tokens
         .iter()
         .filter(|t| !matches!(t.token, Token::Whitespace(_)))

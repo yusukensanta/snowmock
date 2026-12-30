@@ -403,3 +403,11 @@ def test_describe_a_query_over_staged_files(cur, tmp_path):
     put(cur, tmp_path / "a.csv")
     described = cur.describe("select $1, metadata$file_row_number n from @s")
     assert [d.name for d in described] == ["$1", "N"]
+
+
+def test_a_null_if_string_in_parentheses_is_one_string(cur, tmp_path):
+    src = tmp_path / "a.csv"
+    src.write_text("1,(x)\n2,x\n")
+    put(cur, src)
+    cur.execute("COPY INTO t (id, name) FROM @s FILE_FORMAT = (TYPE = CSV NULL_IF = '(x)')")
+    assert cur.execute("select id, name from t order by id").fetchall() == [(1, None), (2, "x")]
