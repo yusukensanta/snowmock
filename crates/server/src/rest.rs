@@ -573,6 +573,33 @@ pub(crate) async fn get(
     Json(objects).into_response()
 }
 
+/// The statement for an action on a warehouse, as `warehouses/w:resume` asks.
+fn action(path: &str, if_exists: Option<&str>) -> Option<SfResult<String>> {
+    let (object, verb) = path.trim_end_matches('/').rsplit_once(':')?;
+    let Some(Resource::One(Kind::Warehouse, names)) = resource(object) else {
+        return None;
+    };
+    let name = names.join(".");
+    let if_exists = match if_exists.map(|value| rest_objects::flag("ifExists", value)) {
+        None => None,
+        Some(Ok(flag)) => Some(flag),
+        Some(Err(e)) => return Some(Err(e)),
+    };
+    let condition = if if_exists == Some(true) {
+        "IF EXISTS "
+    } else {
+        ""
+    };
+    match verb {
+        "suspend" => Some(Ok(format!("ALTER WAREHOUSE {condition}{name} SUSPEND"))),
+        "resume" => Some(Ok(format!("ALTER WAREHOUSE {condition}{name} RESUME"))),
+        // `USE` has no such words.
+        "use" if if_exists.is_some() => Some(Err(SfError::not_supported("ifExists of :use"))),
+        "use" => Some(Ok(format!("USE WAREHOUSE {name}"))),
+        _ => None,
+    }
+}
+
 /// The query string of a `POST`.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -583,9 +610,13 @@ pub(crate) struct CreateQuery {
     /// `snowflake.core` sends `False` with every table.
     #[serde(rename = "copyGrants")]
     copy_grants: Option<String>,
+    /// Of an action, not of a `CREATE`.
+    #[serde(rename = "ifExists")]
+    if_exists: Option<String>,
 }
 
-/// `POST /api/v2/…`: makes the object that the body defines.
+/// `POST /api/v2/…`: makes the object that the body defines, or does an action
+/// on a warehouse, which has no body.
 pub(crate) async fn post(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -597,9 +628,21 @@ pub(crate) async fn post(
         Ok(token) => token.to_string(),
         Err(e) => return failure(&e, None),
     };
+    if let Some(sql) = action(&path, query.if_exists.as_deref()) {
+        if query.create_mode.is_some() || query.kind.is_some() || query.copy_grants.is_some() {
+            return failure(&SfError::not_supported("this parameter of an action"), None);
+        }
+        return match sql {
+            Ok(sql) => status(state, token, sql).await,
+            Err(e) => failure(&e, None),
+        };
+    }
     let Some(Resource::Collection(kind, above)) = resource(&path) else {
         return not_found(&path);
     };
+    if query.if_exists.is_some() {
+        return failure(&SfError::not_supported("ifExists of a POST"), None);
+    }
     if query
         .copy_grants
         .is_some_and(|c| !c.eq_ignore_ascii_case("false"))
@@ -616,6 +659,11 @@ pub(crate) async fn post(
         Ok(sql) => sql,
         Err(e) => return failure(&e, None),
     };
+    status(state, token, sql).await
+}
+
+/// Runs a statement and answers with its status.
+pub(crate) async fn status(state: AppState, token: String, sql: String) -> Response {
     match run(state, token, sql).await {
         Ok(out) => {
             let status = out.rows.first().and_then(|row| row.first()).and_then(text);
@@ -653,6 +701,25 @@ mod tests {
             resource("warehouses/w"),
             Some(Resource::One(Kind::Warehouse, vec!["w".to_string()]))
         );
+    }
+
+    #[test]
+    fn an_action_of_a_warehouse_is_one_statement() {
+        let asked = |path, if_exists| action(path, if_exists).map(|a| a.unwrap());
+        assert_eq!(
+            asked("warehouses/w:suspend", None).unwrap(),
+            "ALTER WAREHOUSE w SUSPEND"
+        );
+        assert_eq!(
+            asked("warehouses/\"a:b\":resume", Some("True")).unwrap(),
+            "ALTER WAREHOUSE IF EXISTS \"a:b\" RESUME"
+        );
+        assert_eq!(asked("warehouses/w:use", None).unwrap(), "USE WAREHOUSE w");
+        assert!(action("warehouses/w:use", Some("true")).unwrap().is_err());
+        assert!(action("warehouses/w:resume", Some("x")).unwrap().is_err());
+        for none in ["warehouses/w", "warehouses/w:abort", "warehouses/\"a:use\""] {
+            assert!(action(none, None).is_none(), "{none}");
+        }
     }
 
     #[test]
