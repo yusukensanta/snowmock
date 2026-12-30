@@ -765,7 +765,16 @@ impl Bind {
                 | SfType::TimestampLtz { .. }
                 | SfType::TimestampTz { .. }
         ) {
-            return bound_value(ty, text).map(|value| (ty, value));
+            return bound_value(ty, text).map(|value| match &value {
+                // It has the length of its bytes, at least one (#1362).
+                Value::Binary(bytes) => {
+                    let length = u32::try_from(bytes.len().max(1))
+                        .unwrap_or(u32::MAX)
+                        .min(snowmock_core::types::MAX_BINARY_LENGTH);
+                    (SfType::Binary { length }, value)
+                }
+                _ => (ty, value),
+            });
         }
         let value = match ty {
             SfType::Float => Value::Float(text.trim().parse().map_err(|_| bad())?),
@@ -837,8 +846,17 @@ fn bound_value(ty: SfType, text: &str) -> SfResult<Value> {
         SfType::TimestampNtz { .. } => Value::TimestampNtz(nanos(text)?),
         SfType::TimestampLtz { .. } => Value::TimestampLtz(nanos(text)?),
         _ => {
-            // Without an offset it isn't known which one Snowflake gives it.
-            let (at, offset) = text.split_once(' ').ok_or_else(refused)?;
+            let Some((at, offset)) = text.split_once(' ') else {
+                // Snowflake refuses the number without an offset (#1362).
+                nanos(text)?;
+                return Err(SfError::new(
+                    "002086",
+                    "22000",
+                    format!(
+                        "SQL compilation error:\nInvalid bind value ({text}) for type (TIMESTAMP_TZ)."
+                    ),
+                ));
+            };
             let offset: i16 = offset.trim().parse().map_err(|_| refused())?;
             if !(0..=2880).contains(&offset) {
                 return Err(refused());
@@ -10919,7 +10937,6 @@ mod tests {
         assert_eq!(found.unwrap().rows.len(), 1);
 
         for (ty, value) in [
-            ("TIMESTAMP_TZ", "1714959489123456000"),
             ("TIMESTAMP_TZ", "1 9999"),
             ("TIMESTAMP_NTZ", "2024-01-01"),
             // No year that there is.
@@ -11079,6 +11096,73 @@ mod tests {
                 .execute_with_binds(&token, "select ?", &binds)
                 .unwrap_err();
             assert_eq!(err.error.code, "SNOWMOCK-0001", "{ty} {text}");
+        }
+    }
+
+    /// Recorded on Snowflake (#1362).
+    #[test]
+    fn typed_bind_values() {
+        let svc = service();
+        let token = login(&svc).session_token;
+        for sql in ["create database d", "use schema d.public"] {
+            svc.execute(&token, sql).unwrap();
+        }
+        svc.execute(
+            &token,
+            "create table t (v variant, s varchar, b binary, n number(5,2), tz timestamp_tz)",
+        )
+        .unwrap();
+        let run = |sql: &str, ty: &str, value: &str| {
+            svc.execute_with_binds(&token, sql, &[(1, Bind::new(ty, Some(value)))].into())
+        };
+        // A REAL bind is a FLOAT, in a table statement too.
+        run("insert into t (v) values (?)", "REAL", "1.5").unwrap();
+        run("insert into t (s) select ?", "REAL", "1.005").unwrap();
+        run("insert into t (n) values (?)", "REAL", "1.005").unwrap();
+        let out = svc
+            .execute(
+                &token,
+                "select max(typeof(v)), max(s), max(n)::varchar from t",
+            )
+            .unwrap();
+        assert_eq!(out.rows[0], ["DOUBLE", "1.005", "1.00"].map(Value::text));
+        // A BINARY bind has the length of its value.
+        for sql in ["select system$typeof(?)", "select system$typeof(?) from t"] {
+            let out = run(sql, "BINARY", "00FF").unwrap();
+            assert_eq!(out.rows[0], [Value::text("BINARY(2)[LOB]")], "{sql}");
+        }
+        let err = run("insert into t (s) values (?)", "BINARY", "00FF")
+            .unwrap_err()
+            .error;
+        assert_eq!(err.code, "002023");
+        assert!(
+            err.message.contains("but got BINARY(2) for column S"),
+            "{}",
+            err.message
+        );
+        run("insert into t (b) values (?)", "BINARY", "").unwrap();
+        // A TIMESTAMP_TZ without its offset.
+        for sql in [
+            "select ?",
+            "select system$typeof(?)",
+            "insert into t (tz) values (?)",
+        ] {
+            let err = run(sql, "TIMESTAMP_TZ", "1714959489123456000")
+                .unwrap_err()
+                .error;
+            assert_eq!(
+                (
+                    err.code.as_str(),
+                    err.sqlstate.as_str(),
+                    err.message.as_str()
+                ),
+                (
+                    "002086",
+                    "22000",
+                    "SQL compilation error:\nInvalid bind value (1714959489123456000) for type (TIMESTAMP_TZ)."
+                ),
+                "{sql}"
+            );
         }
     }
 

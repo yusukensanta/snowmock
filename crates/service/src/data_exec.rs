@@ -270,7 +270,29 @@ fn bind_literal(bind: &Bind, row: Option<usize>) -> SfResult<BindLiteral> {
         | SfType::Binary { .. }
         | SfType::TimestampNtz { .. }
         | SfType::TimestampLtz { .. }
-        | SfType::TimestampTz { .. } => crate::variables::typed_literal(ty, &v),
+        | SfType::TimestampTz { .. } => {
+            Ok(match crate::variables::typed_literal(ty, &v)? {
+                // A single value has its length (#1362); the rows of an array have
+                // one type.
+                BindLiteral::Cast { text, .. }
+                    if row.is_none() && matches!(ty, SfType::Binary { .. }) =>
+                {
+                    BindLiteral::Cast {
+                        text,
+                        ty: ty.to_string(),
+                    }
+                }
+                literal => literal,
+            })
+        }
+        // A plain number would be a NUMBER, and the bind is a FLOAT (#1362).
+        SfType::Float => match v {
+            Value::Float(f) if f.is_finite() => Ok(BindLiteral::Cast {
+                text: Some(format!("{f:?}")),
+                ty: "FLOAT".to_string(),
+            }),
+            v => literal(v),
+        },
         _ => literal(v),
     }
 }

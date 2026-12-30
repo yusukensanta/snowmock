@@ -3199,7 +3199,7 @@ impl BindLiteral {
             Self::Boolean(b) => V::Boolean(b),
             Self::Cast { text, ty } => {
                 // Bytes are read alike whatever BINARY_INPUT_FORMAT is.
-                let literal = if ty == "BINARY" {
+                let literal = if ty.starts_with("BINARY") {
                     V::HexStringLiteral
                 } else {
                     string_literal
