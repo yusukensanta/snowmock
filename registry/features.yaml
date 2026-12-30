@@ -380,7 +380,7 @@
 - { id: 'fn.coalesce', kind: function, name: 'COALESCE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/coalesce', level: L2, crate: snowmock-exec, internals_note: docs/internals/conditional-expressions.md }
 - { id: 'fn.code_bundle_history', kind: function, name: 'CODE_BUNDLE_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/code_bundle_history', level: L0, crate: null }
 - { id: 'fn.collate', kind: function, name: 'COLLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/collate', level: L0, crate: null }
-- { id: 'fn.collation', kind: function, name: 'COLLATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/collation', level: L0, crate: null }
+- { id: 'fn.collation', kind: function, name: 'COLLATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/collation', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.complete_snowflake_cortex', kind: function, name: 'COMPLETE (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.complete_snowflake_cortex_multimodal', kind: function, name: 'COMPLETE (SNOWFLAKE.CORTEX) (multimodal)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex-multimodal', level: L0, crate: null }
 - { id: 'fn.complete_task_graphs', kind: function, name: 'COMPLETE_TASK_GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/complete_task_graphs', level: L0, crate: null }

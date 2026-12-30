@@ -1,0 +1,86 @@
+> CREATE OR REPLACE TABLE ~n (a INT)
+ok
+
+> INSERT INTO ~n VALUES (1)
+[{"#rows inserted":1}]
+
+> SELECT a FROM ~n LIMIT 4611686018427387903
+[{"A":1}]
+
+> SELECT a FROM ~n ORDER BY a LIMIT 4611686018427387903 OFFSET 4611686018427387903
+[]
+
+> SELECT a FROM ~n LIMIT 4611686018427387903.0
+[{"A":1}]
+
+> SELECT a FROM ~n LIMIT 4611686018427387902.5
+[{"A":1}]
+
+> SELECT TOP 4611686018427387903 a FROM ~n
+[{"A":1}]
+
+> SELECT a FROM ~n LIMIT 4611686018427387904
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> SELECT a FROM ~n ORDER BY a LIMIT 9223372036854775807
+ERR 2010 2201W SQL compilation error:
+Invalid row count '9223372036854775807' in limit clause
+
+> SELECT a FROM ~n LIMIT 9999999999999999999999
+ERR 2010 2201W SQL compilation error:
+Invalid row count '9999999999999999999999' in limit clause
+
+> SELECT a FROM ~n LIMIT 004611686018427387904
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> SELECT a FROM ~n LIMIT 4611686018427387903.9
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387903.9' in limit clause
+
+> SELECT a FROM ~n LIMIT 5e18
+ERR 2010 2201W SQL compilation error:
+Invalid row count '5000000000000000000' in limit clause
+
+> SELECT a FROM ~n LIMIT 1 OFFSET 4611686018427387904
+ERR 2011 2201X SQL compilation error:
+Invalid row count '4611686018427387904' in result offset clause
+
+> SELECT a FROM ~n LIMIT 4611686018427387904 OFFSET 4611686018427387905
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> SELECT TOP 4611686018427387904 a FROM ~n
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> SELECT a FROM ~n ORDER BY a FETCH FIRST 4611686018427387904 ROWS ONLY
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> SELECT a FROM ~n OFFSET 4611686018427387904 ROWS FETCH NEXT 1 ROWS ONLY
+ERR 2011 2201X SQL compilation error:
+Invalid row count '4611686018427387904' in result offset clause
+
+> SELECT a FROM ~n UNION ALL SELECT TOP 4611686018427387904 2
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> SELECT a FROM ~n WHERE FALSE AND EXISTS (SELECT 1 LIMIT 4611686018427387904)
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> CREATE VIEW ~v AS SELECT a FROM ~n LIMIT 4611686018427387904
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> CREATE TABLE ~c (a INT) AS SELECT a FROM ~n LIMIT 4611686018427387904
+ERR 2010 2201W SQL compilation error:
+Invalid row count '4611686018427387904' in limit clause
+
+> SELECT 1 OFFSET 4611686018427387904
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 35 unexpected '<EOF>'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
