@@ -29,6 +29,33 @@ Thanks for helping. snowmock is a learning-driven project, so explanations are a
 3. Branch `<type>/<issue>-<slug>`, open a PR with a Conventional Commit title, fill in the checklist.
 4. CI must be green and the CODEOWNER must approve. PRs are squash-merged.
 
+
+## Issues and labels
+
+The labels are in `.github/labels.yml`. An open issue has:
+
+- one `type:` label (`bug`, `fidelity`, `feature`, `chore`, `docs`, `epic`);
+- one or more `area:` labels;
+- one label that says what happens next:
+
+| Label | Meaning |
+|---|---|
+| `status:ready` | can be worked on now, nothing to decide first |
+| `status:in-progress` | somebody, or a Claude session, is working on it |
+| `status:needs-recording` | waits for answers recorded from a real account |
+| `status:blocked` | waits for another issue or for a design (ADR) |
+| `needs-maintainer` | waits for a decision or for access only the maintainer has |
+| `status:close-candidate` | proposed to close as not planned |
+| `needs-triage` | not looked at yet |
+
+A tracking issue has `type:epic` and needs no status; its work is in the issues it lists.
+
+Whoever takes an issue changes `status:ready` to `status:in-progress`, and back when they stop without finishing. The `issue-labels` workflow adds `needs-triage` to a new issue that lacks a type or a status.
+
+Open an issue for a wrong answer, a leak, a crash, or a feature somebody plans to build. A different error text, or a statement that snowmock refuses with a clear error, goes into the **Differences** section of the internals note and `docs/compatibility.md`, not into an issue. Search first; add to an open issue where one covers it.
+
+Issues are swept from time to time: one with `status:close-candidate` is closed with the reason in a comment, and so is one that merged work has finished. Closing loses nothing: reopen an issue when it is needed after all.
+
 ## Fidelity levels
 
 Every Snowflake feature has a level in `registry/features.yaml`: L0 rejected clearly, L1 accepted and stored, L2 behaviour emulated (needs an internals note), L3 verified against real Snowflake (needs conformance cases). Raising a level is the usual unit of work.

@@ -19,6 +19,7 @@ A local Snowflake emulator in Rust with two purposes: let unmodified Snowflake c
 4. Never edit `fixtures/` by hand; they are recorded from real Snowflake traffic.
 5. Do not copy Snowflake documentation text into the repo. Link to it and describe behaviour in your own words.
 6. Change only what the issue asks. Open a follow-up issue instead of widening a PR.
+7. An issue you open has a `type:` label, an `area:` label and a status label, and you open one only for a wrong answer, a leak, a crash or planned work; the rules are in `CONTRIBUTING.md` ("Issues and labels"). Set `status:in-progress` on the issue you take.
 
 ## Workflow for an issue
 
