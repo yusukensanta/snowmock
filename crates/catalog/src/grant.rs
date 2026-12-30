@@ -25,6 +25,9 @@ pub const ROLE: &str = "ROLE";
 pub const DATABASE_ROLE: &str = "DATABASE ROLE";
 /// [`ObjectKey::kind`] of a user.
 pub const USER: &str = "USER";
+/// The privilege of a future grant that gives new tables their owner. On an
+/// object that exists, ownership is not a grant.
+pub const OWNERSHIP: &str = "OWNERSHIP";
 /// The privilege a role granted to a role or user is shown as.
 pub const USAGE: &str = "USAGE";
 
@@ -132,6 +135,10 @@ impl Securable {
 impl Grant {
     /// Whether it is to or of a database role. `SqliteStore` keeps these in
     /// tables of their own, which versions up to v0.17.0 don't read.
+    pub(crate) fn of_a_future_owner(&self) -> bool {
+        self.privilege == OWNERSHIP && matches!(self.on, Securable::Future { .. })
+    }
+
     pub(crate) fn of_a_database_role(&self) -> bool {
         matches!(self.grantee, Grantee::DatabaseRole { .. })
             || matches!(&self.on, Securable::Object(key) if key.kind == DATABASE_ROLE)
@@ -421,6 +428,21 @@ pub fn set_on(grants: &mut Vec<Grant>, key: &ObjectKey, new: Vec<Grant>) {
     add_all(grants, new);
 }
 
+/// The role that owns a new object `key`, if a future grant of its schema
+/// gives the ownership of its type.
+#[must_use]
+pub fn future_owner(grants: &[Grant], key: &ObjectKey) -> Option<String> {
+    let rule = grants.iter().find(|g| {
+        g.of_a_future_owner()
+            && matches!(&g.on, Securable::Future { kind, database, schema }
+                if kind == &key.kind
+                    && Some(database) == key.database.as_ref()
+                    && schema.is_some()
+                    && schema == &key.schema)
+    })?;
+    Some(rule.grantee.name().to_string())
+}
+
 /// An object was created: no older grant is on it unless it is a role (one
 /// could be left by a `GRANT` that ran while the object was dropped), and the
 /// future grants for its type become grants on
@@ -458,12 +480,15 @@ pub fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
         _ => false,
     };
     let in_schema = grants.iter().any(|g| matching(g, true));
+    // The new owner is the grantor of the others (recorded).
+    let owner = future_owner(grants, key);
     let new = grants
         .iter()
-        .filter(|g| matching(g, in_schema))
+        .filter(|g| matching(g, in_schema) && !g.of_a_future_owner())
         .map(|g| Grant {
             on: Securable::Object(key.clone()),
             created_on: at,
+            granted_by: owner.clone().unwrap_or_else(|| g.granted_by.clone()),
             ..g.clone()
         })
         .collect();

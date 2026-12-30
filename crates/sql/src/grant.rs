@@ -404,6 +404,7 @@ fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     if matches!(who, Who::DatabaseRole(_)) {
         return Err(SfError::not_supported("GRANT OWNERSHIP to a DATABASE ROLE"));
     }
+    let mut grant_option = false;
     let current = if revoke {
         let _ = c.eat(&["CASCADE"]) || c.eat(&["RESTRICT"]);
         None
@@ -412,8 +413,9 @@ fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     } else if c.eat(&["REVOKE", "CURRENT", "GRANTS"]) {
         Some(CurrentGrants::Revoke)
     } else {
-        // Accepted, and says nothing: an owner can grant everything.
-        c.eat(&["WITH", "GRANT", "OPTION"]);
+        // Says nothing of an object that exists: an owner can grant
+        // everything. On future objects it is refused.
+        grant_option = c.eat(&["WITH", "GRANT", "OPTION"]);
         None
     };
     end(c)?;
@@ -421,7 +423,7 @@ fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         revoke,
         what: What::Ownership { on, current },
         who,
-        grant_option: false,
+        grant_option,
         cascade: false,
     }))
 }
