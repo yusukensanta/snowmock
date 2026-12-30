@@ -137,11 +137,34 @@ impl Visitor for Check {
                 arg => ControlFlow::Break(not_an_index(arg)),
             };
         }
+        if let Some(error) = call(expr, SYSTEM_WAIT).and_then(not_written) {
+            return ControlFlow::Break(error);
+        }
         match of(RESULT_SCAN).and_then(not_constant) {
             Some(error) => ControlFlow::Break(error),
             None => ControlFlow::Continue(()),
         }
     }
+}
+
+const SYSTEM_WAIT: &str = "SYSTEM$WAIT";
+
+/// `001015` for an argument of `SYSTEM$WAIT` that isn't written as a constant: Snowflake
+/// refuses also `1 + 1` (recorded 2026-12-30).
+fn not_written(f: &Function) -> Option<SfError> {
+    arguments(f).into_iter().enumerate().find_map(|(at, arg)| {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) = arg else {
+            return None;
+        };
+        if is_filled_in(arg) || is_string(arg) || is_number(arg) {
+            return None;
+        }
+        Some(compilation(
+            "001015",
+            "22023",
+            &format!("argument {at} to function {SYSTEM_WAIT} needs to be constant, found '{arg}'"),
+        ))
+    })
 }
 
 /// The error for the argument `arg` of `RESULT_SCAN`, unless it is a constant.

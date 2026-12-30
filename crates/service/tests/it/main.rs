@@ -96,6 +96,7 @@ mod subquery_errors;
 mod subquery_in_aggregate;
 mod summaries;
 mod system_typeof;
+mod system_wait;
 mod table_options;
 mod task_columns;
 mod tasks;
