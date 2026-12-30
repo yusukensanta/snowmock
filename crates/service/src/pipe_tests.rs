@@ -55,10 +55,6 @@ fn what_a_chain_in_a_block_cannot_do_is_said() {
             "a transaction's statement with the pipe operator in a block",
         ),
         (
-            "execute immediate $$declare v int default 1; begin select :v ->> select * from $1; return 1; end$$",
-            "the pipe operator with bind variables",
-        ),
-        (
             "execute immediate $$begin select 1 ->> selec 2; return 1; end$$",
             "syntax error",
         ),
@@ -116,5 +112,35 @@ fn a_chain_in_a_block_gets_round_no_check() {
     ] {
         let why = message(&s, &format!("execute immediate $${block}$$"));
         assert!(why.contains("pipe operator"), "{block}: {why}");
+    }
+}
+
+/// Snowflake takes no variable and no bind of `USING` anywhere in a chain.
+#[test]
+fn a_chain_takes_no_variable_of_the_block() {
+    let s = two();
+    for (block, name) in [
+        (
+            "declare v int default 1; begin select :v ->> select * from $1; return 1; end",
+            "'V'",
+        ),
+        (
+            "declare v int default 1; begin select 1 ->> select :v from $1; return 1; end",
+            "'V'",
+        ),
+        (
+            "declare v int default 1; begin show tables ->> select :v from $1; return 1; end",
+            "'V'",
+        ),
+        (
+            "declare v int default 1; begin execute immediate 'select ? ->> select * from $1' using (v); return 1; end",
+            "'1'",
+        ),
+    ] {
+        let why = message(&s, &format!("execute immediate $${block}$$"));
+        assert!(
+            why.contains("invalid identifier") && why.contains(name),
+            "{block}: {why}"
+        );
     }
 }
