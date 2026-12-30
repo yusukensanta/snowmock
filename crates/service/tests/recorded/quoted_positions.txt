@@ -44,9 +44,14 @@ ok
 
 > SELECT x, ROW_NUMBER() OVER (ORDER BY x DESC) AS "$1" FROM (SELECT 1 x UNION ALL SELECT 2) t QUALIFY "$1" = 1
 [{"$1":2,"X":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > SELECT TRANSFORM([1, 2], "$1" -> "$1" * 10) AS a FROM (SELECT 100 x)
 [{"A":"[\n  10,\n  20\n]"}]
+snowmock: [{"A":"[
+  1.000000000000000e+01,
+  2.000000000000000e+01
+]"}]
 
 > DELETE FROM ~d WHERE "$2" = 40
 [{"#rows deleted":1}]
@@ -57,9 +62,13 @@ ok
 > SELECT "$1" FROM (SELECT 1 AS "$1", 'a' k) PIVOT (SUM("$1") FOR k IN ('a'))
 ERR 904 42000 SQL compilation error: error line 1 at position 7
 invalid identifier '$1'
-snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
-invalid identifier '$1'
 
 > SELECT "$1" FROM (~q a JOIN ~q b ON a.v = b.v) AS j
 ERR 904 42000 SQL compilation error: error line 1 at position 7
 invalid identifier '$1'
+
+> SELECT name, SUM(v) AS "$2" FROM ~q GROUP BY name HAVING "$2" > 5
+ERR 979 42601 SQL compilation error:
+[Q.$2] is not a valid group by expression
+snowmock: ERR 979 42601 SQL compilation error:
+[Q.V] is not a valid group by expression
