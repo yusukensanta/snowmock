@@ -346,7 +346,10 @@ impl CatalogExec<'_> {
         // The task that is replaced is a root with a finalizer, and the new
         // one is no root.
         let non_root = !found.is_empty() || properties.contains_key("FINALIZE");
-        if non_root && self.finalizer_of(key, key)?.is_some() {
+        // An older version left `FINALIZE` of a dropped root: there is then
+        // nothing to replace.
+        let replaced = non_root && self.store.object(key)?.is_some();
+        if replaced && self.finalizer_of(key, key)?.is_some() {
             return Err(SfError::new(
                 "091498",
                 "42601",

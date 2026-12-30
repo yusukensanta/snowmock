@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use snowmock_catalog::{MemoryStore, MetadataStore};
 use snowmock_core::{Timestamp, Value, VirtualClock};
 
 use crate::{Credentials, RequestedContext, Service};
@@ -315,4 +316,41 @@ fn a_root_with_a_finalizer_gets_no_predecessor() {
     // The finalizer itself can be replaced by a task after its root.
     s.run("create or replace task f after r as select 1");
     s.run("alter task r add after r2");
+}
+
+/// Up to v0.23.0 a finalizer could have a schedule, and kept `FINALIZE` when
+/// its root was dropped. Both are put in the catalog as it wrote them.
+#[test]
+fn what_an_older_version_stored_stays_usable() {
+    let store = Arc::new(MemoryStore::default());
+    let service = crate::get_ddl_tests::session_on(store.clone());
+    let s = Session(service.0, service.1);
+    for sql in [
+        "create task x schedule = '60 minute' as select 1",
+        "create task a schedule = '60 minute' as select 1",
+        "create task f finalize = a as select 1",
+    ] {
+        s.run(sql);
+    }
+    let tasks = store.objects("TASK", Some("D"), Some("S")).unwrap();
+    let of = |name: &str| tasks.iter().find(|t| t.key.name == name).unwrap().clone();
+    let mut scheduled = of("F");
+    let schedule = ("SCHEDULE".to_string(), "60 minute".to_string());
+    scheduled.properties.extend([schedule]);
+    let key = scheduled.key.clone();
+    store.update_object(&key, scheduled).unwrap();
+    assert!(s.relations("f").contains("FinalizedRootTask"));
+    s.run("alter task f set comment = 'kept'");
+    s.refused(
+        "alter task f set schedule = '5 minute'",
+        "091470",
+        "42601",
+        &no_schedule("F"),
+    );
+    // The root goes, and `f` still names it: nothing is replaced.
+    store
+        .drop_object(&of("A").key, Timestamp::from_micros(1))
+        .unwrap();
+    s.run("create task a after x as select 1");
+    s.run("drop task f");
 }
