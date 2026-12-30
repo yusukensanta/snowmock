@@ -1636,9 +1636,16 @@ fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()
         .collect::<SfResult<Vec<_>>>()?;
     let sorted_around = check_order(query, &items)?;
     // `LEVEL` in `WHERE` is the table's column, or unknown, which the engine
-    // finds. Snowflake also reads the list's `LEVEL` there, or fails with
-    // `002025` beside a column of that name, which can't be told apart here.
-    if select.selection.iter().any(reads_level) && items.iter().any(reads_level_column) {
+    // finds. Beside a list that reads the level, Snowflake reads the list's
+    // item named `LEVEL` there, whatever it is, and fails with `000904` without
+    // one (recorded 2026-12-30).
+    let level_in_where =
+        select.selection.iter().any(reads_level) && items.iter().any(reads_level_column);
+    if level_in_where
+        && !items
+            .iter()
+            .any(|i| name_of(i).is_some_and(|name| name == LEVEL))
+    {
         return Err(invalid(LEVEL));
     }
     exclude(&mut items, &carried);
@@ -1649,6 +1656,11 @@ fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()
     let mut body = select;
     if let Some(selection) = &mut body.selection {
         items::mark_where(selection, &renaming, &table.alias)?;
+        // The item's name is marked as others are, to be `002025` beside a
+        // column of the table.
+        if level_in_where {
+            items::mark_level(selection);
+        }
     }
     body.projection = items;
     body.connect_by = Vec::new();
