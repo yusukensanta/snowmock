@@ -15,3 +15,27 @@ ERR 100078 22000 DML operation to table ~W failed on column C with error: String
 
 > INSERT INTO ~W SELECT 'ab'
 ERR 100078 22000 DML operation to table ~W failed on column C with error: String 'ab' is too long and would be truncated
+
+> SELECT IFF(TRUE, c, c) a, IFF(FALSE, 'x', c) b, IFF(TRUE, c, 'ab') d FROM ~W LIMIT 1
+[{"A":"i̇","B":"i̇","D":"i̇"}]
+
+> CREATE OR REPLACE TABLE ~M LIKE ~W
+ok
+
+> MERGE INTO ~M t USING (SELECT c FROM ~W LIMIT 1) s ON FALSE WHEN NOT MATCHED THEN INSERT VALUES (s.c)
+[{"#rows inserted":1}]
+
+> MERGE INTO ~M t USING (SELECT c FROM ~W LIMIT 1) s ON TRUE WHEN MATCHED THEN UPDATE SET c = s.c
+[{"#rows updated":1}]
+
+> MERGE INTO ~M t USING (SELECT c FROM ~W LIMIT 1) s ON FALSE WHEN NOT MATCHED THEN INSERT VALUES (IFF(TRUE, s.c, 'a'))
+[{"#rows inserted":1}]
+
+> MERGE INTO ~M t USING (SELECT 'ab' c) s ON FALSE WHEN NOT MATCHED THEN INSERT VALUES (s.c)
+ERR 100078 22000 DML operation to table ~M failed on column C with error: String 'ab' is too long and would be truncated
+
+> SELECT c, LENGTH(c) n FROM ~M
+[{"C":"i̇","N":2},{"C":"i̇","N":2}]
+
+> UPDATE ~M SET c = CASE WHEN TRUE THEN c END
+ERR 100078 22000 DML operation to table ~M failed on column C with error: String 'i̇' is too long and would be truncated

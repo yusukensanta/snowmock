@@ -166,7 +166,7 @@ mod tests {
             &s,
             "create or replace tag t allowed_values 'a' multi_value = true",
         );
-        run(&s, "alter tag t set tag x = 'q'");
+        run(&s, "alter tag t set masking policy p");
         assert_eq!(shown(&s), [tag("T", "", None, "true")]);
         // The clauses behind the values stay.
         run(

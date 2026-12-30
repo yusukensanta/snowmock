@@ -264,3 +264,94 @@ fn a_repeated_alias_is_ambiguous_in_having_and_qualify() {
         assert_eq!(run(sql).map_err(|e| e.error), Ok(1), "{sql}");
     }
 }
+
+#[test]
+fn an_object_kept_as_written_has_no_column_twice() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql).map_err(|e| e.error);
+    run("create database d").unwrap();
+    run("create table base (x int, y int)").unwrap();
+    let lag = "target_lag = '1 day' warehouse = w";
+    // Recorded on Snowflake 2026-12-30.
+    for (sql, name) in [
+        (
+            "create materialized view m (a, a) as select x, y from base".to_string(),
+            "A",
+        ),
+        (
+            "create materialized view m as select x, x from base".to_string(),
+            "X",
+        ),
+        (
+            "create materialized view m as select y as x, x from base".to_string(),
+            "X",
+        ),
+        (
+            format!("create dynamic table m {lag} as select x, x from base"),
+            "X",
+        ),
+        (
+            format!("create dynamic table m (a, a) {lag} as select x, y from base"),
+            "A",
+        ),
+        (
+            format!("create dynamic table m {lag} as select *, x, x from base"),
+            "X",
+        ),
+        (
+            "create hybrid table m (a int primary key, a int)".to_string(),
+            "A",
+        ),
+        (
+            "create or replace hybrid table m (a int primary key, \"A\" int)".to_string(),
+            "A",
+        ),
+        // Also over the table of its name (recorded).
+        (
+            "create hybrid table if not exists base (a int primary key, a int)".to_string(),
+            "A",
+        ),
+    ] {
+        let error = run(&sql).unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str()),
+            ("002025", "42S21"),
+            "{sql}: {error}"
+        );
+        assert_eq!(
+            error.message,
+            format!("SQL compilation error:\nduplicate column name '{name}'"),
+            "{sql}"
+        );
+    }
+    // The schema and what stands come first.
+    let error = run("create materialized view no.m as select x, x from base").unwrap_err();
+    assert_eq!(error.code, "002003", "{error}");
+    let error = run("create materialized view base as select x, x from base").unwrap_err();
+    assert_eq!(error.code, "001998", "{error}");
+    for sql in [
+        // Names that differ, a list that renames a query's, and constraints.
+        format!("create dynamic table ok (a, \"a\") {lag} as select x, y from base"),
+        format!("create dynamic table ok2 (a, b) {lag} as select x, x from base"),
+        "create hybrid table h (a int primary key, b int, unique (a), unique (b), \
+         foreign key (a) references t(a), foreign key (b) references t(b), \
+         index i (a), index j (b), check (a > 0), check (b > 0))"
+            .to_string(),
+        "create materialized view m as select x from base".to_string(),
+        // Over one that stands, `IF NOT EXISTS` doesn't read the columns.
+        "create materialized view if not exists m as select x, x from base".to_string(),
+        format!("create dynamic table if not exists ok {lag} as select x, x from base"),
+    ] {
+        run(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let error = run("create materialized view m as select x, x from base").unwrap_err();
+    assert_eq!(error.code, "002002", "{error}");
+}

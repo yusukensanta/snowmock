@@ -41,7 +41,7 @@ use crate::{
     AlteredKey, Compiled, ObjectClone, ParamScope, ShowColumnsIn as ColumnsOf, ShowScope,
     ShownKeys, TableChange,
 };
-use crate::{comment, grant, session, variable};
+use crate::{alter_text, comment, grant, session, variable};
 
 /// Words that may sit between `CREATE [OR REPLACE]` and the object type.
 pub(crate) const MODIFIERS: &[&str] = &[
@@ -178,7 +178,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// `001003` at the next token.
-    fn unexpected(&self) -> SfError {
+    pub(crate) fn unexpected(&self) -> SfError {
         let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
         let tokens = crate::dml_errors::Tokens::of(self.text);
         at.map_or_else(
@@ -988,7 +988,7 @@ fn create_or_alter_sequence(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 }
 
 /// Whether it is one of the policies that `GET_DDL` writes.
-fn is_policy(ty: &ObjectType) -> bool {
+pub(crate) fn is_policy(ty: &ObjectType) -> bool {
     typed::POLICIES.contains(&ty.name)
 }
 
@@ -1036,19 +1036,38 @@ const OTHER_PARAMETERS: &[&str] = &[
     "SUSPEND_TASK_AFTER_NUM_FAILURES",
 ];
 
+/// Whether `ty`, one of [`PROPERTIES`], takes the property `key`; with `altering`, in an
+/// `ALTER`, where a policy takes `COMMENT` only.
+pub(crate) fn takes_property(ty: &ObjectType, key: &str, altering: bool) -> bool {
+    let key = key.to_ascii_uppercase();
+    if altering && is_policy(ty) {
+        return key == "COMMENT";
+    }
+    let known = PROPERTIES.iter().find(|(kind, _)| *kind == ty.name);
+    // Those of an account are refused in another way, or taken.
+    let parameter = !is_policy(ty)
+        && (parameters::find(&key).is_some() || OTHER_PARAMETERS.contains(&key.as_str()));
+    known.is_none_or(|(_, known)| known.contains(&key.as_str())) || parameter
+}
+
+pub(crate) fn unknown_property(ty: &ObjectType, key: &str) -> SfError {
+    SfError::new(
+        "001420",
+        "22023",
+        format!(
+            "SQL compilation error:\ninvalid property '{key}' for '{}'",
+            ty.name.replace(' ', "_")
+        ),
+    )
+}
+
 /// Refuses a property that `ty` doesn't have among `clauses`, the text behind the name
 /// of a new object. Of several, Snowflake names the first by the alphabet.
 fn check_properties(ty: &ObjectType, clauses: &str) -> SfResult<()> {
-    let Some((_, known)) = PROPERTIES.iter().find(|(kind, _)| *kind == ty.name) else {
+    if !PROPERTIES.iter().any(|(kind, _)| *kind == ty.name) {
         return Ok(());
-    };
-    let is_unknown = |key: &str| {
-        let key = key.to_ascii_uppercase();
-        // Those of an account are refused in another way, or taken.
-        let parameter = !is_policy(ty)
-            && (parameters::find(&key).is_some() || OTHER_PARAMETERS.contains(&key.as_str()));
-        !known.contains(&key.as_str()) && !parameter
-    };
+    }
+    let is_unknown = |key: &str| !takes_property(ty, key, false);
     let (body, found) = crate::clauses::properties_in(clauses, is_policy(ty));
     let Some(last) = found.iter().rposition(|p| is_unknown(p.key)) else {
         return Ok(());
@@ -1063,17 +1082,7 @@ fn check_properties(ty: &ObjectType, clauses: &str) -> SfResult<()> {
         .filter(|p| is_unknown(p.key))
         .map(|p| p.shown)
         .min_by_key(|key| key.to_ascii_uppercase());
-    match first {
-        Some(key) => Err(SfError::new(
-            "001420",
-            "22023",
-            format!(
-                "SQL compilation error:\ninvalid property '{key}' for '{}'",
-                ty.name.replace(' ', "_")
-            ),
-        )),
-        None => Ok(()),
-    }
+    first.map_or(Ok(()), |key| Err(unknown_property(ty, key)))
 }
 
 /// Refuses clauses of a `CREATE` that would only be kept as text.
@@ -1182,6 +1191,9 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         });
         if ty.name == "TASK" {
             check_block(definition.as_deref())?;
+        } else if ty.name == "TAG" {
+            alter_text::check_multi_value(properties.get("MULTI_VALUE").map(String::as_str))?;
+            alter_text::check_clauses_of_tag(definition.as_deref().unwrap_or_default())?;
         }
         let create = Compiled::CreateObject {
             ty,
@@ -1557,6 +1569,48 @@ pub(crate) fn listed_names(definition: &str) -> Vec<String> {
     names
 }
 
+/// [`listed_names`] without the items that are constraints or indexes of a
+/// table and name no column.
+pub(crate) fn listed_columns(definition: &str) -> Vec<String> {
+    let Ok(tokens) = Tokenizer::new(definition).tokenize() else {
+        return Vec::new();
+    };
+    let tokens: Vec<&Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let mut names = Vec::new();
+    if tokens.first() != Some(&&Token::LParen) {
+        return names;
+    }
+    let word = |at: usize| match tokens.get(at) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    let (mut depth, mut begins) = (0_usize, true);
+    for (at, token) in tokens.iter().enumerate().skip(1) {
+        let constraint = match word(at).as_str() {
+            "PRIMARY" | "FOREIGN" => word(at + 1) == "KEY",
+            // Reserved words, which no column is called unquoted.
+            "UNIQUE" | "CHECK" | "CONSTRAINT" => true,
+            "INDEX" => tokens.get(at + 2) == Some(&&Token::LParen),
+            _ => false,
+        };
+        if begins && !constraint {
+            names.extend(canon_word(token));
+        }
+        begins = false;
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => break,
+            Token::RParen => depth -= 1,
+            Token::Comma => begins = depth == 0,
+            _ => {}
+        }
+    }
+    names
+}
+
 /// Whether `ALTER` is followed by `SESSION`, and not by the object type
 /// `SESSION POLICY`.
 fn is_session(c: &Cursor<'_>) -> bool {
@@ -1807,6 +1861,11 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         };
         let has_text = ty.name == "TAG" || is_policy(ty);
         let text = has_text.then(|| text_alter(c, is_policy(ty))).flatten();
+        if has_text {
+            alter_text::check(c.clone(), ty, text.as_ref())?;
+        }
+        // `UNSET TAG` and `UNSET MASKING POLICY` name no property.
+        let of_others = has_text && alter_text::names_others(c, ty);
         let action = if let Some(change) = text {
             ObjectAlter::Text(change)
         } else if c.eat(&["RENAME", "TO"]) {
@@ -1841,7 +1900,7 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 routine::EXECUTE_AS.to_string(),
                 rights.to_string(),
             )]))
-        } else if c.eat(&["UNSET"]) {
+        } else if !of_others && c.eat(&["UNSET"]) {
             let mut keys = Vec::new();
             while let Some(k) = c.word_at(0) {
                 keys.push(k);

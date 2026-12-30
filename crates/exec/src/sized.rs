@@ -38,6 +38,16 @@ use crate::whole_counts::PRECISION;
 /// Result-field metadata key holding a sized cast's length.
 pub(crate) const LENGTH: &str = "snowmock.length";
 
+/// Which texts over the length a cast refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checked {
+    All,
+    /// Those that begin like an object or an array.
+    Containers,
+    /// Those that are long for more than a `LOWER`.
+    NotLowered,
+}
+
 /// The characters of the longest string.
 const LONGEST: u32 = 134_217_728;
 
@@ -118,6 +128,17 @@ impl Sized {
     }
 }
 
+/// The `try` argument of the cast that sizes a result of `IFF`, whose branches
+/// are as long as that or grew by a `LOWER` ([`longer_only_by_lower`], #1435).
+pub(crate) const SIZES_A_RESULT: &str = "result";
+
+/// Whether `value` is longer than `length` only by the dots above that `LOWER`
+/// adds to an `İ`.
+pub(crate) fn longer_only_by_lower(value: &str, length: usize) -> bool {
+    let grown = value.matches("i\u{307}").count();
+    value.chars().count().saturating_sub(grown) <= length
+}
+
 /// The `try` argument of a cast that [`crate::stored_paths`] found on a path
 /// into a stored column: only an object or an array must fit. Also the metadata
 /// key of a result column that is such a cast and nothing else, which a column
@@ -129,20 +150,25 @@ pub(crate) const STORED_PATH: &str = "path";
 fn options(
     length: Option<&ScalarValue>,
     try_: Option<&ScalarValue>,
-) -> Result<(usize, bool, bool)> {
+) -> Result<(usize, bool, Checked)> {
     let length = match length {
         Some(ScalarValue::Int64(Some(n))) => usize::try_from(*n).ok(),
         _ => None,
     };
-    let (try_, path) = match try_ {
-        Some(ScalarValue::Boolean(Some(b))) => (Some(*b), false),
-        Some(ScalarValue::Utf8(Some(mark))) if mark == STORED_PATH => (Some(false), true),
-        _ => (None, false),
+    let (try_, checked) = match try_ {
+        Some(ScalarValue::Boolean(Some(b))) => (Some(*b), Checked::All),
+        Some(ScalarValue::Utf8(Some(mark))) if mark == STORED_PATH => {
+            (Some(false), Checked::Containers)
+        }
+        Some(ScalarValue::Utf8(Some(mark))) if mark == SIZES_A_RESULT => {
+            (Some(false), Checked::NotLowered)
+        }
+        _ => (None, Checked::All),
     };
     let (Some(length), Some(try_)) = (length, try_) else {
         return internal_err!("a sized cast takes a constant length and a constant try flag");
     };
-    Ok((length, try_, path))
+    Ok((length, try_, checked))
 }
 
 fn sf(e: SfError) -> DataFusionError {
@@ -188,11 +214,11 @@ impl ScalarUDFImpl for Sized {
             ColumnarValue::Scalar(s) => Some(s.clone()),
             ColumnarValue::Array(_) => None,
         };
-        let (length, try_, path) = options(scalar(length).as_ref(), scalar(try_).as_ref())?;
+        let (length, try_, checked) = options(scalar(length).as_ref(), scalar(try_).as_ref())?;
         let is_scalar = matches!(value, ColumnarValue::Scalar(_));
         let array = value.to_array(args.number_rows)?;
         let out = match self.kind {
-            Kind::Varchar => varchar(&array, length, try_, path)?,
+            Kind::Varchar => varchar(&array, length, try_, checked)?,
             Kind::Binary => binary(&array, length, try_)?,
         };
         Ok(if is_scalar {
@@ -205,7 +231,7 @@ impl ScalarUDFImpl for Sized {
 
 /// Text no longer than `length` characters. Bytes are written as hex, unless
 /// [`write_call`] has written them; other types as [`crate::as_text`] does.
-fn varchar(array: &ArrayRef, length: usize, try_: bool, path: bool) -> Result<ArrayRef> {
+fn varchar(array: &ArrayRef, length: usize, try_: bool, checked: Checked) -> Result<ArrayRef> {
     let text: ArrayRef = if matches!(
         array.data_type(),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView
@@ -226,7 +252,14 @@ fn varchar(array: &ArrayRef, length: usize, try_: bool, path: bool) -> Result<Ar
     for s in text {
         match s {
             // A text that begins like an object or an array is taken for one.
-            Some(s) if s.chars().count() > length && (!path || s.starts_with(['{', '['])) => {
+            Some(s)
+                if s.chars().count() > length
+                    && match checked {
+                        Checked::All => true,
+                        Checked::Containers => s.starts_with(['{', '[']),
+                        Checked::NotLowered => !longer_only_by_lower(s, length),
+                    } =>
+            {
                 if !try_ {
                     return Err(sf(SfError::new(
                         "100078",
@@ -475,18 +508,21 @@ mod tests {
     #[test]
     fn text_longer_than_its_length_fails_or_is_null() {
         let a: ArrayRef = Arc::new(StringArray::from(vec![Some("éé"), None, Some("ééé")]));
-        let e = varchar(&a, 2, false, false).unwrap_err();
+        let e = varchar(&a, 2, false, Checked::All).unwrap_err();
         assert_eq!(code(&e), "100078");
-        let out = varchar(&a, 2, true, false).unwrap();
+        let out = varchar(&a, 2, true, Checked::All).unwrap();
         assert_eq!(
             out.as_string::<i32>().iter().collect::<Vec<_>>(),
             [Some("éé"), None, None]
         );
         let b: ArrayRef = Arc::new(BinaryArray::from(vec![&b"A\xab"[..]]));
-        let hex = varchar(&b, 4, false, false).unwrap();
+        let hex = varchar(&b, 4, false, Checked::All).unwrap();
         assert_eq!(hex.as_string::<i32>().value(0), "41AB");
         let n: ArrayRef = Arc::new(Int64Array::from(vec![123, 123_456]));
-        assert_eq!(code(&varchar(&n, 3, false, false).unwrap_err()), "100078");
+        assert_eq!(
+            code(&varchar(&n, 3, false, Checked::All).unwrap_err()),
+            "100078"
+        );
     }
 
     #[test]

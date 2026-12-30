@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 
 import pytest
 from snowflake.connector import __version__
-from snowflake.connector.errors import ProgrammingError
+from snowflake.connector.errors import OperationalError, ProgrammingError
 
 # The suite in connector-4/ runs this file with the last 4.x (#480).
 BEFORE_5 = int(__version__.split(".")[0]) < 5
@@ -300,9 +300,11 @@ def test_get_downloads_what_was_put(cur, tmp_path):
     assert [r[0] for r in cur.fetchall()] == ["people.csv.gz"]
     assert [p.name for p in one.iterdir()] == ["people.csv.gz"]
 
-    # Nothing matches: no rows, and no error.
-    cur.execute(f"GET @s/nothing file://{one}")
-    assert cur.fetchall() == []
+    # Nothing matches: the driver raises (recorded with 4.8.1).
+    for statement in [f"GET @s/nothing file://{one}", f"GET @s file://{one} PATTERN = 'nope'"]:
+        with pytest.raises(OperationalError) as none:
+            cur.execute(statement)
+        assert none.value.errno == 253006
 
 
 def test_remove(cur, tmp_path):

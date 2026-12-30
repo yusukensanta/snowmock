@@ -381,10 +381,8 @@ impl Target {
     fn lowered(&self, field: &Field, value: &str, length: usize) -> bool {
         let of_query = field.metadata().get(sized::LENGTH);
         let fits = of_query.and_then(|n| n.parse::<usize>().ok());
-        // The dot above that a lower-case `İ` adds.
-        let grown = value.matches("i\u{307}").count();
         (self.lengths_of_query || fits.is_some_and(|n| n <= length))
-            && value.chars().count().saturating_sub(grown) <= length
+            && sized::longer_only_by_lower(value, length)
     }
 
     /// `error` as Snowflake reports it for a value of `column`.

@@ -69,8 +69,8 @@ pub struct TagClause {
     pub key: String,
     /// The value of the string or the word.
     pub value: String,
-    /// All of it, as written.
-    pub written: String,
+    /// Whether it is a string.
+    pub quoted: bool,
 }
 
 /// The clauses of a masking policy or a row access policy.
@@ -306,21 +306,20 @@ pub fn tag_columns(definition: &str) -> TagColumns {
             columns.allowed = Some(allowed);
         }
         while let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) {
-            let from = c.pos;
             c.pos += 2;
-            let word = c.word_at(0);
-            let Some(value) = string(&mut c).or_else(|| {
+            let text = string(&mut c);
+            let quoted = text.is_some();
+            let word = || {
+                let word = c.word_at(0);
                 c.next();
                 word
-            }) else {
+            };
+            let Some(value) = text.or_else(word) else {
                 return Ok(columns);
             };
-            let written = c.written_between(from, c.pos);
-            columns.others.push(TagClause {
-                key,
-                value,
-                written,
-            });
+            columns.others.push(TagClause { key, value, quoted });
+            // `SET` takes a comma between them.
+            c.pos += usize::from(c.peek() == Some(&Token::Comma));
         }
         columns.whole = c.done();
         Ok(columns)
@@ -335,6 +334,8 @@ pub enum TextAlter {
     AddValues(Vec<String>),
     /// `DROP ALLOWED_VALUES '<value>', ...`
     DropValues(Vec<String>),
+    /// `SET ALLOWED_VALUES '<value>', ...`, in place of those that it has.
+    SetValues(Vec<String>),
     /// `UNSET ALLOWED_VALUES`
     UnsetValues,
     /// `SET BODY -> <expression>`, as written.
@@ -355,17 +356,19 @@ pub(crate) fn text_alter(c: &mut Cursor<'_>, policy: bool) -> Option<TextAlter> 
     } else if at.eat(&["UNSET", "ALLOWED_VALUES"]) {
         TextAlter::UnsetValues
     } else {
-        let add = at.eat(&["ADD", "ALLOWED_VALUES"]);
-        if !add && !at.eat(&["DROP", "ALLOWED_VALUES"]) {
+        let change = match at.word_at(0)?.as_str() {
+            "ADD" => TextAlter::AddValues,
+            "DROP" => TextAlter::DropValues,
+            "SET" => TextAlter::SetValues,
+            _ => return None,
+        };
+        at.next();
+        if !at.eat(&["ALLOWED_VALUES"]) {
             return None;
         }
         let mut listed = Vec::new();
         values(&mut at, &mut listed)?;
-        if add {
-            TextAlter::AddValues(listed)
-        } else {
-            TextAlter::DropValues(listed)
-        }
+        change(listed)
     };
     if !at.done() {
         return None;
@@ -387,10 +390,11 @@ pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
         return None;
     }
     let others = read.others.iter().filter(|clause| clause.key != "COMMENT");
-    let others: Vec<&str> = others.map(|clause| clause.written.as_str()).collect();
+    let others: Vec<String> = others.map(written).collect();
     let others = others.join(" ");
     let values = match change {
         TextAlter::Body(_) | TextAlter::UnsetValues => return Some(others),
+        TextAlter::SetValues(values) => values.clone(),
         TextAlter::AddValues(added) => {
             let mut values = read.allowed.unwrap_or_default();
             let seen: HashSet<String> = values.iter().cloned().collect();
@@ -414,6 +418,15 @@ pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
             .trim_end()
             .to_string(),
     )
+}
+
+fn written(clause: &TagClause) -> String {
+    let value = if clause.quoted {
+        quoted_comment(&clause.value)
+    } else {
+        clause.value.clone()
+    };
+    format!("{} = {value}", clause.key)
 }
 
 fn with_body(definition: &str, body: &str) -> Option<String> {
