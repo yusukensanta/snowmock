@@ -2784,8 +2784,6 @@ mod tests {
         assert_eq!(kept, ["SELECT DATABASE ROLE", "INSERT ROLE"]);
     }
 
-    /// Versions up to v0.17.0 read `grants`, and would take a database role in
-    /// it for an account role.
     #[test]
     fn future_ownership_stays_out_of_the_old_tables() {
         let rule = Grant {
@@ -2812,6 +2810,8 @@ mod tests {
         assert_eq!(count("future_owner_grants"), 1);
     }
 
+    /// Versions up to v0.17.0 read `grants`, and would take a database role in
+    /// it for an account role.
     #[test]
     fn grants_of_database_roles_stay_out_of_the_old_tables() {
         let grant = |on: Securable, grantee: Grantee| Grant {

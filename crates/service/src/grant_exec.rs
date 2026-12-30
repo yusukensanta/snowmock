@@ -637,7 +637,7 @@ impl CatalogExec<'_> {
                 "GRANT OWNERSHIP ON FUTURE to a user",
             ));
         };
-        if !tables_in_a_schema || current.is_some() || statement.grant_option {
+        if !tables_in_a_schema || current.is_some() || statement.grant_option || statement.cascade {
             return Err(SfError::not_supported(
                 "GRANT OWNERSHIP ON FUTURE other than TABLES IN SCHEMA without a clause",
             ));
@@ -657,10 +657,26 @@ impl CatalogExec<'_> {
             return Ok(Output::status(SUCCESS));
         }
         let grants = self.store.grants()?;
-        let taken = grants
-            .iter()
-            .any(|g| g.privilege == OWNERSHIP && g.on == rule.on && g.grantee != grantee);
-        if taken {
+        let mut holder = None;
+        for g in &grants {
+            if g.privilege != OWNERSHIP || g.on != rule.on {
+                continue;
+            }
+            // v0.21.0 can have dropped the role and left its rule, which
+            // nothing could revoke.
+            if self.role_exists(g.grantee.name())? {
+                holder = Some(&g.grantee);
+            } else {
+                self.store.revoke(&[Revoke {
+                    privilege: OWNERSHIP.to_string(),
+                    on: g.on.clone(),
+                    grantee: g.grantee.clone(),
+                    granted_by: None,
+                    option_only: false,
+                }])?;
+            }
+        }
+        if holder.is_some_and(|held| *held != grantee) {
             return Err(SfError::new(
                 "003504",
                 "01000",
@@ -684,8 +700,11 @@ impl CatalogExec<'_> {
                  future grants in database {database} for TABLES to be ignored in schema {schema}."
             );
         }
-        let new = self.new_grant(statement, OWNERSHIP.to_string(), &rule.on, &grantee);
-        self.store.grant(vec![new])?;
+        // One rule, whoever asks for it again.
+        if holder.is_none() {
+            let new = self.new_grant(statement, OWNERSHIP.to_string(), &rule.on, &grantee);
+            self.store.grant(vec![new])?;
+        }
         Ok(Output::status(status))
     }
 
@@ -1301,7 +1320,8 @@ impl CatalogExec<'_> {
     /// The privileges that go when `role` is dropped: those it granted on an
     /// object it owns, or with a grant option it holds. snowmock also records
     /// the current role where Snowflake names the object's owner (a grant made
-    /// with `MANAGE GRANTS` or by a future grant), so the others stay. Ask
+    /// with `MANAGE GRANTS`, or by a future grant without an ownership rule), so
+    /// the others stay. Ask
     /// before the role goes: its grant options go with it.
     pub(crate) fn privileges_granted_by(&self, role: &str) -> SfResult<Vec<Revoke>> {
         let grants = self.store.grants()?;
@@ -2378,6 +2398,20 @@ mod tests {
         );
     }
 
+    /// A schema with a rule of its own passes over the database's, for a
+    /// temporary table too, which keeps its creator as owner.
+    #[test]
+    fn a_temporary_table_under_a_future_ownership_rule() {
+        let f = Fixture::new();
+        f.run("grant select on future tables in database db to role r2");
+        f.run("grant ownership on future tables in schema db.public to role r");
+        f.run("create temporary table tmp (id number)");
+        assert_eq!(
+            f.rows("show grants on table tmp", &["privilege", "grantee_name"]),
+            ["OWNERSHIP|SYSADMIN"]
+        );
+    }
+
     /// The rule follows its role and goes with it, and a schema that is
     /// dropped and restored keeps it.
     #[test]
@@ -2402,6 +2436,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_future_ownership_rule_is_stored_once() {
+        let f = Fixture::new();
+        let give = "grant ownership on future tables in schema db.public to role r";
+        f.run(give);
+        f.run("use role r2");
+        f.run(give);
+        assert_eq!(
+            f.rows("show future grants in schema db.public", &["grantee_name"]),
+            ["R"]
+        );
+    }
+
     /// Only what was recorded: tables in a schema, without a clause.
     #[test]
     fn other_future_ownership_is_refused() {
@@ -2411,6 +2458,9 @@ mod tests {
             "grant ownership on future views in schema db.public to role r",
             "grant ownership on future tables in schema db.public to role r copy current grants",
             "grant ownership on future tables in schema db.public to role r with grant option",
+            "revoke grant option for ownership on future tables in schema db.public from role r",
+            "revoke ownership on future tables in schema db.public from role r cascade",
+            "revoke ownership on future tables in schema db.public from role r restrict",
         ] {
             assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
         }

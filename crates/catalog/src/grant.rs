@@ -133,12 +133,13 @@ impl Securable {
 }
 
 impl Grant {
-    /// Whether it is to or of a database role. `SqliteStore` keeps these in
-    /// tables of their own, which versions up to v0.17.0 don't read.
+    /// Whether it is a rule that gives new objects their owner.
     pub(crate) fn of_a_future_owner(&self) -> bool {
         self.privilege == OWNERSHIP && matches!(self.on, Securable::Future { .. })
     }
 
+    /// Whether it is to or of a database role. `SqliteStore` keeps these in
+    /// tables of their own, which versions up to v0.17.0 don't read.
     pub(crate) fn of_a_database_role(&self) -> bool {
         matches!(self.grantee, Grantee::DatabaseRole { .. })
             || matches!(&self.on, Securable::Object(key) if key.kind == DATABASE_ROLE)
@@ -449,6 +450,13 @@ pub fn future_owner(grants: &[Grant], key: &ObjectKey) -> Option<String> {
 /// it. Those of its schema count; those of its database only when the schema
 /// has none for the type.
 pub fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
+    let owner = future_owner(grants, key);
+    created_owned(grants, key, at, owner.as_deref());
+}
+
+/// [`created`] of an object that `owner` gets by a future grant, or that
+/// keeps its creator without one.
+pub fn created_owned(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp, owner: Option<&str>) {
     // The system roles are granted without being stored, so a role that is new
     // to the store can have grants already.
     if key.kind != ROLE {
@@ -481,14 +489,13 @@ pub fn created(grants: &mut Vec<Grant>, key: &ObjectKey, at: Timestamp) {
     };
     let in_schema = grants.iter().any(|g| matching(g, true));
     // The new owner is the grantor of the others (recorded).
-    let owner = future_owner(grants, key);
     let new = grants
         .iter()
         .filter(|g| matching(g, in_schema) && !g.of_a_future_owner())
         .map(|g| Grant {
             on: Securable::Object(key.clone()),
             created_on: at,
-            granted_by: owner.clone().unwrap_or_else(|| g.granted_by.clone()),
+            granted_by: owner.unwrap_or(&g.granted_by).to_string(),
             ..g.clone()
         })
         .collect();

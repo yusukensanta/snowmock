@@ -387,7 +387,7 @@ fn end_of_grantee(c: &Cursor<'_>, ahead: usize) -> bool {
 }
 
 /// `OWNERSHIP ON <target> { TO | FROM } [ROLE] <role> ...`
-fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
+fn ownership(c: &mut Cursor<'_>, revoke: bool, option_for: bool) -> SfResult<Compiled> {
     c.pos += 1;
     if !c.eat(&["ON"]) {
         return Err(syntax("expected ON"));
@@ -404,17 +404,20 @@ fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     if matches!(who, Who::DatabaseRole(_)) {
         return Err(SfError::not_supported("GRANT OWNERSHIP to a DATABASE ROLE"));
     }
-    let mut grant_option = false;
+    // The clauses say nothing of an object that exists; on future objects the
+    // service refuses them.
+    let mut grant_option = option_for;
+    let mut cascade = false;
     let current = if revoke {
-        let _ = c.eat(&["CASCADE"]) || c.eat(&["RESTRICT"]);
+        // Also `RESTRICT`: a clause is there.
+        cascade = c.eat(&["CASCADE"]) || c.eat(&["RESTRICT"]);
         None
     } else if c.eat(&["COPY", "CURRENT", "GRANTS"]) {
         Some(CurrentGrants::Copy)
     } else if c.eat(&["REVOKE", "CURRENT", "GRANTS"]) {
         Some(CurrentGrants::Revoke)
     } else {
-        // Says nothing of an object that exists: an owner can grant
-        // everything. On future objects it is refused.
+        // An owner can grant everything.
         grant_option = c.eat(&["WITH", "GRANT", "OPTION"]);
         None
     };
@@ -424,7 +427,7 @@ fn ownership(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
         what: What::Ownership { on, current },
         who,
         grant_option,
-        cascade: false,
+        cascade,
     }))
 }
 
@@ -435,7 +438,7 @@ pub(crate) fn compile(c: &mut Cursor<'_>, revoke: bool) -> SfResult<Compiled> {
     // In a list with other privileges it is left to the service, which refuses
     // it with Snowflake's error.
     if c.word_at(0).as_deref() == Some("OWNERSHIP") && c.peek_at(1) != Some(&Token::Comma) {
-        return ownership(c, revoke);
+        return ownership(c, revoke, grant_option);
     }
     for unsupported in [
         &["APPLICATION", "ROLE"][..],
