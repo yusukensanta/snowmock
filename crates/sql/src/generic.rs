@@ -1557,6 +1557,48 @@ pub(crate) fn listed_names(definition: &str) -> Vec<String> {
     names
 }
 
+/// [`listed_names`] without the items that are constraints or indexes of a
+/// table and name no column.
+pub(crate) fn listed_columns(definition: &str) -> Vec<String> {
+    let Ok(tokens) = Tokenizer::new(definition).tokenize() else {
+        return Vec::new();
+    };
+    let tokens: Vec<&Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    let mut names = Vec::new();
+    if tokens.first() != Some(&&Token::LParen) {
+        return names;
+    }
+    let word = |at: usize| match tokens.get(at) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    let (mut depth, mut begins) = (0_usize, true);
+    for (at, token) in tokens.iter().enumerate().skip(1) {
+        let constraint = match word(at).as_str() {
+            "PRIMARY" | "FOREIGN" => word(at + 1) == "KEY",
+            // Reserved words, which no column is called unquoted.
+            "UNIQUE" | "CHECK" | "CONSTRAINT" => true,
+            "INDEX" => tokens.get(at + 2) == Some(&&Token::LParen),
+            _ => false,
+        };
+        if begins && !constraint {
+            names.extend(canon_word(token));
+        }
+        begins = false;
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => break,
+            Token::RParen => depth -= 1,
+            Token::Comma => begins = depth == 0,
+            _ => {}
+        }
+    }
+    names
+}
+
 /// Whether `ALTER` is followed by `SESSION`, and not by the object type
 /// `SESSION POLICY`.
 fn is_session(c: &Cursor<'_>) -> bool {

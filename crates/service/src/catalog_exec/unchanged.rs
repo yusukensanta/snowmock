@@ -61,8 +61,14 @@ impl CatalogExec<'_> {
                 name,
                 signature,
                 mode,
+                definition,
                 ..
             } => {
+                // A name written twice fails or keeps what stands.
+                let definition = definition.as_deref().unwrap_or_default();
+                if snowmock_sql::column_written_twice(ty.name, definition).is_some() {
+                    return Ok(true);
+                }
                 let key = self.object_key(ty, name, signature.clone(), "CREATE")?;
                 // A temporary view and a permanent one of its name are two.
                 let temporary = match compiled {

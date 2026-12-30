@@ -1180,6 +1180,9 @@ impl CatalogExec<'_> {
                 if view.is_some() {
                     self.check_view(&create)?;
                 }
+                // Not in `create_object`, which also copies what an older
+                // version stored.
+                self.check_columns_once(&create)?;
                 if let Compiled::CreateObject {
                     ty,
                     name,
@@ -1300,6 +1303,48 @@ impl CatalogExec<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Fails for a `CREATE` of an object, kept as written, whose columns
+    /// repeat a name (#1428), after its schema and what stands are looked at
+    /// (recorded 2026-12-30).
+    fn check_columns_once(&self, create: &Compiled) -> SfResult<()> {
+        let Compiled::CreateObject {
+            ty,
+            name,
+            signature,
+            mode,
+            definition: Some(definition),
+            ..
+        } = create
+        else {
+            return Ok(());
+        };
+        let Some(twice) = snowmock_sql::column_written_twice(ty.name, definition) else {
+            return Ok(());
+        };
+        let key = self.object_key(ty, name, signature.clone(), "CREATE")?;
+        if let (Some(database), Some(schema)) = (&key.database, &key.schema) {
+            // `create_object` refuses that schema.
+            if self.is_information_schema(database, schema)? {
+                return Ok(());
+            }
+            self.require_database(database)?;
+            self.require_stored_schema(database, schema)?;
+        }
+        // Where the name is taken, the statement fails for that, or keeps what
+        // stands. A hybrid table is as a table: `IF NOT EXISTS` fails too.
+        let reads = match mode {
+            CreateMode::Replace => true,
+            CreateMode::IfNotExists if ty.name == "HYBRID TABLE" => true,
+            CreateMode::Fail | CreateMode::IfNotExists => {
+                self.store.object(&key)?.is_none() && self.name_holder(&key)?.is_none()
+            }
+        };
+        if reads {
+            return Err(snowmock_sql::duplicate_column(&twice));
+        }
+        Ok(())
     }
 
     /// Creates an object of a generic type. The caller holds [`sequence::hold`].

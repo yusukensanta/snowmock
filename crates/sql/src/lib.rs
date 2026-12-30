@@ -32,6 +32,7 @@ mod clauses;
 mod clone;
 mod cluster;
 mod column_names;
+pub use column_names::column_written_twice;
 mod comment;
 mod computed_once;
 mod connect_by;
