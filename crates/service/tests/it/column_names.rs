@@ -168,3 +168,44 @@ fn a_table_has_no_column_twice() {
         }
     );
 }
+
+#[test]
+fn a_wildcard_over_several_sources_with_a_table_can_repeat_a_name() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql);
+    run("create database d").unwrap();
+    run("create table r as select 1 a, 2 b").unwrap();
+    run("create table s as select 3 c").unwrap();
+    // As recorded on Snowflake 2026-12-30: all the columns, then the item.
+    for (sql, names, row) in [
+        ("select *, a from r, s", "A B C A", [1, 2, 3, 1]),
+        ("select *, a from r join s on true", "A B C A", [1, 2, 3, 1]),
+        ("select *, a from r, (select 3 c)", "A B C A", [1, 2, 3, 1]),
+        ("select *, c from s x, r y", "C A B C", [3, 1, 2, 3]),
+        (
+            "select *, a from d.public.r, s where c > 0",
+            "A B C A",
+            [1, 2, 3, 1],
+        ),
+    ] {
+        let out = run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let found: Vec<&str> = out.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(found.join(" "), names, "{sql}");
+        let row: Vec<Value> = row
+            .iter()
+            .map(|&n| Value::Number {
+                unscaled: n,
+                scale: 0,
+            })
+            .collect();
+        assert_eq!(out.rows, vec![row], "{sql}");
+    }
+}
