@@ -93,7 +93,8 @@ def call(conn: Any, method: str, path: str, body: dict[str, Any] | None, roles: 
 
 
 def rest(rec: Any, db: str, system_roles: set[str]) -> None:
-    """The requests about databases, schemas, tables, views, stages, tasks and warehouses. `db` is the run's
+    """The requests about databases, schemas, tables, views, stages, tasks and warehouses. Functions and procedures aren't made over
+    the API, so none is asked for here. `db` is the run's
     database, in which two schemas, a table, a view and a stage are made; its name begins that
     of two more databases."""
     a, b, missing = f"{db}_REST1", f"{db}_REST2", f"{db}_REST3"

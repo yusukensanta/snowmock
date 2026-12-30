@@ -1,11 +1,11 @@
-"""The REST API of databases, schemas, tables, views, stages, warehouses and tasks through `snowflake.core`, the official Python client."""
+"""The REST API of databases, schemas, tables, views, stages, warehouses, tasks, functions and procedures through `snowflake.core`, the official Python client."""
 
 from datetime import timedelta
 
 import pytest
 from snowflake.core import CreateMode, Root
 from snowflake.core.database import Database
-from snowflake.core.exceptions import ConflictError, NotFoundError
+from snowflake.core.exceptions import APIError, ConflictError, NotFoundError
 from snowflake.core.schema import Schema
 from snowflake.core.stage import Stage
 from snowflake.core.table import PrimaryKey, Table, TableColumn
@@ -247,6 +247,57 @@ def test_tasks(databases):
     with pytest.raises(NotFoundError):
         tasks["c"].drop()
     tasks["c"].drop(if_exists=True)
+
+
+def test_functions_and_procedures(databases, conn):
+    databases.create(Database(name="rest_r"))
+    with conn.cursor() as cur:
+        for sql in (
+            "create function rest_r.public.f(x number) returns varchar comment = 'it''s' as 'x::varchar'",
+            "create function rest_r.public.f(x varchar, y int default 1) returns table (a number) as 'select y'",
+            "create procedure rest_r.public.p(n number) returns varchar language sql as 'begin return n; end'",
+        ):
+            cur.execute(sql)
+    schema = databases["rest_r"].schemas["public"]
+    functions, procedures = schema.user_defined_functions, schema.procedures
+
+    assert names(functions.iter()) == ["F", "F"]
+    fetched = functions["f(NUMBER)"].fetch()
+    assert (fetched.name, fetched.comment, fetched.is_table_function) == ("F", "it's", False)
+    assert [(a.name, a.datatype) for a in fetched.arguments] == [("X", "NUMBER")]
+    assert functions["f(varchar, int)"].fetch().is_table_function
+    assert names(procedures.iter()) == ["P"]
+    assert procedures["p(NUMBER)"].fetch().execute_as == "OWNER"
+
+    with pytest.raises(NotFoundError):
+        functions["f(DATE)"].fetch()
+    functions["f(NUMBER)"].drop()
+    assert names(functions.iter()) == ["F"]
+    procedures["p(NUMBER)"].drop()
+    with pytest.raises(NotFoundError):
+        procedures["p(NUMBER)"].drop()
+    procedures["p(NUMBER)"].drop(if_exists=True)
+
+
+def test_a_routine_that_cannot_be_shown_is_not_missing(databases, conn):
+    databases.create(Database(name="rest_s"))
+    with conn.cursor() as cur:
+        cur.execute(
+            "create function rest_s.public.no_handler(x int) returns int"
+            " language python runtime_version = '3.11' as 'x'"
+        )
+    functions = databases["rest_s"].schemas["public"].user_defined_functions
+    assert names(functions.iter()) == []
+    # A client that hears "missing" would make it again.
+    with pytest.raises(APIError) as shown:
+        functions["no_handler(int)"].fetch()
+    assert shown.value.status == 400 and "SNOWMOCK-0001" in shown.value.body
+    with pytest.raises(NotFoundError):
+        functions["no_handler(varchar)"].fetch()
+    # It can still be dropped.
+    functions["no_handler(int)"].drop()
+    with pytest.raises(NotFoundError):
+        functions["no_handler(int)"].fetch()
 
 
 def test_stages(databases):

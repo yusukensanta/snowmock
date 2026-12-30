@@ -668,6 +668,193 @@ fn a_finalizer_has_the_root_of_that_name() {
     );
 }
 
+/// The recorded functions or procedures of one schema, without the fields that
+/// snowmock keeps nothing for.
+fn routines_as_recorded(what: &str, statements: &[&str], recorded: &str) {
+    let (svc, token) = session();
+    for sql in ["create database rec_db"].iter().chain(statements) {
+        svc.execute(&token, sql).unwrap();
+    }
+    let sql = format!("show as resource {what} in schema rec_db.public");
+    let got = resources(&svc, &token, &sql);
+    let recorded: Vec<Map<String, Json>> = recorded
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(got.len(), recorded.len());
+    for (got, mut recorded) in got.into_iter().zip(recorded) {
+        for field in ["log_level", "trace_level"] {
+            assert!(
+                recorded.remove(field).is_some() && !got.contains_key(field),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            recorded.keys().collect::<Vec<_>>()
+        );
+        for (field, value) in &recorded {
+            // The time and the role are the run's.
+            if !["created_on", "owner"].contains(&field.as_str()) {
+                assert_eq!(&got[field], value, "{field} of {}", recorded["name"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn procedures_have_the_recorded_fields() {
+    routines_as_recorded(
+        "procedures",
+        &[
+            "create procedure rec_db.public.jp(x float) returns float language javascript strict
+                 as 'return X;'",
+            "create procedure rec_db.public.p(n number(10,2), b boolean default TRUE)
+                 returns varchar not null language sql execute as caller as 'begin return ''ok''; end'",
+            r#"create procedure rec_db.public."lower"() returns table (a number) language sql strict
+                 comment = 'c' as 'declare r resultset default (select 1 a); begin return table(r); end'"#,
+        ],
+        include_str!("../recorded_resources/procedures.jsonl"),
+    );
+}
+
+#[test]
+fn user_functions_have_the_recorded_fields() {
+    routines_as_recorded(
+        "user functions",
+        &[
+            "create function rec_db.public.f(x number, y varchar default 'a') returns varchar
+                 comment = 'it''s' as 'y || x'",
+            r#"create secure function rec_db.public.t() returns table (a number, "b c" varchar(5))
+                 language sql immutable as 'select 1, ''x'''"#,
+        ],
+        include_str!("../recorded_resources/user_functions.jsonl"),
+    );
+}
+
+/// Each overload is its own object; a language that isn't SQL says what runs it.
+#[test]
+fn overloads_and_another_language() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create function f(x int) returns int as 'x'",
+        "create function f(x varchar) returns varchar language python runtime_version = '3.11'
+             packages = ('numpy') handler = 'g' as 'def g(x): return x'",
+        "create procedure r() returns int language sql execute as restricted caller
+             as 'begin return 1; end'",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource user functions in schema d.public",
+    );
+    let types: Vec<&Json> = got.iter().map(|f| &f["arguments"][0]["datatype"]).collect();
+    assert_eq!(types, [&Json::from("NUMBER"), &Json::from("VARCHAR")]);
+    assert_eq!(
+        got[1]["language_config"],
+        serde_json::json!({"language": "PYTHON", "runtime_version": "3.11",
+            "called_on_null_input": true, "is_volatile": true, "packages": ["numpy"],
+            "handler": "g"})
+    );
+    // Neither of the two values that the API has.
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource procedures in schema d.public",
+    );
+    assert!(!got[0].contains_key("execute_as"));
+}
+
+#[test]
+fn a_column_of_a_structured_type_is_one_column() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create function f() returns table (o object(a varchar, b number), b int) as 'select 1, 2'",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource user functions in schema d.public",
+    );
+    let columns = got[0]["return_type"]["column_list"].as_array().unwrap();
+    let names: Vec<&Json> = columns.iter().map(|c| &c["name"]).collect();
+    assert_eq!(names, [&Json::from("O"), &Json::from("B")]);
+    assert_eq!(columns[1]["datatype"], "NUMBER");
+}
+
+/// The API's clients refuse a whole listing for one of these, so it isn't in it.
+#[test]
+fn a_routine_without_what_its_language_needs_is_not_listed() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create function good() returns int as '1'",
+        "create function no_version(x int) returns int language java handler = 'A.f' as 'x'",
+        "create function no_handler() returns int language python runtime_version = '3.11' as 'x'",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    // A statement runs on a thread of its own, so only the subscriber of the
+    // whole process sees what it logs.
+    let warnings = Warnings::default();
+    tracing::subscriber::set_global_default(warnings.clone()).unwrap();
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource user functions in schema d.public",
+    );
+    let names: Vec<&Json> = got.iter().map(|f| &f["name"]).collect();
+    assert_eq!(names, [&Json::from("GOOD")]);
+    // One warning each, with the name and nothing of the body.
+    // Other tests of this process warn too.
+    let warned = warnings.0.lock().unwrap();
+    let warned: Vec<&String> = warned
+        .iter()
+        .filter(|w| w.contains("D.PUBLIC.NO_"))
+        .collect();
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    for (warning, name) in warned.iter().zip(["NO_HANDLER", "NO_VERSION"]) {
+        assert!(warning.contains(&format!("D.PUBLIC.{name}")), "{warning}");
+        assert!(!warning.contains("A.f"), "{warning}");
+    }
+}
+
+/// The fields of each event, as one text.
+#[derive(Default, Clone)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 = format!("{} {}={value:?}", self.0, field.name());
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().unwrap().push(text.0);
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[test]
 fn what_is_not_served_is_refused() {
     let (svc, token) = session();

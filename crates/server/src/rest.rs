@@ -35,6 +35,8 @@ pub(crate) enum Kind {
     View,
     Stage,
     Task,
+    Procedure,
+    Function,
 }
 
 impl Kind {
@@ -49,6 +51,8 @@ impl Kind {
             "views" => Self::View,
             "stages" => Self::Stage,
             "tasks" => Self::Task,
+            "procedures" => Self::Procedure,
+            "user-defined-functions" => Self::Function,
             _ => return None,
         })
     }
@@ -58,7 +62,12 @@ impl Kind {
         match self {
             Self::Database | Self::Warehouse | Self::Role => 0,
             Self::Schema => 1,
-            Self::Table | Self::View | Self::Stage | Self::Task => 2,
+            Self::Table
+            | Self::View
+            | Self::Stage
+            | Self::Task
+            | Self::Procedure
+            | Self::Function => 2,
         }
     }
 
@@ -72,6 +81,8 @@ impl Kind {
             Self::View => "VIEW",
             Self::Stage => "STAGE",
             Self::Task => "TASK",
+            Self::Procedure => "PROCEDURE",
+            Self::Function => "FUNCTION",
         }
     }
 }
@@ -109,6 +120,26 @@ fn one(kind: Kind, names: &[&&str]) -> Option<Resource> {
         .map(|names| Resource::One(kind, names))
 }
 
+/// The one function or procedure that `<name>(<type>, ...)` names, written
+/// again from what was read, so that only a name and types go into a statement.
+fn routine(kind: Kind, database: &str, schema: &str, reference: &str) -> Option<Resource> {
+    let (name, types) = snowmock_sql::routine_reference(reference)?;
+    let [name] = name.0.as_slice() else {
+        return None;
+    };
+    // What is read as types can hold a string, which would not be written back.
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_ ,()".contains(c);
+    if !types.chars().all(plain) {
+        return None;
+    }
+    let name = format!("\"{}\"{types}", name.replace('"', "\"\""));
+    let above = [database, schema].map(|n| is_identifier(n).then(|| n.to_string()));
+    let [Some(database), Some(schema)] = above else {
+        return None;
+    };
+    Some(Resource::One(kind, vec![database, schema, name]))
+}
+
 pub(crate) fn resource(path: &str) -> Option<Resource> {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     let (plural, above): (&str, Vec<&str>) = match parts.as_slice() {
@@ -128,6 +159,24 @@ pub(crate) fn resource(path: &str) -> Option<Resource> {
         ["databases", database, "schemas", schema, "tasks", task] => {
             return one(Kind::Task, &[database, schema, task]);
         }
+        [
+            "databases",
+            database,
+            "schemas",
+            schema,
+            "procedures",
+            reference,
+        ] => {
+            return routine(Kind::Procedure, database, schema, reference);
+        }
+        [
+            "databases",
+            database,
+            "schemas",
+            schema,
+            "user-defined-functions",
+            reference,
+        ] => return routine(Kind::Function, database, schema, reference),
         ["databases", database, "schemas", schema, "views", view] => {
             return one(Kind::View, &[database, schema, view]);
         }
@@ -555,6 +604,10 @@ fn statement(
         // The data retention of a database or a schema is refused: the SQL
         // doesn't keep it.
         Kind::Database | Kind::Role => {}
+        // `post` answers `404` before this.
+        Kind::Procedure | Kind::Function => {
+            return Err(SfError::not_supported("making a function or a procedure"));
+        }
         Kind::Stage => {
             // `snowflake.core` sends the kind with every stage.
             match fields.text("kind")?.as_deref() {
@@ -686,7 +739,9 @@ pub(crate) async fn get(
             | Kind::Table
             | Kind::View
             | Kind::Stage
-            | Kind::Task),
+            | Kind::Task
+            | Kind::Procedure
+            | Kind::Function),
             above,
         )) => return rest_objects::list(state, token, kind, &above, parameters).await,
         Some(Resource::Collection(kind, above)) => (kind, above),
@@ -762,8 +817,10 @@ pub(crate) async fn post(
     };
     // What is not served is `404` whatever its parameters say, as `:execute`
     // of a task with its `retryLast`.
-    let served =
-        matches!(resource(&path), Some(Resource::Collection(..))) || action(&path, None).is_some();
+    // No function or procedure is made here.
+    let served = matches!(resource(&path), Some(Resource::Collection(kind, _))
+        if !matches!(kind, Kind::Procedure | Kind::Function))
+        || action(&path, None).is_some();
     if !served {
         return not_found(&path);
     }
@@ -864,6 +921,33 @@ mod tests {
         assert!(action("warehouses/w:abort", Some("x")).is_none());
         for none in ["warehouses/w", "warehouses/w:abort", "warehouses/\"a:use\""] {
             assert!(action(none, None).is_none(), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_routine_is_named_with_its_argument_types() {
+        let at = |path: &str| resource(&format!("databases/d/schemas/s/{path}"));
+        let one = |kind, name: &str| {
+            let names = ["d", "s", name].map(str::to_string).to_vec();
+            Some(Resource::One(kind, names))
+        };
+        assert_eq!(
+            at("procedures/p(int, varchar)"),
+            one(Kind::Procedure, "\"P\"(NUMBER, VARCHAR)")
+        );
+        assert_eq!(
+            at("user-defined-functions/\"a b\"()"),
+            one(Kind::Function, "\"a b\"()")
+        );
+        for none in [
+            "procedures/p",
+            "procedures/x.p()",
+            "procedures/p(int); drop database d",
+            "procedures/p(int) as 'x'",
+            "procedures/p('a''); drop database d --')",
+            "functions/f()",
+        ] {
+            assert_eq!(at(none), None, "{none}");
         }
     }
 

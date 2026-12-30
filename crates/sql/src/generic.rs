@@ -653,6 +653,39 @@ pub fn unwritten_routine_clause(definition: &str) -> Option<String> {
     routine_details(Cursor::new(&tokens, &spans, definition)).unwritten
 }
 
+/// Whether the stored text of a function or procedure says `NOT NULL` of what
+/// it returns, which no fact keeps.
+#[must_use]
+pub fn returns_not_null(definition: &str) -> bool {
+    let Some((tokens, spans)) = spanned(definition) else {
+        return false;
+    };
+    let mut c = Cursor::new(&tokens, &spans, definition);
+    // The arguments, whose defaults could hold any word.
+    if c.peek() == Some(&Token::LParen) && c.group_text().is_err() {
+        return false;
+    }
+    while let Some(token) = c.peek() {
+        if c.eat(&["RETURNS", "NULL"]) {
+            continue;
+        }
+        if c.eat(&["RETURNS"]) {
+            c.pos += 1;
+            type_words(&mut c, &mut String::new());
+            if c.peek() == Some(&Token::LParen) && c.group_text().is_err() {
+                return false;
+            }
+            type_words(&mut c, &mut String::new());
+            return c.eat(&["NOT", "NULL"]);
+        }
+        if matches!(token, Token::Word(w) if w.value.eq_ignore_ascii_case("AS")) {
+            break;
+        }
+        c.pos += 1;
+    }
+    false
+}
+
 /// `[<database>.][<schema>.]<name>(<type>, ...)`, as `GET_DDL` takes a function
 /// or procedure: the name and its signature. `None` for anything else, also a
 /// type with a precision or length, which matches none (recorded 2026-12-27).
@@ -1909,13 +1942,19 @@ fn show_as_resource(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     }
     // Looked at before the text is compiled again: with anything else here it
     // could be this form once more, one compile inside the other without end.
-    if !matches!(
-        c.word_at(2).as_deref(),
-        Some("DATABASES" | "SCHEMAS" | "TABLES" | "VIEWS" | "STAGES" | "TASKS" | "WAREHOUSES")
-    ) {
+    let served = match c.word_at(2).as_deref() {
+        Some(
+            "DATABASES" | "SCHEMAS" | "TABLES" | "VIEWS" | "STAGES" | "TASKS" | "WAREHOUSES"
+            | "PROCEDURES",
+        ) => true,
+        // Only the user's own: Snowflake's aren't listed here.
+        Some("USER") => c.word_at(3).as_deref() == Some("FUNCTIONS"),
+        _ => false,
+    };
+    if !served {
         return Some(Err(SfError::not_supported(
-            "SHOW AS RESOURCE of anything but DATABASES, SCHEMAS, TABLES, VIEWS, STAGES, TASKS \
-             and WAREHOUSES",
+            "SHOW AS RESOURCE of anything but DATABASES, SCHEMAS, TABLES, VIEWS, STAGES, TASKS, \
+             WAREHOUSES, PROCEDURES and USER FUNCTIONS",
         )));
     }
     let mut rest = c.text.to_string();

@@ -30,7 +30,11 @@ pub(crate) fn flag(name: &str, value: &str) -> SfResult<bool> {
 
 /// `SHOW AS RESOURCE …`, with the clauses before and after its `IN`.
 fn show(kind: Kind, above: &[String], like: &str, rest: &str) -> String {
-    let what = kind.keyword();
+    // Snowflake's own functions aren't listed.
+    let what = match kind {
+        Kind::Function => "USER FUNCTION",
+        _ => kind.keyword(),
+    };
     let within = match above {
         [] => String::new(),
         [database] => format!(" IN DATABASE {database}"),
@@ -125,6 +129,9 @@ pub(crate) async fn fetch(
     let Some((name, above)) = names.split_last() else {
         return failure(&SfError::internal("a path without a name"), None);
     };
+    if matches!(kind, Kind::Procedure | Kind::Function) {
+        return fetch_routine(state, token, kind, above, name).await;
+    }
     let wanted = match name.strip_prefix('"') {
         Some(quoted) => quoted
             .strip_suffix('"')
@@ -155,6 +162,60 @@ pub(crate) async fn fetch(
     }
 }
 
+/// `GET` of one function or procedure: of those with the name, the one whose
+/// arguments have the types of `reference`.
+async fn fetch_routine(
+    state: AppState,
+    token: String,
+    kind: Kind,
+    above: &[String],
+    reference: &str,
+) -> Response {
+    let Some((name, types)) = snowmock_sql::routine_reference(reference) else {
+        return failure(&SfError::internal("a path without its types"), None);
+    };
+    let name = name.last();
+    let first = format!(" STARTS WITH {}", literal(name));
+    let resources = show(kind, above, "", &first);
+    let listed = match objects(state.clone(), token.clone(), resources).await {
+        Ok(listed) => listed,
+        Err(response) => return response,
+    };
+    let is_wanted = |object: &String| {
+        serde_json::from_str::<serde_json::Value>(object).is_ok_and(|object| {
+            let listed = object["arguments"].as_array().map(|arguments| {
+                let types = arguments.iter().filter_map(|a| a["datatype"].as_str());
+                format!("({})", types.collect::<Vec<_>>().join(", "))
+            });
+            let same = object["name"] == name || object["name"] == format!("\"{name}\"");
+            same && listed.as_ref() == Some(&types)
+        })
+    };
+    if let Some(object) = listed.into_iter().find(is_wanted) {
+        return answer(object);
+    }
+    // One that the listing leaves out is there all the same: a client that is
+    // told it is missing would make it again.
+    let what = called(kind);
+    let shown = show(kind, above, "", &first).replacen("SHOW AS RESOURCE", "SHOW", 1);
+    let out = match run(state, token, shown).await {
+        Ok(out) => out,
+        Err(e) => return failure(&e.error, e.query_id.as_deref()),
+    };
+    let start = format!("{name}{types} RETURN");
+    let at = out.columns.iter().position(|c| c.name == "arguments");
+    let there = at.is_some_and(|at| {
+        let mut listed = out.rows.iter().filter_map(|row| row.get(at).and_then(text));
+        listed.any(|arguments| arguments.replace("DEFAULT ", "").starts_with(&start))
+    });
+    if there {
+        let what = format!("showing the {what} '{name}{types}' over the REST API");
+        return failure(&SfError::not_supported(what), None);
+    }
+    let message = format!("SQL compilation error:\n{what} '{name}{types}' does not exist.");
+    failure(&SfError::new("002003", "02000", message), None)
+}
+
 /// The `DROP` of one object; `object` is its keyword and name.
 fn drop_statement(object: (&str, &str), mut parameters: Parameters) -> SfResult<String> {
     let mut given = |key: &str| {
@@ -165,8 +226,9 @@ fn drop_statement(object: (&str, &str), mut parameters: Parameters) -> SfResult<
     let if_exists = if given("ifExists")? { "IF EXISTS " } else { "" };
     let (keyword, name) = object;
     let restrict = if given("restrict")? { " RESTRICT" } else { "" };
-    // `DROP WAREHOUSE` and `DROP TASK` have no such word.
-    if ["WAREHOUSE", "TASK"].contains(&keyword) && !restrict.is_empty() {
+    // These `DROP`s have no such word.
+    let unrestricted = ["WAREHOUSE", "TASK", "PROCEDURE", "FUNCTION"];
+    if unrestricted.contains(&keyword) && !restrict.is_empty() {
         return Err(SfError::not_supported("the parameter restrict=true"));
     }
     match parameters.keys().next() {
