@@ -20,9 +20,10 @@
 //! element (`INDEX`, and `[i]` in `PATH`) but the places that hold a SQL NULL,
 //! an object one for each attribute (`KEY`, and the key in `PATH`), anything
 //! else none, except that a `RECURSIVE` one gives a row for a scalar where it
-//! starts (recorded 2026-12-30). `OUTER` gives one row where there would be none: with `PATH` and
-//! `THIS` for an empty array or object, all NULL but for `SEQ` otherwise.
-//! `RECURSIVE` follows each element that is an array or object, depth first.
+//! starts (recorded 2026-12-30). `OUTER` gives one row where there would be
+//! none: with `PATH` and `THIS` for an empty array or object, all NULL but for
+//! `SEQ` otherwise. `RECURSIVE` follows each element that is an array or
+//! object, depth first.
 //! `MODE` limits the rows to those of objects or of arrays.
 
 use std::sync::Arc;
