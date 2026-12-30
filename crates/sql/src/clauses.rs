@@ -74,6 +74,26 @@ enum Quotes {
     LostInPolicy,
 }
 
+/// The kind of a single mark, with `squares` the number of square brackets that are
+/// open. One that closes none is a mark like others.
+fn kind_of_mark(mark: u8, squares: &mut usize) -> Kind {
+    match mark {
+        b'(' => Kind::Open,
+        b')' => Kind::Close,
+        b'[' => {
+            *squares += 1;
+            Kind::Open
+        }
+        b']' if *squares > 0 => {
+            *squares -= 1;
+            Kind::Close
+        }
+        b',' => Kind::Comma,
+        b';' => Kind::Semicolon,
+        _ => Kind::Other,
+    }
+}
+
 /// The tokens of `text` without its comments.
 fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
     let bytes = text.as_bytes();
@@ -83,7 +103,6 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
         found.map_or(bytes.len(), |i| from + i + mark.len())
     };
     let mut out: Vec<Token> = Vec::new();
-    // The square brackets that are open. One that closes none is a mark like others.
     let mut squares = 0_usize;
     let mut at = 0;
     while at < bytes.len() {
@@ -164,21 +183,7 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
             }
             b => {
                 at += 1;
-                match b {
-                    b'(' => Kind::Open,
-                    b')' => Kind::Close,
-                    b'[' => {
-                        squares += 1;
-                        Kind::Open
-                    }
-                    b']' if squares > 0 => {
-                        squares -= 1;
-                        Kind::Close
-                    }
-                    b',' => Kind::Comma,
-                    b';' => Kind::Semicolon,
-                    _ => Kind::Other,
-                }
+                kind_of_mark(b, &mut squares)
             }
         };
         out.push(Token { kind, from, to: at });

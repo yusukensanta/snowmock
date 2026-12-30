@@ -1323,6 +1323,9 @@ struct Key {
     of_statement: bool,
 }
 
+/// The places to replace, and with what.
+type Found = Vec<(Range<usize>, &'static str)>;
+
 /// How deep the brackets of a joined part are read. It keeps the time in bounds where
 /// each bracket holds another key.
 const DEEPEST: usize = 100;
@@ -1344,13 +1347,9 @@ fn lettered(text: &str, code: &[&Token], at: usize) -> Option<Range<usize>> {
 
 /// The strings in what `||` can join at `at`, such as `'…'`, `:v`, `v::string`,
 /// `f('…')` or `(…)`, and the index behind it.
-fn joined_part(
-    text: &str,
-    code: &[&Token],
-    mut at: usize,
-) -> Option<(Vec<(Range<usize>, &'static str)>, usize)> {
+fn joined_part(text: &str, code: &[&Token], mut at: usize) -> Option<(Found, usize)> {
     let is = |i: usize, mark: &str| is_mark(text, code, i, mark);
-    let mut found = Vec::new();
+    let mut found = Found::new();
     // The mark of a variable: `:v`.
     at += usize::from(is(at, ":"));
     let mut depth = 0;
@@ -1390,12 +1389,7 @@ fn joined_part(
 
 /// Adds the strings that `||` joins to a value, from the token `at` on, and gives the
 /// index behind the last part. What else is joined, such as a variable, stays.
-fn joined_to(
-    text: &str,
-    code: &[&Token],
-    mut at: usize,
-    found: &mut Vec<(Range<usize>, &'static str)>,
-) -> usize {
+fn joined_to(text: &str, code: &[&Token], mut at: usize, found: &mut Found) -> usize {
     while is_mark(text, code, at, "|") && is_mark(text, code, at + 1, "|") {
         let Some((strings, end)) = joined_part(text, code, at + 2) else {
             break;
@@ -2093,7 +2087,7 @@ mod tests {
         hides(&redact_for_log(&block));
         // Brackets that hold brackets are read once and again only so deep.
         let deep = format!("{set} f({}", "password = f(".repeat(50_000));
-        assert!(redact(&deep) == deep);
+        assert_eq!(redact(&deep), deep);
         // What v0.22.0 kept of one.
         let kept = format!("as alter user u set password = '********'||'{b}'");
         assert_eq!(
