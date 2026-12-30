@@ -93,6 +93,7 @@ mod like_escape;
 mod limits;
 mod list_cells;
 mod literal;
+mod literal_digits;
 pub mod load;
 mod long;
 mod ltz;
@@ -1580,6 +1581,7 @@ fn passes(
     types: &[DataType],
 ) -> datafusion::error::Result<datafusion::logical_expr::LogicalPlan> {
     set_cells::strip(plan)
+        .and_then(literal_digits::plain)
         // Before the scalar subqueries are looked over, to be one of them.
         .and_then(all_of_one::rewrite)
         .and_then(scalar_subqueries::planned)

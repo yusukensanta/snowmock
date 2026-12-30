@@ -21,7 +21,6 @@ GREATEST_IGNORE_NULLS(m, 'a') => ["a","a","a"] VARCHAR(16777216)[LOB]
 GREATEST_IGNORE_NULLS(m, m) => ["-","-","-"] VARCHAR(16777216)[LOB]
 GREATEST_IGNORE_NULLS(u, 'a') => ["ab","a","a"] VARCHAR(5)[LOB]
 LEAST_IGNORE_NULLS(1) => ["1","1","1"] NUMBER(1,0)[SB1]
-snowmock: ["1","1","1"] NUMBER(38,0)
 LEAST_IGNORE_NULLS(1e0, 2.50) => ["1.0","1.0","1.0"] NUMBER(2,1)[SB1]
 LEAST_IGNORE_NULLS(NULL, '2024-01-01'::DATE, t) => ["2024-01-01 00:00:00.000","2024-01-01 00:00:00.000","1970-01-01 00:00:00.000"] TIMESTAMP_NTZ(9)[SB16]
 LEAST_IGNORE_NULLS(d, 1) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter '1' of type [NUMBER(1,0)] into expected type [DATE]

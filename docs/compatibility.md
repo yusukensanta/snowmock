@@ -90,6 +90,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
 - `NaN` from float arithmetic is the one `NaN`; up to v0.14.13 `GROUP BY`, `DISTINCT`, joins and `ORDER BY` saw two (#794).
 - `PERCENTILE_CONT` works over a partition (#621).
+- **Changed** (recorded 2026-12-30, #291): an integer literal in `GREATEST` and `LEAST` counts by its digits beside other literals and `NUMBER` columns, so `GREATEST(1, 2)` is `NUMBER(1,0)` where up to v0.23.0 it was `NUMBER(38,0)`. A table made from it by `CREATE TABLE … AS SELECT` has that type, and a larger later write fails with `100046`, as on Snowflake. An `UNPIVOT` of two such columns of different digits, such as `GREATEST(1, 2)` and `GREATEST(1, 100)`, is `001090` (#291).
 - `NTILE` takes any constant number ([functions](internals/functions.md)). An `n` that is read from a row, or a subquery, fails here, and 2^63 or more runs here, where Snowflake fails with `100038` (#291).
 - A percentile of `PERCENTILE_CONT` or `PERCENTILE_DISC` that isn't a written constant, such as `0.5::NUMBER(2,1)`, `'0.5'` or `0.1 + 0.4`, fails with `001015` as on Snowflake (#621).
 - `SYSTEM$TYPEOF` gives the type snowmock gives the expression, without Snowflake's storage tag except `[LOB]`, `[DOUBLE]` and, for dates, times and timestamps, `[SBn]` (#1362); take `SPLIT_PART(…, '[', 1)` to compare ([functions](internals/functions.md), #930).

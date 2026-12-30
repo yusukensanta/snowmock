@@ -39,6 +39,7 @@ use crate::date_compare;
 use crate::format_funcs;
 use crate::iff::{self, Branch};
 use crate::lazy;
+use crate::literal_digits;
 use crate::ltz;
 use crate::widths::{self, Rule, Width};
 
@@ -285,6 +286,8 @@ impl Planner {
             for a in &mut expr.args {
                 *a = cast(a.clone(), ty.clone());
             }
+        } else if expr.func.name() != "nullif" && number_type(&expr.args, schema)?.is_some() {
+            literal_digits::counted(&mut expr.args, schema)?;
         }
         // A time or timestamp has the scale of the widest argument,
         // `NULLIF` that of its first (recorded 2026-12-26, #840).

@@ -61,7 +61,7 @@ P NUMBER(18,0) null
 R NUMBER(18,0) null
 T NUMBER(18,0) null
 U NUMBER(18,0) null
-V NUMBER(20,0) null
+V NUMBER(18,0) null
 W NUMBER(16,8) null
 
 > create table ~u as select count(*) a from ~n union all select 1.5
