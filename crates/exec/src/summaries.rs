@@ -536,9 +536,9 @@ impl Group {
     }
 
     /// Each value's distance from the mean, all in one unit, and for numbers of
-    /// scale `s` the variance in that unit as Snowflake rounds it. Numbers have
-    /// the mean as `AVG` gives it too ([`rounded_mean`]), which shows in a shape
-    /// of a few values.
+    /// scale `s` the variance in that unit as Snowflake rounds it. Whole numbers
+    /// have the mean as `AVG` gives it too ([`rounded_mean`]), which shows in a
+    /// shape of a few values.
     fn distances(&self) -> Result<(Vec<f64>, Option<f64>)> {
         let values = self.owned()?;
         let DataType::Decimal128(_, scale) = self.ty else {
@@ -571,8 +571,7 @@ impl Group {
             rounded_mean(sum, n, scale, self.window)
         };
         let (far, unit) = if let Some((mean, places)) = mean {
-            let finer = i256::from_i128(10)
-                .wrapping_pow(u32::try_from(places - i32::from(scale)).unwrap_or(0));
+            let finer = i256::from_i128(10).wrapping_pow(u32::try_from(places).unwrap_or(0));
             let far = values
                 .iter()
                 .map(|v| float(v.wrapping_mul(finer).wrapping_sub(mean)));
@@ -689,22 +688,17 @@ fn rounded_variance(far: &[i256], scale: i8) -> Option<(i256, i32)> {
     Some((rounded, i32::from(places)))
 }
 
-/// The mean of `count` values of `scale` places that add up to `sum`, at the
-/// places that Snowflake's `AVG` has, and how many those are: rounded half away
-/// from zero, but cut in a `window` (recorded 2026-12-30). `None` above 8 places,
-/// where Snowflake fails for values that are close together and what it computes
-/// isn't known.
+/// The mean of `count` whole numbers that add up to `sum`, at the places that
+/// Snowflake's `AVG` has, and how many those are: rounded half away from zero,
+/// but cut in a `window` (recorded 2026-12-30). `None` for numbers with places:
+/// the rounded mean alone doesn't give Snowflake's answer for those that are
+/// close together.
 fn rounded_mean(sum: i256, count: i256, scale: i8, window: bool) -> Option<(i256, i32)> {
-    if scale > 8 {
+    if scale != 0 {
         return None;
     }
-    let places = if window {
-        scale + 3
-    } else {
-        (scale + 6).min(12)
-    };
-    let finer = i256::from_i128(10).checked_pow(u32::try_from(places - scale).ok()?)?;
-    let mut numerator = sum.checked_mul(finer)?;
+    let places: u8 = if window { 3 } else { 6 };
+    let mut numerator = sum.checked_mul(i256::from_i128(10).checked_pow(places.into())?)?;
     if !window {
         // Half a unit goes away from zero.
         let half = count.checked_div(i256::from_i128(2))?;
@@ -714,7 +708,7 @@ fn rounded_mean(sum: i256, count: i256, scale: i8, window: bool) -> Option<(i256
             numerator.checked_add(half)?
         };
     }
-    Some((numerator.checked_div(count)?, i32::from(places)))
+    Some((numerator.checked_div(count)?, places.into()))
 }
 
 /// A value as an element of an array, and where it stands among others.
