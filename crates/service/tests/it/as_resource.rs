@@ -800,18 +800,24 @@ fn a_routine_without_what_its_language_needs_is_not_listed() {
     ] {
         svc.execute(&token, sql).unwrap();
     }
-    let warnings = Arc::new(Warnings::default());
-    let got = tracing::subscriber::with_default(Arc::clone(&warnings), || {
-        resources(
-            &svc,
-            &token,
-            "show as resource user functions in schema d.public",
-        )
-    });
+    // A statement runs on a thread of its own, so only the subscriber of the
+    // whole process sees what it logs.
+    let warnings = Warnings::default();
+    tracing::subscriber::set_global_default(warnings.clone()).unwrap();
+    let got = resources(
+        &svc,
+        &token,
+        "show as resource user functions in schema d.public",
+    );
     let names: Vec<&Json> = got.iter().map(|f| &f["name"]).collect();
     assert_eq!(names, [&Json::from("GOOD")]);
     // One warning each, with the name and nothing of the body.
+    // Other tests of this process warn too.
     let warned = warnings.0.lock().unwrap();
+    let warned: Vec<&String> = warned
+        .iter()
+        .filter(|w| w.contains("D.PUBLIC.NO_"))
+        .collect();
     assert_eq!(warned.len(), 2, "{warned:?}");
     for (warning, name) in warned.iter().zip(["NO_HANDLER", "NO_VERSION"]) {
         assert!(warning.contains(&format!("D.PUBLIC.{name}")), "{warning}");
@@ -820,8 +826,8 @@ fn a_routine_without_what_its_language_needs_is_not_listed() {
 }
 
 /// The fields of each event, as one text.
-#[derive(Default)]
-struct Warnings(std::sync::Mutex<Vec<String>>);
+#[derive(Default, Clone)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Warnings {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
