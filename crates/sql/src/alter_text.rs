@@ -75,15 +75,34 @@ const ACTIONS: &[&str] = &[
 
 /// Refuses an `ALTER` of `ty` whose first word behind the name begins no action, or that
 /// has none. A word that only other types have is taken.
-pub(crate) fn check_action(c: &Cursor<'_>, ty: &ObjectType, name: &ObjName) -> SfResult<()> {
+pub(crate) fn check_action(mut c: Cursor<'_>, ty: &ObjectType, name: &ObjName) -> SfResult<()> {
     let is_action = |word: &str| ACTIONS.contains(&word);
     // A user and a warehouse can have no name there: `ALTER WAREHOUSE SUSPEND`.
     if name.0.len() == 1 && is_action(name.last()) {
         return Ok(());
     }
     // Taken without one (recorded 2026-12-30).
-    if ty.name == "RESOURCE MONITOR" && at_end(c) {
+    if ty.name == "RESOURCE MONITOR" && at_end(&c) {
         return Ok(());
+    }
+    // Only a refresh can have several (recorded 2026-12-30).
+    if ty.name == "DYNAMIC TABLE" && c.peek() == Some(&Token::Comma) {
+        while c.peek() == Some(&Token::Comma) {
+            c.next();
+            crate::generic::name(&mut c, 3)?;
+        }
+        return if c.eat(&["REFRESH"]) {
+            Ok(())
+        } else {
+            Err(c.unexpected())
+        };
+    }
+    // `SNAPSHOT POLICY p` is no type here, so it is read as a snapshot named `POLICY`.
+    if ty.name == "SNAPSHOT" && name.0.len() == 1 && name.last() == "POLICY" && !at_end(&c) {
+        let own = c.word_at(0).is_some_and(|word| is_action(&word));
+        if !own {
+            crate::generic::name(&mut c, 3)?;
+        }
     }
     match c.word_at(0) {
         Some(word) if is_action(&word) => Ok(()),
@@ -532,7 +551,18 @@ mod tests {
                 );
             }
         }
-        assert_eq!(answer("function n(int)", "foo"), "001003");
+        for statement in [
+            "function n(int) foo",
+            "dynamic table a, b foo",
+            "dynamic table a, b suspend",
+            "dynamic table a,",
+            "stage a, b refresh",
+            "task a, b resume",
+            "snapshot policy p foo",
+            "snapshot policy",
+        ] {
+            assert_eq!(answer(statement, ""), "001003", "{statement}");
+        }
         for statement in [
             "resource monitor n",
             "warehouse suspend",
@@ -546,6 +576,10 @@ mod tests {
             "model m version v set comment = 'c'",
             "external table e add partition (a = 'x') location 'y'",
             "share s add accounts = a",
+            "dynamic table a, d.s.b refresh copy session",
+            "dynamic table if exists a, b, c refresh",
+            "snapshot policy d.s.p set comment = 'x'",
+            "snapshot policy p unset comment",
             "connection c primary",
         ] {
             assert_eq!(answer(statement, ""), "ok", "{statement}");
