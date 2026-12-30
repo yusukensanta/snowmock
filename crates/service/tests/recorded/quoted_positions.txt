@@ -47,8 +47,7 @@ ok
 snowmock: ERR SNOWMOCK-0001
 
 > SELECT TRANSFORM([1, 2], "$1" -> "$1" * 10) AS a FROM (SELECT 100 x)
-[{"A":"[\n  10,\n  20\n]"}]
-snowmock: [{"A":"[
+[{"A":"[
   1.000000000000000e+01,
   2.000000000000000e+01
 ]"}]
@@ -60,11 +59,14 @@ snowmock: [{"A":"[
 [{"#multi-joined rows updated":0,"#rows updated":1}]
 
 > SELECT "$1" FROM (SELECT 1 AS "$1", 'a' k) PIVOT (SUM("$1") FOR k IN ('a'))
-ERR 904 42000 SQL compilation error: error line 1 at position 7
+[{"$1":1}]
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
 invalid identifier '$1'
 
 > SELECT "$1" FROM (~q a JOIN ~q b ON a.v = b.v) AS j
-ERR 904 42000 SQL compilation error: error line 1 at position 7
+ERR 989 42601 SQL compilation error:
+[TOK_JOIN] is not a valid FROM item
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
 invalid identifier '$1'
 
 > SELECT name, SUM(v) AS "$2" FROM ~q GROUP BY name HAVING "$2" > 5
