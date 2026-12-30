@@ -83,6 +83,7 @@ mod round_scale;
 mod routine_grants;
 mod row_counts;
 mod savepoints;
+mod schema_options;
 mod scripting;
 mod secrets_in_programs;
 mod set_literals;
