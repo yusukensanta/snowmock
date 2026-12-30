@@ -286,7 +286,7 @@ impl AggregateUDFImpl for Function {
 }
 
 /// The literal in `expr`, also one that was cast to the parameter's type.
-fn literal(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
+pub(crate) fn literal(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
     if let Some(literal) = expr.downcast_ref::<Literal>() {
         return Some(literal.value().clone());
     }
