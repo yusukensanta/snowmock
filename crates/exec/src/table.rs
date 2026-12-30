@@ -158,11 +158,7 @@ impl SnowTable {
     fn keep(&self, state: &dyn Session, filters: &[Expr]) -> Vec<bool> {
         let all = vec![true; self.partitions.len()];
         // A condition on a zone conversion, as bounds of the column (#302).
-        let filters: DfResult<Vec<Expr>> = filters
-            .iter()
-            .map(|f| ltz_pruning::bounded(f.clone(), &self.schema))
-            .collect::<DfResult<_>>();
-        let Ok(filters) = filters else {
+        let Ok(filters) = ltz_pruning::bounded(filters, &self.schema) else {
             return all;
         };
         let Ok(filters) = of_instants(&filters, &self.schema) else {

@@ -33,7 +33,12 @@ fn run(svc: &Service, token: &str, sql: &str) -> QueryOutcome {
 
 /// Zones whose clock changes at midnight, skips a day, or has an odd offset,
 /// each with the days around a change.
-const ZONES: [(&str, [&str; 3]); 6] = [
+const ZONES: [(&str, [&str; 3]); 7] = [
+    // Ahead of UTC by 19 minutes and 32 seconds until that day.
+    (
+        "Europe/Amsterdam",
+        ["1937-06-30", "1937-07-01", "1937-07-02"],
+    ),
     ("America/Havana", ["2024-11-02", "2024-11-03", "2024-11-04"]),
     (
         "America/Sao_Paulo",
@@ -103,6 +108,9 @@ fn a_condition_on_a_zone_conversion_drops_no_row() {
             format!("l::date between '{first}' and '{day}'"),
             format!("to_date(l) = '{day}'"),
             format!("l::date = '{first}' or l::date = '{last}'"),
+            format!("not (l::date = '{day}')"),
+            format!("not (l::date < '{day}') and l::date <= '{day}'"),
+            format!("l::date < '9999-12-31' and l::date > '{first}'"),
         ];
         for op in ["=", "<", "<=", ">", ">="] {
             for d in days {
@@ -174,10 +182,55 @@ fn a_condition_on_a_zone_conversion_prunes() {
         ),
         ("n::timestamp_ltz > '2024-05-20'::timestamp_ltz", 2),
         ("l::date = '2024-05-17' and n is not null", 1),
+        // A bound that the pruner can't hold leaves the rest to prune.
+        (
+            "(n is null and l::date < '9999-12-31') or l::date = '2024-05-17'",
+            1,
+        ),
         // The clock of this session is at 1970.
         ("n < current_timestamp()", 0),
     ] {
         let out = run(&svc, &token, &format!("select * from t where {filter}"));
         assert_eq!(out.scan.unwrap().partitions_scanned, scanned, "{filter}");
     }
+}
+
+#[test]
+fn a_statement_that_writes_changes_the_rows_that_a_query_finds() {
+    let (svc, token) = session();
+    run(
+        &svc,
+        &token,
+        "alter session set timezone = 'America/Havana'",
+    );
+    run(&svc, &token, "create table t(id int, l timestamp_ltz)");
+    for (id, at) in [
+        (1, "2024-11-02 23:30:00"),
+        (2, "2024-11-03 00:30:00"),
+        (3, "2024-11-03 23:30:00"),
+        (4, "2024-11-04 00:30:00"),
+    ] {
+        run(
+            &svc,
+            &token,
+            &format!("insert into t values ({id}, '{at}')"),
+        );
+    }
+    let ids = |filter: &str| {
+        let sql = format!("select id from t where {filter} order by id");
+        run(&svc, &token, &sql).rows
+    };
+    let day = "l::date = '2024-11-03'";
+    let found = ids(day);
+    assert_eq!(found, ids(&format!("iff({day}, 1, 0) = 1")));
+    assert_eq!(found.len(), 2);
+    run(
+        &svc,
+        &token,
+        &format!("update t set id = id + 10 where {day}"),
+    );
+    assert_eq!(ids("id > 10").len(), 2);
+    run(&svc, &token, &format!("delete from t where {day}"));
+    assert_eq!(ids("true"), ids("id in (1, 4)"));
+    assert_eq!(ids("true").len(), 2);
 }

@@ -29,25 +29,45 @@ const DAY: i128 = 86_400 * SECOND;
 const AROUND: i128 = 3 * DAY;
 const STEP: usize = 900 * SECOND as usize;
 const LONGEST_LIST: usize = 20;
+/// The conversions of one scan that get bounds: each asks the zone some
+/// hundreds of offsets, and generated filters can have thousands.
+const MOST: usize = 100;
 
-/// `filter` with each comparison of a zone conversion of a column of `schema`
+/// `filters` with each comparison of a zone conversion of a column of `schema`
 /// replaced by bounds of the column. Only sides of `AND`s and `OR`s are: what
-/// is put there is true wherever `filter` is, not equal to it.
-pub(crate) fn bounded(filter: Expr, schema: &Schema) -> Result<Expr> {
-    // The engine's walk, which a long chain of conditions doesn't overflow.
-    let walked = filter.transform_down(|e| {
-        Ok(match e {
-            Expr::BinaryExpr(ref b) if matches!(b.op, Operator::And | Operator::Or) => {
-                Transformed::no(e)
-            }
-            e => Transformed::new(bound(e, schema), true, TreeNodeRecursion::Jump),
-        })
+/// is put there is true wherever the filter is, not equal to it.
+pub(crate) fn bounded(filters: &[Expr], schema: &Schema) -> Result<Vec<Expr>> {
+    let mut left = MOST;
+    let bounded = filters.iter().map(|filter| {
+        // The engine's walk, which a long chain of conditions doesn't overflow.
+        let walked = filter.clone().transform_down(|e| {
+            Ok(match e {
+                Expr::BinaryExpr(ref b) if matches!(b.op, Operator::And | Operator::Or) => {
+                    Transformed::no(e)
+                }
+                e => Transformed::new(bound(e, schema, &mut left), true, TreeNodeRecursion::Jump),
+            })
+        });
+        walked.map(|t| t.data)
     });
-    walked.map(|t| t.data)
+    bounded.collect()
 }
 
 /// [`bounded`] for a condition that is no `AND` or `OR`.
-fn bound(filter: Expr, schema: &Schema) -> Expr {
+fn bound(filter: Expr, schema: &Schema, left: &mut usize) -> Expr {
+    let conversions = match &filter {
+        Expr::BinaryExpr(b) => [&b.left, &b.right]
+            .iter()
+            .filter(|side| ltz::zone_cast(side).is_some())
+            .count(),
+        Expr::Between(b) => usize::from(ltz::zone_cast(&b.expr).is_some()) * 2,
+        Expr::InList(i) if ltz::zone_cast(&i.expr).is_some() => i.list.len(),
+        _ => 0,
+    };
+    let Some(rest) = left.checked_sub(conversions) else {
+        return filter;
+    };
+    *left = rest;
     match filter {
         Expr::BinaryExpr(b) => {
             let swapped = b.op.swap();
@@ -165,7 +185,10 @@ fn kind(ty: &DataType) -> Option<Kind> {
 fn stored(nanos: i128, ty: &DataType) -> Option<Expr> {
     let value = match kind(ty)? {
         Kind::Date => ScalarValue::Date32(Some(i32::try_from(nanos.div_euclid(DAY)).ok()?)),
+        // The pruner's timestamps count in 64 bits, and a filter with a
+        // constant outside them is left out whole.
         kind => {
+            i64::try_from(nanos).ok()?;
             let far = || crate::ltz::wide("in a bound");
             let one = std::iter::once(Ok(Some(nanos)));
             let array = instants::column(kind == Kind::Ltz, one, far).ok()?;
