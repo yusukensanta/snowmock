@@ -1256,6 +1256,25 @@ pub fn first_word(sql: &str) -> Option<String> {
     }
 }
 
+/// Whether `sql` begins as `UPDATE`, `DELETE`, `MERGE` or `INSERT OVERWRITE`: it
+/// rewrites rows, and takes turns with the others that do so to the same table.
+#[must_use]
+pub fn changes_rows_of_a_table(sql: &str) -> bool {
+    let mut scanner = Scanner::new(sql);
+    let mut word = || match scanner.next() {
+        Ok(Some(Tok::Word {
+            text,
+            quoted: false,
+        })) => Some(text.to_ascii_uppercase()),
+        _ => None,
+    };
+    match word().as_deref() {
+        Some("UPDATE" | "DELETE" | "MERGE") => true,
+        Some("INSERT") => word().as_deref() == Some("OVERWRITE"),
+        _ => false,
+    }
+}
+
 /// Compiles a statement about staged files, or returns `None` when `sql` is
 /// not one.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
@@ -1836,6 +1855,36 @@ mod tests {
         ];
         for error in too_deep {
             assert!(error.to_string().contains("50 levels"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_words_tests {
+    use super::changes_rows_of_a_table;
+
+    #[test]
+    fn statements_that_rewrite_rows_are_known_by_their_first_words() {
+        for sql in [
+            "update t set a = 1",
+            "  -- why\n /* and */ DELETE from t",
+            "Merge into t using s on 1 when matched then delete",
+            "insert overwrite into t select 1",
+        ] {
+            assert!(changes_rows_of_a_table(sql), "{sql}");
+        }
+        // These run on a shared thread, as before.
+        for sql in [
+            "insert into t values (1)",
+            "select 'update'",
+            "begin update t set a = 1; end",
+            "execute immediate 'delete from t'",
+            "call p()",
+            "\"UPDATE\"",
+            "",
+            "'",
+        ] {
+            assert!(!changes_rows_of_a_table(sql), "{sql}");
         }
     }
 }

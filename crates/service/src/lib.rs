@@ -116,6 +116,26 @@ use stage_exec::{Staging, unload};
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
 
+const STATEMENT_TIMEOUT: &str = "STATEMENT_TIMEOUT_IN_SECONDS";
+
+/// The seconds of a value of [`STATEMENT_TIMEOUT`]. Zero stands for the longest time
+/// there is.
+fn timeout_seconds(value: Option<&String>) -> Option<u64> {
+    let value = value.and_then(|v| v.parse::<u64>().ok())?;
+    Some(if value == 0 { 604_800 } else { value })
+}
+
+fn session_timeout(session: &Session) -> Option<u64> {
+    let value = snowmock_catalog::parameters::effective(&session.parameters, STATEMENT_TIMEOUT);
+    timeout_seconds(value.as_ref())
+}
+
+fn micros_of(seconds: u64) -> i64 {
+    i64::try_from(seconds)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000_000)
+}
+
 /// Whether the arrays of `binds` alone make their statement large.
 fn is_large_bound(binds: &BTreeMap<usize, Bind>) -> bool {
     let arrays = binds.values().filter_map(|b| b.array.as_ref());
@@ -1480,7 +1500,7 @@ impl Service {
         let session = queue::unless_cancelled(&admitted.cancel, queue::lock(&open))
             .map_err(|error| admitted.failed(error))??;
         self.run_locked(
-            admitted, session, None, sql, binds, staged_at, mode, parameters,
+            admitted, session, None, 0, sql, binds, staged_at, mode, parameters,
         )
     }
 
@@ -1504,10 +1524,16 @@ impl Service {
         } else {
             Mode::Execute
         };
-        // Its thread is given back when the statement has ended.
-        let (admitted, session, turn, _thread) = queued.into_parts();
+        let queue::Parts {
+            admitted,
+            session,
+            turn,
+            waited,
+            // Its thread is given back when the statement has ended.
+            places: _places,
+        } = queued.into_parts();
         self.run_locked(
-            &admitted, session, turn, sql, binds, staged_at, mode, parameters,
+            &admitted, session, turn, waited, sql, binds, staged_at, mode, parameters,
         )
     }
 
@@ -1517,6 +1543,8 @@ impl Service {
         admitted: &Admitted,
         mut session: tokio::sync::OwnedMutexGuard<Session>,
         turn: Option<Turn<'static>>,
+        // How long the request has waited for a writer's place, in microseconds.
+        waited: i64,
         sql: &str,
         binds: &BTreeMap<usize, Bind>,
         staged_at: Option<&str>,
@@ -1535,7 +1563,7 @@ impl Service {
             .and_then(|()| session.override_parameters(parameters))
             .map_err(|error| self.failed_early(session, error, mode))
             .and_then(|()| {
-                self.start_timeout(session, &admitted.cancel);
+                self.start_timeout(session, &admitted.cancel, waited);
                 let done = match parts(session, sql, mode) {
                     Ok(None) => self.run_in(session, turn, sql, binds, staged_at, mode),
                     Ok(Some(parts)) => {
@@ -1638,15 +1666,9 @@ impl Service {
 
     /// Gives the statement that begins the time that `STATEMENT_TIMEOUT_IN_SECONDS`
     /// leaves it: the session's value, with that of the request, or the warehouse's if
-    /// that is shorter.
-    fn start_timeout(&self, session: &Session, cancel: &snowmock_core::Cancel) {
-        const NAME: &str = "STATEMENT_TIMEOUT_IN_SECONDS";
-        // Zero stands for the longest time there is.
-        let seconds = |value: Option<&String>| {
-            let value = value.and_then(|v| v.parse::<u64>().ok())?;
-            Some(if value == 0 { 604_800 } else { value })
-        };
-        let of_session = snowmock_catalog::parameters::effective(&session.parameters, NAME);
+    /// that is shorter. `waited` is the time it has used up of that already, in
+    /// microseconds.
+    fn start_timeout(&self, session: &Session, cancel: &snowmock_core::Cancel, waited: i64) {
         let of_warehouse = session.context.warehouse.as_ref().and_then(|name| {
             let key = ObjectKey {
                 kind: "WAREHOUSE".to_string(),
@@ -1656,16 +1678,38 @@ impl Service {
                 signature: String::new(),
             };
             let warehouse = self.catalog.object(&key).ok().flatten()?;
-            seconds(warehouse.properties.get(NAME))
+            timeout_seconds(warehouse.properties.get(STATEMENT_TIMEOUT))
         });
-        let of_session = seconds(of_session.as_ref());
+        let of_session = session_timeout(session);
         let Some(timeout) = of_session.into_iter().chain(of_warehouse).min() else {
             return;
         };
-        let micros = i64::try_from(timeout)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000_000);
-        cancel.set_deadline(self.clock.now().add_micros(micros), timeout);
+        let now = self.clock.now();
+        cancel.set_deadline(now.add_micros(micros_of(timeout) - waited), timeout);
+        // One whose time was up while it waited stops before it does anything.
+        if waited > 0 {
+            cancel.expire(now);
+        }
+    }
+
+    /// Gives a request that is about to wait for a writer's place the time of its
+    /// session or of itself, so that it can time out there, as one that waits for its
+    /// table. The warehouse's isn't read here, on an async worker: it counts from when
+    /// the statement begins, with the time waited. Returns the seconds given.
+    fn time_the_wait(
+        &self,
+        session: &mut Session,
+        parameters: &[(String, String)],
+        cancel: &snowmock_core::Cancel,
+    ) -> Option<u64> {
+        // A refused parameter is what the statement says when it runs.
+        session.override_parameters(parameters).ok()?;
+        let timeout = session_timeout(session);
+        session.restore_parameters();
+        let timeout = timeout?;
+        let until = self.clock.now().add_micros(micros_of(timeout));
+        cancel.set_deadline(until, timeout);
+        Some(timeout)
     }
 
     /// Whether a request is large before it starts, so that it waits for its turn without
@@ -1685,6 +1729,14 @@ impl Service {
         ) || snowmock_sql::script::is_block(sql)
             || snowmock_sql::script::is_with_call(sql);
         staged_at.is_some() || !takes_none && (is_large_bound(binds) || is_large(sql))
+    }
+
+    /// Whether a request changes rows of a table that is there, by its first words, so
+    /// that it may wait for another such statement in the middle. It only picks the thread
+    /// that the statement runs on ([`Self::queue`]), never what it answers.
+    #[must_use]
+    pub fn is_write_request(&self, sql: &str) -> bool {
+        snowmock_sql::changes_rows_of_a_table(sql)
     }
 
     /// `sql` without the secrets of stages (ADR 0017).
