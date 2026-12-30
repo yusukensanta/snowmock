@@ -600,7 +600,11 @@ impl<'a> Scanner<'a> {
             Some(Tok::Word { text, quoted }) => {
                 // A word may be a qualified name (`FORMAT_NAME = db.schema.fmt`).
                 let written = |text: String, quoted: bool| {
-                    if quoted { format!("\"{text}\"") } else { text }
+                    if quoted {
+                        format!("\"{}\"", text.replace('"', "\"\""))
+                    } else {
+                        text
+                    }
                 };
                 let mut parts = vec![written(text, quoted)];
                 while self.peek_char() == Some('.') {
@@ -726,6 +730,29 @@ pub fn list_items(text: &str) -> SfResult<Vec<String>> {
             Ok(items)
         }
         _ => Err(syntax("expected a list in parentheses")),
+    }
+}
+
+/// Whether kept text is a `NULL_IF` list and not one string in parentheses,
+/// as `(x)`. A list starts with a string or is `()`. snowmock also keeps a
+/// number or `NULL` as an item; Snowflake refuses those, as it does any bare
+/// word (recorded 2026-12-30).
+#[must_use]
+pub fn is_null_if_list(text: &str) -> bool {
+    let mut s = Scanner {
+        text,
+        pos: 0,
+        stored: true,
+        binds: 0,
+        depth: 0,
+    };
+    if !matches!(s.next(), Ok(Some(Tok::LParen))) {
+        return false;
+    }
+    match s.next() {
+        Ok(Some(Tok::Str(_) | Tok::Number(_) | Tok::RParen)) => true,
+        Ok(Some(Tok::Word { text, quoted })) => !quoted && text.eq_ignore_ascii_case("NULL"),
+        _ => false,
     }
 }
 
