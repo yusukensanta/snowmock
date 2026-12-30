@@ -208,6 +208,15 @@ pub struct SessionContext {
     pub schema: Option<String>,
 }
 
+/// Which texts run their statements, none of which can run such a text again.
+#[derive(Debug, Default, Clone, Copy)]
+struct RunningTexts {
+    /// A script file.
+    file: bool,
+    /// One with the pipe operator, which would else nest until the stack is gone.
+    chain: bool,
+}
+
 #[derive(Debug)]
 struct Session {
     id: u64,
@@ -232,10 +241,8 @@ struct Session {
     statuses: Statuses,
     /// How many blocks and procedures run inside each other.
     blocks: usize,
-    /// Whether the statements of a script file run.
-    running_file: bool,
-    /// Whether the statements of the pipe operator that a text holds are running.
-    chaining_text: bool,
+    /// The texts whose statements run.
+    running_texts: RunningTexts,
     /// Whether one of them is a procedure with the rights of its owner.
     owners_rights: bool,
     /// The session's transaction, open or not.
@@ -1169,8 +1176,7 @@ impl Service {
             variables: variables::Variables::new(),
             queries: Vec::new(),
             statuses: Statuses::default(),
-            running_file: false,
-            chaining_text: false,
+            running_texts: RunningTexts::default(),
             blocks: 0,
             owners_rights: false,
             txn: txn::Transaction::default(),
@@ -1679,6 +1685,27 @@ impl Service {
         done
     }
 
+    /// [`Self::run_chain`] for a chain that `EXECUTE IMMEDIATE` found in a text.
+    fn run_text_chain(
+        &self,
+        session: &mut Session,
+        turn: Option<Turn<'static>>,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        mode: Mode,
+    ) -> Result<QueryOutcome, QueryError> {
+        if session.running_texts.chain {
+            let error = SfError::not_supported(
+                "the pipe operator in a text that a statement of the pipe operator runs",
+            );
+            return Err(self.failed_early(session, error, mode));
+        }
+        session.running_texts.chain = true;
+        let ran = self.run_chain(session, turn, sql, binds, None, mode);
+        session.running_texts.chain = false;
+        ran
+    }
+
     /// Runs a statement, or one after the other those that the pipe operator
     /// `->>` chains, each a statement of the session with a query id of its own.
     /// The last one has the request's, and its answer is the request's. The first
@@ -1936,17 +1963,7 @@ impl Service {
         if let Some(chain) = text.as_deref()
             && snowmock_sql::script::pipe(chain).is_some()
         {
-            // A link that runs such a text again would nest until the stack is gone.
-            if session.chaining_text {
-                let error = SfError::not_supported(
-                    "the pipe operator in a text that a statement of the pipe operator runs",
-                );
-                return Err(self.failed_early(session, error, mode));
-            }
-            session.chaining_text = true;
-            let ran = self.run_chain(session, held, chain, binds, None, mode);
-            session.chaining_text = false;
-            return ran;
+            return self.run_text_chain(session, held, chain, binds, mode);
         }
         let sql = text.as_deref().unwrap_or(sql);
         snowmock_sql::check_binary_literals(sql)
