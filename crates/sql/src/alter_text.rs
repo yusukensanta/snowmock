@@ -28,7 +28,7 @@ pub(crate) fn check(
     }
     if !policy && (c.eat(&["ADD"]) || c.eat(&["DROP"])) {
         if c.eat(&["ALLOWED_VALUES"]) {
-            behind_values(&mut c);
+            behind_values(&mut c)?;
         }
         return Err(c.unexpected());
     }
@@ -59,8 +59,13 @@ pub(crate) fn names_others(c: &Cursor<'_>, ty: &ObjectType) -> bool {
     (2..4).any(|at| word(at, "POLICY") && c.peek_at(at + 1).is_some())
 }
 
-/// Goes behind the strings `'a', 'b'`.
-fn behind_values(c: &mut Cursor<'_>) {
+/// Whether a bind is next: `?`, `:1`, `:name`, `$name`.
+fn is_bind(c: &Cursor<'_>) -> bool {
+    matches!(c.peek(), Some(Token::Placeholder(_) | Token::Colon))
+}
+
+/// Goes behind the strings `'a', 'b'`. Snowflake takes a bind for one too.
+fn behind_values(c: &mut Cursor<'_>) -> SfResult<()> {
     let is_text = |token: Option<&Token>| {
         matches!(
             token,
@@ -74,6 +79,12 @@ fn behind_values(c: &mut Cursor<'_>) {
         }
         c.next();
     }
+    if is_bind(c) {
+        return Err(SfError::not_supported(
+            "ALLOWED_VALUES with a bind or a variable",
+        ));
+    }
+    Ok(())
 }
 
 /// `TAG t = 'v', ...` or `TAG t, ...`.
@@ -86,14 +97,14 @@ fn tags(mut c: Cursor<'_>, set: bool) -> SfResult<()> {
         }
         if set {
             let assigned = c.next() == Some(&Token::Eq);
-            let value = matches!(
+            let bind = is_bind(&c);
+            // A bind can be two tokens: `:name`.
+            c.pos += usize::from(c.peek() == Some(&Token::Colon));
+            let text = matches!(
                 c.next(),
-                Some(
-                    Token::SingleQuotedString(_)
-                        | Token::DollarQuotedString(_)
-                        | Token::Placeholder(_)
-                )
+                Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_))
             );
+            let value = bind || text;
             if !assigned || !value {
                 return Err(start.unexpected());
             }
@@ -120,7 +131,7 @@ fn set_properties(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if c.peek_at(1) != Some(&Token::Eq) {
         if c.word_at(0).as_deref() == Some("ALLOWED_VALUES") {
             c.next();
-            behind_values(&mut c);
+            behind_values(&mut c)?;
             return Err(c.unexpected());
         }
         // The text of the error doesn't have what follows, which can be a secret.
@@ -144,12 +155,11 @@ fn unset_properties(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     let mut unknown: Option<String> = None;
     let mut multi = false;
     loop {
-        let from = c.pos;
-        if c.word_at(0).is_none() {
+        let Some(Token::Word(word)) = c.peek() else {
             return Err(c.unexpected());
-        }
+        };
         c.next();
-        let key = c.written_between(from, c.pos);
+        let key = word.to_string();
         multi |= key.eq_ignore_ascii_case("MULTI_VALUE");
         let first = unknown
             .as_ref()
@@ -180,8 +190,17 @@ fn check_body(body: &str) -> SfResult<()> {
         (!is_whole_expression(body)).then_some(first.shown)
     } else {
         // Tags are read apart from the body.
-        let read = policy_clauses(&whole);
-        read.is_ok_and(|read| read.body != body).then_some("TAG")
+        let read = policy_clauses(&whole).ok();
+        let behind = read.and_then(|read| {
+            Some(
+                body.strip_prefix(&read.body)?
+                    .trim_start()
+                    .to_ascii_uppercase(),
+            )
+        });
+        behind
+            .is_some_and(|text| text.starts_with("TAG") || text.starts_with("WITH"))
+            .then_some("TAG")
     };
     behind.map_or(Ok(()), |what| {
         Err(syntax(&format!("unexpected '{what}' behind the body")))
@@ -278,6 +297,11 @@ mod tests {
             ),
             ("invalid property 'a' for 'TAG'", &["set b = 1 a = 2"]),
             ("391930", &["unset multi_value", "set multi_value = false"]),
+            // Snowflake takes these.
+            (
+                "SNOWMOCK-0001",
+                &["add allowed_values ?", "set allowed_values 'a', :1"],
+            ),
             (
                 "ok",
                 &[
@@ -365,6 +389,9 @@ mod tests {
                     "set body -> case when v = 'a' then 1 else 2 end = 1",
                     "set tag d.s.t2 = 'q'",
                     "set tag d.s.t2 = 'q', t = 'z';",
+                    "set tag t = ?",
+                    "set tag t = :1, u = ?",
+                    "set body -> v::timestamp with local time zone = v and comment = 'x'",
                     "unset tag d.s.t2",
                     "unset tag d.s.t2, t",
                 ],
@@ -376,6 +403,19 @@ mod tests {
                     assert_eq!(answer(&format!("{kind} p"), action), want, "{action}");
                 }
             }
+        }
+    }
+
+    /// Each takes time by its length, not by its square.
+    #[test]
+    fn long_statements() {
+        for (part, end) in [
+            ("comment, ", "comment"),
+            ("comment = 'a' ", "comment = 'b'"),
+        ] {
+            let verb = if end == "comment" { "unset" } else { "set" };
+            let action = format!("{verb} {}{end}", part.repeat(50_000));
+            assert_eq!(answer("tag t", &action), "ok");
         }
     }
 

@@ -69,8 +69,8 @@ pub struct TagClause {
     pub key: String,
     /// The value of the string or the word.
     pub value: String,
-    /// All of it, as written.
-    pub written: String,
+    /// Whether it is a string.
+    pub quoted: bool,
 }
 
 /// The clauses of a masking policy or a row access policy.
@@ -306,21 +306,20 @@ pub fn tag_columns(definition: &str) -> TagColumns {
             columns.allowed = Some(allowed);
         }
         while let (Some(key), Some(Token::Eq)) = (c.word_at(0), c.peek_at(1)) {
-            let from = c.pos;
             c.pos += 2;
-            let word = c.word_at(0);
-            let Some(value) = string(&mut c).or_else(|| {
+            let text = string(&mut c);
+            let quoted = text.is_some();
+            let word = || {
+                let word = c.word_at(0);
                 c.next();
                 word
-            }) else {
+            };
+            let Some(value) = text.or_else(word) else {
                 return Ok(columns);
             };
-            let written = c.written_between(from, c.pos);
-            columns.others.push(TagClause {
-                key,
-                value,
-                written,
-            });
+            columns.others.push(TagClause { key, value, quoted });
+            // `SET` takes a comma between them.
+            c.pos += usize::from(c.peek() == Some(&Token::Comma));
         }
         columns.whole = c.done();
         Ok(columns)
@@ -391,7 +390,7 @@ pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
         return None;
     }
     let others = read.others.iter().filter(|clause| clause.key != "COMMENT");
-    let others: Vec<&str> = others.map(|clause| clause.written.as_str()).collect();
+    let others: Vec<String> = others.map(written).collect();
     let others = others.join(" ");
     let values = match change {
         TextAlter::Body(_) | TextAlter::UnsetValues => return Some(others),
@@ -419,6 +418,15 @@ pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
             .trim_end()
             .to_string(),
     )
+}
+
+fn written(clause: &TagClause) -> String {
+    let value = if clause.quoted {
+        quoted_comment(&clause.value)
+    } else {
+        clause.value.clone()
+    };
+    format!("{} = {value}", clause.key)
 }
 
 fn with_body(definition: &str, body: &str) -> Option<String> {
