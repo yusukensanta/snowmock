@@ -155,13 +155,23 @@ pub struct Remove {
 
 /// `SELECT * FROM TABLE(INFER_SCHEMA(LOCATION => ..., FILE_FORMAT => ...))`:
 /// the columns of staged files. Only this form of the statement is known, and
-/// the same with `COLUMN_NAME, TYPE` for the `*`.
+/// the same with `COLUMN_NAME, TYPE` for the `*`. The function also takes
+/// `FILES`, `IGNORE_CASE`, `MAX_FILE_COUNT`, `MAX_RECORDS_PER_FILE` and
+/// `KIND => 'STANDARD'`, in any order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferSchema {
     /// `LOCATION`: a string that holds a stage location, or a bind.
     pub location: OptionValue,
     /// `FILE_FORMAT`: a string that holds a file format's name, or a bind.
     pub format: OptionValue,
+    /// `FILES`: a string or a list of them, paths behind the location.
+    pub files: Option<OptionValue>,
+    /// `IGNORE_CASE`.
+    pub ignore_case: Option<OptionValue>,
+    /// `MAX_FILE_COUNT`.
+    pub max_file_count: Option<OptionValue>,
+    /// `MAX_RECORDS_PER_FILE`.
+    pub max_records_per_file: Option<OptionValue>,
     /// `COLUMN_NAME, TYPE` in place of `*`: only the first two columns.
     pub names_and_types: bool,
     /// Whether `ORDER BY ORDER_ID, COLUMN_NAME` follows, as Snowpark writes.
@@ -1201,16 +1211,6 @@ fn copy_into(s: &mut Scanner<'_>) -> SfResult<Compiled> {
 fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     let word = |s: &mut Scanner<'_>, word: &str| s.eat_word(word).then_some(());
     let tok = |s: &mut Scanner<'_>, tok: Tok| (s.next().ok()? == Some(tok)).then_some(());
-    let argument = |s: &mut Scanner<'_>, name: &str| {
-        word(s, name)?;
-        tok(s, Tok::Eq)?;
-        tok(s, Tok::Other('>'))?;
-        match s.next().ok()? {
-            Some(Tok::Str(text)) => Some(OptionValue::Text(text)),
-            Some(Tok::Placeholder(position)) => Some(OptionValue::Bind(position)),
-            _ => None,
-        }
-    };
     let names_and_types = s.eat_word("COLUMN_NAME");
     if names_and_types {
         tok(s, Tok::Comma)?;
@@ -1223,11 +1223,58 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     tok(s, Tok::LParen)?;
     word(s, "INFER_SCHEMA")?;
     tok(s, Tok::LParen)?;
-    let location = argument(s, "LOCATION")?;
-    tok(s, Tok::Comma)?;
-    let format = argument(s, "FILE_FORMAT")?;
+    let mut given: Vec<(String, OptionValue)> = Vec::new();
+    loop {
+        let Ok(Some(Tok::Word {
+            text,
+            quoted: false,
+        })) = s.next()
+        else {
+            return None;
+        };
+        let name = text.to_ascii_uppercase();
+        tok(s, Tok::Eq)?;
+        tok(s, Tok::Other('>'))?;
+        let at = (s.pos, s.binds);
+        let value = if s.next().ok()? == Some(Tok::Other('-')) {
+            let Ok(Some(Tok::Number(n))) = s.next() else {
+                return None;
+            };
+            OptionValue::Word(format!("-{n}"))
+        } else {
+            (s.pos, s.binds) = at;
+            s.value().ok()?
+        };
+        if given.iter().any(|(other, _)| *other == name) {
+            return None;
+        }
+        given.push((name, value));
+        match s.next().ok()? {
+            Some(Tok::Comma) => {}
+            Some(Tok::RParen) => break,
+            _ => return None,
+        }
+    }
     tok(s, Tok::RParen)?;
-    tok(s, Tok::RParen)?;
+    let mut take = |name: &str| {
+        let at = given.iter().position(|(other, _)| other == name)?;
+        Some(given.remove(at).1)
+    };
+    let location = take("LOCATION")?;
+    let format = take("FILE_FORMAT")?;
+    let files = take("FILES");
+    let ignore_case = take("IGNORE_CASE");
+    let max_file_count = take("MAX_FILE_COUNT");
+    let max_records_per_file = take("MAX_RECORDS_PER_FILE");
+    // The only kind of schema that is inferred here.
+    match take("KIND") {
+        None => {}
+        Some(OptionValue::Text(kind)) if kind.eq_ignore_ascii_case("STANDARD") => {}
+        Some(_) => return None,
+    }
+    if !given.is_empty() {
+        return None;
+    }
     // Snowpark's order.
     let ordered = !names_and_types && s.eat_word("ORDER");
     if ordered {
@@ -1239,6 +1286,10 @@ fn infer_schema(s: &mut Scanner<'_>) -> Option<Compiled> {
     s.done().then_some(Compiled::InferSchema(InferSchema {
         location,
         format,
+        files,
+        ignore_case,
+        max_file_count,
+        max_records_per_file,
         names_and_types,
         ordered,
     }))
@@ -1717,6 +1768,10 @@ mod tests {
             Compiled::InferSchema(InferSchema {
                 location: OptionValue::Bind(1),
                 format: OptionValue::Bind(2),
+                files: None,
+                ignore_case: None,
+                max_file_count: None,
+                max_records_per_file: None,
                 names_and_types: false,
                 ordered: false,
             })
@@ -1729,6 +1784,10 @@ mod tests {
             Compiled::InferSchema(InferSchema {
                 location: OptionValue::Bind(1),
                 format: OptionValue::Bind(2),
+                files: None,
+                ignore_case: None,
+                max_file_count: None,
+                max_records_per_file: None,
                 names_and_types: true,
                 ordered: false,
             })
@@ -1740,6 +1799,10 @@ mod tests {
             Compiled::InferSchema(InferSchema {
                 location: text("@s/dir"),
                 format: text("ff"),
+                files: None,
+                ignore_case: None,
+                max_file_count: None,
+                max_records_per_file: None,
                 names_and_types: false,
                 ordered: false,
             })

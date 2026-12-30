@@ -1,13 +1,13 @@
 //! `INFER_SCHEMA` of CSV and JSON files. The types are
 //! [`snowmock_exec::load::infer`]'s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use snowmock_core::{SfError, SfResult};
 use snowmock_exec::load::infer::{self, FileColumn, Kind};
 use snowmock_exec::load::{self, CsvFormat};
 
-use super::{FileFormat, Inferred, Selected, Stage, inferred};
+use super::{FileFormat, Inferred, Selected, Stage, column_name, field_expression, inferred};
 use crate::catalog_exec::Output;
 
 /// A column of the files so far.
@@ -16,18 +16,32 @@ struct Found<'a> {
     files: Vec<&'a str>,
 }
 
+/// What the statement asks of the columns of CSV and JSON files.
+pub(super) struct How {
+    /// The `ORDER BY` of Snowpark follows.
+    pub(super) ordered: bool,
+    /// `IGNORE_CASE`.
+    pub(super) ignore_case: bool,
+    /// The most that a compressed file can give.
+    pub(super) limit: u64,
+}
+
 /// The columns of the files at a location: those of every file, by name, which
 /// without a header is by place (recorded 2026-12-27). With `ordered`, the
 /// `ORDER BY` of Snowpark, files with different columns are refused, as for
 /// Parquet: with a `PATTERN` it asks again without it when it gets an error, so
 /// the files may be ones that the data frame doesn't read.
 pub(super) fn text_columns(
-    ordered: bool,
+    how: &How,
     format: &FileFormat,
     stage: &Stage,
     mut files: Vec<(Selected, Vec<u8>)>,
-    limit: u64,
 ) -> SfResult<Output> {
+    let &How {
+        ordered,
+        ignore_case,
+        limit,
+    } = how;
     let count = files.len();
     let mut found: Vec<Found<'_>> = Vec::new();
     // Where each name is in `found`.
@@ -58,7 +72,9 @@ pub(super) fn text_columns(
             }
             FileFormat::Parquet(_) => return Err(SfError::internal("Parquet as text")),
         };
-        for column in columns {
+        let mut of_file = HashSet::new();
+        for mut column in columns {
+            column.name = column_name(&column.name, ignore_case, &mut of_file, path)?;
             if let Some(known) = places.get(&column.name).and_then(|at| found.get_mut(*at)) {
                 known.column.kind = match (known.column.kind, column.kind) {
                     (Some(a), Some(b)) => Some(a.of_two_files(b)?),
@@ -91,7 +107,7 @@ pub(super) fn text_columns(
         if csv {
             format!("${}::{}", c.order + 1, c.ty)
         } else {
-            format!("$1:{}::{}", c.name, c.ty)
+            field_expression(c, ignore_case)
         }
     }))
 }

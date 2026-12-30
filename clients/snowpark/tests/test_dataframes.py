@@ -164,11 +164,10 @@ def test_read_parquet_with_a_pattern_over_files_that_differ(session, tmp_path):
     session.sql("create stage st").collect()
     for name in ("a.parquet", "b.parquet"):
         session.file.put(str(tmp_path / name), "@st/dir", auto_compress=False)
-    # The columns of the file that the pattern leaves out are not added: each
-    # record is one VARIANT, as when the schema can't be inferred.
+    # Snowpark asks for the schema of the files that match alone, with `FILES`.
     frame = session.read.option("PATTERN", ".*a[.]parquet").parquet("@st/dir/")
-    assert frame.columns == ['$1']
-    assert [r[0] for r in frame.collect()] == ['{\n  "id": 1\n}']
+    assert frame.columns == ['"id"']
+    assert frame.collect() == [Row(id=1)]
 
 
 def test_a_temporary_view_is_the_sessions_own(session, emp, options):
