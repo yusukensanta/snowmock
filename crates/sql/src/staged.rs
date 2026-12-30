@@ -438,11 +438,11 @@ fn joined(tables: &TableWithJoins, sources: &[Source]) -> Option<Vec<Shown>> {
     if sources.len() != tables.joins.len() + 1 {
         return None;
     }
-    let mut named = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     if !sources
         .iter()
         .filter_map(|source| source.name.as_ref())
-        .all(|name| named.insert(name.value.as_str()))
+        .all(|name| seen.insert(name.value.as_str()))
     {
         return None;
     }
@@ -472,7 +472,7 @@ fn joined(tables: &TableWithJoins, sources: &[Source]) -> Option<Vec<Shown>> {
         }
         let keys: Vec<String> = match constraint(&join.join_operator) {
             Some(JoinConstraint::Using(names)) => {
-                names.iter().flat_map(|n| parts(n).pop()).collect()
+                names.iter().filter_map(|n| parts(n).pop()).collect()
             }
             Some(JoinConstraint::Natural) => shown
                 .iter()
