@@ -763,6 +763,7 @@ fn create_table(
         columns,
         constraints,
         comment: table_comment(ct),
+        or_alter: false,
     })
 }
 

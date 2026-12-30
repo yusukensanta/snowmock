@@ -7,6 +7,7 @@
 //! new database current).
 
 mod alter_column;
+mod create_or_alter;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -760,14 +761,29 @@ impl CatalogExec<'_> {
                 columns,
                 constraints,
                 comment,
-            } => self.create_table(
-                &name,
-                mode,
-                kind,
-                (columns, constraints),
-                comment,
-                check_only,
-            ),
+                or_alter,
+            } => {
+                if or_alter
+                    && mode == CreateMode::Fail
+                    && !check_only
+                    && let Some(altered) = self.alter_to(
+                        &name,
+                        kind,
+                        (columns.clone(), constraints.clone()),
+                        comment.as_deref(),
+                    )?
+                {
+                    return Ok(altered);
+                }
+                self.create_table(
+                    &name,
+                    mode,
+                    kind,
+                    (columns, constraints),
+                    comment,
+                    check_only,
+                )
+            }
             ctas @ Compiled::CreateTableAs { .. } => self.create_table_as(ctas, check_only),
             Compiled::CreateTableLike {
                 name,

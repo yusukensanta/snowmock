@@ -293,7 +293,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE OPENFLOW CONNECTOR`](https://docs.snowflake.com/en/sql-reference/sql/create-openflow-connector) | Stored only |
 | [`CREATE OPENFLOW DEPLOYMENT`](https://docs.snowflake.com/en/sql-reference/sql/create-openflow-deployment) | Stored only |
 | [`CREATE OPENFLOW RUNTIME`](https://docs.snowflake.com/en/sql-reference/sql/create-openflow-runtime) | Stored only |
-| [`CREATE OR ALTER <object>`](https://docs.snowflake.com/en/sql-reference/sql/create-or-alter) | Not supported |
+| [`CREATE OR ALTER <object>`](https://docs.snowflake.com/en/sql-reference/sql/create-or-alter) | Stored only |
 | [`CREATE OR ALTER VERSIONED SCHEMA`](https://docs.snowflake.com/en/sql-reference/sql/create-versioned-schema) | Not supported |
 | [`CREATE ORGANIZATION ACCOUNT`](https://docs.snowflake.com/en/sql-reference/sql/create-organization-account) | Stored only |
 | [`CREATE ORGANIZATION LISTING`](https://docs.snowflake.com/en/sql-reference/sql/create-organization-listing) | Not supported |
