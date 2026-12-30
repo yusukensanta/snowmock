@@ -150,6 +150,20 @@ fn a_list_of_values_is_read_alike() {
     );
 }
 
+/// A list of tuples is read column by column on Snowflake, which is not done.
+#[test]
+fn a_list_of_tuples_stays_refused() {
+    let (svc, token) = session();
+    for sql in [
+        "select (b, i) in ((2, 1), (0, 3)) from t",
+        "select (b, i) not in ((2, 1), (0, null)) from t",
+        "select i from t where (b, i) in ((2, 1), (null, 3))",
+        "select (2, 1) in ((false, 1), (3, 1))",
+    ] {
+        assert!(svc.execute(&token, sql).is_err(), "{sql}");
+    }
+}
+
 #[test]
 fn joins_and_subqueries_read_it_too() {
     let session = session();
@@ -174,4 +188,23 @@ fn joins_and_subqueries_read_it_too() {
         format!("{value:?}")
     });
     assert_eq!(counts, recorded);
+}
+
+/// A `DECODE` with several searches is marked for its conditions. Its results
+/// are still typed as those of a `CASE`.
+#[test]
+fn a_marked_decode_types_its_results() {
+    let session = session();
+    let types = "select \
+        system$typeof(decode(i, 1, object_construct('a', 1), 2, parse_json('1'))), \
+        system$typeof(decode(i, 1, '2024-01-02'::date, 2, '2024-01-01 10:00:00 +05:00'::timestamp_tz)) \
+        from t where i = 1";
+    let types: Vec<String> = values(&session, types)
+        .iter()
+        .map(|value| match value {
+            Value::Text(text) => text.split(['(', '[']).next().unwrap().to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(types, ["OBJECT", "TIMESTAMP_TZ"]);
 }

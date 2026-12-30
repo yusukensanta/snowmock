@@ -813,7 +813,7 @@ impl ExprPlanner for Planner {
             ("hash", _) => {
                 expr.args = columns_for_stars(std::mem::take(&mut expr.args), schema);
             }
-            (crate::branches::CASE, [arg]) => {
+            (crate::branches::CASE, [arg, ..]) => {
                 if let Expr::Case(c) = arg {
                     *c = case(c.clone(), schema)?;
                 }

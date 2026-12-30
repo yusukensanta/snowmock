@@ -548,7 +548,7 @@ impl ExprPlanner for Planner {
             return Ok(PlannerResult::Original(expr));
         }
         let mut values: Vec<&mut Expr> = match (expr.func.name(), expr.args.as_mut_slice()) {
-            (branches::CASE, [Expr::Case(case)]) => {
+            (branches::CASE, [Expr::Case(case), ..]) => {
                 let thens = case
                     .when_then_expr
                     .iter_mut()

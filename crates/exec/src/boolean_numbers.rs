@@ -5,7 +5,8 @@
 //! `crates/service/tests/it/boolean_numbers.rs`). In `=`, `<`, `BETWEEN` and a
 //! subquery each pair is read by itself; in `IN (…)`, `CASE x WHEN` and
 //! `DECODE` one `BOOLEAN` among the values makes all of them one. The engine
-//! compares neither.
+//! compares neither. A list of tuples stays refused: Snowflake reads each of
+//! its columns alike.
 
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -26,7 +27,7 @@ fn is_number(ty: &DataType) -> bool {
 }
 
 /// Whether one of the two is a `BOOLEAN` and the other a number.
-fn mixed(a: &DataType, b: &DataType) -> bool {
+pub(crate) fn mixed(a: &DataType, b: &DataType) -> bool {
     (*a == DataType::Boolean && is_number(b)) || (is_number(a) && *b == DataType::Boolean)
 }
 
@@ -118,6 +119,10 @@ fn subquery(expr: &mut Expr, query: &mut Subquery, schema: &DFSchema) -> Result<
 /// `value BETWEEN low AND high` as its two comparisons, each read by itself.
 fn between(between: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
     let value = between.expr.type_of(schema)?;
+    // One with a new value each time can't be written twice.
+    if between.expr.is_volatile() {
+        return Ok(None);
+    }
     if !mixed(&value, &between.low.type_of(schema)?)
         && !mixed(&value, &between.high.type_of(schema)?)
     {
