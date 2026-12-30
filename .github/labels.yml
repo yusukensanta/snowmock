@@ -27,6 +27,11 @@
 - { name: "needs-triage", color: "ededed", description: "Not yet reviewed" }
 - { name: "not-relevant", color: "ffffff", description: "Reviewed; no change needed" }
 - { name: "needs-maintainer", color: "f9d0c4", description: "Needs the maintainer (account access, decisions)" }
+- { name: "status:ready", color: "0e8a16", description: "Can be worked on now; nothing to decide first" }
+- { name: "status:in-progress", color: "1d76db", description: "A session is working on it" }
+- { name: "status:needs-recording", color: "fbca04", description: "Waits for answers recorded from the real account" }
+- { name: "status:blocked", color: "b60205", description: "Waits for another issue or for a design (ADR)" }
+- { name: "status:close-candidate", color: "ffffff", description: "Proposed to close as not planned; closed at the next sweep, reopen if needed" }
 - { name: "claude", color: "d97757", description: "Hand this issue to Claude Code" }
 - { name: "run-conformance", color: "1d76db", description: "Run the conformance suite on this PR" }
 - { name: "good first issue", color: "7057ff", description: "Small and well-scoped" }
