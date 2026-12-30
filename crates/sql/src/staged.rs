@@ -196,7 +196,12 @@ pub(crate) fn has_quoted_places(query: &Query) -> bool {
 /// Whether a lambda of `query` has a parameter `"$n"`.
 fn takes_a_place(query: &Query) -> bool {
     visit_expressions(query, |expr| match expr {
-        Expr::Lambda(lambda) if lambda.params.iter().any(|p| number(&p.name.value).is_some()) => {
+        Expr::Lambda(lambda)
+            if lambda
+                .params
+                .iter()
+                .any(|p| number(&p.name.value).is_some()) =>
+        {
             ControlFlow::Break(())
         }
         _ => ControlFlow::Continue(()),
