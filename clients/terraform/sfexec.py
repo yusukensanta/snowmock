@@ -29,7 +29,7 @@ def send(port, path, token=None, body=None):
 def post(port, path, body, token=None):
     out = send(port, path, token, body)
     # A statement that still runs: its result is asked for.
-    while out.get("code") == "333333":
+    while out.get("code") == "333334":
         out = send(port, out["data"]["getResultUrl"], token)
     if not out.get("success"):
         sys.exit(f"{path}: {out.get('code')} {out.get('message')}")

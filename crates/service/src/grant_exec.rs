@@ -676,11 +676,18 @@ impl CatalogExec<'_> {
             wanted.push((target.on, names));
         }
         let affected = if statement.revoke {
-            let revoked = self.revoke(&grants, &wanted, &grantee, statement)?;
+            let (revoked, dependents) = self.revoke(&grants, &wanted, &grantee, statement, bulk)?;
             if bulk {
                 Some(revoked.iter().filter(|n| **n > 0).count())
             } else {
-                (!matches!(on, Target::Future { .. })).then(|| revoked.iter().sum())
+                // What `GRANT OPTION FOR ... CASCADE` counts is not recorded.
+                let dependents = if statement.grant_option {
+                    0
+                } else {
+                    dependents
+                };
+                (!matches!(on, Target::Future { .. }))
+                    .then(|| revoked.iter().sum::<usize>() + dependents)
             }
         } else {
             let new = wanted.iter().flat_map(|(on, names)| {
@@ -742,14 +749,16 @@ impl CatalogExec<'_> {
     /// Takes privileges away and returns how many grants went, or lost their
     /// option, per target. Without `CASCADE`, the statement fails when the
     /// grantee granted a privilege on to others with its grant option; with
-    /// it, theirs go too, and so on.
+    /// it, theirs go too, and so on. The second number is how many of those
+    /// went.
     fn revoke(
         &self,
         grants: &[Grant],
         wanted: &[(Securable, Vec<String>)],
         grantee: &Grantee,
         statement: &sql::Grant,
-    ) -> SfResult<Vec<usize>> {
+        bulk: bool,
+    ) -> SfResult<(Vec<usize>, usize)> {
         let mut revokes = Vec::new();
         let mut dependents = Vec::new();
         for (on, names) in wanted {
@@ -767,9 +776,25 @@ impl CatalogExec<'_> {
         if !statement.cascade
             && let Some(first) = dependents.first()
         {
+            // Recorded for one grant; how several are counted is not.
+            let one = !bulk
+                && dependents.len() == 1
+                && matches!(&revokes[..], [r] if !matches!(r.on, Securable::Future { .. }) && grants
+                    .iter()
+                    .filter(|g| g.on == r.on && g.grantee == r.grantee && g.privilege == r.privilege)
+                    .count()
+                    == 1);
+            if one {
+                return Err(SfError::new(
+                    "003935",
+                    "23001",
+                    "Revoke partially executed: 0 grant(s) revoked, 1 grant(s) skipped due to \
+                     dependent grants and no CASCADE is specified.",
+                ));
+            }
             return Err(SfError::not_supported(format!(
-                "REVOKE without CASCADE of {}, which the grantee granted on to {} (Snowflake \
-                 refuses this with an error that snowmock does not know),",
+                "REVOKE without CASCADE of {}, which the grantee granted on to {}, with other \
+                 grants to skip or future objects (Snowflake's error for that is not recorded),",
                 first.privilege,
                 grantee_in_errors(&first.grantee)
             )));
@@ -783,10 +808,11 @@ impl CatalogExec<'_> {
         }));
         let changed = self.store.revoke(&revokes)?;
         let mut changed = changed.into_iter();
-        Ok(wanted
+        let per_target = wanted
             .iter()
             .map(|(_, names)| changed.by_ref().take(names.len()).sum())
-            .collect())
+            .collect();
+        Ok((per_target, changed.sum()))
     }
 
     /// `IN DATABASE d` or `IN SCHEMA [d.]s`, which must exist.
@@ -1196,6 +1222,43 @@ impl CatalogExec<'_> {
             .map(|t| (t.owner, t.created_on)),
             _ => self.store.object(key)?.map(|o| (o.owner, o.created_on)),
         })
+    }
+
+    /// The privileges that go when `role` is dropped: those it granted on an
+    /// object it owns, or with a grant option it holds. snowmock also records
+    /// the current role where Snowflake names the object's owner (a grant made
+    /// with `MANAGE GRANTS` or by a future grant), so the others stay. Ask
+    /// before the role goes: its grant options go with it.
+    pub(crate) fn privileges_granted_by(&self, role: &str) -> SfResult<Vec<Revoke>> {
+        let grants = self.store.grants()?;
+        let mut taken = Vec::new();
+        for g in grants.iter().filter(|g| g.granted_by == role) {
+            let owns = match &g.on {
+                // A role granted to someone, which is not recorded.
+                Securable::Object(k) if k.kind == ROLE || k.kind == DATABASE_ROLE => continue,
+                Securable::Object(k) => self.owner(k)?.is_some_and(|(owner, _)| owner == role),
+                Securable::Account => false,
+                Securable::Future { .. } => continue,
+            };
+            let has_option = || {
+                grants.iter().any(|held| {
+                    held.grant_option
+                        && held.on == g.on
+                        && held.privilege == g.privilege
+                        && matches!(&held.grantee, Grantee::Role(name) if name == role)
+                })
+            };
+            if owns || has_option() {
+                taken.push(Revoke {
+                    privilege: g.privilege.clone(),
+                    on: g.on.clone(),
+                    grantee: g.grantee.clone(),
+                    granted_by: Some(role.to_string()),
+                    option_only: false,
+                });
+            }
+        }
+        Ok(taken)
     }
 
     /// An `OWNERSHIP` row for everything `role` owns: databases, schemas,
@@ -2128,6 +2191,7 @@ mod tests {
             "revoke select on t from role r restrict",
             "revoke grant option for select on t from role r",
         ] {
+            // Two grants depend on it here, and one was recorded.
             assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
         }
         assert_eq!(f.rows("show grants on t", ON).len(), 5);
@@ -2163,12 +2227,122 @@ mod tests {
         f.run("grant select on t to role r2");
         f.run("use role sysadmin");
         f.run("alter role r rename to c");
-        assert_eq!(
-            f.fails("revoke select on t from role c").code,
-            "SNOWMOCK-0001"
-        );
+        assert_eq!(f.fails("revoke select on t from role c").code, "003935");
         f.run("revoke select on t from role c cascade");
         assert_eq!(f.rows("show grants on t", &["grantee_name"]), ["SYSADMIN"]);
+    }
+
+    /// Recorded 2026-12-30: the status of a `CASCADE` counts what it took
+    /// from others too.
+    #[test]
+    fn a_cascade_counts_the_dependent_grants() {
+        let f = Fixture::new();
+        f.run("grant select on t to role r with grant option");
+        f.run("use role r");
+        f.run("grant select on t to role r2");
+        f.run("use role sysadmin");
+        assert_eq!(
+            f.status("revoke select on t from role r cascade"),
+            format!("{SUCCESS} 2 objects affected.")
+        );
+    }
+
+    /// Recorded 2026-12-30: one grant skipped for its one dependent grant.
+    #[test]
+    fn a_revoke_of_a_grant_that_was_granted_on() {
+        let f = Fixture::new();
+        f.run("grant select on t to role r with grant option");
+        f.run("use role r");
+        f.run("grant select on t to role r2");
+        f.run("use role sysadmin");
+        for sql in [
+            "revoke select on t from role r",
+            "revoke select on t from role r restrict",
+            "revoke grant option for select on t from role r",
+        ] {
+            let error = f.fails(sql);
+            assert_eq!(
+                (
+                    error.code.as_str(),
+                    error.sqlstate.as_str(),
+                    error.message.as_str()
+                ),
+                (
+                    "003935",
+                    "23001",
+                    "Revoke partially executed: 0 grant(s) revoked, 1 grant(s) skipped due to \
+                     dependent grants and no CASCADE is specified."
+                ),
+                "{sql}"
+            );
+        }
+        assert_eq!(f.rows("show grants on t", ON).len(), 3);
+    }
+
+    /// Where more than one grant would be skipped, the error isn't recorded.
+    #[test]
+    fn a_revoke_of_several_grants_with_dependents_is_not_supported() {
+        let f = Fixture::new();
+        f.run("grant select, insert on t to role r with grant option");
+        f.run("use role r");
+        f.run("grant select on t to role r2");
+        f.run("use role sysadmin");
+        for sql in [
+            "revoke select, insert on t from role r",
+            "revoke select on all tables in schema db.public from role r",
+        ] {
+            assert_eq!(f.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+        }
+    }
+
+    /// Recorded 2026-12-30: with a role go the privileges it granted on an
+    /// object it owned. Replacing it drops it too.
+    #[test]
+    fn a_dropped_role_takes_the_privileges_it_granted() {
+        for end in ["drop role r", "create or replace role r"] {
+            // As the owner, and with a grant option.
+            for give in [
+                "grant ownership on table t to role r",
+                "grant select on t to role r with grant option",
+            ] {
+                let f = Fixture::new();
+                f.run(give);
+                f.run("use role r");
+                f.run("grant select on t to role r2");
+                f.run("use role sysadmin");
+                f.run(end);
+                assert_eq!(
+                    f.rows("show grants on t", &["privilege", "grantee_name"]),
+                    ["OWNERSHIP|SYSADMIN"],
+                    "{end} after {give}"
+                );
+            }
+        }
+    }
+
+    /// Snowflake names another grantor for these, or what it does is not
+    /// recorded, so they stay.
+    #[test]
+    fn what_a_dropped_role_leaves_behind() {
+        let f = Fixture::new();
+        f.run("create role r3");
+        f.run("use role r");
+        // Neither the owner nor a holder of the option.
+        f.run("grant select on t to role r2");
+        f.run("grant select on future tables in schema db.public to role r2");
+        f.run("grant role r3 to role r2");
+        f.run("use role sysadmin");
+        f.run("create table later (id number)");
+        f.run("grant select on v to role r2");
+        // A stored role with a system role's name takes nothing with it.
+        f.run("create role sysadmin");
+        f.run("drop role sysadmin");
+        f.run("drop role r");
+        for on in ["t", "later", "v"] {
+            let holders = f.rows(&format!("show grants on {on}"), &["grantee_name"]);
+            assert!(holders.contains(&"R2".to_string()), "{on}: {holders:?}");
+        }
+        assert_eq!(f.rows("show grants of role r3", &["grantee_name"]), ["R2"]);
     }
 
     /// An `ALTER` reads the object and writes it back whole, the owner too.

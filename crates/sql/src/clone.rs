@@ -3,6 +3,8 @@
 //! anything that is not read here is refused. A clone of a table goes through
 //! the parser (`ddl.rs`).
 
+use std::collections::BTreeSet;
+
 use snowmock_catalog::CreateMode;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::Ident;
@@ -17,7 +19,7 @@ use crate::{Compiled, ContainerClone, ObjName};
 ///
 /// # Errors
 /// `001003` without a source, `001004` for `OR REPLACE` with `IF NOT EXISTS`,
-/// `SNOWMOCK-0001` for any other clause.
+/// `001424` for a property of a schema written twice, `SNOWMOCK-0001` for any other clause.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     // What can't be read is the parser's error.
     let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
@@ -70,6 +72,16 @@ fn rest(
     };
     let mut source = None;
     let mut comment = None;
+    let mut retention = None;
+    let mut written = BTreeSet::new();
+    let mut duplicate = None;
+    // A property twice in the same spelling, as for a schema without `CLONE`
+    // (recorded 2026-12-30, #1378). No database was made to record that one.
+    let mut write = |name: String| {
+        if what == "SCHEMA" && !written.insert(name.clone()) {
+            duplicate.get_or_insert(name);
+        }
+    };
     while let Some(token) = reader.tokens.get(reader.at).cloned() {
         if source.is_none() && reader.eat("CLONE") {
             source = Some(reader.name().ok_or_else(|| {
@@ -85,14 +97,34 @@ fn rest(
                 reader.tokens.get(reader.at + 1),
             ) {
                 (Some(Token::Eq), Some(Token::SingleQuotedString(text))) => {
+                    write(token.to_string());
                     comment = Some(text.clone());
                     reader.at += 2;
                 }
                 _ => return refused("this COMMENT"),
             }
+        } else if reader.eat("DATA_RETENTION_TIME_IN_DAYS") {
+            // Not kept by a clone here; read on, to see it written twice.
+            match (
+                reader.tokens.get(reader.at),
+                reader.tokens.get(reader.at + 1),
+            ) {
+                (Some(Token::Eq), Some(Token::Number(..))) => {
+                    write(token.to_string());
+                    retention.get_or_insert_with(|| token.to_string());
+                    reader.at += 2;
+                }
+                _ => return refused(&token.to_string()),
+            }
         } else {
             return refused(&token.to_string());
         }
+    }
+    if let Some(name) = duplicate {
+        return Err(crate::duplicate_property(&name));
+    }
+    if let Some(name) = retention {
+        return refused(&name);
     }
     let Some(source) = source else {
         return refused("this clause");
