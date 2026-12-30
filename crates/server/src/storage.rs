@@ -316,8 +316,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unrecorded_statement_type_ids_are_the_jdbc_driver_s() {
-        // Not recorded but `LIST`'s; listed in docs/internals/stages.md.
+    async fn statement_type_ids_of_file_statements() {
+        // Only `LIST`'s is recorded; see docs/internals/stages.md.
         let app = app();
         let token = session(&app).await;
         for (text, id) in [

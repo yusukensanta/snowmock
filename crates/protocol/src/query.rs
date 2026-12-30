@@ -164,7 +164,7 @@ pub mod statement_type {
     pub const LIST: u32 = SHOW;
     /// `GET`.
     pub const GET: u32 = 0x7101;
-    /// `REMOVE`.
+    /// `REMOVE`, snowmock's own.
     pub const REMOVE: u32 = 0x7104;
 }
 
