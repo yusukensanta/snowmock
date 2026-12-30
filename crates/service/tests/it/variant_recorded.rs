@@ -431,6 +431,29 @@ fn functions_over_arrays() {
             r#"1,a,,1.5,true,{"k":1}|-|10"#,
         ),
         ("select array_to_string([[1,2], 3], '-')", "100071"),
+        // Recorded 2026-12-30: a key twice fails whatever the values, and the
+        // keys are read in order, so the first wrong one decides.
+        ("select arrays_to_object(['a', 'a'], [1, 2])", "100103"),
+        (
+            "select arrays_to_object(['a', 'a'], [null, null])",
+            "100103",
+        ),
+        (
+            "select arrays_to_object([null, 'a', null, 'a'], [1, 2, 3, 4])",
+            "100103",
+        ),
+        (
+            "select arrays_to_object(['a', 'a', 1], [1, 2, 3])",
+            "100103",
+        ),
+        (
+            "select arrays_to_object([1, 'a', 'a'], [1, 2, 3])",
+            "215002",
+        ),
+        (
+            "select arrays_to_object(['a', 'A'], [1, 2]), arrays_to_object([null, null], [1, 2])",
+            r#"{"A":2,"a":1}|{}"#,
+        ),
         // Recorded 2026-12-30: ARRAYS_TO_OBJECT takes arrays of one length, which
         // it checks before the keys; a NULL for either array makes NULL.
         ("select arrays_to_object([], [1])", "215001"),
