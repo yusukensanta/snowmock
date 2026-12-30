@@ -62,6 +62,10 @@ fn walk(sql: &str, location_found: &mut dyn FnMut(usize, &str)) -> SfResult<()> 
     let mut at = 0;
     // In the statements about stages a path keeps `(` and `,`.
     let mut staged = None;
+    // Where the last piece of a string ended. A quote right there is the
+    // second of a doubled one, inside a literal whose escapes are read already;
+    // reading from each one would take time by the square of the length.
+    let mut string_end = None;
     while let Some(c) = sql[at..].chars().next() {
         let rest = &sql[at..];
         at += match c {
@@ -70,10 +74,14 @@ fn walk(sql: &str, location_found: &mut dyn FnMut(usize, &str)) -> SfResult<()> 
                 rest[1..].find('\'').map_or(rest.len(), |end| end + 2)
             }
             '\'' => {
-                if let Err(refused) = crate::literals::read(rest) {
+                if string_end != Some(at)
+                    && let Err(refused) = crate::literals::read(rest)
+                {
                     return Err(escape_refusal(sql, at, &refused));
                 }
-                quoted(rest, '\'', true)
+                let length = quoted(rest, '\'', true);
+                string_end = Some(at + length);
+                length
             }
             '"' => quoted(rest, '"', false),
             '$' if rest.starts_with("$$") => rest[2..].find("$$").map_or(rest.len(), |end| end + 4),
@@ -257,4 +265,41 @@ fn refusal(sql: &str, offset: usize, kind: &str, what: &str) -> SfError {
         "42000",
         format!("SQL compilation error:\n{kind} error line {line} at position {position} {what}."),
     )
+}
+/// Whether `word` stands anywhere in `text`, in any case. For a check that can
+/// only find something in a text that has it.
+pub(crate) fn mentions(text: &str, word: &str) -> bool {
+    text.as_bytes()
+        .windows(word.len())
+        .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+
+    #[test]
+    fn a_string_of_doubled_quotes_is_read_once() {
+        // 200,000 doubled quotes: read from each one, this took minutes.
+        let long = format!("select '{}'", "a''".repeat(200_000));
+        assert!(check(&long).is_ok());
+    }
+
+    #[test]
+    fn an_escape_behind_a_doubled_quote_is_still_checked() {
+        for (sql, code, position) in [
+            (r"select 'a''b\x4'", "001830", 7),
+            (r"select 'a''''\u00'", "001831", 7),
+            (r"select 'a''b', 'c''\x4'", "001830", 15),
+            (r"select 'a' 'b\x4'", "001830", 11),
+        ] {
+            let Err(refused) = check(sql) else {
+                panic!("{sql} is read")
+            };
+            assert_eq!(refused.code, code, "{sql}");
+            let at = format!("at position {position}\n");
+            assert!(refused.message.contains(&at), "{sql}: {}", refused.message);
+        }
+        assert!(check(r"select 'a''b\x41', 'c''\u0041'''").is_ok());
+    }
 }

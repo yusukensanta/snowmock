@@ -78,6 +78,7 @@ A lambda (`FILTER`, `TRANSFORM`, `REDUCE`) can be in a body. An argument is neve
 - **A table function with columns of other tables as arguments** works if its body is one SELECT that uses them in its `WHERE` or its `SELECT` list, or has no table. With them next to a subquery in the `WHERE`, with `GROUP BY`, aggregates, `DISTINCT`, `ORDER BY`, `UNION` or `WITH`, it is `SNOWMOCK-0001`, as it is inside a subquery of an expression. With constants as arguments all of these work.
 - `LEFT JOIN TABLE(f(t.a)) ON TRUE` works here and is `002031` on Snowflake. Two calls of one function without an alias are `SNOWMOCK-0001` instead of `002027`.
 - A table function that calls itself can be created, and its call fails.
+- `CREATE FUNCTION`, `CREATE PROCEDURE` and `CREATE EXTERNAL FUNCTION` with a `COLLATE` on an argument are `001003`, as on Snowflake (recorded 2026-12-30, #1328); only the first line of its message is given, and for the procedure of a `WITH … CALL` its position is that in the `CREATE` that snowmock makes of it. One behind a `DEFAULT` is taken, as on Snowflake. Up to v0.22.0 they were taken, and calling such a routine failed with `002040`. One that is stored stays: it fails the same way, `DROP` takes its signature as before, and its `GET_DDL` text is refused when run again.
 
 ## Try it
 

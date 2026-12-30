@@ -265,8 +265,8 @@ pub(crate) fn pairwise(args: &[Expr], schema: &DFSchema) -> Result<bool> {
 }
 
 /// Whether there are texts, numbers and booleans at once. Snowflake reads such a
-/// `CASE` from the right and such a `DECODE` from the left, which one plan can't
-/// tell apart, so both are refused.
+/// searched `CASE` from the right ([`crate::branches`] does) and such a `DECODE`
+/// or `CASE x WHEN` from the left, which is refused.
 pub(crate) fn three_ways(branches: &[&mut Expr], schema: &DFSchema) -> Result<bool> {
     let kinds = branches
         .iter()

@@ -21,7 +21,7 @@ use crate::getnextval;
 use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
-use crate::source::{Source, computed_name};
+use crate::source::{OnDemand, computed_name};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -202,7 +202,7 @@ impl VisitorMut for TypedReads {
 /// Normalises identifiers in place and aliases every projected expression,
 /// naming computed items from `source`, the statement text, when there is one.
 struct Normalize<'a> {
-    source: Option<Source<'a>>,
+    source: OnDemand<'a>,
     /// `VALUES` lists given a made-up alias so far; keeps the aliases apart.
     values_seen: usize,
     /// Whether the query reads staged files, so that `$1` is a column.
@@ -228,7 +228,7 @@ impl VisitorMut for Normalize<'_> {
                     keep_tops(&mut cte.query.body);
                 }
                 if with.recursive && refers_to(&cte.query, &cte.alias.name) {
-                    widen_anchor(&mut cte.query.body, &cte.alias, self.source.as_ref());
+                    widen_anchor(&mut cte.query.body, &cte.alias, &self.source);
                     alias_itself(&mut cte.query.body, &cte.alias.name);
                 }
             }
@@ -240,7 +240,7 @@ impl VisitorMut for Normalize<'_> {
         top_as_limit(query);
         drop_plus_in_limits(query);
         minus_as_except(&mut query.body);
-        alias_projection(&mut query.body, self.source.as_ref());
+        alias_projection(&mut query.body, &self.source);
         ControlFlow::Continue(())
     }
 
@@ -2251,13 +2251,17 @@ pub fn column_name(engine: &str) -> &str {
 /// Gives every projected expression of every SELECT in `body` an alias with
 /// its Snowflake column name, made distinct within the projection as
 /// [`column_name`] describes. Wildcards keep the table's column names.
-fn alias_projection(body: &mut SetExpr, source: Option<&Source>) {
+fn alias_projection(body: &mut SetExpr, source: &OnDemand) {
     match body {
         SetExpr::Select(select) => {
             // Only parsed again when an item needs it: a SELECT already
             // aliased here (a recursive CTE's anchor) has no unaliased items.
-            let texts = source
-                .filter(|_| select.projection.iter().any(named_by_text))
+            let texts = select
+                .projection
+                .iter()
+                .any(named_by_text)
+                .then(|| source.get())
+                .flatten()
                 .and_then(|source| source.items(select));
             let mut seen: BTreeMap<String, usize> = BTreeMap::new();
             for (i, item) in select.projection.iter_mut().enumerate() {
@@ -2521,7 +2525,7 @@ impl VisitorMut for AliasItself<'_> {
 /// Snowflake types the CTE's column. A column that every step only copies keeps
 /// the anchor's type (recorded 2026-12-27, #231). The columns are aliased first,
 /// so their names are those of the expressions as written.
-fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: Option<&Source>) {
+fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: &OnDemand) {
     let SetExpr::SetOperation { left, right, .. } = body else {
         return;
     };
@@ -2717,6 +2721,9 @@ struct QualifyWildcards<'a> {
     budget: &'a Budget,
 }
 
+/// What a column of a source is qualified by, and the source's columns.
+type Qualified = (Vec<String>, Vec<String>);
+
 /// The column names of a table, given its full name, when the caller knows it.
 pub type ColumnsOf<'a> = dyn Fn(&[String]) -> Option<Vec<String>> + 'a;
 
@@ -2737,9 +2744,10 @@ struct Scope {
     /// The same for the one subquery or CTE the FROM reads, when it is the
     /// only source: its name (none for an unnamed subquery) and columns.
     sole_derived: Option<(Option<String>, Vec<String>)>,
-    /// The names and columns of every source, in order, when the FROM reads
-    /// several subqueries or CTEs that all have both, joined by no column names.
-    all_derived: Option<Vec<(String, Vec<String>)>>,
+    /// The qualifier and columns of every source, in order, when the FROM reads
+    /// several tables, subqueries or CTEs that all have both, joined by no
+    /// column names.
+    all_sources: Option<Vec<Qualified>>,
 }
 
 impl QualifyWildcards<'_> {
@@ -2785,9 +2793,32 @@ impl QualifyWildcards<'_> {
         }
     }
 
-    /// The names and columns of the sources of `from`, when there are several
-    /// and all are known.
-    fn all_derived(&self, from: &[TableWithJoins]) -> Option<Vec<(String, Vec<String>)>> {
+    /// A source as one of several: a subquery or CTE by its name, a table by
+    /// its alias or else its full name.
+    fn source(&self, factor: &TableFactor) -> Option<Qualified> {
+        if let Some((name, columns)) = self.derived_source(factor) {
+            return Some((name.into_iter().collect(), columns));
+        }
+        match factor {
+            // Not a table as it was at another time, whose columns may differ.
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                version: None,
+                ..
+            } if !self.sql.is_cte(name) => {
+                let full = (self.resolve)(&ObjName(parts(name))).0;
+                let columns = (self.columns)(&full)?;
+                let qualifier = alias.as_ref().map(|a| vec![a.name.value.clone()]);
+                Some((qualifier.unwrap_or(full), columns))
+            }
+            _ => None,
+        }
+    }
+
+    /// The sources of `from`, when there are several and all are known.
+    fn all_sources(&self, from: &[TableWithJoins]) -> Option<Vec<Qualified>> {
         let by_column = |join: &sqlparser::ast::Join| {
             !matches!(
                 crate::using::constraint(&join.join_operator),
@@ -2806,12 +2837,18 @@ impl QualifyWildcards<'_> {
         let sources = from
             .iter()
             .flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)))
-            .map(|factor| {
-                let (name, columns) = self.derived_source(factor)?;
-                Some((name?, columns))
-            })
+            .map(|factor| self.source(factor))
             .collect::<Option<Vec<_>>>()?;
-        (sources.len() > 1).then_some(sources)
+        // A subquery without a name has columns that only their names tell.
+        let nameless_is_apart = sources
+            .iter()
+            .enumerate()
+            .all(|(at, (qualifier, columns))| {
+                let mut others = sources.iter().enumerate().filter(|(other, _)| *other != at);
+                !qualifier.is_empty()
+                    || others.all(|(_, (_, theirs))| columns.iter().all(|c| !theirs.contains(c)))
+            });
+        (sources.len() > 1 && nameless_is_apart).then_some(sources)
     }
 
     fn scope(&self, factor: &TableFactor, scope: &mut Scope) {
@@ -2897,14 +2934,21 @@ impl QualifyWildcards<'_> {
     fn of_all(&self, item: &SelectItem, scope: &Scope) -> Option<Vec<SelectItem>> {
         let plain =
             matches!(item, SelectItem::Wildcard(o) if *o == WildcardAdditionalOptions::default());
-        let sources = scope.all_derived.as_ref().filter(|_| plain)?;
+        let sources = scope.all_sources.as_ref().filter(|_| plain)?;
         let count = sources.iter().map(|(_, columns)| columns.len()).sum();
         self.budget.reads(count).then_some(())?;
         let quoted = |name: &String| Ident::with_quote('"', name);
-        let items = sources.iter().flat_map(|(source, columns)| {
+        let items = sources.iter().flat_map(|(qualifier, columns)| {
             columns.iter().map(move |column| {
-                let ids = vec![quoted(source), quoted(column)];
-                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids))
+                let mut ids: Vec<Ident> = qualifier.iter().chain([column]).map(quoted).collect();
+                SelectItem::UnnamedExpr(match ids.pop() {
+                    Some(column) if ids.is_empty() => Expr::Identifier(column),
+                    Some(column) => {
+                        ids.push(column);
+                        Expr::CompoundIdentifier(ids)
+                    }
+                    None => Expr::CompoundIdentifier(ids),
+                })
             })
         });
         Some(items.collect())
@@ -3088,7 +3132,7 @@ impl QualifyWildcards<'_> {
                 // Only a `*` beside another item can repeat a name that the
                 // engine doesn't keep apart by its source.
                 if select.projection.len() > 1 {
-                    scope.all_derived = self.all_derived(&select.from);
+                    scope.all_sources = self.all_sources(&select.from);
                 }
                 let projection = std::mem::take(&mut select.projection);
                 for item in projection {
@@ -3274,7 +3318,7 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
-            source: Source::new(&sql),
+            source: OnDemand::of(&sql),
             values_seen: 0,
             staged: false,
             calls: false,
@@ -3571,7 +3615,7 @@ impl SqlQuery {
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
-                source: Source::new(sql),
+                source: OnDemand::of(sql),
                 values_seen: 0,
                 staged,
                 calls: true,
@@ -4239,7 +4283,7 @@ pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
-            source: None,
+            source: OnDemand::none(),
             values_seen: 0,
             staged: true,
             calls: false,
@@ -4254,7 +4298,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
     let _ = VisitMut::visit(
         &mut expr,
         &mut Normalize {
-            source: None,
+            source: OnDemand::none(),
             values_seen: 0,
             staged: false,
             calls: false,

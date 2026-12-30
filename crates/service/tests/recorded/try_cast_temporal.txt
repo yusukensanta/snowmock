@@ -1,0 +1,86 @@
+> CREATE TABLE ~T AS SELECT '2024-01-02'::DATE D, '03:04:05'::TIME TM, '2024-01-02 03:04:05'::TIMESTAMP_NTZ N, '2024-01-02 03:04:05'::TIMESTAMP_LTZ L, '2024-01-02'::VARCHAR S
+ok
+
+> SELECT TRY_CAST('2024-01-02'::DATE AS DATE) = '2024-01-02' A
+[{"A":true}]
+
+> SELECT TRY_CAST('2024-01-02'::DATE AS VARCHAR)
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(134217728)
+
+> SELECT TRY_CAST('2024-01-02'::DATE AS TIME)
+ERR 1007 22023 SQL compilation error:
+invalid type [TRY_CAST(TO_DATE('2024-01-02'))] for parameter 'TO_TIME'
+
+> SELECT TRY_CAST('2024-01-02'::DATE AS TIMESTAMP_TZ(3))
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types DATE and TIMESTAMP_TZ(3)
+
+> SELECT TRY_CAST('03:04:05'::TIME AS TIME(3))
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types TIME(9) and TIME(3)
+
+> SELECT TRY_CAST('03:04:05'::TIME AS TIMESTAMP_LTZ)
+ERR 1007 22023 SQL compilation error:
+invalid type [TRY_CAST(TO_TIME('03:04:05'))] for parameter 'TO_TIMESTAMP_LTZ'
+
+> SELECT TRY_CAST('2024-01-02 03:04:05'::TIMESTAMP_NTZ AS TIMESTAMP_LTZ(3))
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types TIMESTAMP_NTZ(9) and TIMESTAMP_LTZ(3)
+
+> SELECT TRY_CAST('2024-01-02 03:04:05'::TIMESTAMP_LTZ AS STRING)
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types TIMESTAMP_LTZ(9) and VARCHAR(134217728)
+
+> SELECT TRY_CAST('2024-01-02 03:04:05 +01:00'::TIMESTAMP_TZ AS DATE)
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types TIMESTAMP_TZ(9) and DATE
+
+> SELECT TRY_CAST(CURRENT_DATE AS VARCHAR(10)) FROM VALUES (1) v(x) WHERE 1=0
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(10)
+
+> SELECT TRY_CAST(D AS VARCHAR(3)) FROM ~T WHERE 1=0
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(3)
+
+> SELECT TRY_CAST(D AS TIME(3)) FROM ~T
+ERR 1007 22023 SQL compilation error:
+invalid type [TRY_CAST(T.D)] for parameter 'TO_TIME'
+
+> SELECT TRY_CAST(L AS NUMBER) FROM ~T
+ERR 1007 22023 SQL compilation error:
+invalid type [TRY_CAST(T.L)] for parameter 'TO_NUMBER'
+
+> SELECT TRY_CAST(TM AS BINARY) FROM ~T
+ERR 1007 22023 SQL compilation error:
+invalid type [TRY_CAST(T.TM)] for parameter 'TO_BINARY'
+
+> SELECT TRY_CAST(M AS VARCHAR) FROM (SELECT MAX(D) M FROM ~T)
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(134217728)
+
+> SELECT TRY_CAST(M AS DATE) = '2024-01-02' A FROM (SELECT MAX(D) M FROM ~T)
+[{"A":true}]
+
+> SELECT TRY_CAST(M AS DATE) FROM (SELECT D M FROM ~T UNION ALL SELECT N FROM ~T)
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types TIMESTAMP_NTZ(9) and DATE
+
+> SELECT COUNT(TRY_CAST(M AS DATE)) A FROM (SELECT D M FROM ~T UNION ALL SELECT S FROM ~T)
+[{"A":2}]
+
+> SELECT TRY_CAST(COALESCE(D, NULL) AS VARCHAR) FROM ~T
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(134217728)
+
+> SELECT TRY_TO_DATE(D) = D A FROM ~T
+[{"A":true}]
+
+> CREATE VIEW ~VW AS SELECT TRY_CAST(D AS VARCHAR) A FROM ~T
+ERR 1065 22023 SQL compilation error:
+Function TRY_CAST cannot be used with arguments of types DATE and VARCHAR(134217728)
+snowmock: ok
+
+> SELECT TRY_CAST(NULL AS VARCHAR) A, TRY_CAST(S AS DATE) = D B FROM ~T
+[{"A":null,"B":true}]

@@ -297,7 +297,7 @@ recorded! {
     timestamp_tz_nullif
     whole_types
     refused_forms
-    counting_types trim_syntax variant_path_lengths window_sums variant_windows frame_intervals get_path_columns variant_set_comparisons negated_any
+    counting_types trim_syntax variant_path_lengths window_sums variant_windows frame_intervals get_path_columns variant_set_comparisons negated_any all_correlated
     any_value_variant
     array_compact
     binary
@@ -359,6 +359,8 @@ recorded! {
     syntax_refused
     system_typeof
     timestamp_tz_casts
+    try_cast_temporal
+    conditional_lengths
     timestamp_tz_columns
     scalar_subqueries
     star_arguments

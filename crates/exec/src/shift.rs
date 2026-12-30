@@ -51,6 +51,12 @@ use crate::widths::{self, Rule, Width};
 /// The start of the name that the shift without its default has.
 pub(crate) const VALUE: &str = "__snowmock_shift_value_";
 
+/// Whether `case` is one that [`rewrite`] made of a `LAG` or `LEAD`, whose
+/// width it takes from the value and the default as they were.
+pub(crate) fn is_rewritten(case: &Case) -> bool {
+    matches!(case.else_expr.as_deref(), Some(Expr::Column(c)) if c.name.starts_with(VALUE))
+}
+
 /// `LAG` and `LEAD` as the engine has them, but for the type of a number with a
 /// default: the engine casts the default to the value's type.
 pub(crate) fn functions() -> [WindowUDF; 2] {

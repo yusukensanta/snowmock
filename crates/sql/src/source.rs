@@ -9,6 +9,8 @@
 //! a cast's type), so the item's extent is found by parsing it again from the
 //! statement's tokens.
 
+use std::cell::OnceCell;
+
 use crate::literals::Tokenizer;
 use sqlparser::ast::Select;
 use sqlparser::dialect::SnowflakeDialect;
@@ -34,6 +36,37 @@ pub(crate) struct Source<'a> {
     line_starts: Vec<usize>,
 }
 
+/// The [`Source`] of a statement, made when something first asks for it: it
+/// reads the whole text once more, which nothing needs for, say, an `INSERT`
+/// of a long list of rows (#1227).
+pub(crate) struct OnDemand<'a> {
+    sql: Option<&'a str>,
+    made: OnceCell<Option<Source<'a>>>,
+}
+
+impl<'a> OnDemand<'a> {
+    pub(crate) fn of(sql: &'a str) -> Self {
+        Self {
+            sql: Some(sql),
+            made: OnceCell::new(),
+        }
+    }
+
+    /// For a statement whose text isn't there.
+    pub(crate) fn none() -> Self {
+        Self {
+            sql: None,
+            made: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&Source<'a>> {
+        self.made
+            .get_or_init(|| self.sql.and_then(Source::new))
+            .as_ref()
+    }
+}
+
 impl<'a> Source<'a> {
     /// `None` when `sql` does not tokenize (it then did not parse either).
     pub(crate) fn new(sql: &'a str) -> Option<Self> {
@@ -41,6 +74,7 @@ impl<'a> Source<'a> {
         // As the statement was parsed, or an item with one of these is not
         // found again, and no item of its list is named as written.
         crate::sample::wrap_table_functions(&mut tokens);
+        crate::from_values::wrap(&mut tokens);
         crate::star::braced(&mut tokens);
         let line_starts = std::iter::once(0)
             .chain(sql.match_indices('\n').map(|(i, _)| i + 1))

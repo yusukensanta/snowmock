@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::Decimal128Array;
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use arrow::array::{AsArray as _, Decimal128Array};
+use arrow::datatypes::{DataType, Date32Type, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -177,6 +177,9 @@ fn source(value: &Expr, schema: &DFSchema) -> Result<String> {
         }
         Expr::Cast(c) => match c.field.data_type() {
             DataType::Time64(_) => Some(("TO_TIME", c.expr.as_ref())),
+            DataType::Date32 if c.expr.type_of(schema)? != DataType::Date32 => {
+                Some(("TO_DATE", c.expr.as_ref()))
+            }
             ty if ty.is_floating() => Some(("TO_DOUBLE", c.expr.as_ref())),
             // `TRUE::BOOLEAN` is `TRUE`.
             ty if *ty == c.expr.type_of(schema)? => return source(&c.expr, schema),
@@ -190,6 +193,105 @@ fn source(value: &Expr, schema: &DFSchema) -> Result<String> {
         // As a function's name is written.
         None => mixed_bytes::written(value).to_ascii_uppercase(),
     })
+}
+
+/// The value and the target of the `TRY_CAST` that `e` is, however the rewrite
+/// and the planner made it.
+fn tried(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
+    let target = |ty: &DataType| sf_type_of(ty).map_err(|e| DataFusionError::External(Box::new(e)));
+    let number = |arg: Option<&Expr>| match arg {
+        Some(Expr::Literal(n, _)) => n.to_string().parse::<u32>().ok(),
+        _ => None,
+    };
+    let is = |arg: Option<&Expr>| arg == Some(&datafusion::logical_expr::lit(true));
+    let f = match e {
+        Expr::TryCast(c) => return Ok(Some((&c.expr, target(c.field.data_type())?))),
+        Expr::ScalarFunction(f) => f,
+        _ => return Ok(None),
+    };
+    let (name, Some(value), n) = (f.func.name(), f.args.first(), number(f.args.get(1))) else {
+        return Ok(None);
+    };
+    let scale = n.and_then(|n| u8::try_from(n).ok()).unwrap_or(9);
+    // The value under the cast inside a function that gives it its scale.
+    let under = || match value {
+        Expr::TryCast(c) => Some(c.expr.as_ref()),
+        Expr::ScalarFunction(f) if f.func.name() == "snowmock_try_to_ltz" => f.args.first(),
+        _ => None,
+    };
+    Ok(match name {
+        "snowmock_time_scale" => under().map(|v| (v, SfType::Time { scale })),
+        timestamp_scale::NAME if is(f.args.get(2)) => {
+            under().map(|v| (v, SfType::TimestampLtz { scale }))
+        }
+        timestamp_scale::NAME => under().map(|v| (v, SfType::TimestampNtz { scale })),
+        timestamp_tz::NAME if is(f.args.get(2)) => Some((value, SfType::TimestampTz { scale })),
+        "snowmock_cast_varchar" if is(f.args.get(2)) => {
+            n.map(|length| (value, SfType::Varchar { length }))
+        }
+        "snowmock_cast_binary" if is(f.args.get(2)) => {
+            n.map(|length| (value, SfType::Binary { length }))
+        }
+        _ => None,
+    })
+}
+
+/// Fails for a `TRY_CAST` of the date, time or timestamp `value` to `to`. Only
+/// a `DATE` to `DATE` runs on Snowflake (recorded 2026-12-30, #303): a target
+/// that `CAST` would take is `001065`, any other `001007`.
+fn refuse_try_cast(value: &Expr, to: SfType, schema: &DFSchema) -> Result<()> {
+    let ty = value.type_of(schema)?;
+    let stamp = Stamp::of(&ty).is_some();
+    let (date, time) = (ty == DataType::Date32, matches!(ty, DataType::Time64(_)));
+    if !(stamp || date || time) || (date && to == SfType::Date) {
+        return Ok(());
+    }
+    let (function, castable) = match to {
+        SfType::Varchar { .. } => ("TO_VARCHAR", true),
+        SfType::Date => ("TO_DATE", stamp),
+        SfType::Time { .. } => ("TO_TIME", stamp || time),
+        SfType::TimestampNtz { .. } => ("TO_TIMESTAMP_NTZ", stamp || date),
+        SfType::TimestampLtz { .. } => ("TO_TIMESTAMP_LTZ", stamp || date),
+        SfType::TimestampTz { .. } => ("TO_TIMESTAMP_TZ", stamp || date),
+        SfType::Number { .. } => ("TO_NUMBER", false),
+        SfType::Float => ("TO_DOUBLE", false),
+        SfType::Boolean => ("TO_BOOLEAN", false),
+        SfType::Binary { .. } => ("TO_BINARY", false),
+        _ => return Ok(()),
+    };
+    let (code, message) = if castable {
+        let from = crate::iff::type_name(value, schema)?;
+        let message =
+            format!("Function TRY_CAST cannot be used with arguments of types {from} and {to}");
+        ("001065", message)
+    } else {
+        let value = if stamp {
+            written(value, schema)?
+        } else {
+            source(value, schema)?
+        };
+        let message = format!("invalid type [TRY_CAST({value})] for parameter '{function}'");
+        ("001007", message)
+    };
+    let error = SfError::new(code, "22023", format!("SQL compilation error:\n{message}"));
+    Err(DataFusionError::External(Box::new(error)))
+}
+
+/// Refuses each written `TRY_CAST` of a date, time or timestamp. It comes
+/// before the engine adds casts of its own.
+pub(crate) fn check_try_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.apply_with_subqueries(|node| {
+        let schema = input_schema(node)?;
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                if let Some((value, to)) = tried(e)? {
+                    refuse_try_cast(value, to, &schema)?;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(plan)
 }
 
 /// Refuses each written cast of a timestamp to a type that Snowflake has no cast to.
@@ -255,6 +357,10 @@ pub(crate) fn check_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
 /// each timestamp, which hold every year (#1193). A frame with months or years needs the
 /// engine's own timestamp, which ends in 2262. It comes after a `TIMESTAMP_TZ` key is made
 /// its instant.
+///
+/// A `DATE` key is counted too where an interval has a time, as its midnight:
+/// the engine would drop all but the days of the interval (#1418, recorded
+/// 2026-12-30).
 pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     let offset = |bound: &WindowFrameBound| match bound {
         WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) => !v.is_null(),
@@ -267,6 +373,7 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
         let schema = input_schema(&node)?;
         // The windows of a node share their sort key, so they count alike.
         let mut all_counted = true;
+        let mut timed = false;
         node.apply_expressions(|e| {
             e.apply(|e| {
                 if let Expr::WindowFunction(call) = e
@@ -275,6 +382,7 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
                 {
                     all_counted &= counted(&frame.start_bound).is_some()
                         && counted(&frame.end_bound).is_some();
+                    timed |= has_time(&frame.start_bound) || has_time(&frame.end_bound);
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
@@ -291,17 +399,27 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
                         .zip(counted(&frame.end_bound))
                         .filter(|_| all_counted);
                     for key in &mut call.params.order_by {
-                        let Some(own) = engines_type(&key.expr.type_of(&schema)?) else {
+                        let ty = key.expr.type_of(&schema)?;
+                        let own = engines_type(&ty);
+                        let date = ty == DataType::Date32 && timed;
+                        if own.is_none() && !date {
                             continue;
-                        };
+                        }
                         let value = std::mem::take(&mut key.expr);
                         key.expr = if let Some((start, end)) = &counted {
                             let frame = &call.params.window_frame;
                             call.params.window_frame =
                                 WindowFrame::new_bounds(frame.units, start.clone(), end.clone());
                             ScalarUDF::new_from_impl(Nanoseconds::new()).call(vec![value])
-                        } else {
+                        } else if let Some(own) = own {
                             ltz::plain(value, own)
+                        } else if counted.is_some() {
+                            value
+                        } else {
+                            // Beside a frame of months: timestamps of whole
+                            // seconds take the time, and hold every date.
+                            let seconds = DataType::Timestamp(TimeUnit::Second, None);
+                            Expr::Cast(Cast::new(Box::new(value), seconds))
                         };
                         changed = true;
                     }
@@ -313,8 +431,23 @@ pub(crate) fn range_keys(plan: LogicalPlan) -> Result<LogicalPlan> {
     .map(|t| t.data)
 }
 
+/// The nanoseconds of a day.
+const DAY: i128 = 86_400_000_000_000;
+
 /// The type of a count of nanoseconds: whole, and wide enough for every timestamp.
 const NANOSECONDS: DataType = DataType::Decimal128(38, 0);
+
+/// Whether the interval of `bound` has a part below a day.
+fn has_time(bound: &WindowFrameBound) -> bool {
+    let (WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v)) = bound else {
+        return false;
+    };
+    let interval = DataType::Interval(IntervalUnit::MonthDayNano);
+    matches!(
+        v.cast_to(&interval),
+        Ok(ScalarValue::IntervalMonthDayNano(Some(i))) if i.nanoseconds != 0
+    )
+}
 
 /// `bound` in nanoseconds, if its interval has no months: those aren't of one length.
 fn counted(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
@@ -328,8 +461,7 @@ fn counted(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
         let ScalarValue::IntervalMonthDayNano(Some(interval)) = interval else {
             return None;
         };
-        let nanos =
-            i128::from(interval.days) * 86_400_000_000_000 + i128::from(interval.nanoseconds);
+        let nanos = i128::from(interval.days) * DAY + i128::from(interval.nanoseconds);
         (interval.months == 0).then_some(ScalarValue::Decimal128(Some(nanos), 38, 0))
     };
     Some(match bound {
@@ -339,7 +471,8 @@ fn counted(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
     })
 }
 
-/// The nanoseconds since 1970 of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`.
+/// The nanoseconds since 1970 of a `TIMESTAMP_NTZ` or `TIMESTAMP_LTZ`, or of
+/// the midnight of a `DATE`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Nanoseconds {
     signature: Signature,
@@ -371,7 +504,13 @@ impl ScalarUDFImpl for Nanoseconds {
             return internal_err!("{} takes one value", self.name());
         };
         let array = value.to_array(args.number_rows)?;
-        let out: Decimal128Array = instants::values(&array)?.collect();
+        let out: Decimal128Array = match array.as_primitive_opt::<Date32Type>() {
+            Some(days) => days
+                .iter()
+                .map(|day| day.map(|day| i128::from(day) * DAY))
+                .collect(),
+            None => instants::values(&array)?.collect(),
+        };
         Ok(ColumnarValue::Array(Arc::new(
             out.with_data_type(NANOSECONDS),
         )))

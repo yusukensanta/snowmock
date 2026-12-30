@@ -18,6 +18,7 @@
 
 mod aggregates;
 mod alias_columns;
+mod all_of_one;
 mod args;
 mod arith;
 mod arith_chains;
@@ -756,6 +757,13 @@ impl Engine {
                 assign::check_defined(pairs, &target.constants)?;
             } else {
                 assign::check_types(pairs)?;
+            }
+            if target.plan_only {
+                return Ok(Inserted {
+                    rows: 0,
+                    partitions: Vec::new(),
+                    scan: counter.stats(),
+                });
             }
             let (schema, batches) = plan
                 .collect()
@@ -1569,12 +1577,15 @@ fn passes(
     types: &[DataType],
 ) -> datafusion::error::Result<datafusion::logical_expr::LogicalPlan> {
     set_cells::strip(plan)
+        // Before the scalar subqueries are looked over, to be one of them.
+        .and_then(all_of_one::rewrite)
         .and_then(scalar_subqueries::planned)
         .and_then(concat::joined)
         .and_then(arith_chains::joined)
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
         .and_then(ltz::typed_unions)
+        .and_then(stamp_guard::check_try_casts)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
         .and_then(|p| typed_texts::rewrite(p, &time.time_zone))
@@ -1585,7 +1596,7 @@ fn passes(
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
         // Not an `INSERT`'s own list: its errors name unsized types (recorded 2026-12-27).
-        .and_then(|p| text_lengths::with_lengths(p, columns.is_empty()))
+        .and_then(|p| text_lengths::with_lengths(p, columns.is_empty(), true))
         .and_then(aggregates::retype)
         .and_then(|p| ltz::settle_texts(plan_widths::widest(p)?))
         .and_then(coerce::rewrite)

@@ -31,6 +31,10 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
 /// # Errors
 /// `001008` for a type that Snowflake doesn't have.
 fn take(sql: &str) -> Option<SfResult<(String, bool)>> {
+    // `DESC` or `DESCRIBE`; the tokens of a long text are not read for nothing.
+    if !crate::lexical::mentions(sql, "desc") {
+        return None;
+    }
     let tokens = Tokenizer::new(sql).tokenize().ok()?;
     let at: Vec<usize> = (0..tokens.len())
         .filter(|i| !matches!(tokens[*i], Token::Whitespace(_)))

@@ -28,7 +28,7 @@ use crate::literals::Tokenizer;
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::routine::Parameter;
 use snowmock_catalog::show::{ShowFilter, checked_limit};
-use snowmock_catalog::{CreateMode, routine, typed};
+use snowmock_catalog::{CreateMode, parameters, routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
 use sqlparser::tokenizer::{Location, Span, Token};
 
@@ -1004,6 +1004,88 @@ fn comment_behind(ty: &ObjectType, definition: Option<&str>) -> Option<String> {
     }
 }
 
+/// What `CREATE` takes as `KEY = value` for the types whose properties are all
+/// recorded (2026-12-30). A name in quotes is none of them.
+const PROPERTIES: &[(&str, &[&str])] = &[
+    (
+        "TAG",
+        &["COMMENT", "MULTI_VALUE", "ON_CONFLICT", "PROPAGATE"],
+    ),
+    (
+        "STREAM",
+        &["APPEND_ONLY", "COMMENT", "INSERT_ONLY", "SHOW_INITIAL_ROWS"],
+    ),
+    ("MASKING POLICY", &["COMMENT", "EXEMPT_OTHER_POLICIES"]),
+    ("ROW ACCESS POLICY", &["COMMENT", "EXEMPT_OTHER_POLICIES"]),
+];
+
+/// Parameters that `parameters.rs` doesn't have and that Snowflake doesn't call
+/// unknown for a tag or a stream (recorded 2026-12-30).
+const OTHER_PARAMETERS: &[&str] = &[
+    "AUTO_EVENT_LOGGING",
+    "CATALOG",
+    "DATA_RETENTION_TIME_IN_DAYS",
+    "DEFAULT_DDL_COLLATION",
+    "EXTERNAL_VOLUME",
+    "MAX_DATA_EXTENSION_TIME_IN_DAYS",
+    "METRIC_LEVEL",
+    "REPLACE_INVALID_CHARACTERS",
+    "STORAGE_SERIALIZATION_POLICY",
+    "SUSPEND_TASK_AFTER_NUM_FAILURES",
+];
+
+/// Refuses a property that `ty` doesn't have among `clauses`, the text behind the name
+/// of a new object. Of several, Snowflake names the first by the alphabet.
+fn check_properties(ty: &ObjectType, clauses: &str) -> SfResult<()> {
+    let Some((_, known)) = PROPERTIES.iter().find(|(kind, _)| *kind == ty.name) else {
+        return Ok(());
+    };
+    let is_unknown = |key: &str| {
+        let key = key.to_ascii_uppercase();
+        // Those of an account are refused in another way, or taken.
+        let parameter = !is_policy(ty)
+            && (parameters::find(&key).is_some() || OTHER_PARAMETERS.contains(&key.as_str()));
+        !known.contains(&key.as_str()) && !parameter
+    };
+    let (body, found) = crate::clauses::properties_in(clauses, is_policy(ty));
+    let Some(last) = found.iter().rposition(|p| is_unknown(p.key)) else {
+        return Ok(());
+    };
+    // A body that is more than the scanner knows.
+    let end = found.get(last + 1).map_or(clauses.len(), |next| next.at);
+    if is_policy(ty) && crate::stored::is_whole_expression(&clauses[body..end]) {
+        return Ok(());
+    }
+    let first = found
+        .iter()
+        .filter(|p| is_unknown(p.key))
+        .map(|p| p.shown)
+        .min_by_key(|key| key.to_ascii_uppercase());
+    match first {
+        Some(key) => Err(SfError::new(
+            "001420",
+            "22023",
+            format!(
+                "SQL compilation error:\ninvalid property '{key}' for '{}'",
+                ty.name.replace(' ', "_")
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses clauses of a `CREATE` that would only be kept as text.
+fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
+    // Nothing would be copied by a `CLONE` further on.
+    if clone_at(c.clone()).is_some() {
+        return Err(SfError::not_supported(format!(
+            "CREATE {} with CLONE after other clauses",
+            ty.name
+        )));
+    }
+    check_properties(ty, &c.written_text())
+}
+
 /// A task's block has to begin and end, as a procedure's does.
 fn check_block(definition: Option<&str>) -> SfResult<()> {
     let Some(Ok(clauses)) = definition.map(crate::stored::task_clauses) else {
@@ -1036,18 +1118,8 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if clone_at(c.clone()) == Some(0) {
             return clone(c, ty, obj, mode, modifiers);
         }
-        // A `CLONE` further on would be kept as text, and nothing copied.
-        if clone_at(c.clone()).is_some() {
-            return Err(SfError::not_supported(format!(
-                "CREATE {} with CLONE after other clauses",
-                ty.name
-            )));
-        }
-        let arguments = if ty.signature {
-            arguments(c, true)?
-        } else {
-            Arguments::default()
-        };
+        check_clauses(c, ty)?;
+        let arguments = declared(c, ty)?;
         let signature = arguments.types;
         let copy_grants = ty.name != "SEQUENCE" && has_copy_grants(c.clone());
         if copy_grants && !or_replace {
@@ -1121,6 +1193,53 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             create
         })
     })())
+}
+
+/// The arguments that a `CREATE` of `ty` declares.
+fn declared(c: &mut Cursor<'_>, ty: &ObjectType) -> SfResult<Arguments> {
+    if !ty.signature {
+        return Ok(Arguments::default());
+    }
+    no_collated_argument(c, ty)?;
+    arguments(c, true)
+}
+
+/// `001003` for a `COLLATE` behind the name or the type of an argument of the
+/// list here, which Snowflake doesn't read (#1328, recorded 2026-12-30). Only
+/// `CREATE` looks: a routine that was stored with one still runs.
+fn no_collated_argument(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
+    let routine = matches!(ty.name, "FUNCTION" | "PROCEDURE" | "EXTERNAL FUNCTION");
+    let mut at = c.clone();
+    if !routine || at.peek() != Some(&Token::LParen) {
+        return Ok(());
+    }
+    // Of the argument being read: how many words and groups it has, and
+    // whether its default has begun, where `COLLATE` is a function.
+    let (mut depth, mut seen, mut default) = (0_usize, 0_usize, false);
+    loop {
+        let here = at.clone();
+        let Some(token) = at.next() else {
+            return Ok(());
+        };
+        match token {
+            // A default can be an array or an object, with its own commas.
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen if depth <= 1 => return Ok(()),
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 1 => (seen, default) = (0, false),
+            Token::Word(w) if depth == 1 && w.quote_style.is_none() => {
+                // The first word is the argument's name, whatever it is.
+                if w.value.eq_ignore_ascii_case("DEFAULT") && seen > 0 {
+                    default = true;
+                } else if w.value.eq_ignore_ascii_case("COLLATE") && seen > 0 && !default {
+                    return Err(here.unexpected());
+                }
+                seen += 1;
+            }
+            _ if depth == 1 => seen += 1,
+            _ => {}
+        }
+    }
 }
 
 /// How many tokens stand before the word `CLONE`, if the statement has it
@@ -2264,6 +2383,14 @@ fn has_script(tokens: &[Token]) -> Option<SfResult<()>> {
 }
 
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
+    // None of these statements, and with no `;` not several: its tokens, of
+    // which an `INSERT` of rows has millions, are not read here (#1227).
+    let insert = sql
+        .get(..7)
+        .is_some_and(|start| start.eq_ignore_ascii_case("insert "));
+    if insert && !sql.contains(';') {
+        return None;
+    }
     let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(sql)
         .tokenize_with_location()
         .ok()?

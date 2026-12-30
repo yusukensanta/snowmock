@@ -10671,13 +10671,17 @@ mod tests {
         for sql in [
             "select sum(id), x from (select * from a)",
             "select trunc('2026-05-05'::date, id) from (select id from a)",
-            "select *, id from (select id from a), (select y from b) q",
         ] {
             let (_, _, message) = failure(&svc, &token, sql);
             assert!(!message.contains('\u{1f}'), "{message:?}");
         }
         for (sql, want) in [
             ("select *, x + 1 from (select * from a)", "ID X X + 1"),
+            // Recorded 2026-12-30 (#249): all the columns, then the item.
+            (
+                "select *, id from (select id from a), (select y from b) q",
+                "ID Y ID",
+            ),
             // The engine would call the second one `ID:1`.
             ("select * from (select * from a, b)", "ID X ID Y"),
             (

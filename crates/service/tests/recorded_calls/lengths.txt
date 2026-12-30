@@ -25,4 +25,3 @@ REPEAT('a', 2, 3) => ERR 939 22023 SQL compilation error: error line 1 at positi
 SUBSTR('abcd', SQRT(4)) => ["bcd","bcd","bcd"] VARCHAR(4)[LOB]
 LEFT('abcd', LENGTH(x'0102')) => ["ab","ab","ab"] VARCHAR(4)[LOB]
 IFF(FALSE, LPAD('a', GREATEST(1, 3000000000.5)), 'x') => ["x","x","x"] VARCHAR(134217728)[LOB]
-snowmock: ["x","x","x"] VARCHAR(16777216)

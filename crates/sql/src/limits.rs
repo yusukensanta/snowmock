@@ -207,6 +207,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     keys.optional = optional;
     qualify::without_from(&mut tokens);
     crate::sample::wrap_table_functions(&mut tokens);
+    crate::from_values::wrap(&mut tokens);
     crate::star::braced(&mut tokens);
     let mut statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
@@ -476,11 +477,12 @@ pub(crate) fn check(query: &mut Query) -> SfResult<()> {
 /// [`parse`] for an expression alone.
 pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
     let dialect = SnowflakeDialect {};
-    let tokens = Tokenizer::new(sql)
+    let mut tokens = Tokenizer::new(sql)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    crate::from_values::wrap(&mut tokens);
     let mut expr = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_expr()

@@ -104,6 +104,8 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
         found.map_or(bytes.len(), |i| from + i + mark.len())
     };
     let mut out: Vec<Token> = Vec::new();
+    // Whether it is in a list of headers.
+    let mut headers = false;
     let mut squares = 0_usize;
     let mut at = 0;
     while at < bytes.len() {
@@ -132,7 +134,7 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
             b'\'' => {
                 at = match quotes {
                     Quotes::Doubled => string_end(bytes, at + 1),
-                    Quotes::Lost => lost_end(text, at, follows_a_secret(text, &out)),
+                    Quotes::Lost => lost_end(text, at, follows_a_secret(text, &out, headers)),
                     Quotes::LostInPolicy => lost_end(text, at, false),
                 };
                 Kind::Text
@@ -188,6 +190,7 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
             }
         };
         out.push(Token { kind, from, to: at });
+        headers = kind != Kind::Close && headers || opens_headers(text, &out);
     }
     out
 }
@@ -206,11 +209,29 @@ fn string_end(bytes: &[u8], mut at: usize) -> usize {
 }
 
 /// Whether the tokens so far end in a secret-like key, with or without an
-/// assignment.
-fn follows_a_secret(text: &str, before: &[Token]) -> bool {
+/// assignment. `headers` says that they end in a list of headers.
+fn follows_a_secret(text: &str, before: &[Token], headers: bool) -> bool {
     let mut before = before.iter().rev().peekable();
-    let _ = before.next_if(|t| matches!(t.kind, Kind::Assign | Kind::Colon));
-    before.next().is_some_and(|t| names_secret(text, *t))
+    let assigned = before.next_if(|t| matches!(t.kind, Kind::Assign | Kind::Colon));
+    let Some(&key) = before.next() else {
+        return false;
+    };
+    if headers {
+        assigned.is_some() && (names_secret(text, key) || names_secret_header(text, key))
+    } else {
+        names_secret(text, key)
+    }
+}
+
+/// Whether the last of `tokens` opens a list of headers.
+fn opens_headers(text: &str, tokens: &[Token]) -> bool {
+    let [.., name, assign, open] = tokens else {
+        return false;
+    };
+    let name = text[name.from..name.to].trim_matches('"');
+    assign.kind == Kind::Assign
+        && open.kind == Kind::Open
+        && (name.eq_ignore_ascii_case("HEADERS") || name.eq_ignore_ascii_case("WEBHOOK_HEADERS"))
 }
 
 /// Behind the quote that ends the string that opens at `at`, whose own quotes are
@@ -223,13 +244,22 @@ fn lost_end(text: &str, at: usize, secret: bool) -> usize {
     let ends = |behind: &str| {
         // What closes a list, or goes on with it, says nothing by itself: it can
         // stand in the string too.
-        let next = behind.trim_start_matches([',', ')', ';']).trim_start();
+        let next = behind.trim_start_matches(|c: char| c.is_whitespace() || ",);".contains(c));
         let marks = &behind[..behind.len() - next.len()];
         let Some(first) = next.bytes().next() else {
             return true;
         };
         if first == b'\'' {
-            return !secret && marks.contains(',');
+            // `, 'b' = …`: another header.
+            let named = || {
+                let name = next[1..].split_once('\'');
+                name.is_some_and(|(_, rest)| rest.trim_start().starts_with('='))
+            };
+            return if secret {
+                !marks.is_empty() && named()
+            } else {
+                marks.contains(',')
+            };
         }
         if !is_word(first) {
             return !secret;
@@ -279,6 +309,39 @@ fn names_secret(text: &str, token: Token) -> bool {
     key.len() < 200 && is_secret(&key.to_ascii_uppercase())
 }
 
+/// Whether a string is the name of a header whose value is a secret: `Authorization`, or
+/// one such as `x-api-key`, which has a word for a secret anywhere in it.
+fn names_secret_header(text: &str, token: Token) -> bool {
+    let name = &text[token.from..token.to];
+    if !matches!(token.kind, Kind::Text | Kind::Quoted | Kind::Word) {
+        return false;
+    }
+    let name = name
+        .trim_matches(['\'', '"', '$', ' '])
+        .to_ascii_lowercase();
+    [
+        "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
+    ]
+    .contains(&name.as_str())
+        || ["token", "key", "secret", "password", "credential"]
+            .into_iter()
+            .any(|word| name.contains(word))
+}
+
+/// Whether the value of a header only says where the secret of a notification
+/// integration goes: `'Bearer SNOWFLAKE_WEBHOOK_SECRET'`.
+fn is_placeholder(value: &str) -> bool {
+    let mut words = value.trim_matches(['\'', '$']).split(' ').rev();
+    words.next() == Some("SNOWFLAKE_WEBHOOK_SECRET")
+        && words.next().is_none_or(|scheme| {
+            let known = ["Basic", "Bearer", "Token"];
+            known.iter().any(|k| scheme.eq_ignore_ascii_case(k))
+        })
+        && words.next().is_none()
+}
+
 /// Whether anything in `text` can be such a key: most texts have none.
 fn can_name_a_secret(text: &str) -> bool {
     let parts: [&[u8]; 6] = [
@@ -294,7 +357,7 @@ fn can_name_a_secret(text: &str) -> bool {
             .windows(part.len())
             .any(|w| w.eq_ignore_ascii_case(part))
     };
-    parts.into_iter().any(has) || has(b"API_KEY")
+    parts.into_iter().any(has) || has(b"API_KEY") || has(b"HEADERS")
 }
 
 /// The condition behind the clauses.
@@ -452,6 +515,40 @@ impl Scan<'_> {
         ((assigned || bare) && there).then_some(value)
     }
 
+    /// Adds the values of the secret headers in the list that opens at `at`, and gives
+    /// the index behind it.
+    fn headers(&self, at: usize, found: &mut Vec<Range<usize>>) -> usize {
+        let end = self.group_end(at);
+        let closed = end - usize::from(end > at + 1 && self.is(end - 1, Kind::Close));
+        let assigned = |at: usize| self.is(at, Kind::Assign) || self.is(at, Kind::Colon);
+        let mut at = at + 1;
+        while at < closed {
+            let key = self.tokens[at];
+            let from = at + 2;
+            if !assigned(at + 1) {
+                at += 1;
+                continue;
+            }
+            // Up to a comma, or to the next name, which can stand there without one.
+            at = from;
+            while at < closed && !self.is(at, Kind::Comma) && (at == from || !assigned(at + 1)) {
+                at = if self.is(at, Kind::Open) {
+                    self.group_end(at).min(closed)
+                } else {
+                    at + 1
+                };
+            }
+            let secret = names_secret(self.text, key) || names_secret_header(self.text, key);
+            if secret && at > from {
+                let value = self.tokens[from].from..self.tokens[at - 1].to;
+                if !is_placeholder(&self.text[value]) {
+                    found.push(from..at);
+                }
+            }
+        }
+        end
+    }
+
     /// Whether every token from `at` to `end` is a minus sign.
     fn all_minus(&self, at: usize, end: usize) -> bool {
         self.tokens[at..end]
@@ -532,6 +629,10 @@ impl Scan<'_> {
             if condition && depth == 0 {
                 break;
             }
+            if opens_headers(self.text, &self.tokens[..self.tokens.len().min(at + 3)]) {
+                at = self.headers(at + 2, found);
+                continue;
+            }
             // The names of tags and of the columns of a partition are no keys.
             let names = self.word(at, "TAG") || self.word(at, "PARTITION");
             if names && self.is(at + 1, Kind::Open) {
@@ -589,6 +690,26 @@ impl Scan<'_> {
         }
     }
 
+    fn is_dot(&self, at: usize) -> bool {
+        let token = self.tokens[at];
+        &self.text[token.from..token.to] == "."
+    }
+
+    /// Whether the word at `at` follows a whole value, and is no part of it: in
+    /// `DOUBLE PRECISION`, `TIMESTAMP WITH TIME ZONE` and `INTERVAL '1' DAY` it is one.
+    fn follows_a_value(&self, at: usize) -> bool {
+        let before = |back: usize, words: &[&str]| {
+            at >= back && words.iter().any(|word| self.word(at - back, word))
+        };
+        let part = self.word(at, "PRECISION") && before(1, &["DOUBLE"])
+            || self.word(at, "VARYING") && before(1, &["CHAR", "CHARACTER", "NCHAR", "BINARY"])
+            || self.word(at, "ZONE")
+                && before(1, &["TIME"])
+                && before(2, &["WITH", "WITHOUT", "LOCAL"])
+            || self.is(at - 1, Kind::Text) && before(2, &["INTERVAL"]);
+        !part && (self.is_whole(at - 1) || self.is(at - 1, Kind::Comma))
+    }
+
     /// Whether a value can end with the token at `at`.
     fn is_whole(&self, at: usize) -> bool {
         let joins = || JOINING.iter().any(|word| self.word(at, word));
@@ -634,8 +755,8 @@ fn masked(text: &str, mut found: Vec<Range<usize>>) -> String {
     out
 }
 
-/// The error of a statement that is wrong as it was written and isn't without the
-/// secrets among its clauses: a string that doesn't end has an end then. The statement
+/// The error of a statement that is wrong as it was written and isn't, or is in another
+/// way, without the secrets among its clauses: a string that doesn't end has an end then. The statement
 /// must not run. The text of its own error can hold a secret. `named` puts names for
 /// `IDENTIFIER(…)`.
 pub fn refused_as_written(sql: &str, named: impl Fn(&str) -> String) -> Option<SfError> {
@@ -649,7 +770,10 @@ pub fn refused_as_written(sql: &str, named: impl Fn(&str) -> String) -> Option<S
     };
     // The clauses of a stage are masked in another way, which can make them right.
     let error = read(&redact_texts(sql)).err()?;
-    read(&clean).ok()?;
+    // Refused for the same reason without them, with an error that says more.
+    if read(&clean).is_err_and(|e| e.code == error.code) {
+        return None;
+    }
     let text = "SQL compilation error:\nsyntax error in the value of a password, key or token.";
     Some(SfError::new(&error.code, &error.sqlstate, text))
 }
@@ -662,6 +786,60 @@ pub(crate) fn redact_clauses_of(sql: &str) -> Cow<'_, str> {
 
 /// [`redact_clauses_of`] for each statement of a block too, as a log may show it.
 pub(crate) fn redact_clauses_in(sql: &str) -> Cow<'_, str> {
+    match headers_in_strings(sql) {
+        Cow::Borrowed(sql) => redact_block(sql),
+        Cow::Owned(sql) => Cow::Owned(redact_block(&sql).into_owned()),
+    }
+}
+
+/// `sql` without the secret headers of the statements in its strings, for a log: what
+/// else is a secret there is found by its key alone (`redact.rs`).
+fn headers_in_strings(sql: &str) -> Cow<'_, str> {
+    let lists = |text: &str| {
+        let mut words = text.as_bytes().windows(b"HEADERS".len());
+        words.any(|word| word.eq_ignore_ascii_case(b"HEADERS"))
+    };
+    if !lists(sql) {
+        return Cow::Borrowed(sql);
+    }
+    let mut out = String::new();
+    let mut done = 0;
+    for token in tokens(sql, Quotes::Doubled) {
+        let text = &sql[token.from..token.to];
+        if token.kind != Kind::Text || !lists(text) {
+            continue;
+        }
+        let inner = text.trim_matches('$').trim_start_matches('\'');
+        let inner = inner.strip_suffix('\'').unwrap_or(inner);
+        let quoted = text.starts_with('\'');
+        let statement = if quoted {
+            inner.replace("''", "'").replace("\\'", "'")
+        } else {
+            inner.to_string()
+        };
+        let clean = redact_clauses_in(&statement);
+        if clean == statement {
+            continue;
+        }
+        out.push_str(&sql[done..token.from]);
+        let (mark, clean) = if quoted {
+            ("'", clean.replace('\'', "''"))
+        } else {
+            ("$$", clean.into_owned())
+        };
+        out.push_str(mark);
+        out.push_str(&clean);
+        out.push_str(mark);
+        done = token.to;
+    }
+    if done == 0 {
+        return Cow::Borrowed(sql);
+    }
+    out.push_str(&sql[done..]);
+    Cow::Owned(out)
+}
+
+fn redact_block(sql: &str) -> Cow<'_, str> {
     redact_clauses_at(sql, |at, before| {
         let begins = ["BEGIN", "THEN", "ELSE", "DO", "LOOP", "REPEAT"];
         at == 0 || before == ";" || begins.iter().any(|w| before.eq_ignore_ascii_case(w))
@@ -748,6 +926,86 @@ impl Scan<'_> {
     }
 }
 
+/// A property `KEY = value` of a statement.
+pub(crate) struct Property<'a> {
+    /// Its key, as written.
+    pub key: &'a str,
+    /// What an error can say for the key: a secret-like one in front of it without its
+    /// `=`, since the key can be the secret then.
+    pub shown: &'a str,
+    /// Where it begins.
+    pub at: usize,
+}
+
+/// The properties in `clauses`: what follows the name of an object. With them, where the
+/// body of a policy begins.
+pub(crate) fn properties_in(clauses: &str, policy: bool) -> (usize, Vec<Property<'_>>) {
+    let tokens = tokens(clauses, Quotes::Doubled);
+    let scan = Scan::new(clauses, &tokens, "");
+    let mut found = Vec::new();
+    let mut at = 0;
+    let mut from = 0;
+    if policy {
+        while at < tokens.len() && !scan.is(at, Kind::Arrow) {
+            at = if scan.is(at, Kind::Open) {
+                scan.group_end(at)
+            } else {
+                at + 1
+            };
+        }
+        from = at + 1;
+        at = from;
+    }
+    // How many `CASE` are open.
+    let mut cases = 0_usize;
+    // The secret-like key that has no `=`.
+    let mut bare = None;
+    while let Some(token) = tokens.get(at) {
+        if token.kind == Kind::Open {
+            at = scan.group_end(at);
+            continue;
+        }
+        // `v:end` is a path.
+        let part = at > 0 && (scan.is(at - 1, Kind::Colon) || scan.is_dot(at - 1));
+        if scan.word(at, "CASE") && !part {
+            cases += 1;
+        } else if scan.word(at, "END") && !part && cases > 0 {
+            cases -= 1;
+            at += 1;
+            continue;
+        }
+        let assign = tokens.get(at + 1).is_some_and(|next| {
+            next.kind == Kind::Assign && matches!(&clauses[next.from..next.to], "=" | "==")
+        });
+        // In front of a clause of a policy stands its body.
+        let begins = if policy {
+            at > from && scan.follows_a_value(at)
+        } else {
+            !part
+                && !["TABLE", "VIEW", "STAGE"]
+                    .iter()
+                    .any(|w| at > 0 && scan.word(at - 1, w))
+        };
+        let name = matches!(token.kind, Kind::Word | Kind::Quoted);
+        let text = &clauses[token.from..token.to];
+        if assign && name && (begins || !policy) {
+            found.push(Property {
+                key: text,
+                shown: bare.take().unwrap_or(text),
+                at: token.from,
+            });
+            // Its value can be a word.
+            at += 2 + usize::from(!scan.is(at + 2, Kind::Open));
+        } else {
+            if name && begins && bare.is_none() && names_secret(clauses, *token) {
+                bare = Some(text);
+            }
+            at += 1;
+        }
+    }
+    (tokens.get(from).map_or(0, |t| t.from), found)
+}
+
 /// The clauses that an object of `kind` keeps without the values of secret-like keys:
 /// for what v0.22.0 and earlier stored (#1400). `written` says that the text is as the
 /// statement had it, so that its strings are whole. What is masked already stays.
@@ -756,10 +1014,19 @@ pub fn redact_kept(kind: &str, text: &str, written: bool) -> String {
     redact_stored_as(kind, text, written, None)
 }
 
-/// [`redact_kept`] for the list that a property of an object of `kind` has.
+/// [`redact_kept`] for the list that the property `name` of an object of `kind` has.
 #[must_use]
-pub fn redact_kept_list(kind: &str, text: &str) -> String {
-    redact_stored_as(kind, text, false, Some(Forms::Stored))
+pub fn redact_kept_list(kind: &str, name: &str, text: &str) -> String {
+    if !["HEADERS", "WEBHOOK_HEADERS"].contains(&name) {
+        return redact_stored_as(kind, text, false, Some(Forms::Stored));
+    }
+    let clause = format!("{name}={text}");
+    let plain = tokens(&clause, Quotes::Doubled);
+    // One reading only, so that the other headers stay.
+    let lost = lost_quotes(&clause, &plain).then(|| tokens(&clause, Quotes::Lost));
+    let scan = Scan::new(&clause, lost.as_ref().unwrap_or(&plain), "");
+    let (found, _) = scan.all(0, "");
+    masked(&clause, scan.bytes(&found)).split_off(name.len() + 1)
 }
 
 fn redact_stored_as(kind: &str, text: &str, written: bool, forms: Option<Forms>) -> String {
@@ -1213,6 +1480,131 @@ mod tests {
         assert_eq!(kept, text.replace("'x'", HIDDEN));
     }
 
+    #[test]
+    fn the_secret_of_a_header() {
+        for (list, want) in [
+            ("'Authorization' = ~", "'Authorization' = #"),
+            (
+                "authorization = ~, x_key : ~",
+                "authorization = #, x_key : #",
+            ),
+            (
+                "'x-token ' = ('a' || ~) , 'b' = 'c'",
+                "'x-token ' = # , 'b' = 'c'",
+            ),
+            (
+                "'x-key'=, 'x-token'=~, 'x-key'=",
+                "'x-key'=, 'x-token'=#, 'x-key'=",
+            ),
+            (
+                "'Proxy-authorization'=~, 'b'='c'",
+                "'Proxy-authorization'=#, 'b'='c'",
+            ),
+            ("'a'='b', 'X-Token' = ~", "'a'='b', 'X-Token' = #"),
+            ("\"x_api_key\" = ~", "\"x_api_key\" = #"),
+            ("'My-Credentials' = 'a' || ~", "'My-Credentials' = #"),
+            (
+                "'SecretName' = ~ 'Passwords' = ~",
+                "'SecretName' = # 'Passwords' = #",
+            ),
+        ] {
+            for head in [
+                "create notification integration i type = webhook webhook_headers = (",
+                "alter integration i set webhook_headers=(",
+                "create external function f(a int) returns variant headers = (",
+            ] {
+                masks(
+                    &format!("{head}{list}) comment = 'c'"),
+                    &format!("{head}{want}) comment = 'c'"),
+                );
+            }
+        }
+        for sql in [
+            "create notification integration i webhook_headers = ('Content-Type'='application/json')",
+            "create notification integration i webhook_headers = ('Authorization'='Bearer SNOWFLAKE_WEBHOOK_SECRET')",
+            "create notification integration i webhook_headers = ('X-Key'='SNOWFLAKE_WEBHOOK_SECRET')",
+            "create external function f(a int) returns int context_headers = (current_user) as 'key'",
+            // Not the headers of a request.
+            "create catalog integration i a = ('x-key' = 'b')",
+        ] {
+            assert_eq!(redact_clauses_of(sql), sql);
+        }
+        for (kept, want) in [
+            (
+                "('Authorization'='Bearer dummy1' 'a'='b')",
+                "('Authorization'=# 'a'='b')",
+            ),
+            (
+                "('a'='it's', 'x-key'='it's dummy1', 'b'='c')",
+                "('a'='it's', 'x-key'=#, 'b'='c')",
+            ),
+            (
+                "('X-Key'='SNOWFLAKE_WEBHOOK_SECRET')",
+                "('X-Key'='SNOWFLAKE_WEBHOOK_SECRET')",
+            ),
+        ] {
+            let want = want.replace('#', HIDDEN);
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", kept),
+                want
+            );
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", &want),
+                want
+            );
+        }
+        for kept in [
+            "('Authorization'='Bearer SNOWFLAKE_WEBHOOK_SECRET' 'a'='it's')",
+            "('Authorization'='bearer SNOWFLAKE_WEBHOOK_SECRET' , 'a'='it's')",
+            "('x-key'=, 'a'='it's')",
+            "('x-key'=)",
+        ] {
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", kept),
+                kept
+            );
+        }
+    }
+
+    #[test]
+    fn lists_of_headers_and_others() {
+        for (value, rest) in [
+            ("'it's dummy1'", ", 'b'='c')"),
+            ("'dummy1''", ", 'b'='c')"),
+            ("'it'dummy1'", " , 'b'='c')"),
+            ("'it'dummy1'", " 'b'='c')"),
+            ("'it'dummy1'", ")"),
+        ] {
+            let list = |value: &str| format!("('x-key'={value}{rest}");
+            assert_eq!(
+                redact_kept_list("INTEGRATION", "WEBHOOK_HEADERS", &list(value)),
+                list(HIDDEN)
+            );
+        }
+        // Only a list of headers has such names.
+        let list = "('hotkey'='it's', \"password\"='dummy1')";
+        assert_eq!(
+            redact_kept_list("INTEGRATION", "A", list),
+            list.replace("'dummy1'", HIDDEN)
+        );
+        for log in [
+            "execute immediate 'create integration i webhook_headers = (''x-key''=''dummy1'')'",
+            "execute immediate $$begin create integration i headers = ('x-key'='dummy1'); end$$",
+        ] {
+            assert!(!redact_clauses_in(log).contains("dummy"), "{log}");
+        }
+        let many = format!(
+            "create integration i headers = ({})",
+            "'x-key'='a' ".repeat(50_000)
+        );
+        assert_eq!(redact_clauses_of(&many).matches(HIDDEN).count(), 50_000);
+        let kept = "returns variant api_integration = i headers = ('x-token' = 'dummy1') as 'u'";
+        assert_eq!(
+            redact_kept("EXTERNAL FUNCTION", kept, false),
+            kept.replace("'dummy1'", HIDDEN)
+        );
+    }
+
     /// Masking must not make a statement right that isn't (#1400).
     #[test]
     fn what_is_refused_stays_refused() {
@@ -1267,6 +1659,77 @@ mod tests {
         }
     }
 
+    fn names_in(clauses: &str, policy: bool) -> Vec<&str> {
+        let (_, found) = properties_in(clauses, policy);
+        found.into_iter().map(|p| p.shown).collect()
+    }
+
+    #[test]
+    fn the_names_of_properties() {
+        for (clauses, names) in [
+            (
+                "allowed_values 'a', 'b = c' Foo = bar comment='c'",
+                vec!["Foo", "comment"],
+            ),
+            (
+                "on table a.b at (offset => 0) \"x y\" == (z = 1) append_only = true",
+                vec!["\"x y\"", "append_only"],
+            ),
+            ("with tag (a = 'b') on table t foo => 1", vec![]),
+            ("foo = foo bar = 1", vec!["foo", "bar"]),
+            (
+                "allowed_values 'a', 'secret' comment = 'c'",
+                vec!["comment"],
+            ),
+            ("on table a.user_token foo = 1", vec!["foo"]),
+            ("on table \"password\" foo = 1", vec!["foo"]),
+            ("on table t token ab-c = 1", vec!["token"]),
+        ] {
+            assert_eq!(names_in(clauses, false), names, "{clauses}");
+        }
+        let head = "as (v varchar, foo varchar) returns varchar ->";
+        for (behind, names) in [
+            ("foo = 'a'", vec![]),
+            ("v || foo = 'a' and not foo = v", vec![]),
+            ("v is distinct from foo = true", vec![]),
+            (
+                "case foo when 'a' then foo = 'b' else foo = 'c' end",
+                vec![],
+            ),
+            ("[1, foo = 'a'][1]::boolean", vec![]),
+            ("(select 1 from t where a = 1)", vec![]),
+            (
+                "case when v = 'a' then 1 else case v when 'b' then 2 end end = 1",
+                vec![],
+            ),
+            ("case v when 'a' then 1 end = 1 end = 2", vec!["end"]),
+            ("n::double precision = 1 and v::char varying = 'a'", vec![]),
+            ("t::timestamp with time zone = t", vec![]),
+            ("interval '1' day = interval '1' day", vec![]),
+            ("v precision = 1 zone = 2", vec!["precision", "zone"]),
+            ("v password abc = 1", vec!["password"]),
+            ("v password abc = 1 b = 2", vec!["password", "b"]),
+            ("password comment = 'c'", vec!["comment"]),
+            ("v || token foo = 1", vec!["foo"]),
+            ("'secret' comment = 'c'", vec!["comment"]),
+            (
+                "case when v:end::int = 1 then 1 end = -1 and v.case = 1",
+                vec![],
+            ),
+            ("t::timestamp with local time zone = t", vec![]),
+            ("v foo = v", vec!["foo"]),
+            ("foo foo = 'a'", vec!["foo"]),
+            ("upper(v) foo = -1 bar = (a = 1)", vec!["foo", "bar"]),
+            (
+                "v:foo::varchar comment = 'c', baz = a.b",
+                vec!["comment", "baz"],
+            ),
+        ] {
+            let clauses = format!("{head} {behind}");
+            assert_eq!(names_in(&clauses, true), names, "{behind}");
+        }
+    }
+
     #[test]
     fn a_log_hides_it_in_a_block() {
         let secret = "'dummy1'";
@@ -1296,7 +1759,7 @@ mod tests {
             assert_eq!(redact_kept("USER", &kept, false), kept);
         }
         let list = "(a = 'the 'x', y' bearer_token = 'dummy1')";
-        assert!(!redact_kept_list("INTEGRATION", list).contains("dummy"));
+        assert!(!redact_kept_list("INTEGRATION", "A", list).contains("dummy"));
         for body in [
             "token = 'it's' or token = 'd'",
             "case when token = 'it's' then 'n' when token = 'keep' then 'y' end",
@@ -1306,7 +1769,7 @@ mod tests {
             assert_eq!(redact_kept("MASKING POLICY", &text, false), text);
         }
         for title in ["(beta token: ask Bob)", "(the token 'x')", "(token)"] {
-            assert_eq!(redact_kept_list("STREAMLIT", title), title);
+            assert_eq!(redact_kept_list("STREAMLIT", "TITLE", title), title);
         }
     }
 

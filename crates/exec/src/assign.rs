@@ -38,6 +38,9 @@ pub struct Target {
     /// Whether the lengths of its text columns are those of the query, as in a
     /// `CREATE TABLE ... AS SELECT` without types.
     pub lengths_of_query: bool,
+    /// Whether nothing is computed or written: the statement is only checked, as
+    /// far as that goes without a row, for `EXPLAIN`.
+    pub plan_only: bool,
 }
 
 impl From<Vec<ColumnSpec>> for Target {
@@ -48,6 +51,7 @@ impl From<Vec<ColumnSpec>> for Target {
             defines: false,
             constants: Vec::new(),
             lengths_of_query: false,
+            plan_only: false,
         }
     }
 }
@@ -824,6 +828,7 @@ mod tests {
             ),
         ];
         let target = Target {
+            plan_only: false,
             table: "T".into(),
             columns: cells.iter().map(|(ty, _, _)| column(*ty)).collect(),
             defines: false,
