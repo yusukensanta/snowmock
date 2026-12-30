@@ -454,9 +454,16 @@ fn what_is_refused() {
     }
     check(&s, "'table', null", "NULL");
     // What a schema holds and can't be written makes the whole of it refused.
-    run(&s, "create tag k");
+    run(&s, "create tag k propagate = on_dependency");
     let err = ddl(&s, "'schema', 's'").unwrap_err();
-    assert!(err.message.contains("TAG"), "{}", err.message);
+    assert!(err.message.contains("PROPAGATE"), "{}", err.message);
+    run(&s, "drop tag k");
+    run(
+        &s,
+        "create alert k schedule = '1 minute' if (exists (select 1)) then select 1",
+    );
+    let err = ddl(&s, "'schema', 's'").unwrap_err();
+    assert!(err.message.contains("ALERT"), "{}", err.message);
 }
 
 /// Recorded on 2026-12-27 (#730): `LINEAR` stays where the statement wrote it.
