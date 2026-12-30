@@ -372,9 +372,8 @@ fn a_tag_after_alter() {
 #[test]
 fn a_tag_after_an_alter_that_is_not_applied_is_refused() {
     for change in [
-        "add allowed_values 'z'",
-        "drop allowed_values 'a'",
-        "unset allowed_values",
+        "add allowed_values z",
+        "set allowed_values = 'z'",
         "set masking policy p",
         "set propagate = on_dependency",
         "unset propagate",
@@ -574,9 +573,9 @@ fn a_policy_that_is_not_there_or_cant_be_written() {
     assert_eq!(err.code, "002003", "{err}");
     let missing = "Policy 'D.S.NOPE' does not exist or not authorized.";
     assert!(err.message.contains(missing), "{err}");
-    // Its body is not applied here, so the old text would be a wrong answer.
+    // An error on Snowflake. It has no effect here, so the text isn't sure.
     run(&s, "create masking policy a as (v int) returns int -> v");
-    run(&s, "alter masking policy a set body -> v + 1");
+    run(&s, "alter masking policy a set body -> v comment = 'zz'");
     // Snowflake doesn't let two kinds share a name.
     run(&s, "create masking policy b as (v int) returns int -> v");
     run(
@@ -619,10 +618,10 @@ fn a_policy_with_a_long_body() {
 
 /// Its text is not what Snowflake has, so `DESCRIBE` answers as v0.22.0 did.
 #[test]
-fn describe_of_a_policy_after_set_body() {
+fn describe_of_a_policy_after_an_alter_without_effect() {
     let s = session();
     run(&s, "create masking policy m as (v int) returns int -> v");
-    run(&s, "alter masking policy m set body -> v + 1");
+    run(&s, "alter masking policy m set tag t = 'x'");
     let (columns, _) = described(&s, "masking policy m");
     assert_eq!(columns, ["property", "value"]);
 }
@@ -667,7 +666,74 @@ fn a_schema_with_tags_and_policies() {
     run(&s, "drop masking policy p_b");
     check(&s, "'schema', 'x'", want);
     // One that can't be written makes the whole of it refused.
-    run(&s, "alter masking policy p_a set body -> 'y'");
+    run(&s, "alter masking policy p_a set tag a_tag = 'y'");
     let err = ddl(&s, "'schema', 'x'").unwrap_err();
     assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
+}
+
+/// Recorded on 2026-12-30.
+#[test]
+fn the_allowed_values_of_a_tag_are_altered() {
+    let s = session();
+    let text = |name: &str| ddl(&s, &format!("'tag', '{name}'")).unwrap();
+    run(&s, "create tag tg");
+    run(&s, "alter tag tg add allowed_values 'z', 'y'");
+    assert_eq!(
+        text("tg"),
+        "create or replace tag TG  allowed_values  'z' , 'y' ;"
+    );
+    run(&s, "alter tag tg add allowed_values 'y', 'x';");
+    assert_eq!(
+        text("tg"),
+        "create or replace tag TG  allowed_values  'z' , 'y' , 'x' ;"
+    );
+    run(
+        &s,
+        "create tag t1 allowed_values 'b', 'a', 'it''s', 'x\\\\y', 'l1\\nl2' comment = 'c ''q'' \\\\ z'",
+    );
+    run(&s, "alter tag t1 drop allowed_values 'a', 'nope'");
+    assert_eq!(
+        text("t1"),
+        "create or replace tag T1  allowed_values  'b' , 'it''s' , 'x\\\\y' , 'l1\\nl2' COMMENT='c ''q'' \\\\ z'\n;"
+    );
+    run(&s, "create tag t4 allowed_values $$d'd$$, 'a', 'a'");
+    run(&s, "alter tag t4 unset allowed_values");
+    assert_eq!(text("t4"), "create or replace tag T4 ;");
+    run(&s, "alter tag t4 drop allowed_values 'q'");
+    assert_eq!(text("t4"), "create or replace tag T4 ;");
+    run(&s, "create tag one allowed_values 'only'");
+    run(&s, "alter tag one drop allowed_values 'only'");
+    assert_eq!(text("one"), "create or replace tag ONE  allowed_values ;");
+}
+
+/// Recorded on 2026-12-30.
+#[test]
+fn the_body_of_a_policy_is_altered() {
+    let s = session();
+    run(
+        &s,
+        "create masking policy m1 as (v varchar) returns varchar -> case when v = 'it''s' then v else 'x\\\\y' end",
+    );
+    run(&s, "alter masking policy m1 set body -> 'z' || v");
+    check(
+        &s,
+        "'policy', 'm1'",
+        "create or replace masking policy M1 as (V VARCHAR) \nreturns VARCHAR ->\n'z' || v\n;",
+    );
+    let (columns, row) = described(&s, "masking policy m1");
+    assert_eq!(columns, ["name", "signature", "return_type", "body"]);
+    assert_eq!(row[3], Value::Text("'z' || v".into()));
+    run(
+        &s,
+        "create row access policy r1 as (v varchar) returns boolean -> v = 'it''s'",
+    );
+    run(
+        &s,
+        "alter row access policy r1 set body ->\n  -- c\n  v <> 'it''s'  ",
+    );
+    check(
+        &s,
+        "'policy', 'r1'",
+        "create or replace row access policy R1 as (V VARCHAR) \nreturns BOOLEAN ->\nv <> 'it''s'\n;",
+    );
 }

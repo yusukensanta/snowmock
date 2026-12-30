@@ -12,6 +12,7 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
 use crate::ObjName;
+use crate::ddl_text::quoted_comment;
 use crate::generic::{Cursor, arguments, name, quoted_part};
 use crate::limits::stack_size;
 
@@ -43,8 +44,9 @@ pub struct TaskClauses {
 /// The clauses of a tag after its leading `KEY = value` pairs.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TagClauses {
-    /// The values of `ALLOWED_VALUES`, each once, in the order written.
-    pub allowed: Vec<String>,
+    /// The values of `ALLOWED_VALUES`, each once, in the order written. A tag that
+    /// lost its last one has the clause without a value (recorded 2026-12-30).
+    pub allowed: Option<Vec<String>>,
     /// The comment behind them, as the statement gave it.
     pub comment: Option<String>,
 }
@@ -222,6 +224,21 @@ fn string(c: &mut Cursor<'_>) -> Option<String> {
     Some(text)
 }
 
+/// The values `'<value>', ...`, consumed: those that `into` doesn't have go to its end.
+fn values(c: &mut Cursor<'_>, into: &mut Vec<String>) -> Option<()> {
+    let mut seen: HashSet<String> = into.iter().cloned().collect();
+    loop {
+        let value = string(c)?;
+        if seen.insert(value.clone()) {
+            into.push(value);
+        }
+        if c.peek() != Some(&Token::Comma) {
+            return Some(());
+        }
+        c.next();
+    }
+}
+
 /// The clauses of a tag: `[ALLOWED_VALUES '<value>', ...] [COMMENT = '<text>']`.
 ///
 /// # Errors
@@ -229,18 +246,12 @@ fn string(c: &mut Cursor<'_>) -> Option<String> {
 pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
     with_cursor(definition, |mut c| {
         let mut clauses = TagClauses::default();
-        let mut seen = HashSet::new();
         if c.eat(&["ALLOWED_VALUES"]) {
-            loop {
-                let value = string(&mut c).ok_or("ALLOWED_VALUES")?;
-                if seen.insert(value.clone()) {
-                    clauses.allowed.push(value);
-                }
-                if c.peek() != Some(&Token::Comma) {
-                    break;
-                }
-                c.next();
+            let mut allowed = Vec::new();
+            if !c.done() {
+                values(&mut c, &mut allowed).ok_or("ALLOWED_VALUES")?;
             }
+            clauses.allowed = Some(allowed);
         }
         if c.word_at(0).as_deref() == Some("COMMENT") && c.peek_at(1) == Some(&Token::Eq) {
             c.pos += 2;
@@ -248,6 +259,102 @@ pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
         }
         if c.done() { Ok(clauses) } else { Err(here(&c)) }
     })
+}
+
+/// An `ALTER` of a tag or a policy that changes its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextAlter {
+    /// `ADD ALLOWED_VALUES '<value>', ...`
+    AddValues(Vec<String>),
+    /// `DROP ALLOWED_VALUES '<value>', ...`
+    DropValues(Vec<String>),
+    /// `UNSET ALLOWED_VALUES`
+    UnsetValues,
+    /// `SET BODY -> <expression>`, as written.
+    Body(String),
+}
+
+/// The change that the rest of an `ALTER TAG`, or of an `ALTER` of a policy, makes;
+/// `None`, with the cursor where it was, for any other action.
+pub(crate) fn text_alter(c: &mut Cursor<'_>, policy: bool) -> Option<TextAlter> {
+    let mut at = c.clone();
+    let change = if policy {
+        if !at.eat(&["SET", "BODY"]) || at.next() != Some(&Token::Arrow) || at.done() {
+            return None;
+        }
+        let body = at.written_text();
+        while at.next().is_some() {}
+        TextAlter::Body(body)
+    } else if at.eat(&["UNSET", "ALLOWED_VALUES"]) {
+        TextAlter::UnsetValues
+    } else {
+        let add = at.eat(&["ADD", "ALLOWED_VALUES"]);
+        if !add && !at.eat(&["DROP", "ALLOWED_VALUES"]) {
+            return None;
+        }
+        let mut listed = Vec::new();
+        values(&mut at, &mut listed)?;
+        if add {
+            TextAlter::AddValues(listed)
+        } else {
+            TextAlter::DropValues(listed)
+        }
+    };
+    if !at.done() {
+        return None;
+    }
+    *c = at;
+    Some(change)
+}
+
+/// The text of a tag or a policy once `change` is made (recorded 2026-12-30). The
+/// comment isn't in it, since the object has it. `None` when the text can't be read,
+/// or a new body isn't one alone.
+#[must_use]
+pub fn altered_text(definition: &str, change: &TextAlter) -> Option<String> {
+    let allowed = || Some(tag_clauses(definition).ok()?.allowed);
+    let values = match change {
+        TextAlter::Body(body) => return with_body(definition, body),
+        TextAlter::UnsetValues => return allowed().map(|_| String::new()),
+        TextAlter::AddValues(added) => {
+            let mut values = allowed()?.unwrap_or_default();
+            let seen: HashSet<String> = values.iter().cloned().collect();
+            values.extend(added.iter().filter(|v| !seen.contains(*v)).cloned());
+            values
+        }
+        TextAlter::DropValues(dropped) => {
+            let Some(mut values) = allowed()? else {
+                return Some(String::new());
+            };
+            let dropped: HashSet<&String> = dropped.iter().collect();
+            values.retain(|value| !dropped.contains(value));
+            values
+        }
+    };
+    let values: Vec<String> = values.iter().map(|v| quoted_comment(v)).collect();
+    Some(
+        format!("ALLOWED_VALUES {}", values.join(", "))
+            .trim_end()
+            .to_string(),
+    )
+}
+
+fn with_body(definition: &str, body: &str) -> Option<String> {
+    let old = policy_clauses(definition).ok()?;
+    let head = with_cursor(definition, |mut c| {
+        while c.next().ok_or("RETURNS")? != &Token::Arrow {}
+        Ok(c.written_between(0, c.pos))
+    });
+    let exempt = if old.exempt {
+        " EXEMPT_OTHER_POLICIES = TRUE"
+    } else {
+        ""
+    };
+    // A comment behind the body would hide what follows on its line.
+    let text = format!("{} {body}\n{exempt}", head.ok()?);
+    let text = text.trim_end().to_string();
+    let new = policy_clauses(&text).ok()?;
+    (new.body == body && new.exempt == old.exempt && new.comment.is_none()).then_some(text)
 }
 
 /// Whether `text` is one whole expression.
@@ -485,6 +592,43 @@ mod tests {
         }
         let none = policy_clauses("as () returns boolean -> true");
         assert_eq!(none, Err("AS".to_string()));
+    }
+
+    #[test]
+    fn a_text_is_altered_as_snowflake_does() {
+        let strings = |values: &[&str]| values.iter().map(|v| (*v).to_string()).collect();
+        let added = |text: &str, values: &[&str]| {
+            altered_text(text, &TextAlter::AddValues(strings(values))).unwrap()
+        };
+        let dropped = |text: &str, values: &[&str]| {
+            altered_text(text, &TextAlter::DropValues(strings(values))).unwrap()
+        };
+        assert_eq!(added("", &["z", "y"]), "ALLOWED_VALUES 'z', 'y'");
+        let text = r"allowed_values 'it''s', 'x\\y' comment = 'c'";
+        assert_eq!(
+            added(text, &["it's", "n"]),
+            r"ALLOWED_VALUES 'it''s', 'x\\y', 'n'"
+        );
+        assert_eq!(dropped(text, &["it's", "nope"]), r"ALLOWED_VALUES 'x\\y'");
+        assert_eq!(dropped(text, &["it's", "x\\y"]), "ALLOWED_VALUES");
+        assert_eq!(dropped("", &["a"]), "");
+        assert_eq!(added("ALLOWED_VALUES", &["a"]), "ALLOWED_VALUES 'a'");
+        assert_eq!(altered_text(text, &TextAlter::UnsetValues).unwrap(), "");
+        assert_eq!(altered_text("propagate x", &TextAlter::UnsetValues), None);
+
+        let body = |text: &str, new: &str| altered_text(text, &TextAlter::Body(new.into()));
+        let text = "as (v int) returns int -> v -- c\n comment = 'c' exempt_other_policies = true";
+        let new = body(text, "v + 1").unwrap();
+        assert_eq!(
+            new,
+            "as (v int) returns int -> v + 1\n EXEMPT_OTHER_POLICIES = TRUE"
+        );
+        assert_eq!(
+            body(&new, "v").unwrap(),
+            "as (v int) returns int -> v\n EXEMPT_OTHER_POLICIES = TRUE"
+        );
+        // A syntax error on Snowflake.
+        assert_eq!(body(text, "v comment = 'zz'"), None);
     }
 
     /// `DESCRIBE` reads it on the stack of a short statement.

@@ -25,7 +25,8 @@ use snowmock_core::{Ident, SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::ScanStats;
 use snowmock_sql::{
     ClusterKey, ColumnComment, Compiled, DropKind, NewConstraint, NewKey, ObjName, ObjectAlter,
-    ParamScope, SecondaryRoles, ShowScope, TableChange, TableOptions, UseTarget,
+    ParamScope, SecondaryRoles, ShowScope, TableChange, TableOptions, TextAlter, UseTarget,
+    altered_text,
 };
 
 use crate::data_exec::{Rows, no_such_table};
@@ -1719,6 +1720,7 @@ impl CatalogExec<'_> {
                 }
             }
             ObjectAlter::Task(change) => self.alter_task(&mut object, change)?,
+            ObjectAlter::Text(change) => alter_text(&mut object, &change),
             ObjectAlter::Other(action) => {
                 if key.kind != "WAREHOUSE" || !self.warehouse_state(&mut object, &action) {
                     // Other runtime actions have no effect (generic objects are L1).
@@ -2455,6 +2457,18 @@ impl CatalogExec<'_> {
             }
         }
         Ok(Output::status(SUCCESS))
+    }
+}
+
+/// Changes the kept text of a tag or a policy. One that is not as written, or
+/// can't be read, stays as it was.
+fn alter_text(object: &mut CatalogObject, change: &TextAlter) {
+    let text = object.definition.as_deref().unwrap_or_default();
+    let written = object.properties.contains_key(typed::AS_WRITTEN);
+    if let Some(text) = written.then(|| altered_text(text, change)).flatten() {
+        object.definition = Some(text).filter(|text| !text.is_empty());
+    } else {
+        left_as_it_was(object);
     }
 }
 

@@ -34,6 +34,7 @@ use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 use crate::block_body::{block_end, body_start};
 use crate::names::ObjName;
+use crate::stored::{TextAlter, text_alter};
 use crate::task::{self, TaskAlter};
 use crate::types::sf_type;
 use crate::{
@@ -88,6 +89,8 @@ pub enum ObjectAlter {
     Unset(Vec<String>),
     /// A change of a task's definition.
     Task(TaskAlter),
+    /// A change of the text of a tag or a policy.
+    Text(TextAlter),
     /// Any other action (`SUSPEND`, `RESUME`, `ADD ...`): accepted with no
     /// effect at L1. Holds the action text.
     Other(String),
@@ -1587,7 +1590,11 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         } else {
             String::new()
         };
-        let action = if c.eat(&["RENAME", "TO"]) {
+        let has_text = ty.name == "TAG" || is_policy(ty);
+        let text = has_text.then(|| text_alter(c, is_policy(ty))).flatten();
+        let action = if let Some(change) = text {
+            ObjectAlter::Text(change)
+        } else if c.eat(&["RENAME", "TO"]) {
             let new = name(c, max_parts(ty))?;
             end(c)?;
             ObjectAlter::RenameTo(new)
