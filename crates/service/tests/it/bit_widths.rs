@@ -39,4 +39,10 @@ fn a_table_of_computed_constants() {
          bitand(abs(-100000), 3) m, bitor(1 + 1, 3) o, getbit(2 * 8, 4) p",
     );
     run("select * from g");
+    // An argument that names a column which folding takes away.
+    run("create table s (v varchar)");
+    run("insert into s values ('7')");
+    run("create table c as select bitand(coalesce('1', v), 3) a, \
+         bitand(iff(true, '1', v), 3) b, getbit(case when 1 = 0 then v else '1' end, 0) c from s");
+    run("update c set a = bitand(nvl('1', 'x'), 3)");
 }

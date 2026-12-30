@@ -76,12 +76,13 @@ struct Bits {
     computed: u8,
 }
 
-/// Which arguments of a call are computed from constants alone. The digits of a
+/// Which arguments of a call are computed, a bit for each. The digits of a
 /// result come from its literals, and such an argument is none where the result is
-/// planned but one once the engine has folded it, which gave the result another
-/// type than planned (#1412).
+/// planned but can be one once the engine has folded it, also one that names a
+/// column (`coalesce('1', s)`), which gave the result another type than planned
+/// (#1412).
 fn computed(args: &[Expr]) -> u8 {
-    let computed = |arg: &Expr| !matches!(arg, Expr::Literal(..)) && arg.column_refs().is_empty();
+    let computed = |arg: &Expr| !matches!(arg, Expr::Literal(..) | Expr::Column(_));
     let bits = args.iter().take(8).enumerate();
     bits.fold(0, |mask, (at, arg)| mask | (u8::from(computed(arg)) << at))
 }
