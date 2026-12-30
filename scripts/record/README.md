@@ -53,6 +53,11 @@ token = "..."              # a programmatic access token made in Snowsight
 ```
 
 The file is outside the repo (set `SNOWFLAKE_HOME` to keep it somewhere else).
+A connection with `private_key_file` whose key is encrypted needs its
+passphrase, which the connector does not ask for ("Password was not given but
+private key is encrypted"). Rather than writing it into the file, set it for the
+shell: `read -rs PRIVATE_KEY_PASSPHRASE && export PRIVATE_KEY_PASSPHRASE` (the
+name the Snowflake CLI reads; `SNOWFLAKE_PRIVATE_KEY_FILE_PWD` works too).
 Pick the connection with `--connection trial`, or set
 `SNOWFLAKE_DEFAULT_CONNECTION_NAME=trial`.
 

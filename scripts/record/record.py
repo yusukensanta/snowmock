@@ -415,6 +415,14 @@ def connect(args, **extra):
             **common,
         )
     if args.connection:
+        # The connector does not ask for the passphrase of an encrypted key, and
+        # keeping it in connections.toml leaves it on disk: take it from the
+        # environment (PRIVATE_KEY_PASSPHRASE is the name the Snowflake CLI reads).
+        passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_FILE_PWD") or os.environ.get(
+            "PRIVATE_KEY_PASSPHRASE"
+        )
+        if passphrase:
+            common["private_key_file_pwd"] = passphrase
         return snowflake.connector.connect(connection_name=args.connection, **common)
     if os.environ.get("SNOWFLAKE_ACCOUNT"):
         options = {key: os.environ[env] for key, env in ENV_OPTIONS.items() if os.environ.get(env)}
