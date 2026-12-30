@@ -6,6 +6,9 @@
 //! than every number. [`Rule`] gives what float arithmetic computes the one
 //! without the sign.
 //!
+//! The engine's `ASOF` join takes no `FLOAT` as an equality key (#1300). It
+//! gets each as the bits of the one value that Snowflake's comparison sees.
+//!
 //! The engine's `CASE <x> WHEN` also tells `-0.0` from `0.0`, which its other
 //! comparisons don't, so the rule makes them one there. It runs after the types
 //! are settled: a string beside a `FLOAT` is one by then.
@@ -14,7 +17,7 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, FieldRef, Float32Type, Float64Type};
+use arrow::datatypes::{DataType, FieldRef, Float32Type, Float64Type, Int64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
@@ -23,8 +26,8 @@ use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, GroupingSet, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
+    ColumnarValue, Expr, GroupingSet, JoinConstraint, LogicalPlan, Operator, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use datafusion::optimizer::AnalyzerRule;
 
@@ -150,6 +153,7 @@ impl Rule {
                 Transformed::no(expr)
             })
         })?;
+        let plan = asof_keys(plan)?;
         if plan.transformed {
             plan.map_data(LogicalPlan::recompute_schema)
         } else {
@@ -166,6 +170,72 @@ impl AnalyzerRule for Rule {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|node| self.node(node))
             .map(|t| t.data)
+    }
+}
+
+/// `plan` with each `FLOAT` key of an `ASOF` join as its bits.
+fn asof_keys(plan: Transformed<LogicalPlan>) -> Result<Transformed<LogicalPlan>> {
+    let mut changed = false;
+    let plan = plan.transform_data(|plan| {
+        let LogicalPlan::AsOfJoin(mut join) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let bits = ScalarUDF::from(FloatBits {
+            signature: Signature::exact(vec![DataType::Float64], Volatility::Immutable),
+        });
+        for (left, right) in &mut join.on {
+            if left.type_of(join.left.schema())? != DataType::Float64 {
+                continue;
+            }
+            for key in [left, right] {
+                let value = std::mem::take(key);
+                *key = bits.call(vec![value]);
+            }
+            changed = true;
+        }
+        // The keys of `USING` have to be columns; the output is the same.
+        if changed {
+            join.join_constraint = JoinConstraint::On;
+        }
+        Ok(Transformed::new_transformed(
+            LogicalPlan::AsOfJoin(join),
+            changed,
+        ))
+    })?;
+    Ok(plan)
+}
+
+/// The bits of a `FLOAT`, the same for every `NaN` and for both zeros.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FloatBits {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for FloatBits {
+    fn name(&self) -> &'static str {
+        "snowmock_float_bits"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return internal_err!("snowmock_float_bits takes one value");
+        };
+        let array = value.to_array(args.number_rows)?;
+        let bits = array
+            .as_primitive::<Float64Type>()
+            .unary::<_, Int64Type>(|v| {
+                let v = if v.is_nan() { f64::NAN } else { v + 0.0 };
+                i64::from_ne_bytes(v.to_ne_bytes())
+            });
+        Ok(ColumnarValue::Array(Arc::new(bits)))
     }
 }
 

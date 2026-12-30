@@ -22,7 +22,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::Cast;
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Projection, Subquery};
+use datafusion::logical_expr::{Expr, JoinConstraint, LogicalPlan, Operator, Projection, Subquery};
 
 use crate::arith::{self, Operand, operand};
 use crate::ltz::{input_schema, map_named};
@@ -125,6 +125,20 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
             for (left, right) in &mut join.on {
                 node.transformed |= compared(&mut [left, right], &schema)?;
             }
+        }
+        // As are an `ASOF` join's, and the values of its match condition.
+        if let LogicalPlan::AsOfJoin(join) = &mut node.data {
+            let mut cast = false;
+            for (left, right) in &mut join.on {
+                cast |= to_floats(&mut [left, right], &schema)?;
+            }
+            // The keys of `USING` have to be columns; the output is the same.
+            if cast {
+                join.join_constraint = JoinConstraint::On;
+            }
+            let matched = &mut join.match_condition;
+            cast |= to_floats(&mut [&mut matched.left, &mut matched.right], &schema)?;
+            node.transformed |= cast;
         }
         Ok(node)
     })
