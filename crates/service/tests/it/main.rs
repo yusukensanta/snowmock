@@ -42,6 +42,7 @@ mod dml_full_names;
 mod double_dot;
 mod early_formats;
 mod empty_batches;
+mod empty_totals;
 mod escapes;
 mod failed_copy_numbers;
 mod from_values;
