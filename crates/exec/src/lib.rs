@@ -41,6 +41,7 @@ mod cast;
 mod cast_names;
 mod chains;
 mod coerce;
+mod collation;
 mod collecting;
 mod comparisons;
 mod compress;
@@ -1212,6 +1213,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain(to_number::functions())
         .chain([number_text::function()])
         .chain([uuid_string::function(), type_of::function()])
+        .chain([collation::function()])
         .chain(bitwise::functions())
         .chain(bit_funcs::functions())
         .chain([bitmap::count(), hash::function()])

@@ -1012,7 +1012,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`COALESCE`](https://docs.snowflake.com/en/sql-reference/functions/coalesce) | Emulated |
 | [`CODE_BUNDLE_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/code_bundle_history) | Not supported |
 | [`COLLATE`](https://docs.snowflake.com/en/sql-reference/functions/collate) | Not supported |
-| [`COLLATION`](https://docs.snowflake.com/en/sql-reference/functions/collation) | Not supported |
+| [`COLLATION`](https://docs.snowflake.com/en/sql-reference/functions/collation) | Emulated |
 | [`COMPLETE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex) | Not supported |
 | [`COMPLETE (SNOWFLAKE.CORTEX) (multimodal)`](https://docs.snowflake.com/en/sql-reference/functions/complete-snowflake-cortex-multimodal) | Not supported |
 | [`COMPLETE_TASK_GRAPHS`](https://docs.snowflake.com/en/sql-reference/functions/complete_task_graphs) | Not supported |
