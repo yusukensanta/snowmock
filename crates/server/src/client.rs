@@ -11,9 +11,7 @@
 //! - **Locations.** The Node.js driver puts the `location` of the answer to a
 //!   `PUT` into a URL as it is, where the others escape a `%` in it.
 //! - **`GET` with Node.js.** The driver uses the `endPoint`, but reads a URL
-//!   for each file from the answer without looking whether there is one. It
-//!   also takes an ordinary, empty result for a transfer and fails, so a
-//!   `GET` that finds nothing is answered as a transfer of no files.
+//!   for each file from the answer without looking whether there is one.
 //! - **Error codes.** A code that isn't a number makes the Python connector
 //!   raise `ValueError` and the Go driver return the error of its conversion,
 //!   so the message is lost. The JDBC driver shows it as 0.
@@ -82,14 +80,6 @@ impl Client {
     /// Whether the answer to a `GET` has a URL for each file.
     pub(crate) fn download_urls(self) -> bool {
         self.presigned_urls() || self == Self::Node
-    }
-
-    /// Whether it takes the answer to the `GET` in `sql` for a transfer, also
-    /// when there is no file. The Node.js driver does when the text begins
-    /// with the word, so not after a comment.
-    pub(crate) fn always_transfers(self, sql: &str) -> bool {
-        let word = sql.trim_start().get(..3);
-        self == Self::Node && word.is_some_and(|word| word.eq_ignore_ascii_case("GET"))
     }
 
     /// Whether it reads error codes as numbers.
