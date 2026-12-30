@@ -134,7 +134,11 @@ pub(crate) async fn login(
             }),
             ip_address: peer.0,
         };
-    match state.service.login(&creds, &requested) {
+    // It reads the metadata store, which a `CLONE` holds until it commits: waiting for
+    // that on a worker would stall heartbeats and abort requests (#1301).
+    let service = Arc::clone(&state.service);
+    let done = tokio::task::spawn_blocking(move || service.login(&creds, &requested)).await;
+    match done.unwrap_or_else(|e| Err(SfError::internal(format!("login: {e}")))) {
         Ok(out) => Json(Envelope::ok(LoginResponseData::new(
             out.session_token,
             out.master_token,
