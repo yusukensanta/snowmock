@@ -96,9 +96,7 @@ pub(crate) fn print_arguments(
     written: impl Fn(&Expr) -> Result<Option<Expr>>,
 ) -> Result<bool> {
     let places: Vec<usize> = match call.func.name() {
-        // The keys are the first array's.
         "array_to_string" => vec![0, 1],
-        "arrays_to_object" => vec![0],
         name if functions::writes_text(name, &call.args) => vec![0],
         name => arrays::text_places(name).collect(),
     };
