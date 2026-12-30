@@ -1068,14 +1068,19 @@ fn only_one(mut statements: Vec<Statement>) -> SfResult<Statement> {
     Ok(statements.remove(0))
 }
 
+/// `001424`: a property written twice, named as it was written.
+fn duplicate_property(name: &str) -> SfError {
+    SfError::new(
+        "001424",
+        "22023",
+        format!("SQL compilation error:\nduplicate property '{name}';"),
+    )
+}
+
 /// A `CREATE SCHEMA` with options that were taken off its text.
 fn create_schema(options: schema_options::SchemaOptions) -> SfResult<Compiled> {
     if let Some(name) = options.duplicate {
-        return Err(SfError::new(
-            "001424",
-            "22023",
-            format!("SQL compilation error:\nduplicate property '{name}';"),
-        ));
+        return Err(duplicate_property(&name));
     }
     if let Some(option) = options.unkept {
         return Err(SfError::not_supported(format!(

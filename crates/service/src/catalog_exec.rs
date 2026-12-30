@@ -17,7 +17,8 @@ use snowmock_catalog::parameters::{self, ParamLevel};
 use snowmock_catalog::show::{self, Current, ShowColumn, ShowFilter, ShowResult};
 use snowmock_catalog::{
     CatalogObject, Changed, ColumnDef, CreateMode, Created, Database, MetadataStore, ObjectKey,
-    PartitionMeta, Schema, Table, TableKind, TableSettings, already_exists, model::does_not_exist,
+    PartitionMeta, Revoke, Schema, Table, TableKind, TableSettings, already_exists,
+    model::does_not_exist,
 };
 use snowmock_catalog::{sequence, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType, Timestamp, Value};
@@ -1314,8 +1315,10 @@ impl CatalogExec<'_> {
             key,
         };
         let key = object.key.clone();
+        let granted = self.granted_by_dropped(&key)?;
         let created = self.store.create_object(object, mode)?;
         if created == Created::Replaced {
+            self.store.revoke(&granted)?;
             self.reassign_from_role(&key, &self.context.role)?;
         }
         if ty.name == "STREAM" && created != Created::AlreadyExisted {
@@ -1550,6 +1553,7 @@ impl CatalogExec<'_> {
         let key = self.find_object(ty, name, signature, "DROP")?;
         let shown = key.name.clone();
         let _alone = sequence::hold();
+        let granted = self.granted_by_dropped(&key)?;
         let dropped = self.store.drop_object(&key, self.now)?;
         if !dropped
             && key.kind == "VIEW"
@@ -1559,6 +1563,7 @@ impl CatalogExec<'_> {
             return Err(found_type("TABLE", "VIEW"));
         }
         if dropped {
+            self.store.revoke(&granted)?;
             self.reassign_from_role(&key, &self.context.role)?;
             if key.kind == "TASK" {
                 self.cut_task(&key)?;
@@ -1570,6 +1575,16 @@ impl CatalogExec<'_> {
                 "Drop statement executed successfully ({shown} already dropped)."
             ))),
             (false, false) => Err(does_not_exist(&ty.display_name(), &key.qualified())),
+        }
+    }
+
+    /// The privileges to take away if the object `key` is a stored role that
+    /// gets dropped or replaced.
+    fn granted_by_dropped(&self, key: &ObjectKey) -> SfResult<Vec<Revoke>> {
+        if is_own_role(key) {
+            self.privileges_granted_by(&key.name)
+        } else {
+            Ok(Vec::new())
         }
     }
 

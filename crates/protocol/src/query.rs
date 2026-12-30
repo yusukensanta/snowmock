@@ -139,8 +139,12 @@ pub mod statement_type {
     pub const TRUNCATE_TABLE: u32 = 0x6210;
     /// `ALTER TABLE ... RENAME COLUMN`. Recorded.
     pub const ALTER_TABLE_RENAME_COLUMN: u32 = 0x6402;
-    /// `DROP` (recorded for TABLE, DATABASE, SCHEMA and VIEW).
+    /// `DROP` (recorded for TABLE, DATABASE, SCHEMA and VIEW; a role has its own).
     pub const DROP: u32 = 0x6300;
+    /// `DROP ROLE`. Recorded.
+    pub const DROP_ROLE: u32 = 0x6305;
+    /// `ALTER ROLE ... RENAME TO`. Recorded.
+    pub const ALTER_ROLE_RENAME: u32 = 0x640B;
     /// `GRANT` (recorded for GRANT ROLE).
     pub const GRANT: u32 = 0x6600;
     /// `REVOKE` (recorded for REVOKE ROLE).

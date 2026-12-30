@@ -91,7 +91,7 @@ impl Server {
     async fn start(&self, token: &str, sql: &str, request_id: &str) -> String {
         let uri = format!("/queries/v1/query-request?requestId={request_id}");
         let answer = self.post(&uri, token, json!({ "sqlText": sql })).await;
-        assert_eq!(answer["code"], "333333", "{sql}: {answer}");
+        assert_eq!(answer["code"], "333334", "{sql}: {answer}");
         assert_eq!(answer["success"], true);
         let url = answer["data"]["getResultUrl"].as_str().unwrap();
         let id = answer["data"]["queryId"].as_str().unwrap();
@@ -104,7 +104,7 @@ impl Server {
         loop {
             let body = self.get(url, token).await;
             let answer: Value = serde_json::from_slice(&body).unwrap();
-            if answer["code"] != "333333" {
+            if answer["code"] != "333334" {
                 return body;
             }
         }
@@ -151,7 +151,7 @@ fn a_result_that_is_asked_for_is_the_answer_byte_for_byte() {
             let held = server.held(&token).await;
             let url = server.start(&token, sql, "r").await;
             let waiting: Value = parsed(&server.get(&url, &token).await);
-            assert_eq!(waiting["code"], "333333", "{sql}");
+            assert_eq!(waiting["code"], "333334", "{sql}");
             drop(held);
             let polled = server.result(&url, &token).await;
             let whole = server.whole(&token, sql).await;
@@ -248,7 +248,7 @@ fn a_statement_that_is_asked_for_can_be_cancelled_and_times_out() {
             server.clock.advance_micros(1_000_000);
             server.service.expire_statements();
             let answer = parsed(&server.get(url, &token).await);
-            if answer["code"] != "333333" {
+            if answer["code"] != "333334" {
                 break answer;
             }
         };
@@ -473,7 +473,7 @@ fn a_request_that_is_sent_again_while_it_runs_does_not_run_again() {
         let body = json!({ "sqlText": INSERT });
         for _ in 0..3 {
             let answer = server.post(&request("r", true), &token, body.clone()).await;
-            assert_eq!(answer["code"], "333333", "{answer}");
+            assert_eq!(answer["code"], "333334", "{answer}");
             assert_eq!(answer["data"]["getResultUrl"], url.as_str());
         }
         drop(held);
@@ -492,7 +492,7 @@ fn a_request_that_is_sent_again_after_it_ran_has_the_same_outcome() {
         let first = server
             .post(&request("r", false), &token, body.clone())
             .await;
-        let first = if first["code"] == "333333" {
+        let first = if first["code"] == "333334" {
             let url = first["data"]["getResultUrl"].as_str().unwrap();
             parsed(&server.result(url, &token).await)
         } else {

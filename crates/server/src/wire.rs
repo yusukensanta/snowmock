@@ -178,6 +178,8 @@ fn statement_type_id(kind: StatementKind) -> u32 {
         StatementKind::AlterTableRenameColumn => statement_type::ALTER_TABLE_RENAME_COLUMN,
         StatementKind::AlterOther => statement_type::ALTER,
         StatementKind::Drop => statement_type::DROP,
+        StatementKind::DropRole => statement_type::DROP_ROLE,
+        StatementKind::RenameRole => statement_type::ALTER_ROLE_RENAME,
         StatementKind::Undrop => statement_type::UNDROP,
         StatementKind::Use => statement_type::USE,
         StatementKind::Show => statement_type::SHOW,

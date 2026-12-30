@@ -1,7 +1,7 @@
 //! The answers of query requests: for one that takes longer than a request is held, and
 //! for a request that is sent again (#1257).
 //!
-//! Snowflake answers such a request with the code `333333` and a `getResultUrl`, which the
+//! Snowflake answers such a request with the code `333334` and a `getResultUrl`, which the
 //! driver asks until the statement has ended. A driver that gets no answer at all sends the
 //! request again after a while, with the same `requestId` and a mark that it is a retry.
 //! Such a request runs nothing: it gets the answer of the first one. So does one without
@@ -61,25 +61,10 @@ impl Answer {
     }
 }
 
-/// The answer that says that the statement still runs, and where its answer will be.
+/// The answer that says that the statement still runs, and where its answer will be: to a
+/// request that was held long enough, and to one that asked not to wait. The code and
+/// the message are those that Snowflake sends for both (recorded 2026-12-30).
 pub(crate) fn in_progress(query_id: &str) -> Response {
-    not_ended(
-        query_id,
-        "333333",
-        "The statement still runs; ask getResultUrl for its result.",
-    )
-}
-
-/// The answer to a request that asked not to wait for its statement.
-pub(crate) fn detached(query_id: &str) -> Response {
-    not_ended(
-        query_id,
-        "333334",
-        "The statement runs on its own; ask for its status and its result by its id.",
-    )
-}
-
-fn not_ended(query_id: &str, code: &str, message: &str) -> Response {
     let data = json!({
         "queryId": query_id,
         "getResultUrl": format!("/queries/{query_id}/result"),
@@ -88,8 +73,12 @@ fn not_ended(query_id: &str, code: &str, message: &str) -> Response {
     });
     Json(Envelope {
         data: Some(data),
-        code: Some(code.to_string()),
-        message: Some(message.to_string()),
+        code: Some("333334".to_string()),
+        message: Some(
+            "Asynchronous execution in progress. Use provided query id to perform query \
+             monitoring and management."
+                .to_string(),
+        ),
         success: true,
     })
     .into_response()
