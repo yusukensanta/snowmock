@@ -1,15 +1,16 @@
 //! What `GET_DDL` reads again out of the stored text of a stream, a task, a
-//! pipe or a tag: everything after the leading `KEY = value` pairs of its `CREATE`
+//! pipe, a tag or a policy: everything after the leading `KEY = value` pairs of its `CREATE`
 //! statement. A clause that isn't understood is named, so that the caller can
 //! refuse the object and not leave it out.
 
 use std::collections::HashSet;
 
+use snowmock_catalog::routine::{self, Parameter};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
 
 use crate::ObjName;
-use crate::generic::{Cursor, name, quoted_part};
+use crate::generic::{Cursor, arguments, name, quoted_part};
 
 /// The clause that can't be written.
 type Clause = String;
@@ -42,6 +43,23 @@ pub struct TagClauses {
     /// The values of `ALLOWED_VALUES`, each once, in the order written.
     pub allowed: Vec<String>,
     /// The comment behind them, as the statement gave it.
+    pub comment: Option<String>,
+}
+
+/// The clauses of a masking policy or a row access policy.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PolicyClauses {
+    /// The arguments with their base types, as `DESCRIBE` shows them: `(V VARCHAR)`.
+    pub signature: String,
+    /// The arguments, with their types as written.
+    pub arguments: Vec<Parameter>,
+    /// The type it returns, as written.
+    pub returns: String,
+    /// The expression, as written.
+    pub body: String,
+    /// `EXEMPT_OTHER_POLICIES = TRUE`.
+    pub exempt: bool,
+    /// The comment behind the body, as the statement gave it.
     pub comment: Option<String>,
 }
 
@@ -226,5 +244,74 @@ pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
             clauses.comment = Some(string(&mut c).ok_or("COMMENT")?);
         }
         if c.done() { Ok(clauses) } else { Err(here(&c)) }
+    })
+}
+
+/// Whether `text` is one whole expression.
+fn is_expression(text: &str) -> bool {
+    // What follows an expression is no error on its own, but it is in brackets.
+    crate::limits::parse_expr(&format!("({text}\n)")).is_ok()
+}
+
+/// The clauses of a policy: `AS (<name> <type>, ...) RETURNS <type> -> <body>
+/// [COMMENT = '<text>'] [EXEMPT_OTHER_POLICIES = { TRUE | FALSE }]`.
+///
+/// # Errors
+/// The first clause that can't be written.
+pub fn policy_clauses(definition: &str) -> Result<PolicyClauses, Clause> {
+    with_cursor(definition, |mut c| {
+        if !c.eat(&["AS"]) || c.peek() != Some(&Token::LParen) {
+            return Err(here(&c));
+        }
+        let listed = arguments(&mut c, true).map_err(|_| "AS".to_string())?;
+        let parameters = routine::parameters(&listed.parameters);
+        if parameters.is_empty() || parameters.iter().any(|p| p.default.is_some()) {
+            return Err("AS".to_string());
+        }
+        if !c.eat(&["RETURNS"]) {
+            return Err(here(&c));
+        }
+        let from = c.pos;
+        while c.peek() != Some(&Token::Arrow) {
+            c.next().ok_or("RETURNS")?;
+        }
+        let returns = c.written_between(from, c.pos);
+        c.next();
+        let from = c.pos;
+        while c.next().is_some() {}
+        let mut to = c.pos;
+        let (mut comment, mut exempt) = (None, None);
+        // An argument can be named `COMMENT`, and compared at the end of the body.
+        while to >= from + 3 && !is_expression(&c.written_between(from, to)) {
+            c.pos = to - 3;
+            if c.peek_at(1) != Some(&Token::Eq) {
+                break;
+            }
+            let key = here(&c);
+            c.pos += 2;
+            match (key.as_str(), c.word_at(0).as_deref()) {
+                ("COMMENT", _) if comment.is_none() => {
+                    comment = Some(string(&mut c).ok_or(key)?);
+                }
+                ("EXEMPT_OTHER_POLICIES", Some(value @ ("TRUE" | "FALSE"))) if exempt.is_none() => {
+                    exempt = Some(value == "TRUE");
+                }
+                // Not a part of the body, which isn't an expression with it.
+                _ => return Err(key),
+            }
+            to -= 3;
+        }
+        let body = c.written_between(from, to);
+        if returns.is_empty() || body.is_empty() {
+            return Err("RETURNS".to_string());
+        }
+        Ok(PolicyClauses {
+            signature: listed.named,
+            arguments: parameters,
+            returns,
+            body,
+            exempt: exempt == Some(true),
+            comment,
+        })
     })
 }

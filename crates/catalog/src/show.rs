@@ -1234,6 +1234,14 @@ pub const SHOW_SCHEMA_VARIABLES: &[ShowColumn] = &[
 /// Generic `DESCRIBE <object>` columns: one row per property.
 pub const DESCRIBE_OBJECT: &[ShowColumn] = &[text("property"), text("value")];
 
+/// Columns of `DESCRIBE { MASKING | ROW ACCESS } POLICY` (recorded 2026-12-30).
+pub const DESCRIBE_POLICY: &[ShowColumn] = &[
+    text("name"),
+    text("signature"),
+    text("return_type"),
+    text("body"),
+];
+
 /// `SHOW <objects>` for a generic type. When `ty` shares storage with a broader
 /// type (`SHOW STORAGE INTEGRATIONS`), only objects created as `ty` are listed.
 ///

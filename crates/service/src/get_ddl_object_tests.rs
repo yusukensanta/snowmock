@@ -441,3 +441,158 @@ fn a_tag_that_an_older_version_made_is_refused() {
     assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
     assert!(err.message.contains("older version"), "{err}");
 }
+/// What `DESCRIBE` answers: the names of the columns, and the row.
+fn described(s: &(crate::Service, String), what: &str) -> (Vec<String>, Vec<Value>) {
+    let mut found = s.0.execute(&s.1, &format!("describe {what}")).unwrap();
+    let names = found.columns.iter().map(|c| c.name.clone()).collect();
+    (names, found.rows.remove(0))
+}
+
+/// Statements, texts and answers of `DESCRIBE` (signature, type, body), recorded on
+/// 2026-12-30.
+#[test]
+fn policies() {
+    for (create, name, want, signature, returns, body) in [
+        (
+            "create masking policy d1 as (Val string) returns String ->\n  /* lead */ Case\n    When Val = 'it''s\\n' -- inner\n      Then 'x\\\\y'   -- tail one\n    Else $$d'q$$ End -- last\n;",
+            "d1",
+            "masking policy D1 as (VAL VARCHAR) \nreturns VARCHAR ->\nCase\n    When Val = 'it''s\\n' -- inner\n      Then 'x\\\\y'   -- tail one\n    Else $$d'q$$ End\n;",
+            "(VAL VARCHAR)",
+            "VARCHAR",
+            "Case\n    When Val = 'it''s\\n' -- inner\n      Then 'x\\\\y'   -- tail one\n    Else $$d'q$$ End",
+        ),
+        (
+            "create row access policy d2 as (Val string, n int) returns Boolean ->\n  Val = 'it''s'\n  /* mid */ Or   N > 1   ;",
+            "d2",
+            "row access policy D2 as (VAL VARCHAR, N NUMBER(38,0)) \nreturns BOOLEAN ->\nVal = 'it''s'\n  /* mid */ Or   N > 1\n;",
+            "(VAL VARCHAR, N NUMBER)",
+            "BOOLEAN",
+            "Val = 'it''s'\n  /* mid */ Or   N > 1",
+        ),
+        // The name of an argument is written without its quotes.
+        (
+            "create masking policy m2 as (v string, \"b c\" int, n number(10,2), ts timestamp_ntz) returns string(20) ->\n  -- a comment\n  CASE WHEN current_role() = 'A'\n       THEN v ELSE '***' END comment = 'c ''q''' exempt_other_policies = true",
+            "m2",
+            "masking policy M2 as (V VARCHAR, b c NUMBER(38,0), N NUMBER(10,2), TS TIMESTAMP_NTZ(9)) \nreturns VARCHAR(20) ->\nCASE WHEN current_role() = 'A'\n       THEN v ELSE '***' END\nCOMMENT='c ''q'''\nEXEMPT_OTHER_POLICIES=TRUE\n;",
+            "(V VARCHAR, b c NUMBER, N NUMBER, TS TIMESTAMP_NTZ)",
+            "VARCHAR(20)",
+            "CASE WHEN current_role() = 'A'\n       THEN v ELSE '***' END",
+        ),
+        (
+            "create masking policy m4 as (v variant, a array, o object, b binary, d date, f float, t time, bo boolean, tz timestamp_tz(3), ltz timestamp_ltz) returns variant -> v",
+            "m4",
+            "masking policy M4 as (V VARIANT, A ARRAY, O OBJECT, B BINARY, D DATE, F FLOAT, T TIME(9), BO BOOLEAN, TZ TIMESTAMP_TZ(3), LTZ TIMESTAMP_LTZ(9)) \nreturns VARIANT ->\nv\n;",
+            "(V VARIANT, A ARRAY, O OBJECT, B BINARY, D DATE, F FLOAT, T TIME, BO BOOLEAN, TZ TIMESTAMP_TZ, LTZ TIMESTAMP_LTZ)",
+            "VARIANT",
+            "v",
+        ),
+        (
+            "create masking policy p7 as (n int, d decimal(5), v char, s text(7), t datetime, z timestamp_tz, b binary(5), r real, i bigint) returns int -> n exempt_other_policies = false comment = 'after'",
+            "p7",
+            "masking policy P7 as (N NUMBER(38,0), D NUMBER(5,0), V VARCHAR(1), S VARCHAR(7), T TIMESTAMP_NTZ(9), Z TIMESTAMP_TZ(9), B BINARY(5), R FLOAT, I NUMBER(38,0)) \nreturns NUMBER(38,0) ->\nn\nCOMMENT='after'\n;",
+            "(N NUMBER, D NUMBER, V VARCHAR, S VARCHAR, T TIMESTAMP_NTZ, Z TIMESTAMP_TZ, B BINARY, R FLOAT, I NUMBER)",
+            "NUMBER(38,0)",
+            "n",
+        ),
+        (
+            "create masking policy q1 as (b binary, \"Lo w\" varchar) returns binary -> b comment = 'a\\rb'",
+            "q1",
+            "masking policy Q1 as (B BINARY, Lo w VARCHAR) \nreturns BINARY ->\nb\nCOMMENT='a\\rb'\n;",
+            "(B BINARY, Lo w VARCHAR)",
+            "BINARY",
+            "b",
+        ),
+        (
+            "create masking policy p3 as (t timestamp_ntz) returns timestamp_ntz -> t comment = ''",
+            "p3",
+            "masking policy P3 as (T TIMESTAMP_NTZ(9)) \nreturns TIMESTAMP_NTZ(9) ->\nt\n;",
+            "(T TIMESTAMP_NTZ)",
+            "TIMESTAMP_NTZ(9)",
+            "t",
+        ),
+        (
+            "create row access policy p1 as (comment varchar) returns boolean -> comment = 'x'",
+            "p1",
+            "row access policy P1 as (COMMENT VARCHAR) \nreturns BOOLEAN ->\ncomment = 'x'\n;",
+            "(COMMENT VARCHAR)",
+            "BOOLEAN",
+            "comment = 'x'",
+        ),
+        (
+            "create row access policy q2 as (v varchar, comment varchar) returns boolean -> v = 'a' and comment = 'x' comment = 'real'",
+            "q2",
+            "row access policy Q2 as (V VARCHAR, COMMENT VARCHAR) \nreturns BOOLEAN ->\nv = 'a' and comment = 'x'\nCOMMENT='real'\n;",
+            "(V VARCHAR, COMMENT VARCHAR)",
+            "BOOLEAN",
+            "v = 'a' and comment = 'x'",
+        ),
+    ] {
+        let s = session();
+        run(&s, create);
+        let args = format!("'policy', '{name}'");
+        check(&s, &args, &format!("create or replace {want}"));
+        let kind = want.split(" policy").next().unwrap();
+        let (columns, row) = described(&s, &format!("{kind} policy {name}"));
+        assert_eq!(columns, ["name", "signature", "return_type", "body"]);
+        let upper = name.to_uppercase();
+        let expected = [upper.as_str(), signature, returns, body];
+        assert_eq!(row, expected.map(|v| Value::Text(v.into())), "{create}");
+    }
+}
+
+/// The name in full, one that needs quotes, and the comment that it has now
+/// (recorded on 2026-12-30).
+#[test]
+fn a_policy_after_alter() {
+    let s = session();
+    run(
+        &s,
+        "create masking policy \"m 3\" as (v varchar(5)) returns varchar(5) ->   upper( v )   comment = 'l1\\nl2'",
+    );
+    let text = |name: &str, comment: &str| {
+        format!(
+            "create or replace masking policy {name} as (V VARCHAR(5)) \nreturns VARCHAR(5) ->\nupper( v )\n{comment};"
+        )
+    };
+    let args = "'policy', '\"m 3\"'";
+    check(&s, args, &text("\"m 3\"", "COMMENT='l1\\nl2'\n"));
+    run(&s, "alter masking policy \"m 3\" set comment = 'n'");
+    check(
+        &s,
+        "'policy', '\"m 3\"', true",
+        &text("D.S.\"m 3\"", "COMMENT='n'\n"),
+    );
+    run(&s, "alter masking policy \"m 3\" unset comment");
+    run(&s, "alter masking policy \"m 3\" rename to m");
+    check(&s, "'policy', 'm'", &text("M", ""));
+}
+
+#[test]
+fn a_policy_that_is_not_there_or_cant_be_written() {
+    let s = session();
+    let err = ddl(&s, "'policy', 'nope'").unwrap_err();
+    assert_eq!(err.code, "002003", "{err}");
+    let missing = "Policy 'D.S.NOPE' does not exist or not authorized.";
+    assert!(err.message.contains(missing), "{err}");
+    // Its body is not applied here, so the old text would be a wrong answer.
+    run(&s, "create masking policy a as (v int) returns int -> v");
+    run(&s, "alter masking policy a set body -> v + 1");
+    // Snowflake doesn't let two kinds share a name.
+    run(&s, "create masking policy b as (v int) returns int -> v");
+    run(
+        &s,
+        "create row access policy b as (v int) returns boolean -> true",
+    );
+    run(
+        &s,
+        "create row access policy c as (v int) returns boolean -> true with = 1",
+    );
+    run(
+        &s,
+        "create aggregation policy e as () returns aggregation_constraint -> no_aggregation_constraint()",
+    );
+    for name in ["a", "b", "c", "e"] {
+        let err = ddl(&s, &format!("'policy', '{name}'")).unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{name}: {err}");
+    }
+}

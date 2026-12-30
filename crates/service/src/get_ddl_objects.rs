@@ -1,13 +1,17 @@
-//! `GET_DDL` of streams, tasks, pipes and tags, in Snowflake's form as recorded
-//! on 2026-12-27, tags on 2026-12-30. What is written is what snowmock keeps of them.
+//! `GET_DDL` of streams, tasks, pipes, tags and policies, in Snowflake's form as
+//! recorded on 2026-12-27, tags and policies on 2026-12-30. What is written is what snowmock keeps of them.
 
 use std::fmt::Write as _;
 
+use snowmock_catalog::show::{DESCRIBE_POLICY, ShowResult};
 use snowmock_catalog::{CatalogObject, typed};
-use snowmock_core::{SfError, SfResult};
-use snowmock_sql::{pipe_body, quoted_comment, stream_source, tag_clauses, task_clauses};
+use snowmock_core::{SfError, SfResult, Value};
+use snowmock_sql::{
+    pipe_body, policy_clauses, quoted_comment, stream_source, tag_clauses, task_clauses,
+};
 
 use crate::get_ddl::{ident, names};
+use crate::get_ddl_routines::routine_type;
 
 /// The parameters of a task that are written, with whether the value is a
 /// string, in the order of the text: `WAREHOUSE`, `SCHEDULE`, `CONFIG`, and then
@@ -166,7 +170,7 @@ pub(crate) fn pipe_ddl(pipe: &CatalogObject, full: bool) -> SfResult<String> {
     ))
 }
 
-/// A string of a tag, in which a carriage return is escaped too (recorded).
+/// A string of a tag or a policy, in which a carriage return is escaped too (recorded).
 fn quoted_value(text: &str) -> String {
     quoted_comment(text).replace('\r', "\\r")
 }
@@ -184,4 +188,50 @@ pub(crate) fn tag_ddl(tag: &CatalogObject, full: bool) -> SfResult<String> {
     }
     out.push(';');
     Ok(out)
+}
+
+/// A masking policy or a row access policy. The names of its arguments are
+/// written without quotes also where they need them, as recorded.
+pub(crate) fn policy_ddl(policy: &CatalogObject, full: bool) -> SfResult<String> {
+    let clauses = policy_clauses(definition(policy, &[])?).map_err(|c| left_out(policy, &c))?;
+    let arguments = clauses.arguments.iter();
+    let arguments: Vec<String> = arguments
+        .map(|a| format!("{} {}", a.name, routine_type(&a.ty)))
+        .collect();
+    let mut out = format!(
+        "create or replace {} {} as ({}) \nreturns {} ->\n{}\n",
+        policy.key.kind.to_ascii_lowercase(),
+        own_name(policy, full),
+        arguments.join(", "),
+        routine_type(&clauses.returns),
+        clauses.body
+    );
+    if let Some(comment) = policy.comment.as_deref().filter(|c| !c.is_empty()) {
+        let _ = writeln!(out, "COMMENT={}", quoted_value(comment));
+    }
+    if clauses.exempt {
+        out.push_str("EXEMPT_OTHER_POLICIES=TRUE\n");
+    }
+    out.push(';');
+    Ok(out)
+}
+
+/// `DESCRIBE` of a policy; `None` for another object, and for one whose text
+/// isn't kept as written.
+pub(crate) fn describe_policy(object: &CatalogObject) -> Option<ShowResult> {
+    if !typed::POLICIES.contains(&object.key.kind.as_str()) {
+        return None;
+    }
+    object.properties.get(typed::AS_WRITTEN)?;
+    let clauses = policy_clauses(object.definition.as_deref()?).ok()?;
+    let row = [
+        object.key.name.clone(),
+        clauses.signature,
+        routine_type(&clauses.returns),
+        clauses.body,
+    ];
+    Some(ShowResult {
+        columns: DESCRIBE_POLICY,
+        rows: vec![row.into_iter().map(Value::Text).collect()],
+    })
 }

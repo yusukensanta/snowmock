@@ -12,7 +12,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 
 use crate::catalog_exec::CatalogExec;
-use crate::get_ddl_objects::{pipe_ddl, stream_ddl, tag_ddl, task_ddl};
+use crate::get_ddl_objects::{pipe_ddl, policy_ddl, stream_ddl, tag_ddl, task_ddl};
 use crate::get_ddl_routines::routine_ddl;
 use crate::temporary::{is_temporary, makes_temporary};
 
@@ -154,7 +154,6 @@ const UNSUPPORTED: &[&str] = &[
     "DYNAMIC_TABLE",
     "EVENT_TABLE",
     "INTEGRATION",
-    "POLICY",
     "SEMANTIC_VIEW",
     "STREAMLIT",
     "WAREHOUSE",
@@ -201,6 +200,7 @@ impl CatalogExec<'_> {
                 | "PIPE"
                 | "TASK"
                 | "TAG"
+                | "POLICY"
         ) {
             return Err(invalid());
         }
@@ -247,6 +247,26 @@ impl CatalogExec<'_> {
         }
     }
 
+    /// The kind of the policy at a name. On Snowflake a masking policy and a row
+    /// access policy can't have the same one (recorded 2026-12-30).
+    fn policy_kind(&self, at: (&str, &str, &str)) -> SfResult<&'static str> {
+        let mut found = Vec::new();
+        for ty in OBJECT_TYPES {
+            let policy = ty.scope == Scope::Schema && ty.name.ends_with(" POLICY");
+            if policy && self.object_of(ty.storage_name(), at)?.is_some() {
+                found.push(ty.name);
+            }
+        }
+        match found[..] {
+            [] => Ok(typed::POLICIES[0]),
+            [kind] if typed::POLICIES.contains(&kind) => Ok(kind),
+            [kind] => Err(SfError::not_supported(format!("GET_DDL of a {kind}"))),
+            _ => Err(SfError::not_supported(
+                "GET_DDL of a policy where a policy of another kind has its name",
+            )),
+        }
+    }
+
     /// The text of an object that is kept as such; `None` for a `kind` that is
     /// not one of those.
     fn object_ddl(
@@ -263,6 +283,7 @@ impl CatalogExec<'_> {
             "TASK" => ("TASK", "Task", task_ddl),
             "PIPE" => ("PIPE", "Pipe", pipe_ddl),
             "TAG" => ("TAG", "Tag", tag_ddl),
+            "POLICY" => (self.policy_kind(at)?, "Policy", policy_ddl),
             _ => return Ok(None),
         };
         let (database, schema, name) = at;
