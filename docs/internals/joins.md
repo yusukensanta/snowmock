@@ -156,7 +156,7 @@ The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sid
 
 ## Differences
 
-- **`NOT (x op ALL (…))` over constants** can keep a row with a `NULL` `x` on Snowflake, where the set comes from `VALUES` (`WITH u AS (SELECT column1 w FROM VALUES (1),(2))`, recorded 2026-12-30). The same set in a table drops the row there, as here (#1449).
+- **`NULL op ALL (…)` over constants** is `FALSE` on Snowflake, and here when the set is a column of a `VALUES` of two or more literals, none `NULL` (recorded 2026-12-30, #1449), so a `NOT` over it keeps the row. A set that is computed, filtered or joined by `UNION` stays unknown here, where Snowflake can fold it to `FALSE` too.
 - **`NOT` over `= ANY` or `IN` of a subquery inside `CASE` or `IFF`** in a `WHERE` drops the unknown rows here and keeps them on Snowflake (`iff(k > 0, NOT (v = ANY (…)), FALSE)`, recorded 2026-12-30, #1450).
 - **The same over a left side that Snowflake knows to be `NULL` from the data,** such as `IFF(k > 0, NULL, v)` where every `k` is positive, matches no row on Snowflake and every row here.
 - **`NOT` over `= ANY` or `IN` of a subquery** in a `WHERE`: versions up to v0.22.0 answered as `NOT IN`, without the rows where the comparison is unknown, and `DELETE` and `UPDATE` with such a condition left those rows (#1438).

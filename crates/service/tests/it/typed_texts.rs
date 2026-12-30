@@ -316,3 +316,45 @@ fn a_date_beside_a_number_is_refused() {
         assert_eq!(run(&svc, &token, &sql), "2026-01-01", "{sql}");
     }
 }
+
+/// `NULL op ALL` over literal `VALUES` without a `NULL` is `FALSE` (#1449).
+#[test]
+fn null_compared_with_all_of_literals_is_false() {
+    let (svc, token) = session();
+    for sql in [
+        "create table v (k int, v int)",
+        "insert into v values (1, 1), (2, 7), (3, null)",
+        "create table w (w int)",
+        "insert into w values (1), (2)",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    let kept = |filter: &str| {
+        let sql = format!(
+            "with u as (select column1 w from values (1), (2)) \
+             select listagg(k, ',') within group (order by k)::varchar from v where {filter}"
+        );
+        run(&svc, &token, &sql)
+    };
+    for (filter, expected) in [
+        ("not (v > all (select w from u))", "1,3"),
+        ("not (v = all (select w from u))", "1,2,3"),
+        (
+            "not (v <> all (select column1 from values (1), (2)))",
+            "1,3",
+        ),
+        ("not (v > all (select w from u) and k > 0)", "1,3"),
+        // A table, a `NULL` in the set, one row and a constant keep the unknown.
+        ("not (v > all (select w from w))", "1"),
+        (
+            "not (v > all (select column1 from values (1), (null)))",
+            "1",
+        ),
+        ("not (v > all (select column1 from values (2)))", "1"),
+        ("not (null::int > all (select w from u))", ""),
+    ] {
+        assert_eq!(kept(filter), expected, "{filter}");
+    }
+    let sql = "select (v > all (select column1 from values (1), (2)))::varchar from v where k = 3";
+    assert_eq!(run(&svc, &token, sql), "false");
+}
