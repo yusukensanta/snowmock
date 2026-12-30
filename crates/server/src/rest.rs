@@ -354,8 +354,11 @@ fn schedule(value: Value) -> SfResult<String> {
     Ok(literal(&text))
 }
 
-/// The properties of a task, and the clauses after its comment.
-fn task(fields: &mut Fields) -> SfResult<(String, String)> {
+/// The properties of a task, and the clauses after its comment. `above` is the
+/// schema of the request, where the tasks that it names are, whatever the
+/// session's current one is.
+fn task(fields: &mut Fields, above: &[String]) -> SfResult<(String, String)> {
+    let within = above.join(".");
     let mut properties = String::new();
     if let Some(warehouse) = fields.text("warehouse")? {
         let _ = write!(properties, " WAREHOUSE = {}", identifier(warehouse)?);
@@ -402,15 +405,25 @@ fn task(fields: &mut Fields) -> SfResult<(String, String)> {
         }
     }
     let mut last = String::new();
-    let predecessors = fields.list("predecessors")?;
+    let mut predecessors = Vec::new();
+    for value in fields.list("predecessors")? {
+        match value {
+            Value::String(name) => {
+                predecessors.push(format!("{within}.{}", identifier(name)?));
+            }
+            other => return Err(invalid(format!("{other} is not a name"))),
+        }
+    }
     if !predecessors.is_empty() {
-        let _ = write!(last, " AFTER {}", identifiers(predecessors)?);
+        let _ = write!(last, " AFTER {}", predecessors.join(", "));
     }
     if let Some(root) = fields.text("finalize")? {
         // The statement would read `FINALIZE` as part of the definition.
         if !last.is_empty() {
             return Err(invalid("a task has predecessors or finalizes, not both"));
         }
+        // Not qualified: the root is looked for beside the finalizer, and a
+        // qualified name would not follow a clone or a rename of the schema.
         let _ = write!(last, " FINALIZE = {}", identifier(root)?);
     }
     if let Some(condition) = fields.text("condition")? {
@@ -497,7 +510,7 @@ fn statement(
     // What a task has after its comment.
     let mut last = String::new();
     match kind {
-        Kind::Task => (after, last) = task(&mut fields)?,
+        Kind::Task => (after, last) = task(&mut fields, above)?,
         Kind::Table => {
             let columns = fields.list("columns")?;
             if columns.is_empty() {
@@ -908,7 +921,7 @@ mod tests {
             sql(Kind::Task, &["d", "s"], task).unwrap(),
             "CREATE TASK d.s.t WAREHOUSE = w SCHEDULE = '90 SECONDS' CONFIG = '{\"k\":\"it''s\"}' \
              USER_TASK_TIMEOUT_MS = 5 ALLOW_OVERLAPPING_EXECUTION = true USE_CACHED_RESULT = false \
-             TIMEZONE = 'UTC' COMMENT = 'c' AFTER a, \"b c\" WHEN 1 = 1 AS SELECT 1"
+             TIMEZONE = 'UTC' COMMENT = 'c' AFTER d.s.a, d.s.\"b c\" WHEN 1 = 1 AS SELECT 1"
         );
         let cron = json!({"name": "t", "definition": "SELECT 1", "schedule":
             {"schedule_type": "CRON_TYPE", "cron_expr": "0 9 * * *", "timezone": "UTC"}});
@@ -928,6 +941,15 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn the_root_of_a_finalizer_stays_a_short_name() {
+        let task = json!({"name": "t", "finalize": "a", "definition": "SELECT 1"});
+        assert_eq!(
+            sql(Kind::Task, &["d", "s"], task).unwrap(),
+            "CREATE TASK d.s.t FINALIZE = a AS SELECT 1"
+        );
     }
 
     #[test]

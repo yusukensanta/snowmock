@@ -47,7 +47,7 @@ These definitions can be made:
 | `task` | `name`, `definition`, `warehouse`, `schedule`, `comment`, `predecessors`, `finalize`, `condition`, `config`, `session_parameters`, `user_task_timeout_ms`, `suspend_task_after_num_failures`, `task_auto_retry_attempts`, `allow_overlapping_execution`, `error_integration`, `user_task_managed_initial_warehouse_size` |
 | `stage` | `name`, `kind`, `url` (without credentials), `comment` |
 
-A name is an identifier as SQL writes it: `orders`, or `"Order lines"` in quotes. `default`, `query`, and a task's `condition` and `definition` are SQL text.
+A name is an identifier as SQL writes it: `orders`, or `"Order lines"` in quotes. A task's `predecessors` and `finalize` name tasks of the schema in the path. `default`, `query`, and a task's `condition` and `definition` are SQL text.
 
 `SYSTEM$CLIENT_VERSION_INFO()` answers `[]`: it names no client, so no version is too old.
 
