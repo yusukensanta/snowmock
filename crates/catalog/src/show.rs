@@ -160,9 +160,14 @@ pub const DESCRIBE_TABLE_STAGE: &[ShowColumn] = &[
     text("property_default"),
 ];
 
+/// A property of a stage: its name, its type and its default.
+pub type StageProperty = (&'static str, &'static str, &'static str);
+
+/// The options of a `CSV` file format in the order `DESCRIBE STAGE` lists them
+/// (recorded 2026-12-28 and 2026-12-30).
 /// The stage of a table without options of its own, which is every table of
-/// snowmock: the property, its type and its value, which is the default.
-const TABLE_STAGE_FORMAT: [(&str, &str, &str); 24] = [
+/// snowmock, has these, at their defaults.
+pub const TABLE_STAGE_FORMAT: [StageProperty; 24] = [
     ("TYPE", "String", "CSV"),
     ("RECORD_DELIMITER", "String", r"\n"),
     ("FIELD_DELIMITER", "String", ","),
@@ -189,7 +194,8 @@ const TABLE_STAGE_FORMAT: [(&str, &str, &str); 24] = [
     ("MULTI_LINE", "Boolean", "true"),
 ];
 
-const TABLE_STAGE_COPY: [(&str, &str, &str); 7] = [
+/// The copy options of a stage that has none of its own.
+pub const TABLE_STAGE_COPY: [StageProperty; 7] = [
     ("ON_ERROR", "String", "ABORT_STATEMENT"),
     ("SIZE_LIMIT", "Long", ""),
     ("PURGE", "Boolean", "false"),
@@ -198,6 +204,89 @@ const TABLE_STAGE_COPY: [(&str, &str, &str); 7] = [
     ("TRUNCATECOLUMNS", "Boolean", "false"),
     ("FORCE", "Boolean", "false"),
 ];
+
+/// The properties of a stage's directory table (recorded 2026-12-30, #1317).
+pub const STAGE_DIRECTORY: [StageProperty; 2] = [
+    ("ENABLE", "Boolean", "false"),
+    ("AUTO_REFRESH", "Boolean", "false"),
+];
+
+/// The copy option that `DESCRIBE STAGE` lists only when a stage sets it
+/// (recorded 2026-12-30, #1317).
+pub const STAGE_MATCH_BY_COLUMN_NAME: StageProperty = ("MATCH_BY_COLUMN_NAME", "String", "NONE");
+
+/// What a stage whose file format has type `kind` shows for a property that it
+/// doesn't set: the default, but no text for NULL in a type other than `CSV`
+/// (recorded 2026-12-30, #1317).
+#[must_use]
+pub fn stage_unset(kind: &str, (property, _, default): StageProperty) -> &'static str {
+    if property == "NULL_IF" && !kind.eq_ignore_ascii_case("CSV") {
+        "[]"
+    } else {
+        default
+    }
+}
+
+/// The options that a file format of type `kind` has, in the order
+/// `DESCRIBE STAGE` lists them (recorded 2026-12-30, #1317). Empty for a type that isn't one.
+#[must_use]
+pub fn stage_format(kind: &str) -> &'static [StageProperty] {
+    const NULL_IF: StageProperty = ("NULL_IF", "List", r"[\\N]");
+    const TRIM_SPACE: StageProperty = ("TRIM_SPACE", "Boolean", "false");
+    const COMPRESSION: StageProperty = ("COMPRESSION", "String", "AUTO");
+    const REPLACE: StageProperty = ("REPLACE_INVALID_CHARACTERS", "Boolean", "false");
+    const SKIP_MARK: StageProperty = ("SKIP_BYTE_ORDER_MARK", "Boolean", "true");
+    const UTF8_ERRORS: StageProperty = ("IGNORE_UTF8_ERRORS", "Boolean", "false");
+    const JSON: [StageProperty; 16] = [
+        ("FILE_EXTENSION", "String", ""),
+        ("DATE_FORMAT", "String", "AUTO"),
+        ("TIME_FORMAT", "String", "AUTO"),
+        ("TIMESTAMP_FORMAT", "String", "AUTO"),
+        ("BINARY_FORMAT", "String", "HEX"),
+        TRIM_SPACE,
+        NULL_IF,
+        COMPRESSION,
+        ("ENABLE_OCTAL", "Boolean", "false"),
+        ("ALLOW_DUPLICATE", "Boolean", "false"),
+        ("STRIP_OUTER_ARRAY", "Boolean", "false"),
+        ("STRIP_NULL_VALUES", "Boolean", "false"),
+        UTF8_ERRORS,
+        REPLACE,
+        SKIP_MARK,
+        ("MULTI_LINE", "Boolean", "true"),
+    ];
+    const AVRO: [StageProperty; 4] = [TRIM_SPACE, NULL_IF, COMPRESSION, REPLACE];
+    const ORC: [StageProperty; 3] = [TRIM_SPACE, NULL_IF, REPLACE];
+    const PARQUET: [StageProperty; 7] = [
+        TRIM_SPACE,
+        NULL_IF,
+        COMPRESSION,
+        ("BINARY_AS_TEXT", "Boolean", "true"),
+        REPLACE,
+        ("USE_LOGICAL_TYPE", "Boolean", "false"),
+        ("USE_VECTORIZED_SCANNER", "Boolean", "false"),
+    ];
+    const XML: [StageProperty; 8] = [
+        COMPRESSION,
+        UTF8_ERRORS,
+        ("PRESERVE_SPACE", "Boolean", "false"),
+        ("STRIP_OUTER_ELEMENT", "Boolean", "false"),
+        ("DISABLE_SNOWFLAKE_DATA", "Boolean", "false"),
+        ("DISABLE_AUTO_CONVERT", "Boolean", "false"),
+        REPLACE,
+        SKIP_MARK,
+    ];
+    match kind {
+        // `TYPE` is a row of its own.
+        "CSV" => &TABLE_STAGE_FORMAT[1..],
+        "JSON" => &JSON,
+        "AVRO" => &AVRO,
+        "ORC" => &ORC,
+        "PARQUET" => &PARQUET,
+        "XML" => &XML,
+        _ => &[],
+    }
+}
 
 /// `DESCRIBE TABLE … TYPE = STAGE` of a table, or else of a view, which has
 /// the location alone.

@@ -28,6 +28,7 @@ mod date_compare;
 mod ddl_transaction;
 mod default_keyword;
 mod default_types;
+mod describe_stage;
 mod describe_type;
 mod distinct_order;
 mod dml_full_names;

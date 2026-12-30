@@ -1,0 +1,74 @@
+> CREATE OR REPLACE TABLE ~q (name VARCHAR, v INT)
+ok
+
+> INSERT INTO ~q VALUES ('a', 7)
+[{"#rows inserted":1}]
+
+> SELECT "$1" FROM ~q
+[{"$1":"a"}]
+
+> SELECT "$2" AS b FROM ~q WHERE "$1" = 'a' GROUP BY "$2" ORDER BY "$2"
+[{"B":7}]
+
+> SELECT "$1" FROM (SELECT 1 x, 2 y) s
+[{"$1":1}]
+
+> SELECT 5 AS "$1", "$1" + 1 AS b FROM (SELECT 100 x) s
+[{"$1":5,"B":101}]
+
+> SELECT (SELECT "$1" FROM (SELECT 1 x) i) AS r FROM (SELECT 2 AS "$1") o
+[{"R":1}]
+
+> SELECT 5 AS "$1" FROM (SELECT 100 x) s WHERE "$1" = 100
+[{"$1":5}]
+
+> SELECT "$3" FROM (SELECT 1 x, 2 y) s
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier '$3'
+
+> SELECT v AS "$1", COUNT(*) FROM ~q GROUP BY "$1"
+ERR 1104 42601 SQL compilation error: error line 1 at position 7
+'Q.V' in select clause is neither an aggregate nor in the group by clause.
+
+> CREATE OR REPLACE TABLE ~d AS SELECT column1 AS "$1", column2 AS x FROM VALUES (1, 10), (2, 20), (2, 30)
+ok
+
+> INSERT INTO ~d ("$1", x) VALUES (3, 40)
+[{"#rows inserted":1}]
+
+> SELECT "$1", COUNT(*) AS n, SUM(x) AS s FROM ~d WHERE "$1" > 0 GROUP BY "$1" ORDER BY "$1" DESC
+[{"$1":3,"N":1,"S":40},{"$1":2,"N":2,"S":50},{"$1":1,"N":1,"S":10}]
+
+> SELECT d."$1", "$2" FROM ~d d ORDER BY 2 LIMIT 1
+[{"$1":1,"$2":10}]
+
+> SELECT x, ROW_NUMBER() OVER (ORDER BY x DESC) AS "$1" FROM (SELECT 1 x UNION ALL SELECT 2) t QUALIFY "$1" = 1
+[{"$1":2,"X":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> SELECT TRANSFORM([1, 2], "$1" -> "$1" * 10) AS a FROM (SELECT 100 x)
+[{"A":"[\n  10,\n  20\n]"}]
+snowmock: [{"A":"[
+  1.000000000000000e+01,
+  2.000000000000000e+01
+]"}]
+
+> DELETE FROM ~d WHERE "$2" = 40
+[{"#rows deleted":1}]
+
+> UPDATE ~d SET x = x + 1 WHERE "$1" = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT "$1" FROM (SELECT 1 AS "$1", 'a' k) PIVOT (SUM("$1") FOR k IN ('a'))
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier '$1'
+
+> SELECT "$1" FROM (~q a JOIN ~q b ON a.v = b.v) AS j
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier '$1'
+
+> SELECT name, SUM(v) AS "$2" FROM ~q GROUP BY name HAVING "$2" > 5
+ERR 979 42601 SQL compilation error:
+[Q.$2] is not a valid group by expression
+snowmock: ERR 979 42601 SQL compilation error:
+[Q.V] is not a valid group by expression

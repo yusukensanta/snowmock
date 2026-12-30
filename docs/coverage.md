@@ -432,7 +432,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE SNAPSHOT POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-snapshot-policy) | Not supported |
 | [`DESCRIBE SNAPSHOT SET`](https://docs.snowflake.com/en/sql-reference/sql/desc-snapshot-set) | Not supported |
 | [`DESCRIBE SPECIFICATION`](https://docs.snowflake.com/en/sql-reference/sql/desc-specification) | Not supported |
-| [`DESCRIBE STAGE`](https://docs.snowflake.com/en/sql-reference/sql/desc-stage) | Stored only |
+| [`DESCRIBE STAGE`](https://docs.snowflake.com/en/sql-reference/sql/desc-stage) | Emulated |
 | [`DESCRIBE STORAGE LIFECYCLE POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-storage-lifecycle-policy) | Stored only |
 | [`DESCRIBE STREAM`](https://docs.snowflake.com/en/sql-reference/sql/desc-stream) | Stored only |
 | [`DESCRIBE STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/desc-streamlit) | Stored only |

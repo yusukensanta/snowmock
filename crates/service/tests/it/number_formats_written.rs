@@ -90,7 +90,15 @@ fn what_fails() {
         ("to_char(12, NULL)", "001026"),
         ("to_char('12', '999')", "000939"),
         // Not recorded well enough, or not supported.
-        ("to_char(12, 'XXX')", "SNOWMOCK-0001"),
+        ("to_char(12, 'BXX')", "SNOWMOCK-0001"),
+        ("to_char(12, '$XX')", "SNOWMOCK-0001"),
+        ("to_char(12, 'XXMI')", "SNOWMOCK-0001"),
+        ("to_char(12, 'XXFM')", "SNOWMOCK-0001"),
+        ("to_char(1.5::float, 'XX')", "SNOWMOCK-0001"),
+        ("to_char(null::float, 'XX')", "SNOWMOCK-0001"),
+        ("to_char(-1, '0' || repeat('X', 32))", "SNOWMOCK-0001"),
+        ("to_char(1, '0' || repeat('X', 70000))", "SNOWMOCK-0001"),
+        ("to_char(1, repeat('X', 70000))", "SNOWMOCK-0001"),
         ("to_char(12, '9.99EEEE')", "SNOWMOCK-0001"),
         ("to_char(12, '99-99')", "SNOWMOCK-0001"),
         ("to_char(12, '.99')", "SNOWMOCK-0001"),
@@ -187,6 +195,80 @@ fn floats() {
     let got = texts(&svc, &token, sql).join(" ");
     if got != "[   1.3] NULL [  -3.0]" {
         wrong.push(format!("{sql}\n  got {got}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `X` writes a number in hexadecimal (recorded on Snowflake 2026-12-30).
+#[test]
+fn hexadecimal() {
+    let (svc, token) = session();
+    let mut wrong = Vec::new();
+    for (value, format, expected) in [
+        ("255", "XX", "FF"),
+        ("255", "XXXX", "  FF"),
+        ("255", "FMXXXX", "FF"),
+        ("10", "fmxx", "a"),
+        ("255", "0XXX", "00FF"),
+        // A digit has the case of its place, and a `0` that of the next `X`.
+        ("255", "xxxx", "  ff"),
+        ("255", "XxXx", "  Ff"),
+        ("255", "0x", "ff"),
+        ("255", "x0", "fF"),
+        ("255", "00x", "0ff"),
+        ("255", "X0", "FF"),
+        ("10", "x000", " 00A"),
+        ("0", "XXX", "  0"),
+        ("0", "X0XX", " 000"),
+        ("0", "FMXXXX", "0"),
+        ("10.5", "XXX", "  B"),
+        ("11.5", "XXX", "  C"),
+        ("-10.5", "XXX", "FF5"),
+        ("-0.4", "XXX", "  0"),
+        // Without `S` a negative number is its two's complement.
+        ("-255", "XXXX", "FF01"),
+        ("-128", "XX", "80"),
+        ("-129", "XX", "7F"),
+        ("-255", "XX", " 1"),
+        ("-256", "XX", "##"),
+        ("-4096", "XXX", "###"),
+        ("-1", "0XX", "FFF"),
+        ("-1", "FMXX", "FF"),
+        ("-255", "FMXXXX", "FF01"),
+        (
+            "-1",
+            "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        ),
+        (
+            "-2",
+            "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+            "    FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE",
+        ),
+        ("255", "X", "#"),
+        ("256", "XX", "##"),
+        ("256", "0X", "##"),
+        ("256", "FMXX", "##"),
+        ("255", "SXXXX", "  +FF"),
+        ("-255", "SXXXX", "  -FF"),
+        ("255", "S0XXX", "+00FF"),
+        ("-255", "S0XXX", "-00FF"),
+        ("255", "XXXXS", "  FF+"),
+        ("-255", "XXXXS", "  FF-"),
+        ("255", "FMXXXXS", "FF+"),
+        ("5", "FMSXXX", "+5"),
+        ("-5", "FM0XXX", "FFFB"),
+        ("0", "SXX", " +0"),
+        ("-0.4", "SXX", " -0"),
+        ("0", "XS", "0+"),
+        ("256", "SXX", "+##"),
+        ("-256", "SXX", "-##"),
+    ] {
+        let sql = format!("select to_char({value}, '{format}')");
+        let got = texts(&svc, &token, &sql).join(" ");
+        if got != format!("[{expected}]") {
+            wrong.push(format!("{value} {format} => {got}, wanted [{expected}]"));
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
