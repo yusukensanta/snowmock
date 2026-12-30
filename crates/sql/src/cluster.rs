@@ -3,12 +3,13 @@
 
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use crate::walk::visit_expressions;
 use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 
 use crate::generic::{Cursor, name};
 use crate::{Compiled, TableChange, names};
@@ -262,9 +263,7 @@ struct Found {
 }
 
 fn find(sql: &str) -> Option<Found> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
-        .tokenize_with_location()
-        .ok()?;
+    let tokens = Tokenizer::new(sql).tokenize_with_location().ok()?;
     let lines: Vec<usize> = std::iter::once(0)
         .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
         .collect();

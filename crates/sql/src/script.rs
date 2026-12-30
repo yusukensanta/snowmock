@@ -11,12 +11,12 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use crate::walk::Visit;
 use snowmock_core::{SfError, SfResult, SfType};
 use sqlparser::ast::{Expr, Query, SelectItem, SetExpr, Statement, Visitor};
-use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token};
 
 use crate::block_body::{AsToken, block_body, block_end, opens_block};
 use crate::names::ObjName;
@@ -1222,15 +1222,13 @@ const BINDS: [&str; 7] = [
 
 impl<'a> Reader<'a> {
     fn new(sql: &'a str) -> SfResult<Self> {
-        let all = Tokenizer::new(&SnowflakeDialect {}, sql)
-            .tokenize_with_location()
-            .map_err(|e| {
-                SfError::new(
-                    "001003",
-                    "42000",
-                    format!("SQL compilation error:\nsyntax error: {e}"),
-                )
-            })?;
+        let all = Tokenizer::new(sql).tokenize_with_location().map_err(|e| {
+            SfError::new(
+                "001003",
+                "42000",
+                format!("SQL compilation error:\nsyntax error: {e}"),
+            )
+        })?;
         let mut tokens: Vec<Piece> = Vec::new();
         let mut chars = sql.char_indices();
         let (mut line, mut column, mut byte) = (1, 1, 0);

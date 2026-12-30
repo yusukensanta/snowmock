@@ -29,9 +29,10 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SnowflakeDialect;
 
+use crate::literals::Tokenizer;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use crate::like_any;
 use crate::qualify;
@@ -195,7 +196,7 @@ fn clause_order(tokens: &[TokenWithSpan]) -> SfResult<()> {
 /// Those of [`parse`], and those of [`key_options::take`].
 pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_options::Written)> {
     let dialect = SnowflakeDialect {};
-    let mut tokens = Tokenizer::new(&dialect, sql)
+    let mut tokens = Tokenizer::new(sql)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
@@ -291,7 +292,7 @@ pub fn is_large(sql: &str) -> bool {
 
 /// The words and operators of `sql`, or `None` if it can't be read.
 fn words(sql: &str) -> Option<usize> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
+    let tokens = Tokenizer::new(sql).tokenize().ok()?;
     let counts = |token: &&Token| {
         !matches!(
             token,
@@ -475,7 +476,7 @@ pub(crate) fn check(query: &mut Query) -> SfResult<()> {
 /// [`parse`] for an expression alone.
 pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
     let dialect = SnowflakeDialect {};
-    let tokens = Tokenizer::new(&dialect, sql)
+    let tokens = Tokenizer::new(sql)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
@@ -1377,7 +1378,7 @@ mod tests {
     }
 
     fn shape(sql: &str) -> Shape {
-        let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql);
+        let mut tokens = Tokenizer::new(sql);
         Shape::of(&tokens.tokenize_with_location().unwrap())
     }
 

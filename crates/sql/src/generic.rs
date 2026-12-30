@@ -24,13 +24,13 @@
 
 use std::collections::BTreeMap;
 
+use crate::literals::Tokenizer;
 use snowmock_catalog::object_types::{self, ObjectType, Verb};
 use snowmock_catalog::routine::Parameter;
 use snowmock_catalog::show::{ShowFilter, checked_limit};
 use snowmock_catalog::{CreateMode, routine, typed};
 use snowmock_core::{Ident, SfError, SfResult, SfType};
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Span, Token};
 
 use crate::block_body::{block_end, body_start};
 use crate::names::ObjName;
@@ -648,7 +648,7 @@ fn checked_facts(c: Cursor<'_>) -> SfResult<(BTreeMap<String, String>, Option<St
 
 /// The tokens of `text` with their places in it.
 fn spanned(text: &str) -> Option<(Vec<Token>, Vec<Span>)> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, text).tokenize_with_location();
+    let tokens = Tokenizer::new(text).tokenize_with_location();
     Some(tokens.ok()?.into_iter().map(|t| (t.token, t.span)).unzip())
 }
 
@@ -1260,7 +1260,7 @@ type ListedColumn = (String, Option<String>);
 /// `SNOWMOCK-0001` for any other clause (a policy, a tag), `001003` when
 /// there is no query.
 pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<ListedColumn>, String)> {
-    let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, definition)
+    let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(definition)
         .tokenize_with_location()
         .map_err(|e| syntax(&e.to_string()))?
         .into_iter()
@@ -1315,7 +1315,7 @@ pub(crate) fn view_parts(definition: &str) -> SfResult<(Vec<ListedColumn>, Strin
 /// The first word of each item of the column list that `definition` begins
 /// with, canonical; none without such a list.
 pub(crate) fn listed_names(definition: &str) -> Vec<String> {
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, definition).tokenize() else {
+    let Ok(tokens) = Tokenizer::new(definition).tokenize() else {
         return Vec::new();
     };
     let mut tokens = tokens
@@ -2144,7 +2144,7 @@ type ViewSpans = (Option<Bytes>, Option<(Bytes, String)>);
 type Bytes = (usize, usize);
 
 fn view_spans(sql: &str) -> ViewSpans {
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize_with_location() else {
+    let Ok(tokens) = Tokenizer::new(sql).tokenize_with_location() else {
         return (None, None);
     };
     let mut rest = tokens
@@ -2264,13 +2264,12 @@ fn has_script(tokens: &[Token]) -> Option<SfResult<()>> {
 }
 
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
-    let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) =
-        Tokenizer::new(&SnowflakeDialect {}, sql)
-            .tokenize_with_location()
-            .ok()?
-            .into_iter()
-            .map(|t| (t.token, t.span))
-            .unzip();
+    let (mut tokens, mut spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(sql)
+        .tokenize_with_location()
+        .ok()?
+        .into_iter()
+        .map(|t| (t.token, t.span))
+        .unzip();
     // Trailing semicolons (and whitespace) belong to no statement.
     while matches!(tokens.last(), Some(Token::SemiColon | Token::Whitespace(_))) {
         tokens.pop();

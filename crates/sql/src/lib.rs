@@ -62,6 +62,7 @@ mod key_options;
 mod lexical;
 mod like_any;
 mod limits;
+mod literals;
 mod marked;
 mod merge;
 pub mod names;

@@ -9,9 +9,9 @@
 //! statement, so that everything after it is as if the text had been sent.
 //! All of it was recorded on Snowflake on 2026-12-26 (`docs/internals/scripting.md`).
 
+use crate::literals::Tokenizer;
 use snowmock_core::{Ident, SfError, SfResult};
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use crate::Placeholder;
 use crate::block_body::block_body;
@@ -53,7 +53,7 @@ pub fn execute_immediate(sql: &str) -> SfResult<Option<StatementText>> {
         return Ok(None);
     }
     crate::lexical::check(sql)?;
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize_with_location() else {
+    let Ok(tokens) = Tokenizer::new(sql).tokenize_with_location() else {
         return Ok(None);
     };
     let mut tokens: Vec<_> = tokens
@@ -156,13 +156,11 @@ fn from_file(rest: &str) -> SfResult<StatementText> {
         rest.split_at(end.unwrap_or(rest.len()))
     };
     // Comments, such as a tool's query tag, may follow.
-    let bare = Tokenizer::new(&SnowflakeDialect {}, after)
-        .tokenize()
-        .is_ok_and(|tokens| {
-            tokens
-                .iter()
-                .all(|t| matches!(t, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
-        });
+    let bare = Tokenizer::new(after).tokenize().is_ok_and(|tokens| {
+        tokens
+            .iter()
+            .all(|t| matches!(t, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
+    });
     if !bare {
         return Err(SfError::not_supported(
             "EXECUTE IMMEDIATE FROM with USING or other options",
@@ -190,7 +188,7 @@ pub struct FileStatement {
 /// statement, and `SNOWMOCK-0001` for a block of Snowflake Scripting.
 pub fn file_statements(script: &str) -> SfResult<Vec<FileStatement>> {
     crate::lexical::check(script)?;
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, script)
+    let tokens = Tokenizer::new(script)
         .tokenize_with_location()
         .map_err(|_| SfError::not_supported("a script file that snowmock can't split"))?;
     // Where each line starts, so that a long file is read once.

@@ -9,11 +9,12 @@
 //! a cast's type), so the item's extent is found by parsing it again from the
 //! statement's tokens.
 
+use crate::literals::Tokenizer;
 use sqlparser::ast::Select;
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 
 /// The longest column name Snowflake derives from an item's text, in
 /// characters (recorded on Snowflake in #149).
@@ -36,9 +37,7 @@ pub(crate) struct Source<'a> {
 impl<'a> Source<'a> {
     /// `None` when `sql` does not tokenize (it then did not parse either).
     pub(crate) fn new(sql: &'a str) -> Option<Self> {
-        let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
-            .tokenize_with_location()
-            .ok()?;
+        let mut tokens = Tokenizer::new(sql).tokenize_with_location().ok()?;
         // As the statement was parsed, or an item with one of these is not
         // found again, and no item of its list is named as written.
         crate::sample::wrap_table_functions(&mut tokens);

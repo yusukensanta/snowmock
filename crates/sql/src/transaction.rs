@@ -8,15 +8,15 @@
 //! Only these whole statements are recognised here. A `BEGIN` that opens a
 //! Snowflake Scripting block has more after it and goes to the other parsers.
 
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use crate::literals::Tokenizer;
+use sqlparser::tokenizer::Token;
 
 use crate::Compiled;
 
 /// The words of a statement that is made of nothing else, in upper case.
 /// Comments can stand anywhere, as on Snowflake (recorded 2026-12-26).
 fn only_words(sql: &str) -> Option<Vec<String>> {
-    let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
+    let mut tokens = Tokenizer::new(sql).tokenize().ok()?;
     tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
     while tokens.last() == Some(&Token::SemiColon) {
         tokens.pop();

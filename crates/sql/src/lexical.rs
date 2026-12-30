@@ -69,7 +69,12 @@ fn walk(sql: &str, location_found: &mut dyn FnMut(usize, &str)) -> SfResult<()> 
             '\'' if starts_with(&rest[1..], "file://") => {
                 rest[1..].find('\'').map_or(rest.len(), |end| end + 2)
             }
-            '\'' => quoted(rest, '\'', true),
+            '\'' => {
+                if let Err(refused) = crate::literals::read(rest) {
+                    return Err(escape_refusal(sql, at, &refused));
+                }
+                quoted(rest, '\'', true)
+            }
             '"' => quoted(rest, '"', false),
             '$' if rest.starts_with("$$") => rest[2..].find("$$").map_or(rest.len(), |end| end + 4),
             '-' if rest.starts_with("--") => line(rest),
@@ -225,6 +230,21 @@ fn opens_arguments(text: &str) -> bool {
     let text = text.trim_start();
     let after = text.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
     text.starts_with(')') || after.len() < text.len() && after.trim_start().starts_with("=>")
+}
+
+/// The error of an escape in the string that begins at `offset`.
+fn escape_refusal(sql: &str, offset: usize, refused: &crate::literals::Refused) -> SfError {
+    let before = &sql[..offset];
+    let line = before.matches('\n').count() + 1;
+    let position = before.rsplit('\n').next().unwrap_or(before).chars().count();
+    SfError::new(
+        refused.code,
+        "42601",
+        format!(
+            "SQL compilation error: error line {line} at position {position}\n{}",
+            refused.what
+        ),
+    )
 }
 
 /// Snowflake's error at the byte `offset`: lines from 1, characters from 0.

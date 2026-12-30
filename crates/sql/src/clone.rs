@@ -5,11 +5,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::literals::Tokenizer;
 use snowmock_catalog::CreateMode;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::Ident;
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::Token;
 
 use crate::names::canon;
 use crate::{Compiled, ContainerClone, ObjName};
@@ -22,7 +22,7 @@ use crate::{Compiled, ContainerClone, ObjName};
 /// `001424` for a property of a schema written twice, `SNOWMOCK-0001` for any other clause.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     // What can't be read is the parser's error.
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize().ok()?;
+    let tokens = Tokenizer::new(sql).tokenize().ok()?;
     let mut tokens: Vec<Token> = tokens
         .into_iter()
         .filter(|t| !matches!(t, Token::Whitespace(_)))

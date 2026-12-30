@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use crate::walk::VisitMut;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
@@ -16,7 +17,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use crate::using::new_alias;
 
@@ -459,7 +460,7 @@ pub(crate) fn wrap_table_functions(tokens: &mut Vec<TokenWithSpan>) {
         } else {
             (")", tokens[place - 1].span)
         };
-        let Ok(added) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize() else {
+        let Ok(added) = Tokenizer::new(text).tokenize() else {
             continue;
         };
         let added = added.into_iter().map(|token| TokenWithSpan { token, span });

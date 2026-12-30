@@ -7,15 +7,15 @@
 
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use crate::walk::{Visit, VisitMut};
 use crate::{limits, print};
 use snowmock_core::SfError;
 use sqlparser::ast::{
     BinaryOperator, Expr, Query, Select, SelectItem, SetExpr, Spanned, Value, Visitor, VisitorMut,
 };
-use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Word};
 
 /// Whether the token is the keyword `keyword`, not quoted.
 fn is(token: &Token, keyword: Keyword) -> bool {
@@ -157,7 +157,7 @@ pub(crate) fn without_from(tokens: &mut Vec<TokenWithSpan>) {
 
 /// Where the `QUALIFY` keywords of `sql` are.
 fn places(sql: &str) -> Vec<Location> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize_with_location();
+    let tokens = Tokenizer::new(sql).tokenize_with_location();
     let tokens = tokens.unwrap_or_default();
     tokens
         .iter()

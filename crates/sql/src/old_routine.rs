@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::literals::Tokenizer;
 use snowmock_catalog::routine;
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Span, Token, Tokenizer};
+use sqlparser::tokenizer::{Span, Token};
 
 use crate::generic::{Cursor, arguments, facts};
 
@@ -56,7 +56,7 @@ pub fn upgraded_routine(signature: &str, definition: &str) -> Option<UpgradedRou
 
 /// Runs `f` on the tokens of `text`.
 fn read<T>(text: &str, f: impl FnOnce(&mut Cursor<'_>) -> T) -> Option<T> {
-    let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(&SnowflakeDialect {}, text)
+    let (tokens, spans): (Vec<Token>, Vec<Span>) = Tokenizer::new(text)
         .tokenize_with_location()
         .ok()?
         .into_iter()
