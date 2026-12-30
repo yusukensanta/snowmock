@@ -140,7 +140,7 @@ pub(crate) async fn login(
             out.session_id,
             &out.user,
             wire::session_info(&out.context),
-            wire::session_parameters(&out.time_zone, &out.output_formats, out.autocommit, client),
+            wire::session_parameters(&out.time_zone, &out.output_formats, out.autocommit),
         )))
         .into_response(),
         Err(e) => error_response(client, &e, None),
@@ -335,7 +335,7 @@ async fn resent(
         None => result.await,
     };
     match result {
-        Ok(out) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
+        Ok(out) => Json(Envelope::ok(wire::query_response(&out))).into_response(),
         Err(e) => {
             let failed = matches!(
                 state.service.query_status(token, query_id),
@@ -382,7 +382,7 @@ fn response_of(
                 Transfer::Download(download) => !download.files.is_empty() || always_transfers,
             });
             let Some(transfer) = transfer else {
-                return Json(Envelope::ok(wire::query_response(&out, client))).into_response();
+                return Json(Envelope::ok(wire::query_response(&out))).into_response();
             };
             let base = match base_url(headers) {
                 Ok(base) => base,
@@ -516,7 +516,7 @@ pub(crate) async fn query_result(
     }
     // It waits while a statement of the session runs.
     match state.service.result_when_free(&token, &id).await {
-        Ok(out) => Json(Envelope::ok(wire::query_response(&out, client))).into_response(),
+        Ok(out) => Json(Envelope::ok(wire::query_response(&out))).into_response(),
         Err(e) => error_response(client, &e.error, e.query_id),
     }
 }

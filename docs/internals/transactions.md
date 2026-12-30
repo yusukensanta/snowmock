@@ -25,7 +25,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 3. A session's statements write through `Recording`, a wrapper around the metadata store. While a transaction is open, it remembers for each table whose partitions change: the partitions each change added and removed, and the files recorded in the load history ([stages](stages.md)). So `INSERT`, `UPDATE`, `DELETE` and `COPY INTO` are all covered without knowing about transactions, and so is any statement added later that changes a table through the store.
 4. **`ROLLBACK`** goes through the remembered tables. From a table's current list it removes the partitions the transaction added, and it appends the ones the transaction removed. Partitions that other sessions added meanwhile stay; a table that nobody else touched gets its old list back, in its old order. The files the transaction loaded leave the load history, so a `COPY` can load them again, and a history that an `INSERT OVERWRITE` emptied comes back. A table that was renamed meanwhile is found by the time it was made, and all the transaction did to it under any of its names is undone together. A table that was dropped or replaced is skipped; what the transaction wrote to a new table of its name is undone there.
 5. Changes of a table's partition list are made one at a time over all sessions (a lock in `txn.rs`), so that a transaction learns exactly what its own change added and removed.
-6. Closing a session rolls back its open transaction. Changes that can't be undone exactly stay, without an error.
+6. Closing a session rolls back its open transaction. Changes that can't be undone exactly stay, without an error. Every answer to a driver lists `AUTOCOMMIT` among its parameters, at login and after a statement: the Python connector commits or rolls back at the end of a `with` block only when it reads that autocommit is off, so with it on a transaction opened by `BEGIN` is left to the logout, which rolls it back. Versions up to v0.21.0 sent the parameter to the JDBC driver only, and such a `with` block committed.
 
 ## Differences
 
@@ -54,6 +54,8 @@ Run on 2026-12-25 against Snowflake 10.44, in one Snowflake Scripting block for 
 - `BEGIN; INSERT …; GRANT SELECT ON TABLE t TO ROLE r; ROLLBACK;` leaves 0 rows and the grant: `GRANT` and `REVOKE` neither commit the open transaction nor belong to it. snowmock does the same.
 - `ALTER SESSION SET AUTOCOMMIT` can't be run in a scripting block (`090246`, `25000`), so the autocommit cases below need a driver session.
 
+Recorded on 2026-12-30 with the Python connector 4.8.1 (`scripts/record/driver.py --part session`): the answers to the login and to `ALTER SESSION SET AUTOCOMMIT` list the parameter, and after `BEGIN; INSERT …` in a `with` block the table is empty. snowmock does the same.
+
 ## Not verified against Snowflake
 
 Setup: `CREATE TABLE t (id NUMBER, name VARCHAR);`
@@ -63,7 +65,6 @@ Setup: `CREATE TABLE t (id NUMBER, name VARCHAR);`
 - [ ] `BEGIN NAME t1`, `BEGIN WORK`, `START TRANSACTION NAME t1`: accepted? And `BEGIN TRANSACTION READ ONLY`. snowmock: the first three, not the last.
 - [ ] `ROLLBACK` and `COMMIT` without a transaction: the result. snowmock: `Statement executed successfully.`
 - [ ] `BEGIN; COPY INTO t FROM @s; ROLLBACK; COPY INTO t FROM @s;`: is the file loaded by the second `COPY`? snowmock: yes.
-- [ ] A session that is closed with an open transaction: are its rows gone? snowmock: yes.
 - [ ] A failing statement inside a transaction (`INSERT INTO t VALUES ('x', 'a')`): is the transaction still open, and are the earlier statements kept at `COMMIT`? snowmock: yes to both.
 
 ## Try it

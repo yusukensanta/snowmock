@@ -442,34 +442,25 @@ struct Shown {
     source: Option<Ident>,
     /// Whether an item of the `SELECT` has its name ([`taken_names`]).
     taken: bool,
+    /// A key of one side of an outer join, which `*` leaves out: only its
+    /// source reads it.
+    hidden: bool,
 }
 
-/// The columns that `*` shows over the joins of `tables`, whose sources are
+/// The columns that `$n` counts over the joins of `tables`, whose sources are
 /// `sources` in their order: the keys of each join, then the other columns of
 /// its left side, then those of its right side (recorded 2026-12-30, #743).
-/// The keys of a `NATURAL` join are in the order of the left side.
+/// The keys of a `NATURAL` join are in the order of the left side. These are the
+/// columns of `*`, but for an outer join: a side of it that can be `NULL` keeps
+/// its keys among its columns, the left one of a `RIGHT` or `FULL` join and the
+/// right one of a `LEFT` or `FULL` join.
 ///
 /// `None` wherever a column might not be the one that its name reads: a source
 /// whose columns aren't known or are renamed after its alias, two sources of one
 /// name, brackets around joins, another kind of join, a `$n` in an `ON`, a key
 /// whose name another column has too, and a join without keys after one with
-/// them, where Snowflake has `$n` as ambiguous.
+/// them, where Snowflake has `$n` as ambiguous, and an outer join in a chain.
 fn joined(tables: &TableWithJoins, sources: &[Source]) -> Option<Vec<Shown>> {
-    let columns = |source: &Source| match &source.columns {
-        Columns::Known(names) if !source.renamed && names.iter().all(|n| number(n).is_none()) => {
-            Some(
-                names
-                    .iter()
-                    .map(|name| Shown {
-                        name: name.clone(),
-                        source: source.name.clone(),
-                        taken: false,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }
-        _ => None,
-    };
     if sources.len() != tables.joins.len() + 1 {
         return None;
     }
@@ -481,11 +472,11 @@ fn joined(tables: &TableWithJoins, sources: &[Source]) -> Option<Vec<Shown>> {
     {
         return None;
     }
-    let mut shown = columns(sources.first()?)?;
+    let mut shown = columns_of(sources.first()?)?;
     // The keys so far: each is one column, which its name alone reads.
     let mut merged: Vec<String> = Vec::new();
     for (join, source) in tables.joins.iter().zip(&sources[1..]) {
-        let mut right = columns(source)?;
+        let mut right = columns_of(source)?;
         let plain = matches!(
             join.join_operator,
             JoinOperator::CrossJoin(_)
@@ -519,31 +510,81 @@ fn joined(tables: &TableWithJoins, sources: &[Source]) -> Option<Vec<Shown>> {
         if keys.is_empty() && !merged.is_empty() {
             return None;
         }
+        // Which side keeps its keys: the one that can be NULL.
+        let (keeps_left, keeps_right) = match join.join_operator {
+            JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => (false, true),
+            JoinOperator::Right(_) | JoinOperator::RightOuter(_) => (true, false),
+            JoinOperator::FullOuter(_) => (true, true),
+            _ => (false, false),
+        };
+        if (keeps_left || keeps_right) && !keys.is_empty() && tables.joins.len() > 1 {
+            return None;
+        }
+        let keep = |columns: &mut Vec<Shown>, keeps: bool| {
+            if keeps {
+                for column in columns.iter_mut() {
+                    column.hidden = keys.contains(&column.name);
+                }
+            } else {
+                columns.retain(|c| !keys.contains(&c.name));
+            }
+        };
         let mut next: Vec<Shown> = keys
             .iter()
             .map(|name| Shown {
                 name: name.clone(),
                 source: None,
                 taken: false,
+                hidden: false,
             })
             .collect();
-        shown.retain(|c| !keys.contains(&c.name));
-        right.retain(|c| !keys.contains(&c.name));
+        keep(&mut shown, keeps_left);
+        keep(&mut right, keeps_right);
         next.append(&mut shown);
         next.append(&mut right);
         shown = next;
         merged.extend(keys);
     }
+    qualify(&mut shown, &merged)?;
+    Some(shown)
+}
+
+/// The columns of one source, or `None` where they aren't known or are renamed
+/// after its alias.
+fn columns_of(source: &Source) -> Option<Vec<Shown>> {
+    let Columns::Known(names) = &source.columns else {
+        return None;
+    };
+    if source.renamed || names.iter().any(|n| number(n).is_some()) {
+        return None;
+    }
+    let shown = names.iter().map(|name| Shown {
+        name: name.clone(),
+        source: source.name.clone(),
+        taken: false,
+        hidden: false,
+    });
+    Some(shown.collect())
+}
+
+/// Leaves on each of `shown` the source to qualify it with: none for a name
+/// that one column has, or that is a key (`merged`). `None` where a column
+/// can't be named.
+fn qualify(shown: &mut [Shown], merged: &[String]) -> Option<()> {
     for at in 0..shown.len() {
-        let name = shown[at].name.clone();
-        let alone = shown.iter().filter(|c| c.name == name).count() == 1;
-        if alone {
+        if shown[at].hidden {
+            shown[at].source.as_ref()?;
+            continue;
+        }
+        let name = &shown[at].name;
+        let same = shown.iter().filter(|c| !c.hidden && c.name == *name);
+        if same.count() == 1 {
             shown[at].source = None;
-        } else if merged.contains(&name) || shown[at].source.is_none() {
+        } else if merged.contains(name) || shown[at].source.is_none() {
             return None;
         }
     }
-    Some(shown)
+    Some(())
 }
 
 /// Whether `on` names a column by its place.
