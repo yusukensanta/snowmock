@@ -763,7 +763,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW SNAPSHOTS`](https://docs.snowflake.com/en/sql-reference/sql/show-snapshots) | Stored only |
 | [`SHOW SNAPSHOTS IN SNAPSHOT SET — Deprecated`](https://docs.snowflake.com/en/sql-reference/sql/show-snapshots-in-snapshot-set) | Not supported |
 | [`SHOW SPECIFICATIONS`](https://docs.snowflake.com/en/sql-reference/sql/show-specifications) | Not supported |
-| [`SHOW STAGES`](https://docs.snowflake.com/en/sql-reference/sql/show-stages) | Stored only |
+| [`SHOW STAGES`](https://docs.snowflake.com/en/sql-reference/sql/show-stages) | Emulated |
 | [`SHOW STORAGE LIFECYCLE POLICIES`](https://docs.snowflake.com/en/sql-reference/sql/show-storage-lifecycle-policies) | Stored only |
 | [`SHOW STREAMLITS`](https://docs.snowflake.com/en/sql-reference/sql/show-streamlits) | Stored only |
 | [`SHOW STREAMS`](https://docs.snowflake.com/en/sql-reference/sql/show-streams) | Stored only |

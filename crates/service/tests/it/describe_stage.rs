@@ -1,4 +1,4 @@
-//! `DESCRIBE STAGE` (#1317). `recorded_stages/desc_stage.tsv` holds what Snowflake
+//! `DESCRIBE STAGE` and `SHOW STAGES` (#1317). `recorded_stages/desc_stage.tsv` holds what Snowflake
 //! answered on 2026-12-30 for the stages made below: the stage, then the five
 //! columns. The row `DIRECTORY LAST_REFRESHED_ON` of the one with a directory
 //! table is left out, as snowmock refreshes none.
@@ -196,5 +196,97 @@ fn keys_are_not_shown() {
     assert!(
         rows.iter().all(|row| row[0] != "STAGE_CREDENTIALS"),
         "{rows:?}"
+    );
+}
+
+/// The columns of `SHOW STAGES` behind `schema_name`, but for `owner` and
+/// `owner_role_type`, of the stage `name`.
+fn shown(svc: &Service, token: &str, name: &str) -> String {
+    let out = svc
+        .execute(token, &format!("show stages like '{name}'"))
+        .unwrap();
+    assert_eq!(out.rows.len(), 1, "{name}");
+    out.columns
+        .iter()
+        .zip(&out.rows[0])
+        .skip(4)
+        .filter(|(column, _)| !column.name.starts_with("owner"))
+        .map(|(_, value)| match value {
+            Value::Text(text) => text.clone(),
+            Value::Null => "null".to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[test]
+fn stages_are_shown_as_recorded() {
+    let (svc, token) = session();
+    // url, has_credentials, has_encryption_key, comment, region, type, cloud,
+    // notification_channel, storage_integration, endpoint, directory_enabled
+    for (name, create, recorded) in [
+        (
+            "plain",
+            "stage plain",
+            "|N|N||null|INTERNAL|null|null|null|null|N",
+        ),
+        (
+            "csv_set",
+            "stage csv_set directory = (enable = TRUE) comment = 'c'",
+            "|N|N|c|null|INTERNAL|null|null|null|null|Y",
+        ),
+        (
+            "dir_off",
+            "stage dir_off directory = (enable = FALSE) encryption = (type = 'SNOWFLAKE_SSE')",
+            "|N|N||null|INTERNAL NO CSE|null|null|null|null|N",
+        ),
+        (
+            "full",
+            "stage full encryption = (type = 'SNOWFLAKE_FULL')",
+            "|N|N||null|INTERNAL|null|null|null|null|N",
+        ),
+        (
+            "tmp",
+            "temporary stage tmp",
+            "|N|N||null|INTERNAL TEMPORARY|null|null|null|null|N",
+        ),
+        (
+            "ts",
+            "temporary stage ts encryption = (type = 'SNOWFLAKE_SSE')",
+            "|N|N||null|INTERNAL NO CSE TEMPORARY|null|null|null|null|N",
+        ),
+        (
+            "ext",
+            "stage ext url = 's3://snowmock-example-bucket/p/'",
+            "s3://snowmock-example-bucket/p/|N|N||null|EXTERNAL|AWS|null|null|null|N",
+        ),
+        (
+            "az",
+            "stage az url = 'azure://snowmockexample.blob.core.windows.net/c/'",
+            "azure://snowmockexample.blob.core.windows.net/c/|N|N||unknown|EXTERNAL|AZURE|null|null|null|N",
+        ),
+    ] {
+        svc.execute(&token, &format!("create {create}")).unwrap();
+        assert_eq!(shown(&svc, &token, name), recorded, "{name}");
+    }
+}
+
+#[test]
+fn a_stage_with_keys_says_so_and_no_more() {
+    let (svc, token) = session();
+    let secret = format!("made-up-{}", std::process::id());
+    svc.execute(
+        &token,
+        &format!(
+            "create stage k url = 's3://snowmock-example-bucket/' \
+             credentials = (aws_key_id = '{secret}' aws_secret_key = '{secret}') \
+             encryption = (type = 'AWS_CSE' master_key = '{secret}')"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        shown(&svc, &token, "k"),
+        "s3://snowmock-example-bucket/|Y|Y||null|EXTERNAL|AWS|null|null|null|N"
     );
 }

@@ -1419,6 +1419,13 @@ impl CatalogExec<'_> {
             let kept = filter.apply(tasks, |o| &o.key.name);
             return Ok(Output::show(self.task_output(&kept)?));
         }
+        if ty.name == "STAGE" {
+            let stages =
+                self.store
+                    .objects(ty.storage_name(), database.as_deref(), schema.as_deref())?;
+            let kept = filter.apply(stages, |o| &o.key.name);
+            return Ok(Output::show(crate::stage_exec::show_stages(&kept)));
+        }
         Ok(Output::show(show::show_objects(
             self.store,
             ty,
