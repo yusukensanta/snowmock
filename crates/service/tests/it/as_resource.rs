@@ -800,13 +800,53 @@ fn a_routine_without_what_its_language_needs_is_not_listed() {
     ] {
         svc.execute(&token, sql).unwrap();
     }
-    let got = resources(
-        &svc,
-        &token,
-        "show as resource user functions in schema d.public",
-    );
+    let warnings = Arc::new(Warnings::default());
+    let got = tracing::subscriber::with_default(Arc::clone(&warnings), || {
+        resources(
+            &svc,
+            &token,
+            "show as resource user functions in schema d.public",
+        )
+    });
     let names: Vec<&Json> = got.iter().map(|f| &f["name"]).collect();
     assert_eq!(names, [&Json::from("GOOD")]);
+    // One warning each, with the name and nothing of the body.
+    let warned = warnings.0.lock().unwrap();
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    for (warning, name) in warned.iter().zip(["NO_HANDLER", "NO_VERSION"]) {
+        assert!(warning.contains(&format!("D.PUBLIC.{name}")), "{warning}");
+        assert!(!warning.contains("A.f"), "{warning}");
+    }
+}
+
+/// The fields of each event, as one text.
+#[derive(Default)]
+struct Warnings(std::sync::Mutex<Vec<String>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 = format!("{} {}={value:?}", self.0, field.name());
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().unwrap().push(text.0);
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 #[test]

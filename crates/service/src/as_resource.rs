@@ -226,6 +226,30 @@ impl CatalogExec<'_> {
         Ok(Some(as_resource_table::table(row, &found)))
     }
 
+    /// The object of the function or procedure of a row, unless it has none
+    /// here.
+    fn routine_resource(
+        &self,
+        row: &Row<'_>,
+        kind: &str,
+        read: &mut Beside,
+    ) -> SfResult<Option<String>> {
+        let database = row.text("catalog_name");
+        let schema = row.text("schema_name");
+        let within = self.beside(read, kind, database, schema)?;
+        // Gone since the `SHOW`.
+        let Some(found) = within.iter().find(|r| as_resource_routine::is_of(row, r)) else {
+            return Ok(None);
+        };
+        // An external or data metric function is listed elsewhere by the API.
+        if found.subtype.is_some() || !as_resource_routine::is_described(found) {
+            let routine = format!("{database}.{schema}.{}", row.text("name"));
+            tracing::warn!(%routine, "left out: the REST API cannot show it");
+            return Ok(None);
+        }
+        Ok(Some(as_resource_routine::routine(row, found)))
+    }
+
     /// `SHOW AS RESOURCE DATABASES | SCHEMAS | TABLES | VIEWS | STAGES | TASKS |
     /// WAREHOUSES | PROCEDURES | USER FUNCTIONS`: the rows of `shown`, that `SHOW`.
     pub(crate) fn show_as_resource(&mut self, shown: Compiled) -> SfResult<Output> {
@@ -297,21 +321,10 @@ impl CatalogExec<'_> {
                     let after = self.predecessor_names(found)?;
                     as_resource_task::task(&row, found, &after, within)
                 }
-                Of::Routine(kind) => {
-                    let database = row.text("catalog_name");
-                    let schema = row.text("schema_name");
-                    let within = self.beside(&mut routines, kind, database, schema)?;
-                    // Gone since the `SHOW`, or an external or data metric
-                    // function, which the API lists elsewhere.
-                    let found = within.iter().find(|r| as_resource_routine::is_of(&row, r));
-                    let listed = |r: &&CatalogObject| {
-                        r.subtype.is_none() && as_resource_routine::is_described(r)
-                    };
-                    let Some(found) = found.filter(listed) else {
-                        continue;
-                    };
-                    as_resource_routine::routine(&row, found)
-                }
+                Of::Routine(kind) => match self.routine_resource(&row, kind, &mut routines)? {
+                    Some(text) => text,
+                    None => continue,
+                },
                 Of::Warehouse => {
                     let name = row.text("name");
                     // Gone since the `SHOW`.

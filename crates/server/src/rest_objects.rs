@@ -176,7 +176,8 @@ async fn fetch_routine(
     };
     let name = name.last();
     let first = format!(" STARTS WITH {}", literal(name));
-    let listed = match objects(state, token, show(kind, above, "", &first)).await {
+    let resources = show(kind, above, "", &first);
+    let listed = match objects(state.clone(), token.clone(), resources).await {
         Ok(listed) => listed,
         Err(response) => return response,
     };
@@ -191,12 +192,28 @@ async fn fetch_routine(
         })
     };
     if let Some(object) = listed.into_iter().find(is_wanted) {
-        answer(object)
-    } else {
-        let what = called(kind);
-        let message = format!("SQL compilation error:\n{what} '{name}{types}' does not exist.");
-        failure(&SfError::new("002003", "02000", message), None)
+        return answer(object);
     }
+    // One that the listing leaves out is there all the same: a client that is
+    // told it is missing would make it again.
+    let what = called(kind);
+    let shown = show(kind, above, "", &first).replacen("SHOW AS RESOURCE", "SHOW", 1);
+    let out = match run(state, token, shown).await {
+        Ok(out) => out,
+        Err(e) => return failure(&e.error, e.query_id.as_deref()),
+    };
+    let start = format!("{name}{types} RETURN");
+    let at = out.columns.iter().position(|c| c.name == "arguments");
+    let there = at.is_some_and(|at| {
+        let mut listed = out.rows.iter().filter_map(|row| row.get(at).and_then(text));
+        listed.any(|arguments| arguments.replace("DEFAULT ", "").starts_with(&start))
+    });
+    if there {
+        let what = format!("showing the {what} '{name}{types}' over the REST API");
+        return failure(&SfError::not_supported(what), None);
+    }
+    let message = format!("SQL compilation error:\n{what} '{name}{types}' does not exist.");
+    failure(&SfError::new("002003", "02000", message), None)
 }
 
 /// The `DROP` of one object; `object` is its keyword and name.

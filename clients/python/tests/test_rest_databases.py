@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 from snowflake.core import CreateMode, Root
 from snowflake.core.database import Database
-from snowflake.core.exceptions import ConflictError, NotFoundError
+from snowflake.core.exceptions import APIError, ConflictError, NotFoundError
 from snowflake.core.schema import Schema
 from snowflake.core.stage import Stage
 from snowflake.core.table import PrimaryKey, Table, TableColumn
@@ -277,6 +277,23 @@ def test_functions_and_procedures(databases, conn):
     with pytest.raises(NotFoundError):
         procedures["p(NUMBER)"].drop()
     procedures["p(NUMBER)"].drop(if_exists=True)
+
+
+def test_a_routine_that_cannot_be_shown_is_not_missing(databases, conn):
+    databases.create(Database(name="rest_s"))
+    with conn.cursor() as cur:
+        cur.execute(
+            "create function rest_s.public.no_handler(x int) returns int"
+            " language python runtime_version = '3.11' as 'x'"
+        )
+    functions = databases["rest_s"].schemas["public"].user_defined_functions
+    assert names(functions.iter()) == []
+    # A client that hears "missing" would make it again.
+    with pytest.raises(APIError) as shown:
+        functions["no_handler(int)"].fetch()
+    assert shown.value.status == 400 and "SNOWMOCK-0001" in shown.value.body
+    with pytest.raises(NotFoundError):
+        functions["no_handler(varchar)"].fetch()
 
 
 def test_stages(databases):
