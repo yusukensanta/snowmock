@@ -273,8 +273,14 @@ impl CatalogExec<'_> {
             // isn't found here.
             Err(e) if e.code == "000904" && sequences => Ok(()),
             // `002025` is that of two columns of one name beside `CONNECT BY`, in a
-            // `USING`, a `REPLACE` or an `UNPIVOT`: no read of the view gets past it.
-            Err(e) if ["002003", "000904", "002211", "002025"].contains(&e.code.as_str()) => Err(e),
+            // `USING`, a `REPLACE` or an `UNPIVOT`: no read of the view gets past it,
+            // nor past `002028`, a name that two columns have (recorded 2026-12-30).
+            Err(e)
+                if ["002003", "000904", "002211", "002025", "002028"]
+                    .contains(&e.code.as_str()) =>
+            {
+                Err(e)
+            }
             Err(_) => Ok(()),
         }
     }

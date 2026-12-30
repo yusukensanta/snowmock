@@ -209,3 +209,58 @@ fn a_wildcard_over_several_sources_with_a_table_can_repeat_a_name() {
         assert_eq!(out.rows, vec![row], "{sql}");
     }
 }
+
+/// `HAVING` and `QUALIFY` by a name that two items have (#249), as recorded on
+/// Snowflake 2026-12-30.
+#[test]
+fn a_repeated_alias_is_ambiguous_in_having_and_qualify() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql).map(|out| out.rows.len());
+    run("create database d").unwrap();
+    run("create table r as select 1 a, 2 b").unwrap();
+    for sql in [
+        "select a as q, b as q from r group by a, b having q = 1",
+        "select a as q, a as q from r group by a having q = 1",
+        "select sum(a) as q, sum(a) as q from r having q > 0",
+        "select sum(a) as q, 2 as q from r having q > 0",
+        "select 1 as a, 2 as a having a = 1",
+        "select a as q, b as q from r qualify q = 1 and row_number() over (order by a) = 1",
+    ] {
+        let error = run(sql).unwrap_err().error;
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str()),
+            ("002028", "42601"),
+            "{sql}: {error}"
+        );
+    }
+    // Nothing that would be stored is made.
+    for sql in [
+        "create view v as select a as q, b as q from r group by a, b having q = 1",
+        "create view v (x, y) as select a as q, b as q from r group by a, b having q = 1",
+        "create view v as select a from (select 1 a, 2 a)",
+        "create table c (x int, y int) as select a as q, b as q from r group by a, b having q = 1",
+    ] {
+        assert_eq!(run(sql).unwrap_err().error.code, "002028", "{sql}");
+    }
+    // A column of a table wins, names that differ in case are two, and a query
+    // inside reads its own.
+    for sql in [
+        "select a as a, b as a from r group by 1, b having a = 1",
+        "select a as a, b as a from r qualify a = 1 and row_number() over (order by b) = 1",
+        "select a as q, b as \"q\" from r group by a, b having q = 1",
+        // A column that only the right side of `BY NAME` has is one too.
+        "select a as b, a as b from (select a from r union all by name select 2 as b) \
+         group by a, b having b = 2",
+        "select a as q, b as q from r group by a, b having exists (select 1 as q where q = 1)",
+    ] {
+        assert_eq!(run(sql).map_err(|e| e.error), Ok(1), "{sql}");
+    }
+}
