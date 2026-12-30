@@ -847,6 +847,10 @@ impl Engine {
                     .map_err(|e| engine_error(&e))?;
                 let batch = concat_batches(&schema, &batches)
                     .map_err(|e| SfError::internal(format!("concat: {e}")))?;
+                // No row can be refused, and no expression is read over none (#1498).
+                if batch.num_rows() == 0 {
+                    return Ok(Vec::new());
+                }
                 let storing = Storing::new(&time).map_err(|e| engine_error(&e))?;
                 let value = |i: usize, start: usize, len: usize| {
                     let value = by_row.column(i, &batch.slice(start, len));
@@ -1677,7 +1681,7 @@ impl Plan {
     }
 
     async fn collect(self) -> SfResult<(SchemaRef, Vec<RecordBatch>)> {
-        let root = guard::stoppable(self.root).map_err(|e| engine_error(&e))?;
+        let root = guard::runnable(self.root).map_err(|e| engine_error(&e))?;
         let batches = datafusion::physical_plan::collect(root, self.context).await;
         Ok((self.schema, batches.map_err(|e| engine_error(&e))?))
     }

@@ -58,7 +58,7 @@ use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::simplify_expressions::simplify_predicates;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
-    Literal, NegativeExpr, NotExpr, TryCastExpr,
+    Literal, NegativeExpr, NotExpr, TryCastExpr, lit,
 };
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
@@ -68,7 +68,7 @@ use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
-use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -136,30 +136,40 @@ pub(crate) fn physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
     rules
 }
 
-/// Lets a statement be stopped while it joins, for the plan that is about to run. A join
-/// can make batch after batch from rows that it holds, without asking a source that would
-/// give the engine's thread up, so a cancelled statement would keep the thread to its end.
-/// This puts a step that does above each join, and above each unnesting, which does the
-/// same.
+/// The plan that is about to run, with its joins, unnestings and sources made fit to run.
 ///
-/// Above [`MOST_STEPS`] of them at most: each takes a part of what a task may do before it
-/// gives its thread up, so a plan with more than 128 of them inside each other never gets
-/// to its rows.
-pub(crate) fn stoppable(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+/// A join can make batch after batch from rows that it holds, without asking a source
+/// that would give the engine's thread up, so a cancelled statement would keep the thread
+/// to its end. A step above it, and above an unnesting, gives the thread up, above
+/// [`MOST_STEPS`] of them at most: each takes a part of what a task may do before it does
+/// so, and a plan with more than 128 of them inside each other would never get to its
+/// rows.
+///
+/// A join or a source can also give a batch of no rows. The engine's `CASE` answers one
+/// with a constant branch as a constant, of which a function then has no value to take
+/// (#1498), so a filter that keeps every row goes above each. It passes no such batch on.
+/// Its batch size of 1 keeps every other batch as it comes: a larger one would hold rows
+/// back until it is full, and a `LIMIT` above would wait for them.
+pub(crate) fn runnable(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let mut left = MOST_STEPS;
-    plan.transform_up(|node| {
+    plan.transform_up(|mut node| {
         let makes_rows = node.name().ends_with("JoinExec") || node.name() == "UnnestExec";
-        Ok(if makes_rows && left > 0 {
+        if !(makes_rows || node.children().is_empty()) {
+            return Ok(Transformed::no(node));
+        }
+        if makes_rows && left > 0 {
             left -= 1;
-            Transformed::yes(Arc::new(CooperativeExec::new(node)))
-        } else {
-            Transformed::no(node)
-        })
+            node = Arc::new(CooperativeExec::new(node));
+        }
+        let with_rows = FilterExecBuilder::new(lit(true), node)
+            .with_batch_size(1)
+            .build()?;
+        Ok(Transformed::yes(Arc::new(with_rows)))
     })
     .map(|rewritten| rewritten.data)
 }
 
-/// The steps that [`stoppable`] adds at most.
+/// The steps that give the thread up that [`runnable`] adds at most.
 const MOST_STEPS: usize = 32;
 
 /// The engine's filter pushdown, which keeps the order of conditions and leaves
