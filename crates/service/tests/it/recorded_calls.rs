@@ -173,6 +173,25 @@ fn encodings() {
     replay("encodings", include_str!("../recorded_calls/encodings.txt"));
 }
 
+/// Lengths below zero in a column, and `LENGTH(NULL)` where a number is expected
+/// (recorded 2026-12-29).
+#[test]
+fn lengths() {
+    replay("lengths", include_str!("../recorded_calls/lengths.txt"));
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let sql = "select count(*)::varchar from table(generator(rowcount => length(null)))";
+    let out = svc.execute(&token, sql).unwrap();
+    assert_eq!(out.rows, [[Value::Text("0".into())]]);
+}
+
 /// `TO_NUMBER`, `TO_DOUBLE`, their `TRY_` forms and the casts of texts.
 #[test]
 fn conversions() {

@@ -193,7 +193,15 @@ impl ScalarUDFImpl for ByteFunction {
 impl ByteFunction {
     /// The engine's function over strings, for rows of about `part` bytes at a
     /// time. The results may have `room` bytes together.
-    fn text(&self, args: ScalarFunctionArgs, part: usize, room: usize) -> Result<ColumnarValue> {
+    fn text(
+        &self,
+        mut args: ScalarFunctionArgs,
+        part: usize,
+        room: usize,
+    ) -> Result<ColumnarValue> {
+        if let (Does::Pad { .. }, Some(length)) = (self.does, args.args.get_mut(1)) {
+            not_negative(length);
+        }
         let is_scalar = |a: &ColumnarValue| matches!(a, ColumnarValue::Scalar(_));
         if args.args.iter().all(is_scalar) {
             return self.inner.invoke_with_args(args);
@@ -300,6 +308,20 @@ impl ByteFunction {
             out.append_value(result);
         }
         Ok(out.finish())
+    }
+}
+
+/// Makes a length below zero 0. The engine's `LPAD` and `RPAD` do so for a constant
+/// alone, and ask for more memory than there is for one in a column.
+fn not_negative(length: &mut ColumnarValue) {
+    match length {
+        ColumnarValue::Scalar(ScalarValue::Int64(Some(n))) => *n = (*n).max(0),
+        ColumnarValue::Array(array) => {
+            if let Some(numbers) = array.as_primitive_opt::<Int64Type>() {
+                *array = Arc::new(numbers.unary::<_, Int64Type>(|n| n.max(0)));
+            }
+        }
+        ColumnarValue::Scalar(_) => {}
     }
 }
 

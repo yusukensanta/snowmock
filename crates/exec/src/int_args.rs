@@ -69,8 +69,10 @@ use std::sync::Arc;
 use crate::args::Texts;
 use crate::byte_funcs;
 use crate::cast::numeric_not_recognized;
+use crate::week::arity_error;
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, StringBuilder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
@@ -295,10 +297,19 @@ pub(crate) fn constant_value(expr: &Expr) -> Option<ScalarValue> {
         Expr::Literal(..) => expr.clone(),
         _ if expr.column_refs().is_empty() => {
             // Anything that doesn't fold (a bind, a failing cast) is left to
-            // run with the query.
-            ExprSimplifier::new(SimplifyContext::default())
-                .simplify(expr.clone())
-                .ok()?
+            // run with the query. So is a function whose argument still has to be
+            // cast to a type that it takes, and panics on another: `SQRT(4)`.
+            let simplifier = ExprSimplifier::new(SimplifyContext::default());
+            let typed = simplifier.coerce(expr.clone(), &DFSchema::empty()).ok()?;
+            let (before, after) = (argument_types(expr), argument_types(&typed));
+            let constant = if before == after {
+                expr.clone()
+            } else if only_nulls_change(&before, &after) {
+                typed
+            } else {
+                return None;
+            };
+            simplifier.simplify(constant).ok()?
         }
         _ => return None,
     };
@@ -306,6 +317,31 @@ pub(crate) fn constant_value(expr: &Expr) -> Option<ScalarValue> {
         Expr::Literal(value, _) => Some(value),
         _ => None,
     }
+}
+
+/// The type of each argument of the functions in `expr` that is a literal or a
+/// cast: what putting a cast around an argument, or into a literal, changes.
+fn argument_types(expr: &Expr) -> Vec<Option<DataType>> {
+    let mut types = Vec::new();
+    let walked = expr.apply(|e| {
+        if let Expr::ScalarFunction(call) = e {
+            types.extend(call.args.iter().map(|arg| match arg {
+                Expr::Literal(value, _) => Some(value.data_type()),
+                Expr::Cast(Cast { field, .. }) => Some(field.data_type().clone()),
+                _ => None,
+            }));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    debug_assert!(walked.is_ok(), "nothing here fails");
+    types
+}
+
+/// Whether a NULL without a type is all that has another one.
+fn only_nulls_change(before: &[Option<DataType>], after: &[Option<DataType>]) -> bool {
+    let mut pairs = before.iter().zip(after);
+    before.len() == after.len()
+        && pairs.all(|(from, to)| from == to || *from == Some(DataType::Null))
 }
 
 impl ExprPlanner for Planner {
@@ -324,6 +360,9 @@ impl ExprPlanner for Planner {
             // `TRUNC`, before it is converted for the engine.
             let raw_scale = expr.args.get(1).cloned();
             match name.as_str() {
+                "repeat" if expr.args.len() != 2 => {
+                    return Err(arity_error("REPEAT", 2, expr.args.len()));
+                }
                 "split_part" => check_split_part_index(&expr.args)?,
                 "round" | "trunc" => check_scale(raw_scale.as_ref())?,
                 _ => {}
