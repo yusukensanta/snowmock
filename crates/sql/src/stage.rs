@@ -224,7 +224,14 @@ struct Scanner<'a> {
     stored: bool,
     /// How many `?` placeholders were read so far.
     binds: usize,
+    /// How many lists of options the cursor is inside.
+    depth: usize,
 }
+
+/// How deep lists of options may nest. Snowflake has two levels at most; the
+/// reader calls itself for each, so without a limit a long statement ends the
+/// process.
+const DEEPEST_OPTIONS: usize = 50;
 
 impl<'a> Scanner<'a> {
     /// At the start of a statement.
@@ -234,6 +241,7 @@ impl<'a> Scanner<'a> {
             pos: 0,
             stored: false,
             binds: 0,
+            depth: 0,
         }
     }
 
@@ -543,6 +551,7 @@ impl<'a> Scanner<'a> {
                     pos: 0,
                     stored: false,
                     binds: 0,
+                    depth: 0,
                 };
                 // Inside quotes the path runs to the end, spaces included.
                 inner.location_text(|_| true)
@@ -610,7 +619,7 @@ impl<'a> Scanner<'a> {
                     && self.next()? == Some(Tok::Eq);
                 (self.pos, self.binds) = at;
                 if keyed {
-                    let options = self.options()?;
+                    let options = self.nested(Self::options)?;
                     self.expect(&Tok::RParen, "')'")?;
                     OptionValue::Options(options)
                 } else {
@@ -629,6 +638,19 @@ impl<'a> Scanner<'a> {
             }
             _ => return Err(syntax("expected a value after '='")),
         })
+    }
+
+    /// Reads a list of options that is inside another.
+    fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> SfResult<T>) -> SfResult<T> {
+        if self.depth == DEEPEST_OPTIONS {
+            return Err(SfError::not_supported(
+                "a list of options nested more than 50 levels deep",
+            ));
+        }
+        self.depth += 1;
+        let read = read(self);
+        self.depth -= 1;
+        read
     }
 
     /// `KEY = value` pairs while they continue, with or without commas between.
@@ -676,6 +698,7 @@ pub fn format_options(text: &str) -> SfResult<Options> {
         pos: 0,
         stored: true,
         binds: 0,
+        depth: 0,
     };
     s.expect(&Tok::LParen, "'('")?;
     let options = s.options()?;
@@ -695,6 +718,7 @@ pub fn list_items(text: &str) -> SfResult<Vec<String>> {
         pos: 0,
         stored: true,
         binds: 0,
+        depth: 0,
     };
     match s.value()? {
         OptionValue::List(items) => {
@@ -716,6 +740,7 @@ pub fn location(text: &str) -> SfResult<StageLocation> {
         pos: 0,
         stored: false,
         binds: 0,
+        depth: 0,
     };
     s.location_text(|_| true)
 }
@@ -731,6 +756,7 @@ pub fn object_name(text: &str) -> SfResult<ObjName> {
         pos: 0,
         stored: true,
         binds: 0,
+        depth: 0,
     };
     let name = s.name(3)?;
     s.end()?;
@@ -1758,5 +1784,31 @@ mod tests {
             name(&["DB", "SC", "my fmt"])
         );
         assert!(object_name("a b").is_err());
+    }
+
+    #[test]
+    fn options_nest_only_so_deep() {
+        let nested = |levels: usize| format!("{}1{}", "(a=".repeat(levels), ")".repeat(levels));
+        // The parentheses of the property, and 50 lists inside them.
+        assert!(format_options(&nested(51)).is_ok());
+        let deep = nested(100_000);
+        let unload = format!(
+            "(FILE_FORMAT={}TYPE=CSV{})",
+            "(FILE_FORMAT=".repeat(100_000),
+            ")".repeat(100_000)
+        );
+        let load = format!("copy into t from @s file_format={deep}");
+        let put = format!("put file:///x @s parallel={deep}");
+        let unload = format!("copy into @s from t file_format={unload}");
+        let too_deep = [
+            format_options(&nested(52)).unwrap_err(),
+            format_options(&deep).unwrap_err(),
+            crate::compile(&load).unwrap_err(),
+            crate::compile(&put).unwrap_err(),
+            crate::compile(&unload).unwrap_err(),
+        ];
+        for error in too_deep {
+            assert!(error.to_string().contains("50 levels"), "{error}");
+        }
     }
 }
