@@ -241,3 +241,52 @@ fn a_task_moved_to_another_schema_has_no_predecessors() {
     };
     assert!(!ddl.contains("after"), "{ddl}");
 }
+
+/// The root of a finalizer is in its schema (recorded 2026-12-30, #1332).
+#[test]
+fn a_finalizer_of_a_root_in_another_schema_is_refused() {
+    let s = session();
+    let refused = |sql: &str, named: &str| {
+        let error = s.0.execute(&s.1, sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str()),
+            ("091479", "42601"),
+            "{sql}: {error}"
+        );
+        assert_eq!(
+            error.message,
+            format!("Cannot finalize graph {named} in a different schema."),
+            "{sql}"
+        );
+    };
+    refused(
+        "create task f finalize = d.other.o as select 2",
+        "D.OTHER.O",
+    );
+    refused(
+        "create or replace task d.public.f finalize = d.\"OTHER\".o as select 2",
+        "D.OTHER.O",
+    );
+    // Named as written.
+    refused("create task f finalize = other.o as select 2", "OTHER.O");
+    refused(
+        "create task f schedule = '1 hour' finalize = other.o as select 2",
+        "OTHER.O",
+    );
+    s.run("use schema d.other");
+    refused("create task d.public.f finalize = o as select 2", "O");
+    s.run("use schema d.public");
+    s.run("create task f finalize = a as select 2");
+    refused("alter task f set finalize = d.other.o", "D.OTHER.O");
+    // Nothing is made, so nothing is refused.
+    s.run("create task if not exists a finalize = d.other.o as select 2");
+    // Left as before (#1386): no such task, and one that is no root.
+    s.run("create task g finalize = d.other.nope as select 2");
+    s.run("create task d.other.k after d.other.o as select 2");
+    s.run("create task h finalize = d.other.k as select 2");
+    // A task beside the finalizer is its root, wherever the session is.
+    s.run("use schema d.other");
+    s.run("create task d.public.i finalize = a as select 2");
+    s.run("create task d.public.j finalize = public.a as select 2");
+    s.run("alter task d.public.f set finalize = d.public.a");
+}

@@ -2,7 +2,7 @@
 //! what its statement said, and how it stands to the other tasks of its schema.
 //! Fields in Snowflake's order. Tasks don't run, so each is suspended.
 
-use snowmock_catalog::{CatalogObject, parameters};
+use snowmock_catalog::{CatalogObject, ObjectKey, parameters};
 use snowmock_sql::task_clauses;
 
 use crate::as_resource::{Row, list, name, object, optional, string, time};
@@ -24,9 +24,17 @@ fn property<'a>(task: &'a CatalogObject, key: &str) -> Option<&'a str> {
 
 /// The task of the schema that `FINALIZE` of `task` names.
 fn root<'a>(task: &CatalogObject, schema: &'a [CatalogObject]) -> Option<&'a CatalogObject> {
-    let named = property(task, "FINALIZE")?;
+    root_named(property(task, "FINALIZE")?, &task.key, schema)
+}
+
+/// The task of `schema`, that of `key`, that the `FINALIZE` of `key` means
+/// with `named`.
+pub(crate) fn root_named<'a>(
+    named: &str,
+    key: &ObjectKey,
+    schema: &'a [CatalogObject],
+) -> Option<&'a CatalogObject> {
     // The name as written, without quotes, alone or after its schema.
-    let key = &task.key;
     let within = key.schema.as_deref().unwrap_or_default();
     let database = key.database.as_deref().unwrap_or_default();
     let alone = schema.iter().find(|other| other.key.name == named);
