@@ -91,3 +91,101 @@ fn computed_nans_are_one_value() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// `ASOF JOIN` with `FLOAT` keys (#1300), as recorded on Snowflake 2026-12-30:
+/// `NaN` matches `NaN` and `-0` matches `0`, NULL matches nothing, and a
+/// `NUMBER` beside a `FLOAT` is compared as one.
+#[test]
+fn asof_join_on_a_float() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table l (t int, k float, i int)",
+        "insert into l select column1, column2::float, column3 from values (10, '1.5', 1), \
+         (20, 'NaN', 2), (30, null, 3), (40, '0', 4), (50, 'inf', 5)",
+        "create table r (t int, k float, v varchar)",
+        "insert into r select column1, column2::float, column3 from values (5, '1.5', 'a'), \
+         (6, 'NaN', 'n'), (7, null, 'c'), (8, '-0', 'z'), (9, 'inf', 'p')",
+        // A `NUMBER` beside a `FLOAT`: 2^53+1 and 2^53 are one `FLOAT`.
+        "create table ln (t int, k int)",
+        "insert into ln values (10, 9007199254740993)",
+        "create table rf (t int, k float, v varchar)",
+        "insert into rf select 5, '9007199254740992'::float, 'big'",
+        "insert into rf select 6, 'NaN'::float, 'nan'",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+    let asof = "from l asof join r match_condition (l.t >= r.t)";
+    let mut wrong = String::new();
+    for (sql, expected) in [
+        (
+            format!("select r.v {asof} on l.k = r.k order by l.t"),
+            "a; n; NULL; z; p",
+        ),
+        (
+            format!("select r.v {asof} using (k) order by l.t"),
+            "a; n; NULL; z; p",
+        ),
+        (
+            "select b.v from ln a asof join (select 5 t, '9007199254740992'::float k, 'u' v) b \
+             match_condition (a.t >= b.t) using (k)"
+                .to_owned(),
+            "u",
+        ),
+        // `inf - inf` is a computed `NaN`.
+        (
+            format!("select r.v {asof} on l.k - l.k = r.k order by l.t"),
+            "z; n; NULL; z; n",
+        ),
+        (
+            format!("select r.v {asof} on l.i = r.k order by l.t"),
+            "NULL; NULL; NULL; NULL; NULL",
+        ),
+        (
+            "select b.v from ln a asof join rf b match_condition (a.t >= b.t) on a.k = b.k".to_owned(),
+            "big",
+        ),
+        (
+            "select b.v from ln a asof join rf b match_condition (a.k >= b.k)".to_owned(),
+            "big",
+        ),
+        (
+            "select b.v from ln a asof join rf b match_condition (a.k > b.k)".to_owned(),
+            "NULL",
+        ),
+        (
+            "select b.v from ln a asof join rf b match_condition (a.k <= b.k)".to_owned(),
+            "big",
+        ),
+        (
+            "select b.v from (select 10 i) a asof join (select 'NaN'::float k, 'n' v) b match_condition (a.i <= b.k)".to_owned(),
+            "n",
+        ),
+    ] {
+        let got = match svc.execute(&token, &sql) {
+            Ok(out) => {
+                let cell = |v: &Value| match v {
+                    Value::Null => "NULL".into(),
+                    Value::Text(text) => text.clone(),
+                    other => format!("{other:?}"),
+                };
+                let rows = out.rows.iter().map(|r| cell(&r[0]));
+                rows.collect::<Vec<_>>().join("; ")
+            }
+            Err(e) => format!("ERR {} {}", e.error.code, e.error.message),
+        };
+        if got != expected {
+            wrong = format!("{wrong}\n{sql}\n  expected {expected}\n  got      {got}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}

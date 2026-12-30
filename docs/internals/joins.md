@@ -55,6 +55,12 @@ The engine keeps the key columns of both sides and reads an unqualified name fro
 
 The columns of some sources aren't known to `snowmock-sql` (a table function, for one). Such a source can still be joined, but a statement whose meaning depends on its columns fails with `SNOWMOCK-0001` instead of guessing.
 
+### `ASOF JOIN` of `FLOAT`s
+
+Keys compare as `FLOAT`s do elsewhere: `NaN` matches `NaN`, `-0` matches `0` and NULL matches nothing. A `NUMBER` beside a `FLOAT` is compared as a `FLOAT`, in `ON` and in `MATCH_CONDITION`, so 2^53+1 matches 2^53 (recorded 2026-12-30). `coerce.rs` casts them, and as the engine takes no `FLOAT` as a key, `nan.rs` gives it each key's bits (#1300). Up to v0.23.0 a `FLOAT` key was `SNOWMOCK-0001`, and a `NUMBER` column beside a `FLOAT` one was compared as a `NUMBER(38,15)`: it missed such a match and failed on `NaN` with `100046`.
+
+In `MATCH_CONDITION` Snowflake sorts `-0` below `0`, so `-0 >= 0` finds nothing there (recorded 2026-12-30); snowmock follows the engine, which may find the row.
+
 ### `VALUES` behind a comma
 
 `FROM t, VALUES (1), (2)` is a join with the two rows, without parentheses around them, as in `FROM VALUES …` and `JOIN VALUES …`. The parser reads `VALUES` behind a comma as a reserved word and ends the list, so `from_values.rs` puts the rows in parentheses in the tokens; the text of the statement stays as typed. A comma and a table can follow only where the rows have an alias: without one Snowflake has a syntax error, and so does snowmock (recorded 2026-12-30, #1460).
