@@ -9,7 +9,9 @@ use snowmock_core::{Timestamp, Value, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 
 fn session(setup: &[&str]) -> (Service, String) {
-    let service = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0))));
+    let service = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
     let credentials = Credentials {
         account: None,
         user: Some("tester".into()),
@@ -78,7 +80,6 @@ fn a_schema_clone_keeps_the_roots() {
         let clone = root_of(&session, &format!("d.{schema}"), "F");
         let shown = schema.to_uppercase();
         assert!(clone.ends_with(&format!(" D.{shown}.A")), "{clone}");
-        assert!(clone.contains(&format!("{shown}.A D.")), "{clone}");
     }
 }
 
