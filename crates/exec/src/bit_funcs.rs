@@ -25,7 +25,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::args;
-use crate::bitwise::{counted, is_number, wholes};
+use crate::bitwise::{counted, is_number, literal, wholes};
 
 /// The values a bitmap holds.
 const BITS: u128 = 32_768;
@@ -54,6 +54,7 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
             op,
             name,
             signature: Signature::user_defined(Volatility::Immutable),
+            computed: 0,
         })
     })
 }
@@ -63,6 +64,18 @@ struct Function {
     op: Op,
     name: &'static str,
     signature: Signature,
+    /// As [`crate::bitwise::Widths`] says.
+    computed: u8,
+}
+
+/// `udf`, if it is a function here, with `computed` arguments.
+pub(crate) fn marked(udf: &dyn ScalarUDFImpl, computed: u8) -> Option<ScalarUDF> {
+    let function = udf.downcast_ref::<Function>()?;
+    Some(ScalarUDF::from(Function {
+        computed,
+        signature: function.signature.clone(),
+        ..*function
+    }))
 }
 
 fn failed(error: SfError) -> DataFusionError {
@@ -227,12 +240,15 @@ impl ScalarUDFImpl for Function {
             let longest = args
                 .arg_fields
                 .iter()
-                .zip(args.scalar_arguments)
-                .map(|(field, constant)| counted(field.data_type(), *constant, false))
+                .enumerate()
+                .map(|(at, field)| {
+                    let constant = literal(&args, at, self.computed);
+                    counted(field.data_type(), constant, false)
+                })
                 .max()
                 .unwrap_or(0);
             let first = args.arg_fields[0].data_type();
-            let constant = args.scalar_arguments.first().copied().flatten();
+            let constant = literal(&args, 0, self.computed);
             // What is read as a NUMBER(18,0) can have as many digits.
             let inexact = first.is_floating() || (first.is_string() && constant.is_none());
             let precision = match self.op {

@@ -10,6 +10,7 @@ mod alter_column;
 mod alter_views;
 mod as_resource;
 mod atomic;
+mod bit_widths;
 mod bitmap_functions;
 mod boolean_comparisons;
 mod boolean_numbers;
