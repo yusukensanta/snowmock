@@ -7,7 +7,8 @@
 //!
 //! An `ARRAY` or `OBJECT` parameter takes a `VARIANT` as `TO_ARRAY` and
 //! `TO_OBJECT` do: any value that isn't an array is an array of itself.
-//! `ARRAY_CAT` and `ARRAY_TO_STRING` fail instead.
+//! `ARRAY_CAT`, `ARRAY_COMPACT` and `ARRAY_TO_STRING` fail instead, for a JSON
+//! `null` too, unless an argument is a SQL NULL (recorded 2026-12-30).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,7 +111,7 @@ const fn repeating(name: &'static str, takes: &'static [Takes], gives: Gives) ->
 const FUNCTIONS: &[Spec] = &[
     spec("array_append", 2, &[Array, Any], ARRAY),
     spec("array_cat", 2, &[OnlyArray, OnlyArray], ARRAY),
-    spec("array_compact", 1, &[Array], ARRAY),
+    spec("array_compact", 1, &[OnlyArray], ARRAY),
     spec("array_contains", 2, &[Element, Array], GivesBoolean),
     spec("array_distinct", 1, &[Array], ARRAY),
     spec("array_except", 2, &[Array, Array], ARRAY),
@@ -267,7 +268,7 @@ impl Takes {
 /// `value` as an argument that takes this. `None` is NULL.
 fn argument(takes: Takes, value: Option<Json>) -> SfResult<Option<Json>> {
     Ok(match (takes, value) {
-        (_, None) | (Array | OnlyArray | Object, Some(Json::Null)) => None,
+        (_, None) | (Array | Object, Some(Json::Null)) => None,
         (Array, Some(v)) if !matches!(v, Json::Array(_)) => Some(Json::Array(vec![v])),
         (Object, Some(v)) if !matches!(v, Json::Object(_)) => {
             return Err(failed_cast(&v, "OBJECT"));
@@ -281,6 +282,18 @@ fn items(value: Option<Json>) -> Option<Vec<Json>> {
     match value {
         Some(Json::Array(items)) => Some(items),
         _ => None,
+    }
+}
+
+/// The elements of an argument that has to hold an array; `what` names it.
+fn only_array(value: Json, what: &str) -> SfResult<Vec<Json>> {
+    match value {
+        Json::Array(items) => Ok(items),
+        _ => Err(SfError::new(
+            "100098",
+            "22000",
+            format!("{what} is not an array"),
+        )),
     }
 }
 
@@ -600,24 +613,20 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
             array(list)
         }
         "array_cat" => {
+            let Some(values) = args.collect::<Option<Vec<_>>>() else {
+                return Ok(None);
+            };
             let mut lists = Vec::new();
-            for (value, side) in args.zip(["Left", "Right"]) {
-                match value {
-                    None => return Ok(None),
-                    Some(Json::Array(list)) => lists.extend(list),
-                    Some(_) => {
-                        return Err(SfError::new(
-                            "100098",
-                            "22000",
-                            format!("{side} argument of ARRAY_CAT is not an array"),
-                        ));
-                    }
-                }
+            for (value, side) in values.into_iter().zip(["Left", "Right"]) {
+                lists.extend(only_array(value, &format!("{side} argument of ARRAY_CAT"))?);
             }
             array(lists)
         }
         "array_compact" => {
-            let list = next!(items).into_iter();
+            let Some(value) = args.next().flatten() else {
+                return Ok(None);
+            };
+            let list = only_array(value, "First argument of ARRAY_COMPACT")?.into_iter();
             array(
                 list.filter(|v| !matches!(v, Json::Null | Json::Undefined))
                     .collect(),
@@ -721,18 +730,12 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
             array(sorted(list, ascending, nulls_first))
         }
         "array_to_string" => {
-            let list = match args.next().flatten() {
-                None => return Ok(None),
-                Some(Json::Array(list)) => list,
-                Some(_) => {
-                    return Err(SfError::new(
-                        "100098",
-                        "22000",
-                        "Left argument of string is not an array",
-                    ));
-                }
+            let (value, separator) = (args.next().flatten(), next!(text));
+            let Some(value) = value else {
+                return Ok(None);
             };
-            Ok(Some(Json::String(joined(list, &next!(text))?)))
+            let list = only_array(value, "Left argument of string")?;
+            Ok(Some(Json::String(joined(list, &separator)?)))
         }
         "arrays_to_object" => {
             let (keys, mut list) = (next!(items), next!(items).into_iter());

@@ -355,6 +355,32 @@ fn functions_over_arrays() {
             "select array_slice([0,1,2,3], 1, 3), array_slice([0,1,2,3], -2, 4), array_slice([0,1,2,3], 1, -1), array_slice([0,1,2], 5, 9), array_slice([0,1], 1, null), array_slice([0,1,2,3], 3, 1), array_slice([0,1,2,3], -10, 2)",
             "[1,2]|[2,3]|[1,2]|[]|-|[]|[0,1]",
         ),
+        // Recorded 2026-12-30, over constants and columns: none of these takes a
+        // JSON `null`, and ARRAY_COMPACT takes no value that isn't an array. A SQL
+        // NULL argument makes the result NULL first.
+        ("select array_compact(j:n) from w", "100098"),
+        ("select array_compact(j:s) from w", "100098"),
+        ("select array_compact(j:o) from w", "100098"),
+        ("select array_compact(j:z) from w", "100098"),
+        ("select array_compact(j:t) from w", "100098"),
+        ("select array_compact(parse_json('null'))", "100098"),
+        ("select array_compact(5::variant)", "100098"),
+        ("select array_cat(j:z, [1]) from w", "100098"),
+        ("select array_cat([1], j:z) from w", "100098"),
+        (
+            "select array_cat(parse_json('null'), parse_json('null'))",
+            "100098",
+        ),
+        ("select array_to_string(j:z, ',') from w", "100098"),
+        ("select array_to_string(parse_json('null'), ',')", "100098"),
+        (
+            "select array_compact(j:missing), array_compact(null::variant), array_cat(j:z, null), array_cat(null, j:n), array_to_string(j:z, null), array_to_string(j:n, null), array_to_string(j:missing, ','), array_to_string(j:n, parse_json('null')) from w",
+            "-|-|-|-|-|-|-|-",
+        ),
+        (
+            "select array_compact(j:l), array_to_string(j:l, ',') from w",
+            "[1,2]|1,2",
+        ),
         (
             "select array_compact(array_construct(1, null, parse_json('null'), 2)), array_construct_compact(1, null, 2), array_reverse(array_construct(1,null,2)), array_repeat(1, 3)",
             "[1,2]|[1,2]|[2,undefined,1]|[1,1,1]",
