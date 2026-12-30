@@ -65,7 +65,7 @@ pub(crate) fn table(session: &Session, sql: &str) -> (String, Vec<String>) {
 /// The message of the error that `sql` gets.
 pub(crate) fn message(session: &Session, sql: &str) -> String {
     let result = session.0.execute(&session.1, sql);
-    result.expect_err(sql).error.message
+    result.unwrap_err().error.message
 }
 
 /// The type and whether it takes NULL of each column.
