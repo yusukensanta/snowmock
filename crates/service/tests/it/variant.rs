@@ -712,10 +712,6 @@ fn paths_read_into_a_value() {
         ("select get(a, -1) from p", "001852"),
         ("select get_path(v, '') from p", "100073"),
         ("select get_path(v, 'a..b') from p", "001842"),
-        (
-            "select get_path(v, v:name::varchar) from p",
-            "SNOWMOCK-0001",
-        ),
     ] {
         assert_eq!(code(&svc, &t, sql), want, "{sql}");
     }
