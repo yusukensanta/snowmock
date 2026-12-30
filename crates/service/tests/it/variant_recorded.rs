@@ -324,6 +324,7 @@ fn messages() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // a list of statements
 fn functions_over_arrays() {
     check(&[
         (
