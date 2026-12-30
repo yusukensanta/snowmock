@@ -9,6 +9,81 @@
 use snowmock_core::{SfError, SfResult};
 
 use crate::{ColumnDef, Compiled, TableChange, generic};
+use sqlparser::ast::{Expr, Ident, SelectItem, SetExpr};
+use sqlparser::dialect::SnowflakeDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
+
+/// The name that the columns of a `CREATE` of an object `ty` repeat, where
+/// `definition` is what follows the object's name (#1428, recorded 2026-12-30):
+/// those of the written list, or else those that the query writes. A `*` isn't
+/// expanded here, and an expression without an alias has no name to repeat.
+#[must_use]
+pub fn column_written_twice(ty: &str, definition: &str) -> Option<String> {
+    if !["MATERIALIZED VIEW", "DYNAMIC TABLE", "HYBRID TABLE"].contains(&ty) {
+        return None;
+    }
+    let mut names = generic::listed_columns(definition);
+    if names.is_empty() && ty != "HYBRID TABLE" {
+        names = query_names(definition)?;
+    }
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().find(|name| !seen.insert(name.clone()))
+}
+
+/// The names that the query behind `AS` writes for its columns.
+fn query_names(definition: &str) -> Option<Vec<String>> {
+    let dialect = SnowflakeDialect {};
+    let tokens = Tokenizer::new(&dialect, definition).tokenize().ok()?;
+    let mut depth = 0_usize;
+    let mut word = String::new();
+    let at = tokens.iter().position(|token| {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w) => {
+                let before = std::mem::replace(&mut word, w.value.to_ascii_uppercase());
+                // Not the `AS` of `EXECUTE AS`.
+                return depth == 0 && word == "AS" && before != "EXECUTE";
+            }
+            _ => {}
+        }
+        false
+    })?;
+    let query = Parser::new(&dialect)
+        .with_tokens(tokens[at + 1..].to_vec())
+        .parse_query()
+        .ok()?;
+    Some(select_names(&query.body))
+}
+
+fn select_names(body: &SetExpr) -> Vec<String> {
+    match body {
+        SetExpr::Select(select) => select
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(canonical(alias)),
+                SelectItem::UnnamedExpr(Expr::Identifier(name)) => Some(canonical(name)),
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                    parts.last().map(canonical)
+                }
+                _ => None,
+            })
+            .collect(),
+        SetExpr::SetOperation { left, .. } => select_names(left),
+        SetExpr::Query(query) => select_names(&query.body),
+        _ => Vec::new(),
+    }
+}
+
+fn canonical(name: &Ident) -> String {
+    if name.quote_style.is_some() {
+        name.value.clone()
+    } else {
+        name.value.to_uppercase()
+    }
+}
 
 /// Fails for the first name of a written list that is such a place.
 pub(crate) fn check(compiled: &Compiled) -> SfResult<()> {
