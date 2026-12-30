@@ -34,7 +34,7 @@ use snowmock_exec::{ColumnSpec, HeldColumn, HeldTable, Numbers, SessionFormats, 
 use snowmock_sql::stage::resolve_staged_arguments;
 use snowmock_sql::stage::{
     CopyField, CopyInto, CopyItem, Get, InferSchema, List, OptionValue, Options, Put, PutLocation,
-    Remove, StageLocation, StageRef, format_options, list_items, object_name,
+    Remove, StageLocation, StageRef, format_options, is_null_if_list, list_items, object_name,
 };
 use snowmock_sql::{
     Compiled, Given, Named, ObjName, ObjectAlter, TableChange, resolve_identifiers,
@@ -1309,10 +1309,9 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
             "NULL_IF" => {
                 format.null_if = match value {
                     OptionValue::List(items) => items.clone(),
-                    // A named file format keeps its list as text.
-                    OptionValue::Word(w) | OptionValue::Text(w) if w.starts_with('(') => {
-                        list_items(w)?
-                    }
+                    // A named file format keeps its list as text. A string
+                    // in quotes is one string, whatever it looks like.
+                    OptionValue::Word(w) if is_null_if_list(w) => list_items(w)?,
                     OptionValue::Word(w) | OptionValue::Text(w) => vec![w.clone()],
                     OptionValue::Options(_) | OptionValue::Bind(_) => {
                         return Err(invalid(key, "options"));
@@ -4585,6 +4584,59 @@ pub(crate) mod tests {
         f.run("create stage s5 copy_options = (purge = true)");
         f.put("PUT file:///a.csv @s5", "a.csv", "x,1\n");
         assert_eq!(f.error("COPY INTO t FROM @s5").code, "SNOWMOCK-0001");
+    }
+
+    /// Recorded 2026-12-30: a string is one string to replace, also one in
+    /// parentheses.
+    #[test]
+    fn a_null_if_string_in_parentheses_is_not_a_list() {
+        let f = Fixture::new();
+        f.run("create stage st file_format = (type = csv null_if = '(x)')");
+        f.run("create file format one type = csv null_if = '(x)'");
+        f.run("create file format many type = csv null_if = ('x', 'y')");
+        // Lists that Snowflake refuses, and that replace their items here.
+        f.run("create file format numbers type = csv null_if = (2, NULL)");
+        f.put("PUT file:///a.csv @st", "a.csv", "1,(x)\n2,x\n");
+        for format in [
+            "",
+            "file_format = (type = csv null_if = '(x)')",
+            "file_format = (format_name = 'one')",
+        ] {
+            f.run("create or replace table t (id number, name varchar)");
+            f.run(&format!("copy into t from @st {format} force = true"));
+            assert_eq!(
+                f.texts("select id, name from t order by id"),
+                [["1", "NULL"], ["2", "x"]],
+                "{format}"
+            );
+        }
+        f.run("create or replace table t (id number, name varchar)");
+        f.run("copy into t from @st file_format = (format_name = 'many') force = true");
+        assert_eq!(
+            f.texts("select id, name from t order by id"),
+            [["1", "(x)"], ["2", "NULL"]]
+        );
+        f.put("PUT file:///n.csv @st/n", "n.csv", "1,2\n2,NULL\n3,(x)\n");
+        f.run("create or replace table t (id number, name varchar)");
+        f.run("copy into t from @st/n file_format = (format_name = 'numbers')");
+        assert_eq!(
+            f.texts("select id, name from t order by id"),
+            [["1", "NULL"], ["3", "(x)"], ["NULL", "NULL"]]
+        );
+    }
+
+    /// Recorded 2026-12-30: a quote inside a quoted name of a file format.
+    #[test]
+    fn a_format_name_can_hold_a_quote() {
+        let f = Fixture::new();
+        f.run(r#"create file format "a""b" type = csv field_delimiter = '|'"#);
+        f.run(r#"create stage st file_format = (format_name = "a""b")"#);
+        f.put("PUT file:///a.csv @st", "a.csv", "1|x\n");
+        for format in ["", r#"file_format = (format_name = db.public."a""b")"#] {
+            f.run("create or replace table t (id number, name varchar)");
+            f.run(&format!("copy into t from @st {format} force = true"));
+            assert_eq!(f.texts("select id, name from t"), [["1", "x"]], "{format}");
+        }
     }
 
     #[test]
