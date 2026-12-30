@@ -255,11 +255,19 @@ fn database_role_twin(table: &str) -> String {
     format!("database_role_{table}")
 }
 
+/// What the table beside `table` for future ownership is called. Those rules
+/// are apart because v0.22.0 and earlier would copy them onto new tables as
+/// grants.
+fn future_owner_twin(table: &str) -> String {
+    format!("future_owner_{table}")
+}
+
 /// Creates the twins of [`GRANT_TABLES`]. `grantee_database` is set for a
 /// database role as the grantee.
-fn create_database_role_tables(conn: &Connection) -> SfResult<()> {
-    for table in GRANT_TABLES {
-        let twin = database_role_twin(table);
+fn create_twin_tables(conn: &Connection) -> SfResult<()> {
+    for (table, twin) in GRANT_TABLES.iter().flat_map(|&table| {
+        [database_role_twin(table), future_owner_twin(table)].map(|twin| (table, twin))
+    }) {
         // What a dropped version had goes when the version does.
         let dropped = match table {
             "dropped_grants" => {
@@ -526,7 +534,7 @@ impl SqliteStore {
     fn init(conn: Connection) -> SfResult<Self> {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(DROPPED_SQL).map_err(|e| sql_err(&e))?;
-        create_database_role_tables(&conn)?;
+        create_twin_tables(&conn)?;
         // A file of an older version.
         for table in ["databases", "schemas"] {
             let found = exists(
@@ -982,6 +990,13 @@ fn load_grants(conn: &Connection, dropped: Option<Kept>) -> SfResult<Vec<Grant>>
         KNOWN_IN_TWIN,
         dropped,
     )?);
+    grants.extend(load_from(
+        conn,
+        &future_owner_twin(table),
+        "NULL",
+        KNOWN_GRANTEES,
+        dropped,
+    )?);
     Ok(grants)
 }
 
@@ -1073,6 +1088,7 @@ fn change_grants<T>(
 fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -> SfResult<()> {
     let table = dropped.map_or("grants", |d| d.place().0);
     let twin = database_role_twin(table);
+    let owners = future_owner_twin(table);
     // An id of the store itself, so it can be part of the text.
     let (kept, column, version) = match dropped.map(|d| d.place().1) {
         None => (String::new(), "", String::new()),
@@ -1082,7 +1098,11 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -
             format!("{id}, "),
         ),
     };
-    for (table, known) in [(table, KNOWN_GRANTEES), (twin.as_str(), KNOWN_IN_TWIN)] {
+    for (table, known) in [
+        (table, KNOWN_GRANTEES),
+        (twin.as_str(), KNOWN_IN_TWIN),
+        (owners.as_str(), KNOWN_GRANTEES),
+    ] {
         tx.execute(&format!("DELETE FROM {table} WHERE {kept}{known}"), [])
             .map_err(|e| sql_err(&e))?;
     }
@@ -1093,6 +1113,9 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -
     let insert_twin = format!(
         "INSERT INTO {twin} ({column}{columns}, grantee_database) \
          VALUES ({version}{values}, ?13)"
+    );
+    let insert_owner = format!(
+        "INSERT INTO {owners} ({column}{columns}, grantee_database) VALUES ({version}{values}, NULL)"
     );
     for g in grants {
         let (scope, key) = match &g.on {
@@ -1134,6 +1157,8 @@ fn write_grants(tx: &Transaction<'_>, grants: &[Grant], dropped: Option<Kept>) -
             let mut row = row.to_vec();
             row.push(&database);
             tx.execute(&insert_twin, row.as_slice())
+        } else if g.of_a_future_owner() {
+            tx.execute(&insert_owner, row)
         } else {
             tx.execute(&insert, row)
         }
@@ -1149,9 +1174,10 @@ fn grantee_changed(tx: &Transaction<'_>, key: &ObjectKey, new: Option<&ObjectKey
         return Ok(());
     }
     let versions = |table: &str| -> SfResult<Vec<i64>> {
-        let twin = database_role_twin(table);
+        let (twin, owners) = (database_role_twin(table), future_owner_twin(table));
         tx.prepare(&format!(
-            "SELECT dropped FROM {table} UNION SELECT dropped FROM {twin}"
+            "SELECT dropped FROM {table} UNION SELECT dropped FROM {twin} \
+             UNION SELECT dropped FROM {owners}"
         ))
         .and_then(|mut stmt| stmt.query_map([], |r| r.get(0)).and_then(Iterator::collect))
         .map_err(|e| sql_err(&e))
@@ -1922,11 +1948,12 @@ impl MetadataStore for SqliteStore {
             }
             _ => {}
         }
+        let key = grant::table_key(&table.database, &table.schema, &table.name);
+        if let Some(owner) = grant::future_owner(&load_grants(&tx, None)?, &key) {
+            table.owner = owner;
+        }
         insert_table(&tx, &table)?;
-        change_grants(&tx, |g| {
-            let key = grant::table_key(&table.database, &table.schema, &table.name);
-            grant::created(g, &key, table.created_on);
-        })?;
+        change_grants(&tx, |g| grant::created(g, &key, table.created_on))?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(outcome.unwrap_or(Created::New))
     }
@@ -2755,6 +2782,32 @@ mod tests {
             rows.map(Result::unwrap).collect()
         };
         assert_eq!(kept, ["SELECT DATABASE ROLE", "INSERT ROLE"]);
+    }
+
+    #[test]
+    fn future_ownership_stays_out_of_the_old_tables() {
+        let rule = Grant {
+            privilege: grant::OWNERSHIP.into(),
+            on: Securable::Future {
+                kind: grant::TABLE.into(),
+                database: "D".into(),
+                schema: Some("S".into()),
+            },
+            grantee: Grantee::Role("R".into()),
+            grant_option: false,
+            granted_by: "SYSADMIN".into(),
+            created_on: Timestamp::from_micros(1),
+        };
+        let store = SqliteStore::in_memory().unwrap();
+        store.grant(vec![rule.clone()]).unwrap();
+        assert_eq!(store.grants().unwrap(), [rule]);
+        let count = |table: &str| -> i64 {
+            let conn = store.conn().unwrap();
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("grants"), 0);
+        assert_eq!(count("future_owner_grants"), 1);
     }
 
     /// Versions up to v0.17.0 read `grants`, and would take a database role in
