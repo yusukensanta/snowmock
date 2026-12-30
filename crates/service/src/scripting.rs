@@ -476,6 +476,7 @@ impl Service {
             Err(error) => Err(QueryError {
                 error,
                 query_id: Some(query_id),
+                after_others: false,
             }),
         };
         if mode == Mode::Execute {

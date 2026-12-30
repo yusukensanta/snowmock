@@ -630,6 +630,20 @@ pub fn block(sql: &str) -> SfResult<Block> {
     Ok(block)
 }
 
+/// `sql` with `_` for each character of every unquoted or quoted `file://` path.
+fn without_local_paths(sql: &str) -> String {
+    let mut parts = sql.split("file://");
+    let mut out = String::from(parts.next().unwrap_or_default());
+    for part in parts {
+        let end = part.find(|c: char| c.is_whitespace() || c == ';' || c == '\'');
+        let (path, rest) = part.split_at(end.unwrap_or(part.len()));
+        out.push_str("file:__");
+        out.extend(path.chars().map(|_| '_'));
+        out.push_str(rest);
+    }
+    out
+}
+
 /// The statements of `sql`, as a request with `MULTI_STATEMENT_COUNT` runs them: cut at
 /// each `;` that isn't in a string, a comment or the body of a block. A part without a
 /// word, such as a comment behind the last `;`, is none. A text that can't be read into
@@ -639,15 +653,18 @@ pub fn statements(sql: &str) -> Vec<String> {
     // A path of a stage may hold what starts a string or a comment; lines and the
     // number of characters stay.
     let blank = crate::lexical::blank_paths(sql);
+    // As may the local path of a `PUT` or a `GET`, whose `//` and `/*` start no comment.
+    let blank = without_local_paths(&blank);
     let Ok(reader) = Reader::new(&blank) else {
         return vec![sql.to_string()];
     };
     // The place in `sql` of each byte offset in `blank`.
     let ends: Vec<usize> = sql.char_indices().map(|(at, _)| at).collect();
-    let in_sql = |at: usize| {
-        let characters = blank
-            .get(..at)
-            .map_or(ends.len(), |text| text.chars().count());
+    // The places are asked for from the front to the back, so what was counted stays.
+    let (mut byte, mut characters) = (0, 0);
+    let mut in_sql = |at: usize| {
+        characters += blank.get(byte..at).map_or(0, |text| text.chars().count());
+        byte = at;
         ends.get(characters).copied().unwrap_or(sql.len())
     };
     let tokens: Vec<&Token> = reader.tokens.iter().map(|piece| &piece.token).collect();
@@ -2862,11 +2879,15 @@ mod statement_tests {
 
     #[test]
     fn a_text_is_cut_where_a_statement_ends() {
-        let cases: [(&str, &[&str]); 10] = [
+        let cases: [(&str, &[&str]); 11] = [
             ("select 1", &["select 1"]),
             ("select 1;;", &["select 1"]),
             ("select 1; -- c;", &["select 1"]),
             (";", &[]),
+            (
+                "put file:///tmp/a/*.csv @s; select 1",
+                &["put file:///tmp/a/*.csv @s", "select 1"],
+            ),
             ("select ';'; select $$;$$", &["select ';'", "select $$;$$"]),
             (
                 "list @s/a//b; select 'é;'; x",

@@ -659,6 +659,9 @@ pub struct QueryError {
     pub error: SfError,
     /// Id of the failed query, when one was assigned.
     pub query_id: Option<String>,
+    /// Whether statements of the same request ran before the one that failed, so that
+    /// running the request again would change something twice.
+    pub after_others: bool,
 }
 
 impl From<SfError> for QueryError {
@@ -666,6 +669,7 @@ impl From<SfError> for QueryError {
         Self {
             error,
             query_id: None,
+            after_others: false,
         }
     }
 }
@@ -1223,6 +1227,7 @@ impl Service {
         let failed = |error| QueryError {
             error,
             query_id: Some(id.to_string()),
+            after_others: false,
         };
         let status = self.query_status(token, id)?;
         if let Some(QueryStatus::Failed(error)) = status {
@@ -1542,6 +1547,7 @@ impl Service {
         let refused = |what: &str| QueryError {
             error: SfError::not_supported(what),
             query_id: Some(query_id.clone()),
+            after_others: false,
         };
         if !binds.is_empty() || staged_at.is_some() {
             return Err(refused("bind variables in a request of several statements"));
@@ -1563,6 +1569,7 @@ impl Service {
             let failed = Err(QueryError {
                 error: failed.error,
                 query_id: Some(query_id),
+                after_others: !statements.is_empty(),
             });
             self.keep_parent(session, &failed);
             return failed;
@@ -1779,6 +1786,7 @@ impl Service {
         let failed = QueryError {
             error,
             query_id: Some(session.next_id.take().unwrap_or_else(new_query_id)),
+            after_others: false,
         };
         if mode == Mode::Execute {
             let failed = Err(failed.clone());
@@ -1970,6 +1978,7 @@ impl Service {
         let with_id = |error: SfError| QueryError {
             error,
             query_id: Some(query_id.clone()),
+            after_others: false,
         };
         // Parses the text once more if it has placeholders, so while a large
         // statement has its turn, and before the compiled one is held (#1227).

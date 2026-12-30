@@ -696,3 +696,23 @@ fn a_request_of_several_statements_that_is_sent_again_runs_none() {
         assert_eq!(server.rows(&token).await, "2");
     });
 }
+
+/// One that failed after others had run does not run them again.
+#[test]
+fn a_request_of_several_statements_that_failed_in_the_middle_runs_none_again() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let body = json!({
+            "sqlText": format!("{INSERT}; select * from nope"),
+            "parameters": {"MULTI_STATEMENT_COUNT": 0},
+        });
+        for again in [false, false, true] {
+            let answer = server
+                .answered(&token, &request("h", again), body.clone())
+                .await;
+            assert_eq!(answer["success"], false, "{answer}");
+        }
+        assert_eq!(server.rows(&token).await, "1");
+    });
+}
