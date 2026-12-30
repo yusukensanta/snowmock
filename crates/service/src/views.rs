@@ -150,7 +150,7 @@ pub(crate) fn at_home(
         let home = crate::SessionContext {
             user: String::new(),
             role: String::new(),
-            secondary_roles: false,
+            secondary_roles: snowmock_sql::SecondaryRoles::None,
             warehouse: None,
             database: Some(database.to_string()),
             schema: Some(schema.to_string()),
