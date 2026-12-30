@@ -6,6 +6,7 @@
 //! engine names with its casts, wherever the statement writes it. Keys that are
 //! equal stay as they are: the engine groups by them once.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use crate::walk::{Visit, VisitMut, visit_expressions_mut};
@@ -115,29 +116,33 @@ fn grouping_sets(expr: &Expr, items: &[SelectItem], taken: &Taken) -> Option<Vec
     if count > MOST_SETS || keys().any(position) {
         return None;
     }
-    // A column with and without its table's name is one key to the engine.
-    let named: Vec<Expr> = keys()
-        .map(|key| {
-            let key = alike(&expanded(key, items, taken));
-            match key {
-                Expr::CompoundIdentifier(mut parts) => match parts.pop() {
-                    Some(column) => Expr::Identifier(column),
-                    None => Expr::CompoundIdentifier(parts),
-                },
-                key => key,
-            }
-        })
-        .collect();
-    let twice = named
+    let written: Vec<&Expr> = keys().collect();
+    let named: Vec<Expr> = written
         .iter()
-        .enumerate()
-        .any(|(i, k)| named[..i].contains(k));
+        .map(|key| alike(&expanded(key, items, taken)))
+        .collect();
+    // For each key, the first way of writing it.
+    let first: Vec<usize> = named
+        .iter()
+        .map(|key| named.iter().position(|k| one_key(k, key)))
+        .collect::<Option<_>>()?;
+    let twice = first.iter().enumerate().any(|(i, first)| *first != i);
     if !twice && of.iter().all(|set| set.len() == 1) {
         return None;
     }
+    // Each set names each of its keys once, in one order: the engine counts the
+    // sets of the same keys apart, and plans wrongly if two of them are written
+    // differently.
     let chosen = |take: &dyn Fn(usize) -> bool| -> Vec<Expr> {
-        let sets = of.iter().enumerate().filter(|(i, _)| take(*i));
-        sets.flat_map(|(_, set)| set.iter().cloned()).collect()
+        let mut at = 0;
+        let mut ids = BTreeSet::<usize>::new();
+        for (i, set) in of.iter().enumerate() {
+            if take(i) {
+                ids.extend(&first[at..at + set.len()]);
+            }
+            at += set.len();
+        }
+        ids.into_iter().map(|id| written[id].clone()).collect()
     };
     Some(if cube {
         (0..count)
@@ -146,6 +151,16 @@ fn grouping_sets(expr: &Expr, items: &[SelectItem], taken: &Taken) -> Option<Vec
     } else {
         (0..count).map(|first| chosen(&|i| i < first)).collect()
     })
+}
+
+/// Whether two keys are one to the engine: written alike, or one column with and
+/// without its table's name.
+fn one_key(a: &Expr, b: &Expr) -> bool {
+    let of_table = |name: &Expr, full: &Expr| match (name, full) {
+        (Expr::Identifier(column), Expr::CompoundIdentifier(parts)) => parts.last() == Some(column),
+        _ => false,
+    };
+    a == b || of_table(a, b) || of_table(b, a)
 }
 
 /// The expressions that `group_by` groups by, those of its `ROLLUP`, `CUBE` and

@@ -180,5 +180,14 @@ fn rollup_and_cube_of_a_repeated_key() {
             "select i, a, count(*) from t group by cube((i, a)) order by 1, 2",
             "1, x, 1; 2, x, 1; 2, y, 1; NULL, NULL, 3",
         ),
+        (
+            "select i, a, count(*), grouping(a) from t group by i, a, cube(v, v, v, v, v, v) \
+             having i = 1 limit 1",
+            "1, x, 1, 0",
+        ),
+        (
+            "select i, count(*) from t group by rollup(I, t.i) order by 1, 2",
+            "1, 1; 1, 1; 2, 2; 2, 2; NULL, 3",
+        ),
     ]);
 }
