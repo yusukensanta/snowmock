@@ -1043,11 +1043,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 ty.name
             )));
         }
-        let arguments = if ty.signature {
-            arguments(c, true)?
-        } else {
-            Arguments::default()
-        };
+        let arguments = declared(c, ty)?;
         let signature = arguments.types;
         let copy_grants = ty.name != "SEQUENCE" && has_copy_grants(c.clone());
         if copy_grants && !or_replace {
@@ -1121,6 +1117,53 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             create
         })
     })())
+}
+
+/// The arguments that a `CREATE` of `ty` declares.
+fn declared(c: &mut Cursor<'_>, ty: &ObjectType) -> SfResult<Arguments> {
+    if !ty.signature {
+        return Ok(Arguments::default());
+    }
+    no_collated_argument(c, ty)?;
+    arguments(c, true)
+}
+
+/// `001003` for a `COLLATE` behind the name or the type of an argument of the
+/// list here, which Snowflake doesn't read (#1328, recorded 2026-12-30). Only
+/// `CREATE` looks: a routine that was stored with one still runs.
+fn no_collated_argument(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
+    let routine = matches!(ty.name, "FUNCTION" | "PROCEDURE" | "EXTERNAL FUNCTION");
+    let mut at = c.clone();
+    if !routine || at.peek() != Some(&Token::LParen) {
+        return Ok(());
+    }
+    // Of the argument being read: how many words and groups it has, and
+    // whether its default has begun, where `COLLATE` is a function.
+    let (mut depth, mut seen, mut default) = (0_usize, 0_usize, false);
+    loop {
+        let here = at.clone();
+        let Some(token) = at.next() else {
+            return Ok(());
+        };
+        match token {
+            // A default can be an array or an object, with its own commas.
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen if depth <= 1 => return Ok(()),
+            Token::RParen | Token::RBracket | Token::RBrace => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 1 => (seen, default) = (0, false),
+            Token::Word(w) if depth == 1 && w.quote_style.is_none() => {
+                // The first word is the argument's name, whatever it is.
+                if w.value.eq_ignore_ascii_case("DEFAULT") && seen > 0 {
+                    default = true;
+                } else if w.value.eq_ignore_ascii_case("COLLATE") && seen > 0 && !default {
+                    return Err(here.unexpected());
+                }
+                seen += 1;
+            }
+            _ if depth == 1 => seen += 1,
+            _ => {}
+        }
+    }
 }
 
 /// How many tokens stand before the word `CLONE`, if the statement has it
