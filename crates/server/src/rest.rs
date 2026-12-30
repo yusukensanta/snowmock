@@ -554,17 +554,21 @@ fn stage_clauses(fields: &mut Fields, before: &mut &str, after: &mut String) -> 
         let mut table = Fields::new(table)?;
         let enable = table.flag("enable")?.unwrap_or(false);
         let refresh = table.flag("auto_refresh")?.unwrap_or(false);
-        // When the table is made; nothing is refreshed here.
-        table.flag("refresh_on_create")?;
+        let on_create = table.flag("refresh_on_create")?.unwrap_or(true);
         table.done()?;
-        if enable || refresh {
+        // Nothing to say of a table that is as a stage has it anyway.
+        if enable || refresh || !on_create {
             let word = |flag: bool| if flag { "TRUE" } else { "FALSE" };
             let _ = write!(
                 after,
-                " DIRECTORY = (ENABLE = {} AUTO_REFRESH = {})",
+                " DIRECTORY = (ENABLE = {} AUTO_REFRESH = {}",
                 word(enable),
                 word(refresh)
             );
+            if !on_create {
+                after.push_str(" REFRESH_ON_CREATE = FALSE");
+            }
+            after.push(')');
         }
     }
     Ok(())
@@ -1026,6 +1030,12 @@ mod tests {
         assert_eq!(
             sql(Kind::Stage, &["d", "p"], fetched(true)).unwrap(),
             "CREATE STAGE d.p.s DIRECTORY = (ENABLE = TRUE AUTO_REFRESH = FALSE)"
+        );
+        let later =
+            json!({"name": "s", "directory_table": {"enable": true, "refresh_on_create": false}});
+        assert_eq!(
+            sql(Kind::Stage, &["d", "p"], later).unwrap(),
+            "CREATE STAGE d.p.s DIRECTORY = (ENABLE = TRUE AUTO_REFRESH = FALSE REFRESH_ON_CREATE = FALSE)"
         );
         let queue = json!({"name": "s", "directory_table": {"aws_sns_topic": "t"}});
         assert!(sql(Kind::Stage, &["d", "p"], queue).is_err());

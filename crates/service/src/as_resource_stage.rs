@@ -153,9 +153,13 @@ fn named(fields: &[(String, String)]) -> Vec<(&str, String)> {
 fn directory_table(stored: &CatalogObject) -> Option<String> {
     let fields = typed(stored, "DIRECTORY", &STAGE_DIRECTORY)?;
     let [enable, auto_refresh] = <[_; 2]>::try_from(named(&fields)).ok()?;
+    // The API has this one and `DESCRIBE STAGE` doesn't.
+    let written = kept_options(stored, "DIRECTORY")?;
+    let property = ("REFRESH_ON_CREATE", "Boolean", "true");
+    let refresh_on_create = json(&written, property, property.2)?;
     Some(object(vec![
         enable,
-        ("refresh_on_create", "true".to_string()),
+        ("refresh_on_create", refresh_on_create),
         auto_refresh,
         ("notification_integration", "null".to_string()),
         ("aws_sns_topic", "null".to_string()),

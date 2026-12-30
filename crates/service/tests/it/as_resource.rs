@@ -480,6 +480,23 @@ fn a_stage_has_the_options_of_its_type() {
     }
 }
 
+/// As recorded on 2026-12-30: a word is kept as written, and so is
+/// `REFRESH_ON_CREATE`.
+#[test]
+fn a_stage_keeps_what_its_statement_wrote() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create stage d.public.s copy_options = (on_error = 'continue') \
+         directory = (enable = true refresh_on_create = false)",
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource stages in schema d.public");
+    assert_eq!(got[0]["copy_options"]["on_error"], "continue");
+    assert_eq!(got[0]["directory_table"]["refresh_on_create"], false);
+}
+
 #[test]
 fn a_stage_leaves_out_what_cannot_be_read_or_typed() {
     let (svc, token) = session();
