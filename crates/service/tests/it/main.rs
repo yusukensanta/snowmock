@@ -12,6 +12,7 @@ mod as_resource;
 mod atomic;
 mod boolean_comparisons;
 mod boolean_words;
+mod clone_finalizers;
 mod clone_objects;
 mod clone_schema;
 mod clone_table;

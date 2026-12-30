@@ -255,6 +255,7 @@ fn each_source(
         pos: 0,
         stored: false,
         binds: 0,
+        depth: 0,
     };
     let mut any = false;
     let mut outer: Vec<Level> = Vec::new();
@@ -373,6 +374,7 @@ fn has_numbered_binds(sql: &str) -> bool {
         pos: 0,
         stored: false,
         binds: 0,
+        depth: 0,
     };
     let mut before = None;
     while let Ok(Some(tok)) = s.next() {
@@ -400,6 +402,7 @@ pub fn resolve_staged_arguments(sql: &str, given: Given<'_>) -> SfResult<Option<
         pos: 0,
         stored: false,
         binds: 0,
+        depth: 0,
     };
     if ["CREATE", "ALTER"].contains(&first.peek_word().as_str()) {
         return Ok(None);
@@ -505,6 +508,7 @@ pub(crate) fn staged_source(name: &ObjName) -> SfResult<StagedSource> {
         pos: 0,
         stored: false,
         binds: 0,
+        depth: 0,
     };
     s.staged_source(&mut Vec::new())
 }

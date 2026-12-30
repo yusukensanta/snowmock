@@ -3,7 +3,7 @@
 //! created, so that a schema can be cloned over itself, and so that what
 //! can't be cloned leaves the target as it was.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use snowmock_catalog::constraint::{self, Constraint, ConstraintKind};
 use snowmock_catalog::grant::{self, Grant, Securable};
@@ -80,6 +80,47 @@ fn move_references(object: &mut CatalogObject, moved: &Moved<'_>) {
         }
     });
     *refers = names.collect::<Vec<_>>().join("\u{1e}");
+}
+
+/// So is the root of a finalizer that was named with its schema or database:
+/// `FINALIZE` is kept as written, without quotes, and is read again beside the
+/// finalizer. `tasks` are the tasks of its schema. A root outside them stays as
+/// written, and so does a name that is the whole name of one of them, which can
+/// have a dot in it. Where `s.name` in the clone would be such a whole name, the
+/// root is written with its database. `database` and `schema` are those of the
+/// source.
+fn move_root(
+    object: &mut CatalogObject,
+    (database, schema): (&str, &str),
+    tasks: &BTreeSet<String>,
+    moved: &Moved<'_>,
+) {
+    let Some(named) = object.properties.get_mut("FINALIZE") else {
+        return;
+    };
+    let Some((to_database, to_schema)) = moved.to(database, schema) else {
+        return;
+    };
+    if tasks.contains(named.as_str()) {
+        return;
+    }
+    let found = tasks.iter().find_map(|task| {
+        if *named == format!("{database}.{schema}.{task}") {
+            Some(format!("{to_database}.{to_schema}.{task}"))
+        } else if *named == format!("{schema}.{task}") {
+            let short = format!("{to_schema}.{task}");
+            Some(if tasks.contains(&short) {
+                format!("{to_database}.{short}")
+            } else {
+                short
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(found) = found {
+        *named = found;
+    }
 }
 
 fn refused(what: &str) -> SfError {
@@ -391,6 +432,12 @@ impl CatalogExec<'_> {
         // two of a clone share it.
         let mut made_on = self.now.as_micros();
         for contents in contents {
+            let tasks: BTreeSet<String> = contents
+                .objects
+                .iter()
+                .filter(|o| o.key.kind == "TASK")
+                .map(|o| o.key.name.clone())
+                .collect();
             for object in contents.objects {
                 let mut new = object.clone();
                 let (Some(d), Some(s)) = (&object.key.database, &object.key.schema) else {
@@ -404,6 +451,9 @@ impl CatalogExec<'_> {
                 new.created_on = self.now;
                 new.owner.clone_from(&self.context.role);
                 move_references(&mut new, moved);
+                if new.key.kind == "TASK" {
+                    move_root(&mut new, (d, s), &tasks, moved);
+                }
                 let key = new.key.clone();
                 self.store.create_object(new, CreateMode::Fail)?;
                 self.regrant(grants, &object.owner, &object.key, &key)?;
