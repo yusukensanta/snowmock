@@ -73,15 +73,30 @@ pub(crate) fn rewrite(tokens: &mut Vec<TokenWithSpan>) {
         }
         Some(end)
     };
+    // Whether the `(` at `open` begins a list of columns or arguments, in which
+    // `table int` defines one with that name.
+    let lists_definitions = |open: usize| {
+        let Some(before) = open.checked_sub(1) else {
+            return false;
+        };
+        // The word before the name that stands before the `(`.
+        let mut at = before;
+        while at >= 2 && token(at - 1) == Some(&Token::Period) {
+            at -= 2;
+        }
+        word_is(token(before), &["TABLE", "ADD", "OBJECT"])
+            || (at > 0 && word_is(token(at - 1), &["TABLE", "EXISTS", "FUNCTION", "PROCEDURE"]))
+    };
     // Whether a query can begin at `at`.
     let begins = |at: usize| {
         let Some(before) = at.checked_sub(1) else {
             return true;
         };
         match token(before) {
+            Some(Token::LParen) => !lists_definitions(before),
             // `)` ends a list of `WITH` queries or the columns of a view or an
             // `INSERT`.
-            Some(Token::LParen | Token::RParen | Token::SemiColon) => true,
+            Some(Token::RParen | Token::SemiColon) => true,
             word if word_is(word, &BEFORE) => true,
             // `INSERT [OVERWRITE] INTO <name> TABLE …`
             _ => (0..before)
@@ -113,5 +128,32 @@ pub(crate) fn rewrite(tokens: &mut Vec<TokenWithSpan>) {
             place..=place,
             added.map(|token| TokenWithSpan { token, span }),
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use sqlparser::dialect::SnowflakeDialect;
+    use sqlparser::tokenizer::Tokenizer;
+
+    #[test]
+    fn a_column_named_table_stays_a_definition() {
+        for sql in [
+            "create table k (table int)",
+            "create or replace table if not exists d.s.k (table int)",
+            "create function f(table int) returns int as '1'",
+            "create function f() returns table (table int) as 'select 1'",
+            "alter table k add (table int)",
+            "grant select on table t to role r",
+            "drop table t",
+        ] {
+            let mut tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
+                .tokenize_with_location()
+                .unwrap();
+            let before = tokens.len();
+            super::rewrite(&mut tokens);
+            assert_eq!(tokens.len(), before, "{sql}");
+        }
     }
 }
