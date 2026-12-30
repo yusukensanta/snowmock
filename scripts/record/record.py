@@ -414,13 +414,26 @@ def connect(args, **extra):
             protocol=args.protocol,
             **common,
         )
-    if args.connection:
-        return snowflake.connector.connect(connection_name=args.connection, **common)
+    # The connector does not ask for the passphrase of an encrypted key, and
+    # keeping it in connections.toml leaves it on disk: take it from the
+    # environment (PRIVATE_KEY_PASSPHRASE is the name the Snowflake CLI reads).
+    # It goes before a passphrase written in connections.toml.
+    named = dict(common)
+    passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_FILE_PWD") or os.environ.get(
+        "PRIVATE_KEY_PASSPHRASE"
+    )
+    if passphrase:
+        named["private_key_file_pwd"] = passphrase
+    # The connector reads the default connection only when it is given no option
+    # at all, so the name set in the environment is passed like --connection.
+    name = args.connection or os.environ.get("SNOWFLAKE_DEFAULT_CONNECTION_NAME")
+    if name:
+        return snowflake.connector.connect(connection_name=name, **named)
     if os.environ.get("SNOWFLAKE_ACCOUNT"):
         options = {key: os.environ[env] for key, env in ENV_OPTIONS.items() if os.environ.get(env)}
         return snowflake.connector.connect(**options, **common)
     # The default connection of connections.toml (SNOWFLAKE_DEFAULT_CONNECTION_NAME).
-    return snowflake.connector.connect(**common)
+    return snowflake.connector.connect(**named)
 
 
 def scalar(conn, sql: str):
