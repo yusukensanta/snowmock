@@ -89,6 +89,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `EXCEPT DISTINCT`, `INTERSECT DISTINCT`, `MINUS DISTINCT` and an `OFFSET` without `LIMIT` or `FETCH` are `001003`, as on Snowflake (recorded 2026-12-26, #795). Up to v0.14.13 they ran.
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
 - `NaN` from float arithmetic is the one `NaN`; up to v0.14.13 `GROUP BY`, `DISTINCT`, joins and `ORDER BY` saw two (#794).
+- A number in `ROLLUP`, `CUBE` or `GROUPING SETS` is a position in the SELECT list, as on Snowflake; up to v0.23.0 it was a constant (#1502). Behind a wildcard such a position still fails.
 - `ASOF` joins take `FLOAT` keys, and compare a `NUMBER` with a `FLOAT` as a `FLOAT` in `ON` and `MATCH_CONDITION`; up to v0.23.0 a `FLOAT` key was `SNOWMOCK-0001` and such a `NUMBER` column was compared as a `NUMBER` (#1300). In `MATCH_CONDITION` Snowflake sorts `-0` below `0`; snowmock can take another row there ([joins](internals/joins.md)).
 - `ROLLUP`, `CUBE` and `GROUPING SETS` with `()` return no row over no input, as on Snowflake; up to v0.23.0 they returned a grand total there (#1503).
 - `PERCENTILE_CONT` works over a partition (#621).

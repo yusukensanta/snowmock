@@ -191,3 +191,35 @@ fn rollup_and_cube_of_a_repeated_key() {
         ),
     ]);
 }
+
+/// A number in `ROLLUP`, `CUBE` or `GROUPING SETS` is a position in the SELECT
+/// list (#1502), as recorded on Snowflake 2026-12-30.
+#[test]
+fn positions_in_grouping_sets() {
+    check(&[
+        (
+            "select i x, count(*) from t group by rollup(1) order by 1, 2",
+            "1, 1; 2, 2; NULL, 3",
+        ),
+        (
+            "select i x, count(*) from t group by rollup(1, x) order by 1, 2",
+            "1, 1; 1, 1; 2, 2; 2, 2; NULL, 3",
+        ),
+        (
+            "select i, a, count(*) from t group by rollup(1, 2) order by 1, 2, 3",
+            "1, x, 1; 1, NULL, 1; 2, x, 1; 2, y, 1; 2, NULL, 2; NULL, NULL, 3",
+        ),
+        (
+            "select count(*), i from t group by cube(2) order by 2, 1",
+            "1, 1; 2, 2; 3, NULL",
+        ),
+        (
+            "select i, a, count(*) from t group by grouping sets ((1), 2) order by 1, 2, 3",
+            "1, NULL, 1; 2, NULL, 2; NULL, x, 2; NULL, y, 1",
+        ),
+        (
+            "select i + 1, count(*) from t group by rollup(1) order by 1, 2",
+            "2, 1; 3, 2; NULL, 3",
+        ),
+    ]);
+}
