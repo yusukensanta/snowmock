@@ -115,6 +115,9 @@ pub(crate) fn resource(path: &str) -> Option<Resource> {
         ["databases", database, "schemas", schema, "tables", table] => {
             return one(Kind::Table, &[database, schema, table]);
         }
+        ["databases", database, "schemas", schema, "stages", stage] => {
+            return one(Kind::Stage, &[database, schema, stage]);
+        }
         ["databases", database, "schemas", schema, "views", view] => {
             return one(Kind::View, &[database, schema, view]);
         }
@@ -422,7 +425,18 @@ fn statement(
         }
         // The data retention of a database or a schema is refused: the SQL
         // doesn't keep it.
-        Kind::Database | Kind::Role | Kind::Stage => {}
+        Kind::Database | Kind::Role => {}
+        Kind::Stage => {
+            // `snowflake.core` sends the kind with every stage.
+            match fields.text("kind")?.as_deref() {
+                None | Some("PERMANENT") => {}
+                Some("TEMPORARY") => before = "TEMPORARY ",
+                Some(other) => return Err(SfError::not_supported(format!("the kind {other}"))),
+            }
+            if let Some(url) = fields.text("url")?.filter(|url| !url.is_empty()) {
+                let _ = write!(after, " URL = {}", literal(&url));
+            }
+        }
     }
     if let Some(comment) = fields.text("comment")? {
         let _ = write!(after, " COMMENT = {}", literal(&comment));
@@ -536,7 +550,7 @@ pub(crate) async fn get(
             return rest_objects::fetch(state, token, kind, &names).await;
         }
         Some(Resource::Collection(
-            kind @ (Kind::Database | Kind::Schema | Kind::Table | Kind::View),
+            kind @ (Kind::Database | Kind::Schema | Kind::Table | Kind::View | Kind::Stage),
             above,
         )) => return rest_objects::list(state, token, kind, &above, parameters).await,
         Some(Resource::Collection(kind, above)) => (kind, above),
@@ -661,6 +675,17 @@ mod tests {
             "CREATE SCHEMA d.s"
         );
         assert!(sql(Kind::Schema, &["d"], schema(true)).is_err());
+    }
+
+    /// `snowflake.core` sends the `kind` of a stage, and its `url`.
+    #[test]
+    fn a_stage_has_a_kind_and_may_be_external() {
+        let stage = json!({"name": "s", "kind": "PERMANENT", "url": "s3://b/it's/"});
+        assert_eq!(
+            sql(Kind::Stage, &["d", "p"], stage).unwrap(),
+            r"CREATE STAGE d.p.s URL = 's3://b/it''s/'"
+        );
+        assert!(sql(Kind::Stage, &["d", "p"], json!({"name": "s", "kind": "X"})).is_err());
     }
 
     #[test]

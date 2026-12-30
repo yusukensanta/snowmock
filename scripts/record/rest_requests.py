@@ -20,7 +20,7 @@ from typing import Any
 from arrow_results import Lost
 
 # The fields of a database, of a schema, of a table or a view with its columns and
-# constraints, of a status and of an error.
+# constraints, of a stage, of a status and of an error.
 KEPT = frozenset((
     "created_on", "name", "kind", "is_default", "is_current", "origin", "owner", "comment", "options",
     "retention_time", "dropped_on", "budget", "owner_role_type", "data_retention_time_in_days",
@@ -32,7 +32,8 @@ KEPT = frozenset((
     "search_optimization_configuration", "table_type", "datatype", "nullable", "collate", "default",
     "autoincrement", "autoincrement_start", "autoincrement_increment", "autoincrement_order", "constraint_type",
     "column_names", "deferrability", "enforced", "enable", "validate", "rely", "referenced_table_name",
-    "referenced_column_names", "match", "on_delete", "on_update", "secure", "recursive", "query", "select_query", "message", "code", "error_code", "sqlstate", "request_id",
+    "referenced_column_names", "match", "on_delete", "on_update", "secure", "recursive", "query", "select_query", "url", "endpoint", "storage_integration", "directory_table",
+    "file_format", "copy_options", "has_credentials", "has_encryption_key", "region", "cloud", "message", "code", "error_code", "sqlstate", "request_id",
 ))  # fmt: skip
 
 HEADERS = ("Content-Type", "Link", "Location")
@@ -92,8 +93,8 @@ def call(conn: Any, method: str, path: str, body: dict[str, Any] | None, roles: 
 
 
 def rest(rec: Any, db: str, system_roles: set[str]) -> None:
-    """The requests about databases, schemas, tables and views. `db` is the run's
-    database, in which two schemas, a table and a view are made; its name begins that
+    """The requests about databases, schemas, tables, views and stages. `db` is the run's
+    database, in which two schemas, a table, a view and a stage are made; its name begins that
     of two more databases."""
     a, b, missing = f"{db}_REST1", f"{db}_REST2", f"{db}_REST3"
     for number, name in enumerate((a, b, missing), 1):
@@ -113,6 +114,10 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
     for number, name in enumerate((a, missing), 1):
         rec.hide(f"{name}_V", f"REC_V{number}")
     view = {"name": f"{a}_V", "columns": [{"name": "I", "comment": "recorded"}], "query": "SELECT 1"}
+    stages = f"databases/{db}/schemas/PUBLIC/stages"
+    for number, name in enumerate((a, missing), 1):
+        rec.hide(f"{name}_G", f"REC_G{number}")
+    stage = {"name": f"{a}_G", "comment": "recorded"}
     rec.hide(f"{db}_REST", "REC_REST")
     mine = f"like={db}_REST%25"
     # The roles that may be named: those of every account, and the connection's,
@@ -165,6 +170,14 @@ def rest(rec: Any, db: str, system_roles: set[str]) -> None:
         ("DELETE", f"{views}/{missing}_V", None),
         ("DELETE", f"{views}/{missing}_V?ifExists=true", None),
         ("DELETE", f"{views}/{a}_V", None),
+        ("POST", stages, stage),
+        ("POST", stages, stage),
+        ("GET", f"{stages}/{a}_G", None),
+        ("GET", f"{stages}/{missing}_G", None),
+        ("GET", f"{stages}?{mine}&showLimit=1", None),
+        ("DELETE", f"{stages}/{missing}_G", None),
+        ("DELETE", f"{stages}/{missing}_G?ifExists=true", None),
+        ("DELETE", f"{stages}/{a}_G", None),
     ]
     for method, path, body in requests:
         line: dict[str, Any] = {"method": method, "path": path, "sent": body}

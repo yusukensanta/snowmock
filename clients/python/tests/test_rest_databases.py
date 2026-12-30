@@ -1,10 +1,11 @@
-"""The REST API of databases, schemas, tables and views through `snowflake.core`, the official Python client."""
+"""The REST API of databases, schemas, tables, views and stages through `snowflake.core`, the official Python client."""
 
 import pytest
 from snowflake.core import CreateMode, Root
 from snowflake.core.database import Database
 from snowflake.core.exceptions import ConflictError, NotFoundError
 from snowflake.core.schema import Schema
+from snowflake.core.stage import Stage
 from snowflake.core.table import PrimaryKey, Table, TableColumn
 from snowflake.core.view import View, ViewColumn
 
@@ -158,3 +159,28 @@ def test_views(databases):
     with pytest.raises(NotFoundError):
         views["a"].drop()
     views["a"].drop(if_exists=True)
+
+
+def test_stages(databases):
+    databases.create(Database(name="rest_g"))
+    stages = databases["rest_g"].schemas["public"].stages
+    stages.create(Stage(name="a", comment="it's"))
+    stages.create(Stage(name="b", url="s3://snowmock-example-bucket/path/"))
+
+    fetched = stages["a"].fetch()
+    assert (fetched.name, fetched.kind, fetched.url, fetched.comment) == ("A", "PERMANENT", "", "it's")
+    assert fetched.created_on is not None and fetched.owner
+    # What snowmock doesn't keep is not made up.
+    assert (fetched.directory_table, fetched.has_credentials, fetched.cloud) == (None, None, None)
+    assert names(stages.iter()) == ["A", "B"]
+    assert stages["b"].fetch().url == "s3://snowmock-example-bucket/path/"
+    assert names(stages.iter(like="b")) == ["B"]
+
+    with pytest.raises(ConflictError):
+        stages.create(Stage(name="a"))
+    stages["a"].drop()
+    with pytest.raises(NotFoundError):
+        stages["a"].fetch()
+    with pytest.raises(NotFoundError):
+        stages["a"].drop()
+    stages["a"].drop(if_exists=True)

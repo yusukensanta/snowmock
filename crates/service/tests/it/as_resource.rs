@@ -411,6 +411,50 @@ fn a_view_that_cannot_be_read_does_not_stop_the_others() {
     );
 }
 
+/// The fields of a stage that snowmock gives. It keeps the options of a stage
+/// as text, and nothing of their defaults, so the others are left out
+/// (`docs/internals/rest-api.md`). The nested values of the recording are cut
+/// short, as they are not compared.
+const OF_A_STAGE: [&str; 7] = [
+    "name",
+    "kind",
+    "url",
+    "storage_integration",
+    "comment",
+    "created_on",
+    "owner_role_type",
+];
+
+#[test]
+fn stages_have_the_recorded_fields() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create stage a comment = 'it''s'",
+        "create stage e",
+        r#"create stage "mixed Case" url = 's3://snowmock-example-bucket/path/'
+            file_format = (type = json) copy_options = (on_error = 'continue')"#,
+    ] {
+        svc.execute(&token, sql).unwrap();
+    }
+    let got = resources(&svc, &token, "show as resource stages in schema d.public");
+    let recorded: Vec<Map<String, Json>> = include_str!("../recorded_resources/stages.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(got.len(), recorded.len());
+    for (got, recorded) in got.iter().zip(&recorded) {
+        let mut fields: Vec<&str> = got.keys().map(String::as_str).collect();
+        let mut expected: Vec<&str> = OF_A_STAGE.into_iter().chain(["owner"]).collect();
+        fields.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(fields, expected);
+        for field in OF_A_STAGE.into_iter().filter(|f| *f != "created_on") {
+            assert_eq!(got.get(field), recorded.get(field), "{field}");
+        }
+    }
+}
+
 #[test]
 fn what_is_not_served_is_refused() {
     let (svc, token) = session();

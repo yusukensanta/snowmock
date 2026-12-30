@@ -1,9 +1,9 @@
-//! Listing, reading and dropping databases, schemas, tables and views. Each request is
+//! Listing, reading and dropping databases, schemas, tables, views and stages. Each request is
 //! one statement in the session of the token: `SHOW AS RESOURCE …` or `DROP …`.
 //! Creating one is [`crate::rest::post`].
 //!
 //! `above` is what a collection is in: nothing for the databases, a database
-//! for its schemas, a database and a schema for their tables and views.
+//! for its schemas, a database and a schema for their tables, views and stages.
 
 use std::collections::BTreeMap;
 
@@ -170,7 +170,7 @@ fn drop_statement(object: (&str, &str), mut parameters: Parameters) -> SfResult<
     }
 }
 
-/// `DELETE /api/v2/…`: drops a database, a schema, a table or a view.
+/// `DELETE /api/v2/…`: drops a database, a schema, a table, a view or a stage.
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Path(path): Path<String>,
