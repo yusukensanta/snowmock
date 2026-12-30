@@ -129,3 +129,70 @@ fn the_text_of_a_view_is_snowflakes() {
     run(numbered);
     check("NUM", numbered, numbered);
 }
+
+/// The comment of `SHOW VIEWS`' `text` is escaped as a Java string, and a
+/// reserved word that a view is renamed to is quoted (recorded 2026-12-30).
+#[test]
+fn the_comment_in_the_text_is_escaped() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_600_000_000_000,
+    ))));
+    let token = svc
+        .login(
+            &Credentials {
+                account: None,
+                user: Some("views".into()),
+            },
+            &RequestedContext::default(),
+        )
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error.message));
+    };
+    run("create database d");
+    run("use schema d.public");
+    for (written, shown) in [
+        (r"'tab[\t]cr[\r]nl[\n]'", r"'tab[\t]cr[\r]nl[\n]'"),
+        (r"'bs[\b]ff[\f]'", r"'bs[\b]ff[\f]'"),
+        (
+            // `\x` isn't read in a literal yet (#1401).
+            "'nul[\\0]soh[\u{1}]vt[\u{b}]'",
+            r"'nul[\u0000]soh[\u0001]vt[\u000B]'",
+        ),
+        (r#"'dq["]q['']back[\\]'"#, r#"'dq[\"]q['']back[\\]'"#),
+        ("'del[\u{7f}] a/b $y %z'", "'del[\u{7f}] a/b $y %z'"),
+        ("'é 日本 😀'", r"'\u00E9 \u65E5\u672C \uD83D\uDE00'"),
+    ] {
+        run(&format!(
+            "create or replace view v comment = {written} as select 1 a"
+        ));
+        let (show, _) = texts(&svc, &token, "V");
+        assert_eq!(
+            show,
+            format!("create or replace view v comment = {shown} as select 1 a"),
+            "{written}"
+        );
+    }
+    run("create or replace view v as select 1 a");
+    for (new, shown) in [
+        ("\"SELECT\"", "\"SELECT\""),
+        ("\"select\"", "\"select\""),
+        ("w", "W"),
+    ] {
+        run(&format!("alter view d.public.v rename to d.public.{new}"));
+        let name = new.trim_matches('"');
+        let name = if new.starts_with('"') {
+            name.to_string()
+        } else {
+            name.to_uppercase()
+        };
+        let (show, _) = texts(&svc, &token, &name);
+        assert_eq!(
+            show,
+            format!("create or replace view {shown} as select 1 a")
+        );
+        run(&format!("alter view d.public.{new} rename to d.public.v"));
+    }
+}
