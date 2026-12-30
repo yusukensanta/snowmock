@@ -1161,6 +1161,7 @@ impl CatalogExec<'_> {
         on_stack(stack::STATEMENT, move || {
             let body = read_body(store, variables, overload, text, &overload.names(), depth)?;
             let tables = |full: &[String]| columns_of(store, full);
+            let body = body.with_places(&tables)?;
             match &overload.table {
                 // Its own types are wanted, to compare them with the declared ones.
                 Some(_) if overload.is_new => call.expanded_table(&body, None, &tables, number),

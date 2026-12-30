@@ -659,6 +659,15 @@ impl FunctionCall {
                 self.written()
             )));
         }
+        // A column of the statement can be taken for one of the body, which
+        // names them by place or otherwise (#743).
+        if self.has_names() && body.query.places {
+            return Err(SfError::not_supported(format!(
+                "a call of the function '{}' with a name in its arguments, as its body names a \
+                 column by its place",
+                self.written()
+            )));
+        }
         let mut read = vec![0_usize; args.len()];
         let _ = visit_expressions(&expr, |e| {
             if let Some(count) = argument(e).and_then(|at| read.get_mut(at)) {
@@ -948,6 +957,22 @@ impl FunctionBody {
             _ => None,
         };
         one.ok_or_else(|| SfError::internal("a function's body that is no expression"))
+    }
+
+    /// The body with each `$n` made the column of its own sources that it
+    /// names, before anything of the calling statement is around it (#743).
+    /// `columns` is as for [`SqlQuery::with_staged`], of tables that the body
+    /// has by their full names.
+    ///
+    /// # Errors
+    /// Those of [`SqlQuery::with_staged`]: `000904` for a place that no source
+    /// of the body has, `002028` for one that several have.
+    pub fn with_places(mut self, columns: &ColumnsOf<'_>) -> SfResult<Self> {
+        if self.query.places {
+            let (query, _) = self.query.with_staged(&Clone::clone, columns)?;
+            self.query = query;
+        }
+        Ok(self)
     }
 
     /// Whether the body is `NULL`, which has any type.
