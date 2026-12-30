@@ -455,8 +455,7 @@ fn stages_have_the_recorded_fields() {
     }
 }
 
-/// Snowflake has these as `null` for its own warehouses too, or they are
-/// deprecated; snowmock leaves the latter out.
+/// Deprecated, so left out.
 const DEPRECATED_OF_A_WAREHOUSE: [&str; 2] = ["warehouse_credit_limit", "target_statement_size"];
 
 #[test]
@@ -517,6 +516,19 @@ fn a_warehouse_has_what_its_statement_set() {
     ] {
         assert_eq!(got[field], value, "{field}");
     }
+}
+
+/// It has no generation, as in `SHOW WAREHOUSES`.
+#[test]
+fn a_snowpark_warehouse_has_no_generation() {
+    let (svc, token) = session();
+    svc.execute(
+        &token,
+        "create warehouse w warehouse_type = 'snowpark-optimized'",
+    )
+    .unwrap();
+    let got = resources(&svc, &token, "show as resource warehouses like 'w'");
+    assert_eq!(got[0]["generation"], Json::Null);
 }
 
 #[test]

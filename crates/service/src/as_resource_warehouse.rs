@@ -28,14 +28,16 @@ pub(crate) fn warehouse(row: &Row<'_>, stored: &CatalogObject) -> String {
     let number = |column| row.number(column);
     let yes = |column| (row.text(column) == "Y").to_string();
     let null = || "null".to_string();
+    // `NULL` in the `SHOW` for some types of warehouse.
+    let given = |column| optional(Some(row.text(column)).filter(|v| !v.is_empty()));
     let comment = Some(row.text("comment")).filter(|c| !c.is_empty());
     let monitor = Some(row.text("resource_monitor")).filter(|m| *m != "null");
     object(vec![
         ("name", name(row.text("name"))),
         ("warehouse_type", text("type")),
         ("warehouse_size", text("size")),
-        ("generation", text("generation")),
-        ("resource_constraint", text("resource_constraint")),
+        ("generation", given("generation")),
+        ("resource_constraint", given("resource_constraint")),
         // Of a statement, not of a warehouse: Snowflake lists neither.
         ("wait_for_completion", null()),
         ("max_cluster_count", number("max_cluster_count")),
