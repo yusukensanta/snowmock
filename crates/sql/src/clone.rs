@@ -116,6 +116,15 @@ fn rest(
                 }
                 _ => return refused(&token.to_string()),
             }
+        } else if reader.eat("WITH") {
+            // The clause, not its first word alone (#1403).
+            return if reader.eat("MANAGED") && reader.eat("ACCESS") {
+                refused("WITH MANAGED ACCESS")
+            } else if let Some(Token::Word(w)) = reader.tokens.get(reader.at) {
+                refused(&format!("WITH {}", w.value.to_uppercase()))
+            } else {
+                refused("WITH")
+            };
         } else {
             return refused(&token.to_string());
         }
