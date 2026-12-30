@@ -231,6 +231,41 @@ fn names_a_place(query: &Query, quoted: bool) -> bool {
     .is_break()
 }
 
+/// The names that stand for the unqualified `$n` in `name`, over the joins of
+/// `frame`: `None` where they show no n-th column. `own` is whether the name
+/// sees all of them: not from a subquery, where a source can have the column's
+/// name too. Nor do the names in one of the sources see all of them.
+fn of_join(frame: &Frame, own: bool, name: &Ident, n: usize) -> SfResult<Option<Vec<Ident>>> {
+    let refused = |why: &str| {
+        SfError::not_supported(format!(
+            "'{}' over a join with USING or NATURAL{why}",
+            name.value
+        ))
+    };
+    let shown = frame
+        .shown
+        .as_ref()
+        .filter(|_| own && frame.limits.is_empty());
+    let Some(shown) = shown else {
+        return Err(refused(""));
+    };
+    let Some(column) = n.checked_sub(1).and_then(|at| shown.get(at)) else {
+        return Ok(None);
+    };
+    if column.taken {
+        return Err(refused(
+            ", of a column whose name an item of the SELECT has",
+        ));
+    }
+    let mut ids: Vec<Ident> = column.source.iter().cloned().collect();
+    ids.push(Ident::with_quote_and_span(
+        '"',
+        name.span,
+        column.name.clone(),
+    ));
+    Ok(Some(ids))
+}
+
 /// The `n` of a name `$n`.
 pub(crate) fn number(name: &str) -> Option<usize> {
     let digits = name.strip_prefix('$')?;
@@ -1184,34 +1219,11 @@ impl Resolver<'_> {
             any |= !sources.is_empty();
             // The places are those of the columns that `*` shows (recorded
             // 2026-12-26).
-            if frame.merged && qualifier.is_none() && field.is_some() {
-                // Not from a subquery: a source there can have the name too.
-                // Nor from one of the sources, which doesn't see them all.
-                let own = at == innermost && frame.limits.is_empty();
-                let shown = frame.shown.as_ref().filter(|_| own);
-                if let (Some(shown), Some(n)) = (shown, field) {
-                    let Some(column) = n.checked_sub(1).and_then(|at| shown.get(at)) else {
-                        continue;
-                    };
-                    if column.taken {
-                        return Err(SfError::not_supported(format!(
-                            "'{}' over a join with USING or NATURAL, of a column whose name an \
-                             item of the SELECT has",
-                            name.value
-                        )));
-                    }
-                    let mut ids: Vec<Ident> = column.source.iter().cloned().collect();
-                    ids.push(Ident::with_quote_and_span(
-                        '"',
-                        name.span,
-                        column.name.clone(),
-                    ));
-                    return Ok(Some(ids));
+            if let Some(n) = field.filter(|_| frame.merged && qualifier.is_none()) {
+                match of_join(frame, at == innermost, name, n)? {
+                    Some(ids) => return Ok(Some(ids)),
+                    None => continue,
                 }
-                return Err(SfError::not_supported(format!(
-                    "'{}' over a join with USING or NATURAL",
-                    name.value
-                )));
             }
             let source = if let Some(q) = qualifier {
                 let Some(source) = sources.iter().find(|s| s.is(&q.value)) else {
