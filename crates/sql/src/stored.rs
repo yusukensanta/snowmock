@@ -1,7 +1,9 @@
-//! What `GET_DDL` reads again out of the stored text of a stream, a task or a
-//! pipe: everything after the leading `KEY = value` pairs of its `CREATE`
+//! What `GET_DDL` reads again out of the stored text of a stream, a task, a
+//! pipe or a tag: everything after the leading `KEY = value` pairs of its `CREATE`
 //! statement. A clause that isn't understood is named, so that the caller can
 //! refuse the object and not leave it out.
+
+use std::collections::HashSet;
 
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Span, Token, Tokenizer};
@@ -32,6 +34,15 @@ pub struct TaskClauses {
     pub when: Option<String>,
     /// The statement after `AS`, as written.
     pub body: String,
+}
+
+/// The clauses of a tag after its leading `KEY = value` pairs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TagClauses {
+    /// The values of `ALLOWED_VALUES`, each once, in the order written.
+    pub allowed: Vec<String>,
+    /// The comment behind them, as the statement gave it.
+    pub comment: Option<String>,
 }
 
 impl TaskClauses {
@@ -176,5 +187,44 @@ pub fn pipe_body(definition: &str) -> Result<String, Clause> {
     with_cursor(definition, |mut c| {
         let _ = c.eat(&["COPY", "GRANTS"]);
         body_after_as(&mut c)
+    })
+}
+
+/// A string literal, consumed.
+fn string(c: &mut Cursor<'_>) -> Option<String> {
+    let text = match c.peek()? {
+        Token::SingleQuotedString(text) => text.clone(),
+        Token::DollarQuotedString(text) => text.value.clone(),
+        _ => return None,
+    };
+    c.next();
+    Some(text)
+}
+
+/// The clauses of a tag: `[ALLOWED_VALUES '<value>', ...] [COMMENT = '<text>']`.
+///
+/// # Errors
+/// The first clause that can't be written.
+pub fn tag_clauses(definition: &str) -> Result<TagClauses, Clause> {
+    with_cursor(definition, |mut c| {
+        let mut clauses = TagClauses::default();
+        let mut seen = HashSet::new();
+        if c.eat(&["ALLOWED_VALUES"]) {
+            loop {
+                let value = string(&mut c).ok_or("ALLOWED_VALUES")?;
+                if seen.insert(value.clone()) {
+                    clauses.allowed.push(value);
+                }
+                if c.peek() != Some(&Token::Comma) {
+                    break;
+                }
+                c.next();
+            }
+        }
+        if c.word_at(0).as_deref() == Some("COMMENT") && c.peek_at(1) == Some(&Token::Eq) {
+            c.pos += 2;
+            clauses.comment = Some(string(&mut c).ok_or("COMMENT")?);
+        }
+        if c.done() { Ok(clauses) } else { Err(here(&c)) }
     })
 }

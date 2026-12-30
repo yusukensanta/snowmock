@@ -1,11 +1,11 @@
-//! `GET_DDL` of streams, tasks and pipes, in Snowflake's form as recorded on
-//! 2026-12-27. What is written is what snowmock keeps of them.
+//! `GET_DDL` of streams, tasks, pipes and tags, in Snowflake's form as recorded
+//! on 2026-12-27, tags on 2026-12-30. What is written is what snowmock keeps of them.
 
 use std::fmt::Write as _;
 
 use snowmock_catalog::{CatalogObject, typed};
 use snowmock_core::{SfError, SfResult};
-use snowmock_sql::{pipe_body, quoted_comment, stream_source, task_clauses};
+use snowmock_sql::{pipe_body, quoted_comment, stream_source, tag_clauses, task_clauses};
 
 use crate::get_ddl::{ident, names};
 
@@ -52,7 +52,7 @@ fn definition<'o>(object: &'o CatalogObject, known: &[&str]) -> SfResult<&'o str
     if !object.properties.contains_key(typed::AS_WRITTEN) {
         return Err(left_out(
             object,
-            "no text kept, as an older version made it",
+            "no text kept (an older version made it, or an ALTER had no effect here)",
         ));
     }
     Ok(object.definition.as_deref().unwrap_or_default())
@@ -164,4 +164,24 @@ pub(crate) fn pipe_ddl(pipe: &CatalogObject, full: bool) -> SfResult<String> {
         "create or replace pipe {} auto_ingest={ingest}{comment} as {body};",
         own_name(pipe, full)
     ))
+}
+
+/// A string of a tag, in which a carriage return is escaped too (recorded).
+fn quoted_value(text: &str) -> String {
+    quoted_comment(text).replace('\r', "\\r")
+}
+
+pub(crate) fn tag_ddl(tag: &CatalogObject, full: bool) -> SfResult<String> {
+    let clauses = tag_clauses(definition(tag, &[])?).map_err(|c| left_out(tag, &c))?;
+    let mut out = format!("create or replace tag {} ", own_name(tag, full));
+    if !clauses.allowed.is_empty() {
+        let allowed: Vec<String> = clauses.allowed.iter().map(|v| quoted_value(v)).collect();
+        let _ = write!(out, " allowed_values  {} ", allowed.join(" , "));
+    }
+    // The comment that it has now, not the one of its text.
+    if let Some(comment) = tag.comment.as_deref().filter(|c| !c.is_empty()) {
+        let _ = writeln!(out, "COMMENT={}", quoted_value(comment));
+    }
+    out.push(';');
+    Ok(out)
 }

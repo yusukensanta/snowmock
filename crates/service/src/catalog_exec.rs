@@ -1710,6 +1710,8 @@ impl CatalogExec<'_> {
                         object.comment = None;
                     } else {
                         object.properties.remove(&k);
+                        // `ALLOWED_VALUES` stays in the text.
+                        left_as_it_was(&mut object);
                     }
                 }
             }
@@ -1717,7 +1719,9 @@ impl CatalogExec<'_> {
             ObjectAlter::Other(action) => {
                 if key.kind != "WAREHOUSE" || !self.warehouse_state(&mut object, &action) {
                     // Other runtime actions have no effect (generic objects are L1).
-                    return Ok(Output::status(SUCCESS));
+                    if !left_as_it_was(&mut object) {
+                        return Ok(Output::status(SUCCESS));
+                    }
                 }
             }
         }
@@ -2449,6 +2453,13 @@ impl CatalogExec<'_> {
         }
         Ok(Output::status(SUCCESS))
     }
+}
+
+/// Marks that an `ALTER` succeeded and changed nothing here, so that `GET_DDL`
+/// refuses the object and doesn't write its old text. Whether it is one of the
+/// types that need the mark.
+fn left_as_it_was(object: &mut CatalogObject) -> bool {
+    object.key.kind == "TAG" && object.properties.remove(typed::AS_WRITTEN).is_some()
 }
 
 /// `SET SECURE` or `UNSET SECURE`.

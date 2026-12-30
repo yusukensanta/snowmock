@@ -12,7 +12,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 
 use crate::catalog_exec::CatalogExec;
-use crate::get_ddl_objects::{pipe_ddl, stream_ddl, task_ddl};
+use crate::get_ddl_objects::{pipe_ddl, stream_ddl, tag_ddl, task_ddl};
 use crate::get_ddl_routines::routine_ddl;
 use crate::temporary::{is_temporary, makes_temporary};
 
@@ -157,7 +157,6 @@ const UNSUPPORTED: &[&str] = &[
     "POLICY",
     "SEMANTIC_VIEW",
     "STREAMLIT",
-    "TAG",
     "WAREHOUSE",
 ];
 
@@ -201,6 +200,7 @@ impl CatalogExec<'_> {
                 | "STREAM"
                 | "PIPE"
                 | "TASK"
+                | "TAG"
         ) {
             return Err(invalid());
         }
@@ -250,6 +250,10 @@ impl CatalogExec<'_> {
                     "PIPE" => match self.object_of("PIPE", at)? {
                         Some(o) => pipe_ddl(&o, full),
                         None => Err(does_not_exist("Pipe", &shown)),
+                    },
+                    "TAG" => match self.object_of("TAG", at)? {
+                        Some(o) => tag_ddl(&o, full),
+                        None => Err(does_not_exist("Tag", &shown)),
                     },
                     // Either word finds a table or a view.
                     other => {

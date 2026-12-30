@@ -984,6 +984,12 @@ fn create_or_alter_sequence(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// The comment of a tag behind its allowed values.
+fn comment_behind(ty: &ObjectType, definition: Option<&str>) -> Option<String> {
+    let definition = definition.filter(|_| ty.name == "TAG")?;
+    crate::stored::tag_clauses(definition).ok()?.comment
+}
+
 /// A task's block has to begin and end, as a procedure's does.
 fn check_block(definition: Option<&str>) -> SfResult<()> {
     let Some(Ok(clauses)) = definition.map(crate::stored::task_clauses) else {
@@ -1072,7 +1078,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         // A view's text is compiled again when it is read, and `GET_DDL` reads
         // those of the others again.
-        let as_written = matches!(ty.name, "STREAM" | "TASK" | "PIPE");
+        let as_written = matches!(ty.name, "STREAM" | "TASK" | "PIPE" | "TAG");
         if as_written {
             properties.insert(typed::AS_WRITTEN.to_string(), "TRUE".to_string());
         }
@@ -1091,7 +1097,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             name: obj,
             signature,
             mode,
-            comment,
+            comment: comment.or_else(|| comment_behind(ty, definition.as_deref())),
             properties,
             definition,
         };
