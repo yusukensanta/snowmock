@@ -167,7 +167,9 @@ pub use set_cells::{SET_CELL, mark_set_branches};
 pub use stage::first_word;
 pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
-pub use stored::{StreamSource, TaskClauses, pipe_body, stream_source, task_clauses};
+pub use stored::{
+    StreamSource, TagClauses, TaskClauses, pipe_body, stream_source, tag_clauses, task_clauses,
+};
 pub use task::TaskAlter;
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};

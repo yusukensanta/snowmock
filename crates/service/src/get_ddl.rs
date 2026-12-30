@@ -12,7 +12,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{ddl_default, quoted_comment, view_tail};
 
 use crate::catalog_exec::CatalogExec;
-use crate::get_ddl_objects::{pipe_ddl, stream_ddl, task_ddl};
+use crate::get_ddl_objects::{pipe_ddl, stream_ddl, tag_ddl, task_ddl};
 use crate::get_ddl_routines::routine_ddl;
 use crate::temporary::{is_temporary, makes_temporary};
 
@@ -157,7 +157,6 @@ const UNSUPPORTED: &[&str] = &[
     "POLICY",
     "SEMANTIC_VIEW",
     "STREAMLIT",
-    "TAG",
     "WAREHOUSE",
 ];
 
@@ -201,6 +200,7 @@ impl CatalogExec<'_> {
                 | "STREAM"
                 | "PIPE"
                 | "TASK"
+                | "TAG"
         ) {
             return Err(invalid());
         }
@@ -230,42 +230,45 @@ impl CatalogExec<'_> {
                     self.resolve_table(&snowmock_sql::ObjName(parts.clone()), "GET_DDL")?;
                 let at = (d.as_str(), s.as_str(), n.as_str());
                 let shown = format!("{d}.{s}.{n}");
-                match kind.as_str() {
-                    "SEQUENCE" => match self.object_of("SEQUENCE", at)? {
-                        Some(o) => Ok(sequence_ddl(&o, full)),
-                        None => Err(does_not_exist("Sequence", &shown)),
-                    },
-                    "FILE_FORMAT" => match self.object_of("FILE FORMAT", at)? {
-                        Some(o) => file_format_ddl(&o, full),
-                        None => Err(does_not_exist("File format", &shown)),
-                    },
-                    "STREAM" => match self.object_of("STREAM", at)? {
-                        Some(o) => stream_ddl(&o, full),
-                        None => Err(does_not_exist("Stream", &shown)),
-                    },
-                    "TASK" => match self.object_of("TASK", at)? {
-                        Some(o) => task_ddl(&o, full),
-                        None => Err(does_not_exist("Task", &shown)),
-                    },
-                    "PIPE" => match self.object_of("PIPE", at)? {
-                        Some(o) => pipe_ddl(&o, full),
-                        None => Err(does_not_exist("Pipe", &shown)),
-                    },
-                    // Either word finds a table or a view.
-                    other => {
-                        if let Some(table) = self.store.table(&d, &s, &n)? {
-                            self.table_ddl(&table, full)
-                        } else if let Some(view) = self.object_of("VIEW", at)? {
-                            self.view_ddl(&view, full)
-                        } else if other == "VIEW" {
-                            Err(does_not_exist("View", &shown))
-                        } else {
-                            Err(does_not_exist("Table", &shown))
-                        }
-                    }
+                if let Some(text) = self.object_ddl(&kind, at, full)? {
+                    return Ok(text);
+                }
+                // Either word finds a table or a view.
+                if let Some(table) = self.store.table(&d, &s, &n)? {
+                    self.table_ddl(&table, full)
+                } else if let Some(view) = self.object_of("VIEW", at)? {
+                    self.view_ddl(&view, full)
+                } else if kind == "VIEW" {
+                    Err(does_not_exist("View", &shown))
+                } else {
+                    Err(does_not_exist("Table", &shown))
                 }
             }
         }
+    }
+
+    /// The text of an object that is kept as such; `None` for a `kind` that is
+    /// not one of those.
+    fn object_ddl(
+        &self,
+        kind: &str,
+        at: (&str, &str, &str),
+        full: bool,
+    ) -> SfResult<Option<String>> {
+        type Write = fn(&CatalogObject, bool) -> SfResult<String>;
+        let (stored, called, write): (_, _, Write) = match kind {
+            "SEQUENCE" => ("SEQUENCE", "Sequence", |o, full| Ok(sequence_ddl(o, full))),
+            "FILE_FORMAT" => ("FILE FORMAT", "File format", file_format_ddl),
+            "STREAM" => ("STREAM", "Stream", stream_ddl),
+            "TASK" => ("TASK", "Task", task_ddl),
+            "PIPE" => ("PIPE", "Pipe", pipe_ddl),
+            "TAG" => ("TAG", "Tag", tag_ddl),
+            _ => return Ok(None),
+        };
+        let (database, schema, name) = at;
+        let missing = || does_not_exist(called, &format!("{database}.{schema}.{name}"));
+        let object = self.object_of(stored, at)?.ok_or_else(missing)?;
+        write(&object, full).map(Some)
     }
 
     fn object_of(
