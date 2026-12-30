@@ -38,7 +38,7 @@ use datafusion::common::{Column, DFSchema, NullEquality, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
 use datafusion::logical_expr::expr::{
-    Between, Cast, InList, InSubquery, ScalarFunction, Sort, WindowFunction,
+    Between, Cast, InList, InSubquery, NullTreatment, ScalarFunction, Sort, WindowFunction,
 };
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{
@@ -1174,6 +1174,11 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                         | "lag"
                         | "lead"
                 ) => {}
+            // With `IGNORE NULLS`, what Snowflake does with a JSON `null`
+            // depends on the frame.
+            Expr::WindowFunction(w)
+                if w.fun.name() == "nth_value"
+                    && w.params.null_treatment != Some(NullTreatment::IgnoreNulls) => {}
             Expr::ScalarFunction(f) if MIXED.contains(&f.func.name()) => {
                 let results = usize::from(f.func.name() == "nvl2");
                 one_kind(
