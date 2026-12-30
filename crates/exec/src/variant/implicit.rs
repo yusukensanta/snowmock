@@ -138,6 +138,7 @@ const TEXT: &[(&str, &[usize])] = &[
     ("getbit", &[]),
     ("bitmap_bucket_number", &[]),
     ("bitmap_bit_position", &[]),
+    ("bitmap_absolute_position", &[]),
     ("width_bucket", &[]),
     ("btrim", &[]),
     ("character_length", &[]),

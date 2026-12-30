@@ -960,16 +960,16 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`BIND_VALUES`](https://docs.snowflake.com/en/sql-reference/functions/bind_values) | Not supported |
 | [`BITAND`](https://docs.snowflake.com/en/sql-reference/functions/bitand) | Emulated |
 | [`BITAND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitand_agg) | Emulated |
-| [`BITMAP_ABSOLUTE_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_absolute_position) | Not supported |
-| [`BITMAP_AND`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and) | Not supported |
-| [`BITMAP_AND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and_agg) | Not supported |
+| [`BITMAP_ABSOLUTE_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_absolute_position) | Emulated |
+| [`BITMAP_AND`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and) | Emulated |
+| [`BITMAP_AND_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_and_agg) | Emulated |
 | [`BITMAP_BIT_POSITION`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bit_position) | Emulated |
 | [`BITMAP_BUCKET_NUMBER`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_bucket_number) | Emulated |
 | [`BITMAP_CONSTRUCT_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_construct_agg) | Emulated |
 | [`BITMAP_COUNT`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_count) | Emulated |
-| [`BITMAP_OR`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or) | Not supported |
+| [`BITMAP_OR`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or) | Emulated |
 | [`BITMAP_OR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_or_agg) | Emulated |
-| [`BITMAP_TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_to_array) | Not supported |
+| [`BITMAP_TO_ARRAY`](https://docs.snowflake.com/en/sql-reference/functions/bitmap_to_array) | Emulated |
 | [`BITNOT`](https://docs.snowflake.com/en/sql-reference/functions/bitnot) | Emulated |
 | [`BITOR`](https://docs.snowflake.com/en/sql-reference/functions/bitor) | Emulated |
 | [`BITOR_AGG`](https://docs.snowflake.com/en/sql-reference/functions/bitor_agg) | Emulated |

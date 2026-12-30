@@ -1,4 +1,5 @@
-//! `BITMAP_CONSTRUCT_AGG`, `BITMAP_OR_AGG` and `BITMAP_COUNT` (#1204).
+//! `BITMAP_CONSTRUCT_AGG`, `BITMAP_OR_AGG`, `BITMAP_AND_AGG` and `BITMAP_COUNT`
+//! (#1204). The other bitmap functions are in `bitmap_ops.rs`.
 //!
 //! A bitmap is a `BINARY` of positions 0 to 32767. Its layout, recorded on
 //! Snowflake 2026-12-28, depends on how many positions are set:
@@ -39,12 +40,12 @@ const HEADER: usize = 10;
 const LIST: u8 = 0x08;
 const DENSE: u8 = 0x10;
 
-fn failed(code: &str, state: &str, message: String) -> DataFusionError {
+pub(crate) fn failed(code: &str, state: &str, message: String) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::new(code, state, message)))
 }
 
 /// The bytes of the bitmap of `positions`.
-fn written(positions: &BTreeSet<u16>) -> Vec<u8> {
+pub(crate) fn written(positions: &BTreeSet<u16>) -> Vec<u8> {
     let listed = positions.iter().flat_map(|p| p.to_le_bytes());
     let mut bytes = vec![0; HEADER];
     match positions.len() {
@@ -72,7 +73,7 @@ fn written(positions: &BTreeSet<u16>) -> Vec<u8> {
 }
 
 /// The positions of the bitmap `bytes`, or `100355`.
-fn read(bytes: &[u8]) -> Result<Vec<u16>> {
+pub(crate) fn read(bytes: &[u8]) -> Result<Vec<u16>> {
     let invalid = || {
         let message = "Invalid bitmap given as argument. Ensure that the bitmap was generated \
                        by BITMAP_CONSTRUCT_AGG or BITMAP_OR_AGG and was not modified \
@@ -104,7 +105,7 @@ fn read(bytes: &[u8]) -> Result<Vec<u16>> {
 }
 
 /// The position `value`, which is a whole number.
-fn position(value: i128) -> Result<u16> {
+pub(crate) fn position(value: i128) -> Result<u16> {
     if value >= i128::from(BITS) {
         let message = format!("Numeric value '{value}' is out of range");
         return Err(failed("100039", "22003", message));
@@ -119,7 +120,7 @@ fn position(value: i128) -> Result<u16> {
 }
 
 /// The bytes of each row of `array` that isn't NULL.
-fn bitmaps(array: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>> {
+pub(crate) fn bitmaps(array: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>> {
     let array = arrow::compute::cast(array, &DataType::Binary)?;
     let values = array.as_binary::<i32>().iter();
     Ok(values.map(|v| v.map(<[u8]>::to_vec)).collect())
@@ -146,11 +147,13 @@ fn wrong_type(name: &str, ty: &DataType) -> DataFusionError {
 enum Gather {
     Positions,
     Bitmaps,
+    /// The positions that every bitmap has.
+    Common,
 }
 
 /// The aggregates, to register.
 pub(crate) fn aggregates() -> impl Iterator<Item = AggregateUDF> {
-    [Gather::Positions, Gather::Bitmaps]
+    [Gather::Positions, Gather::Bitmaps, Gather::Common]
         .map(|gather| {
             AggregateUDF::from(Aggregate {
                 gather,
@@ -171,6 +174,7 @@ impl Aggregate {
         match self.gather {
             Gather::Positions => "BITMAP_CONSTRUCT_AGG",
             Gather::Bitmaps => "BITMAP_OR_AGG",
+            Gather::Common => "BITMAP_AND_AGG",
         }
     }
 }
@@ -180,6 +184,7 @@ impl AggregateUDFImpl for Aggregate {
         match self.gather {
             Gather::Positions => "bitmap_construct_agg",
             Gather::Bitmaps => "bitmap_or_agg",
+            Gather::Common => "bitmap_and_agg",
         }
     }
 
@@ -195,7 +200,7 @@ impl AggregateUDFImpl for Aggregate {
         let ty = one(self.upper(), types)?;
         let fits = match self.gather {
             Gather::Positions => is_number(&ty),
-            Gather::Bitmaps => ty.is_bytes() || ty == DataType::Null,
+            Gather::Bitmaps | Gather::Common => ty.is_bytes() || ty == DataType::Null,
         };
         // This error has the statement planned again, with the `VARIANT` read
         // as a number (`variant::plan_again`).
@@ -210,13 +215,13 @@ impl AggregateUDFImpl for Aggregate {
 
     /// Positions of no rows are an empty bitmap; bitmaps of none are NULL.
     fn is_nullable(&self) -> bool {
-        self.gather == Gather::Bitmaps
+        self.gather != Gather::Positions
     }
 
     fn default_value(&self, _: &DataType) -> Result<ScalarValue> {
         Ok(ScalarValue::Binary(match self.gather {
             Gather::Positions => Some(written(&BTreeSet::new())),
-            Gather::Bitmaps => None,
+            Gather::Bitmaps | Gather::Common => None,
         }))
     }
 
@@ -245,7 +250,13 @@ struct Positions {
 impl Positions {
     fn add(&mut self, array: &ArrayRef) -> Result<()> {
         for bytes in bitmaps(array)?.into_iter().flatten() {
-            self.set.extend(read(&bytes)?);
+            let positions = read(&bytes)?;
+            if self.gather == Gather::Common && self.any {
+                let positions: BTreeSet<u16> = positions.into_iter().collect();
+                self.set.retain(|p| positions.contains(p));
+            } else {
+                self.set.extend(positions);
+            }
             self.any = true;
         }
         Ok(())
@@ -257,7 +268,7 @@ impl Accumulator for Positions {
         let Some(first) = values.first() else {
             return Ok(());
         };
-        if self.gather == Gather::Bitmaps {
+        if self.gather != Gather::Positions {
             return self.add(first);
         }
         for value in wholes(first)?.into_iter().flatten() {
@@ -267,6 +278,7 @@ impl Accumulator for Positions {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        // Its own state is read back by `merge_batch`, so no bitmaps is NULL.
         let kept = self.gather == Gather::Positions || self.any;
         Ok(ScalarValue::Binary(kept.then(|| written(&self.set))))
     }
