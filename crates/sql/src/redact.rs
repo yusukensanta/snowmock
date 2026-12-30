@@ -1323,6 +1323,71 @@ struct Key {
     of_statement: bool,
 }
 
+/// How deep the brackets of a joined part are read. It keeps the time in bounds where
+/// each bracket holds another key.
+const DEEPEST: usize = 100;
+
+fn is_mark(text: &str, code: &[&Token], at: usize, mark: &str) -> bool {
+    code.get(at)
+        .is_some_and(|t| t.kind == Kind::Mark && &text[t.range.clone()] == mark)
+}
+
+/// The string at `at` with the letter in front of it, such as `x'…'`: one value.
+fn lettered(text: &str, code: &[&Token], at: usize) -> Option<Range<usize>> {
+    let (letter, string) = (code.get(at)?, code.get(at + 1)?);
+    let one = letter.kind == Kind::Word
+        && letter.range.len() == 1
+        && string.quoted
+        && string.range.start == letter.range.end + 1;
+    one.then(|| letter.range.start..(string.range.end + 1).min(text.len()))
+}
+
+/// The strings in what `||` can join at `at`, such as `'…'`, `:v`, `v::string`,
+/// `f('…')` or `(…)`, and the index behind it.
+fn joined_part(
+    text: &str,
+    code: &[&Token],
+    mut at: usize,
+) -> Option<(Vec<(Range<usize>, &'static str)>, usize)> {
+    let is = |i: usize, mark: &str| is_mark(text, code, i, mark);
+    let mut found = Vec::new();
+    // The mark of a variable: `:v`.
+    at += usize::from(is(at, ":"));
+    let mut depth = 0;
+    loop {
+        let token = code.get(at)?;
+        if let Some(range) = lettered(text, code, at) {
+            found.push((range, HIDDEN_LITERAL));
+            at += 1;
+        } else if token.kind == Kind::Text {
+            if !token.range.is_empty() {
+                found.push((token.range.clone(), HIDDEN));
+            }
+        } else if is(at, "(") || is(at, "[") {
+            depth += 1;
+        } else if is(at, ")") || is(at, "]") {
+            depth = usize::checked_sub(depth, 1)?;
+        } else if token.kind == Kind::Mark && depth == 0 {
+            return None;
+        }
+        at += 1;
+        if depth > DEEPEST {
+            return None;
+        }
+        if depth > 0 || is(at, "(") || is(at, "[") {
+            continue;
+        }
+        // `v.a`, `v:a`, `v::string`
+        let more = at;
+        while is(at, ":") || is(at, ".") {
+            at += 1;
+        }
+        if at == more {
+            return Some((found, at));
+        }
+    }
+}
+
 /// Adds the strings that `||` joins to a value, from the token `at` on, and gives the
 /// index behind the last part. What else is joined, such as a variable, stays.
 fn joined_to(
@@ -1331,21 +1396,12 @@ fn joined_to(
     mut at: usize,
     found: &mut Vec<(Range<usize>, &'static str)>,
 ) -> usize {
-    let is_mark = |i: usize| code.get(i).is_some_and(|t| t.kind == Kind::Mark);
-    let bar = |i: usize| is_mark(i) && &text[code[i].range.clone()] == "|";
-    while bar(at) && bar(at + 1) {
-        // A variable can have a mark in front: `:v`.
-        let part = at + 2 + usize::from(is_mark(at + 2) && !bar(at + 2));
-        match code.get(part) {
-            Some(token) if token.kind == Kind::Text => {
-                if !token.range.is_empty() {
-                    found.push((token.range.clone(), HIDDEN));
-                }
-            }
-            Some(token) if token.kind == Kind::Word => {}
-            _ => break,
-        }
-        at = part + 1;
+    while is_mark(text, code, at, "|") && is_mark(text, code, at + 1, "|") {
+        let Some((strings, end)) = joined_part(text, code, at + 2) else {
+            break;
+        };
+        found.extend(strings);
+        at = end;
     }
     at
 }
@@ -1359,17 +1415,27 @@ fn value_of(
     key: Key,
     found: &mut Vec<(Range<usize>, &'static str)>,
 ) -> Option<usize> {
-    let is = |i: usize, mark: &str| {
-        code.get(i)
-            .is_some_and(|t| t.kind == Kind::Mark && &text[t.range.clone()] == mark)
-    };
+    let is = |i: usize, mark: &str| is_mark(text, code, i, mark);
+    let secret = key.secret || key.of_statement;
     while key.secret && (is(at, "=") || is(at, ">")) {
         at += 1;
+    }
+    if secret
+        && let Some((strings, end)) = joined_part(text, code, at)
+        && (key.of_statement && is(end, "|") || key.secret && end > at + 1 && !strings.is_empty())
+    {
+        found.extend(strings);
+        return Some(joined_to(text, code, end, found));
     }
     if is(at, "(") {
         let mut read = code;
         let mut once = Walk::once();
-        return Some(values(text.as_bytes(), &mut read, at + 1, found, &mut once));
+        let end = values(text.as_bytes(), &mut read, at + 1, found, &mut once);
+        return Some(if secret {
+            joined_to(text, code, end, found)
+        } else {
+            end
+        });
     }
     let value = code.get(at)?;
     if value.kind == Kind::Text {
@@ -1377,24 +1443,15 @@ fn value_of(
         if !(key.of_statement && value.range.is_empty()) {
             found.push((value.range.clone(), HIDDEN));
         }
-        let secret = key.secret || key.of_statement;
         return Some(if secret {
             joined_to(text, code, at + 1, found)
         } else {
             at + 1
         });
     }
-    // `x'…'` is one value.
-    if (key.secret || key.of_statement)
-        && value.kind == Kind::Word
-        && value.range.len() == 1
-        && let Some(next) = code.get(at + 1)
-        && next.quoted
-        && next.range.start == value.range.end + 1
-    {
-        let end = (next.range.end + 1).min(text.len());
-        found.push((value.range.start..end, HIDDEN_LITERAL));
-        return Some(at + 2);
+    if secret && let Some(range) = lettered(text, code, at) {
+        found.push((range, HIDDEN_LITERAL));
+        return Some(joined_to(text, code, at + 2, found));
     }
     // In a program only a plain word: `:v`, `?` and an expression say where the
     // value comes from.
@@ -1412,7 +1469,7 @@ fn value_of(
             unreachable!("only a reading that is seen again knows of joined runs")
         };
         found.push((value, HIDDEN_WORD));
-        return Some(last + 1);
+        return Some(joined_to(text, code, last + 1, found));
     }
     None
 }
@@ -1974,7 +2031,6 @@ mod tests {
         }
     }
 
-    /// Run on its own it is masked as it is stored, so its text stays.
     /// Every string that is joined to a secret is a part of it (#1400).
     #[test]
     fn a_joined_secret_in_a_program_loses_all_its_strings() {
@@ -1997,6 +2053,28 @@ mod tests {
                 format!("{set} '********' || :v || '********'"),
             ),
             (
+                format!("{set} :v || '{a}'"),
+                format!("{set} :v || '********'"),
+            ),
+            (
+                format!("{set} upper('{a}') || lower(trim('{b}', 'x')) comment = 'c'"),
+                format!(
+                    "{set} upper('********') || lower(trim('********', '********')) comment = 'c'"
+                ),
+            ),
+            (
+                format!("{set} ('{a}') || ('x') || '{b}'"),
+                format!("{set} ('********') || ('********') || '********'"),
+            ),
+            (
+                format!("{set} v::string || o:a.b[0]::string(5) || '{b}'"),
+                format!("{set} v::string || o:a.b[0]::string(5) || '********'"),
+            ),
+            (
+                format!("{set} x'00' || '{b}'"),
+                format!("{set} '********' || '********'"),
+            ),
+            (
                 in_procedure(&format!("'{a}'||'{b}'")),
                 in_procedure("'********'||'********'"),
             ),
@@ -2005,10 +2083,17 @@ mod tests {
             assert_eq!(redact(&want), want);
             hides(&redact_for_log(&sql));
         }
+        hides(
+            &redact_for_log(&format!("{set} upper('{a}') comment = '{a}c'"))
+                .replace(&format!("{a}c"), ""),
+        );
         let nested = format!("execute immediate 'create user u password = ''{a}''||''{b}'''");
         hides(&redact_for_log(&nested));
         let block = format!("begin create user u password = '{a}'||'{b}'; end");
         hides(&redact_for_log(&block));
+        // Brackets that hold brackets are read once and again only so deep.
+        let deep = format!("{set} f({}", "password = f(".repeat(50_000));
+        assert!(redact(&deep) == deep);
         // What v0.22.0 kept of one.
         let kept = format!("as alter user u set password = '********'||'{b}'");
         assert_eq!(
@@ -2017,6 +2102,7 @@ mod tests {
         );
     }
 
+    /// Run on its own it is masked as it is stored, so its text stays.
     #[test]
     fn a_statement_that_is_no_program_keeps_its_text() {
         let text = "alter user u set password = 'x'";

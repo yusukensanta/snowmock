@@ -21,8 +21,8 @@ use crate::redact::HIDDEN_LITERAL;
 
 /// The words of an expression that a value can follow.
 const JOINING: &[&str] = &[
-    "ALL", "AND", "ANY", "BETWEEN", "CASE", "COLLATE", "DISTINCT", "ELSE", "ESCAPE", "ILIKE", "IN",
-    "IS", "LIKE", "NOT", "OR", "PRIOR", "REGEXP", "RLIKE", "THEN", "WHEN", "XOR",
+    "ALL", "AND", "ANY", "BETWEEN", "CASE", "COLLATE", "DISTINCT", "ELSE", "ESCAPE", "FROM",
+    "ILIKE", "IN", "IS", "LIKE", "NOT", "OR", "PRIOR", "REGEXP", "RLIKE", "THEN", "WHEN", "XOR",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +83,8 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
         found.map_or(bytes.len(), |i| from + i + mark.len())
     };
     let mut out: Vec<Token> = Vec::new();
+    // The square brackets that are open. One that closes none is a mark like others.
+    let mut squares = 0_usize;
     let mut at = 0;
     while at < bytes.len() {
         let from = at;
@@ -135,6 +137,11 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
                 }
                 Kind::Word
             }
+            // Another statement follows.
+            b'-' if starts(at, "->>") => {
+                at += 3;
+                Kind::Semicolon
+            }
             b'-' if starts(at, "->") => {
                 at += 2;
                 Kind::Arrow
@@ -160,6 +167,14 @@ fn tokens(text: &str, quotes: Quotes) -> Vec<Token> {
                 match b {
                     b'(' => Kind::Open,
                     b')' => Kind::Close,
+                    b'[' => {
+                        squares += 1;
+                        Kind::Open
+                    }
+                    b']' if squares > 0 => {
+                        squares -= 1;
+                        Kind::Close
+                    }
                     b',' => Kind::Comma,
                     b';' => Kind::Semicolon,
                     _ => Kind::Other,
@@ -293,7 +308,8 @@ struct Ends {
     /// `AS` begins a query or a body.
     at_as: bool,
     condition: Condition,
-    /// What stands in brackets are expressions, but for the list of a property.
+    /// What stands in brackets are columns and expressions, but for the list of a
+    /// property.
     lists_only: bool,
 }
 
@@ -301,15 +317,23 @@ impl Ends {
     fn of(kind: &str) -> Self {
         let has = |word: &str| kind.split(' ').any(|w| w == word);
         Self {
-            at_as: ["TABLE", "VIEW", "FUNCTION", "PROCEDURE", "TASK", "PIPE"]
-                .into_iter()
-                .any(has),
+            at_as: [
+                "TABLE",
+                "VIEW",
+                "FUNCTION",
+                "PROCEDURE",
+                "TASK",
+                "PIPE",
+                "SEARCH",
+            ]
+            .into_iter()
+            .any(has),
             condition: match kind {
                 "TASK" => Condition::OfTask,
                 "ALERT" => Condition::OfAlert,
                 _ => Condition::None,
             },
-            lists_only: kind == "SEMANTIC VIEW",
+            lists_only: has("TABLE") || has("VIEW"),
         }
     }
 }
@@ -386,8 +410,8 @@ impl Scan<'_> {
             return None;
         }
         // The part of a path: `v:token`, `t.token`.
-        let inner = at > 0
-            && (self.is(at - 1, Kind::Colon) || &self.text[..key.from][key.from - 1..] == ".");
+        let inner =
+            at > 0 && (self.is(at - 1, Kind::Colon) || self.text.as_bytes()[key.from - 1] == b'.');
         if inner && self.forms == Forms::Expressions {
             return None;
         }
@@ -472,6 +496,12 @@ impl Scan<'_> {
                 } else {
                     at + 1
                 };
+                continue;
+            }
+            // A query in brackets, as in `ALTER DATASET … FROM (SELECT …)`.
+            if at > 0 && self.is(at - 1, Kind::Open) && self.word(at, "SELECT") {
+                depth = depth.saturating_sub(1);
+                at = self.group_end(at - 1);
                 continue;
             }
             let condition = match ends.condition {
@@ -718,13 +748,46 @@ fn redact_stored_as(kind: &str, text: &str, written: bool, forms: Option<Forms>)
         } else {
             Quotes::Lost
         };
-        let (lost, end) = read(&tokens(text, quotes));
+        let lost = tokens(text, quotes);
+        let (mut values, end) = read(&lost);
+        if policy && !before_clauses(text, &lost, &values) {
+            values.clear();
+        }
         // Neither reading is sure, so what either finds is masked, but nothing where
         // a query begins. A policy's body can't be told by the plain one.
         found.retain(|value| !policy && value.end <= end);
-        found.extend(lost);
+        found.extend(values);
     }
     masked(text, found)
+}
+
+/// Whether nothing but another clause stands behind each of `values`: in the body of a
+/// policy, a part of a string can look like a clause where its quotes are lost.
+fn before_clauses(text: &str, tokens: &[Token], values: &[Range<usize>]) -> bool {
+    values.iter().all(|value| {
+        let behind = tokens.partition_point(|t| t.from < value.end);
+        // A string behind a word is none of its value, but for `x'…'`.
+        let first = tokens.partition_point(|t| t.from < value.start);
+        let broken = tokens[first..behind].windows(2).any(|two| {
+            let word = &text[two[0].from..two[0].to];
+            two[0].kind == Kind::Word
+                && two[1].kind == Kind::Text
+                && !word.eq_ignore_ascii_case("x")
+        });
+        if broken {
+            return false;
+        }
+        let kind = |at: usize| tokens.get(at).map(|t| t.kind);
+        match kind(behind) {
+            Some(Kind::Word | Kind::Quoted) => {
+                // `KEY =`, `TAG (` or `WITH TAG (`.
+                matches!(kind(behind + 1), Some(Kind::Assign | Kind::Open))
+                    || kind(behind + 2) == Some(Kind::Open)
+            }
+            Some(Kind::Text | Kind::Other | Kind::Colon) => false,
+            _ => true,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1056,6 +1119,50 @@ mod tests {
         ] {
             assert_eq!(redact_clauses_of(sql), sql);
         }
+    }
+
+    /// What only looks like a clause (#1400).
+    #[test]
+    fn queries_columns_and_bodies_stay() {
+        let policy = "create masking policy p as (v string, token string) returns string ->";
+        for sql in [
+            "create cortex search service c on a attributes token warehouse = w \
+             as select a, token from t where token = 'd'"
+                .to_string(),
+            "alter dataset d add version 'v' from (select a from t where token = 'd')".into(),
+            "create hybrid table t (id int, token string check (token = 'd'))".into(),
+            "create materialized view v cluster by (token = 'd') as select 1 a".into(),
+            "show users ->> select * from t where token = 'd'".into(),
+            format!("{policy} case when v is distinct from token = 'd' then 'y' else 'n' end"),
+            format!("{policy} case when [1, token = 'd'][1]::boolean then 'y' else 'n' end"),
+            // A blank of more than one byte in front of the name.
+            "create view v (a,\u{a0}token) as select a, token from t".into(),
+            "create view v (a,\u{3000}token) as select a, token from t".into(),
+        ] {
+            assert_eq!(redact_clauses_of(&sql), sql);
+        }
+        masks(
+            "create user u comment = 'c'\u{a0}password = ~",
+            "create user u comment = 'c'\u{a0}password = #",
+        );
+        masks(
+            "create user u password = [~] a = 1",
+            "create user u password = # a = 1",
+        );
+        masks(
+            "create user u password = a]^ b = 1",
+            "create user u password = # b = 1",
+        );
+        for body in [
+            "v = 'say 'hi' token = 5' then 'a' else 'b' end",
+            "v = 'say 'hi' token = 5' or v = 'x'",
+        ] {
+            let text = format!("as (v string) returns string -> case when {body}");
+            assert_eq!(redact_kept("MASKING POLICY", &text, false), text);
+        }
+        let text = "as (v string) returns string -> v = 'it's' password = 'x' comment = 'c'";
+        let kept = redact_kept("MASKING POLICY", text, false);
+        assert_eq!(kept, text.replace("'x'", HIDDEN));
     }
 
     #[test]
