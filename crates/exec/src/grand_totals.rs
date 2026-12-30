@@ -1,4 +1,13 @@
-//! Conditions above an aggregate that returns a row over no input.
+//! Grand totals: the rows that an aggregate returns over no input.
+//!
+//! Snowflake gives no row over no input for a grand total of `ROLLUP`, `CUBE` or
+//! `GROUPING SETS` (recorded 2026-12-30); the engine, as the SQL standard, gives
+//! one. [`NoRows`] keeps of such an aggregate only the rows that read an input
+//! row, above it and below every condition of the statement (#1503). An aggregate
+//! without `GROUP BY` has its row on both.
+//!
+//! The rest of the module is about conditions above an aggregate that returns a
+//! row over no input.
 //!
 //! An aggregate without `GROUP BY`, or with the empty grouping set `()` that
 //! `ROLLUP` and `CUBE` have too, returns a grand total even if its input has no
@@ -25,12 +34,20 @@
 
 use std::sync::Arc;
 
+use datafusion::common::Column;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::error::Result;
+use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
-use datafusion::logical_expr::{Expr, Filter, GroupingSet, LogicalPlan};
+use datafusion::logical_expr::{
+    Aggregate, Expr, Filter, GroupingSet, LogicalPlan, Projection, lit,
+};
 use datafusion::optimizer::optimizer::ApplyOrder;
-use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+use datafusion::optimizer::{AnalyzerRule, OptimizerConfig, OptimizerRule};
+
+/// A name that no statement can give a column.
+const INPUT_ROWS: &str = "\u{1f}snowmock_input_rows";
 
 /// `rules` with [`KeepAboveTotals`] around `push_down_filter`.
 pub(crate) fn optimizer_rules(
@@ -110,6 +127,41 @@ fn volatile_conditions(mut plan: &LogicalPlan) -> Option<(Expr, Option<Expr>)> {
         plan = &filter.input;
     }
     Some((conjunction(volatile)?, conjunction(rest)))
+}
+
+/// Leaves out the grand total over no rows of a grouping set.
+#[derive(Debug)]
+pub(crate) struct NoRows;
+
+impl AnalyzerRule for NoRows {
+    fn name(&self) -> &'static str {
+        "snowmock_no_total_over_no_rows"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.transform_up_with_subqueries(|node| match node {
+            // An aggregate without `GROUP BY` has no grouping set.
+            LogicalPlan::Aggregate(aggregate)
+                if !aggregate.group_expr.is_empty() && has_grand_total(&aggregate.group_expr) =>
+            {
+                over_rows(aggregate).map(Transformed::yes)
+            }
+            node => Ok(Transformed::no(node)),
+        })
+        .map(|t| t.data)
+    }
+}
+
+/// `aggregate` without the rows that read no input row, under its own columns.
+fn over_rows(aggregate: Aggregate) -> Result<LogicalPlan> {
+    let columns = aggregate.schema.columns();
+    let mut calls = aggregate.aggr_expr;
+    calls.push(count(lit(1_i64)).alias(INPUT_ROWS));
+    let counted = Aggregate::try_new(aggregate.input, aggregate.group_expr, calls)?;
+    let some = Expr::Column(Column::from_name(INPUT_ROWS)).gt(lit(0_i64));
+    let kept = Filter::try_new(some, Arc::new(LogicalPlan::Aggregate(counted)))?;
+    let columns = columns.into_iter().map(Expr::Column).collect();
+    Projection::try_new(columns, Arc::new(LogicalPlan::Filter(kept))).map(LogicalPlan::Projection)
 }
 
 /// Whether an aggregate grouped by `keys` returns a row over no input.

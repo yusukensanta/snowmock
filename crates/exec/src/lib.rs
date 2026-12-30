@@ -1045,6 +1045,7 @@ fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> Session
         .with_analyzer_rule(Arc::new(as_text::Rule::new(time)))
         .with_analyzer_rule(Arc::new(on_subqueries::Rule))
         .with_analyzer_rule(Arc::new(nan::Rule::new()))
+        .with_analyzer_rule(Arc::new(grand_totals::NoRows))
         .with_analyzer_rule(Arc::new(stamp_guard::Rule))
         .with_analyzer_rule(Arc::new(bitwise::Widths))
 }
