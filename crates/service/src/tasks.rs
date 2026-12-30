@@ -10,6 +10,7 @@ use crate::as_resource_task::root_named;
 use crate::catalog_exec::CatalogExec;
 use crate::get_ddl::ident;
 use crate::get_ddl_objects::referred;
+use crate::task_rows::{finalizer_with_children, finalizer_with_predecessors};
 
 fn error(code: &str, sqlstate: &str, message: String) -> SfError {
     SfError::new(code, sqlstate, message)
@@ -35,7 +36,9 @@ impl CatalogExec<'_> {
             TaskAlter::RemoveWhen => clauses.when = None,
             TaskAlter::AddAfter(named) => {
                 let mut after = after_of(task)?;
-                for key in self.predecessors(&task.key, &named)? {
+                let found = self.predecessors(&task.key, &named)?;
+                self.check_finalizers(&task.key, &found)?;
+                for key in found {
                     addable(task, &key)?;
                     let name = full_name(&key);
                     if !after.contains(&name) {
@@ -110,6 +113,25 @@ impl CatalogExec<'_> {
             task.definition = Some(clauses.text());
             let key = task.key.clone();
             self.store.update_object(&key, task)?;
+        }
+        Ok(())
+    }
+
+    /// What `ADD AFTER` refuses of finalizers, before anything else of the
+    /// predecessors `found` (recorded 2026-12-30).
+    fn check_finalizers(&self, task: &ObjectKey, found: &[ObjectKey]) -> SfResult<()> {
+        if self.finalizer_of(task, task)?.is_some() {
+            let message = "This task has a finalizer and cannot be made a child task. Please \
+                           remove the finalizer before adding a predecessor.";
+            return Err(error("091856", "55000", message.into()));
+        }
+        for key in found {
+            if self.is_finalizer(key)? {
+                return Err(finalizer_with_children(key));
+            }
+        }
+        if self.is_finalizer(task)? {
+            return Err(finalizer_with_predecessors(task));
         }
         Ok(())
     }
