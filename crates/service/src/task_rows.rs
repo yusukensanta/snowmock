@@ -89,6 +89,28 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Whether `named`, a stored `FINALIZE`, is the whole name of one task of
+/// `beside` and the qualified name of another. The stored name has no quotes,
+/// so which was written can't be told, and nothing is refused for it.
+fn reads_two_ways(named: &str, beside: &[CatalogObject]) -> bool {
+    let qualified = |task: &CatalogObject| {
+        let schema = task.key.schema.as_deref().unwrap_or_default();
+        let database = task.key.database.as_deref().unwrap_or_default();
+        let name = &task.key.name;
+        named == format!("{schema}.{name}") || named == format!("{database}.{schema}.{name}")
+    };
+    beside.iter().any(|task| task.key.name == named) && beside.iter().any(qualified)
+}
+
+/// The full name of a task, as it is shown.
+fn full_name(key: &ObjectKey) -> String {
+    shown(&[
+        key.database.as_deref().unwrap_or_default(),
+        key.schema.as_deref().unwrap_or_default(),
+        &key.name,
+    ])
+}
+
 /// One row of `task`, whose predecessors are `after` and whose schema has
 /// `graph`. A definition with a clause that isn't read is shown whole, without
 /// predecessors and condition.
@@ -228,15 +250,11 @@ impl CatalogExec<'_> {
         if mode == CreateMode::IfNotExists && self.store.object(key)?.is_some() {
             return Ok(());
         }
-        // A name that is taken is that error, which comes later (recorded).
-        if mode != CreateMode::Fail || self.store.object(key)?.is_none() {
-            self.check_root(key, properties)?;
-        }
-        let Some(Ok(clauses)) = definition.map(task_clauses) else {
-            return Ok(());
-        };
+        let clauses = definition.map(task_clauses).and_then(Result::ok);
+        // A predecessor that isn't there is looked for before the root that is
+        // finalized (recorded 2026-12-30).
         let mut found = Vec::new();
-        for named in &clauses.after {
+        for named in clauses.iter().flat_map(|c| &c.after) {
             let (database, schema, name) = self.resolve_table(named, "CREATE TASK")?;
             let predecessor = ObjectKey {
                 database: Some(database),
@@ -254,6 +272,10 @@ impl CatalogExec<'_> {
                 ));
             }
             found.push((predecessor, written));
+        }
+        // A name that is taken is that error, which comes later (recorded).
+        if mode != CreateMode::Fail || self.store.object(key)?.is_none() {
+            self.check_root(key, properties, false)?;
         }
         for (predecessor, written) in &found {
             if predecessor == key {
@@ -280,20 +302,18 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
-    /// Whether `task` is known to have no predecessor.
-    fn is_root(&self, task: &CatalogObject) -> SfResult<bool> {
-        let definition = task.definition.as_deref().unwrap_or_default();
-        Ok(task_clauses(definition).is_ok() && self.predecessor_names(task)?.is_empty())
-    }
-
-    /// `091479` where the `FINALIZE` of `key` names a root of another schema
-    /// (recorded 2026-12-30). A name that is no task, one with a predecessor,
-    /// or one whose clauses can't be read, is taken as it is (#1386).
-    fn check_root(&self, key: &ObjectKey, properties: &BTreeMap<String, String>) -> SfResult<()> {
+    /// What `FINALIZE` of `key` refuses, in the order Snowflake looks (recorded
+    /// 2026-12-30). `altered` is an `ALTER`, which refuses a task that has a
+    /// finalizer of its own.
+    fn check_root(
+        &self,
+        key: &ObjectKey,
+        properties: &BTreeMap<String, String>,
+        altered: bool,
+    ) -> SfResult<()> {
         let Some(named) = properties.get("FINALIZE") else {
             return Ok(());
         };
-        // A task beside the finalizer is its root, as everywhere else.
         let (database, schema) = (key.database.as_deref(), key.schema.as_deref());
         // A finalizer in no schema is that error, which comes later.
         let there = |(d, s)| self.store.schema(d, s).map(|found| found.is_some());
@@ -306,18 +326,101 @@ impl CatalogExec<'_> {
             return Ok(());
         }
         let beside = self.store.objects(&key.kind, database, schema)?;
-        if root_named(named, key, &beside).is_some() {
-            return Ok(());
-        }
         // The property has the name without its quotes.
         let parts: Vec<&str> = named.split('.').collect();
-        let written = ObjName(parts.iter().map(|part| (*part).to_string()).collect());
-        if parts.len() > 3 {
-            return Ok(());
+        // A task beside the finalizer is its root, as everywhere else.
+        let root = match root_named(named, key, &beside) {
+            Some(root) => Some(root.clone()),
+            None => self.root_elsewhere(key, &parts)?,
+        };
+        let Some(root) = root else {
+            return Err(SfError::new(
+                "091471",
+                "42601",
+                format!(
+                    "Invalid finalized root task {} was specified.",
+                    shown(&parts)
+                ),
+            ));
+        };
+        // The finalizer that `task` has, other than the one of this statement.
+        let finalizer_of = |task: &ObjectKey| {
+            beside.iter().find(|other| {
+                other.key != *key
+                    && other.properties.get("FINALIZE").is_some_and(|named| {
+                        !reads_two_ways(named, &beside)
+                            && root_named(named, &other.key, &beside)
+                                .is_some_and(|root| root.key == *task)
+                    })
+            })
+        };
+        if altered && let Some(finalizer) = finalizer_of(key) {
+            return Err(SfError::new(
+                "091788",
+                "55000",
+                format!(
+                    "Task '{}' already has finalizer task '{}' and cannot itself be made a \
+                     finalizer. Remove its finalizer first.",
+                    full_name(key),
+                    full_name(&finalizer.key)
+                ),
+            ));
         }
+        if self.is_known_non_root(&root)? {
+            return Err(SfError::new(
+                "091497",
+                "42601",
+                format!(
+                    "Task {} cannot finalize a non-root task {}.",
+                    full_name(key),
+                    full_name(&root.key)
+                ),
+            ));
+        }
+        if root.key == *key {
+            return Err(SfError::new(
+                "091466",
+                "22000",
+                format!("Task {} cannot finalize itself.", shown(&[&key.name])),
+            ));
+        }
+        // One of another schema whose clauses aren't read is taken, as it may
+        // have predecessors.
+        let definition = root.definition.as_deref().unwrap_or_default();
+        if (&root.key.database, &root.key.schema) != (&key.database, &key.schema)
+            && task_clauses(definition).is_ok()
+        {
+            return Err(SfError::new(
+                "091479",
+                "42601",
+                format!(
+                    "Cannot finalize graph {} in a different schema.",
+                    shown(&parts)
+                ),
+            ));
+        }
+        if finalizer_of(&root.key).is_some() {
+            return Err(SfError::new(
+                "091472",
+                "42601",
+                format!(
+                    "Finalize target {} already have finalizer.",
+                    shown(&[&root.key.name])
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The task of another schema than that of `key` that `parts` name.
+    fn root_elsewhere(&self, key: &ObjectKey, parts: &[&str]) -> SfResult<Option<CatalogObject>> {
+        if parts.len() > 3 {
+            return Ok(None);
+        }
+        let written = ObjName(parts.iter().map(|part| (*part).to_string()).collect());
         // Without a current database or schema, the name means no task.
         let Ok((database, schema, name)) = self.resolve_table(&written, "CREATE TASK") else {
-            return Ok(());
+            return Ok(None);
         };
         let other = ObjectKey {
             database: Some(database),
@@ -326,30 +429,38 @@ impl CatalogExec<'_> {
             ..key.clone()
         };
         if (&other.database, &other.schema) == (&key.database, &key.schema) {
-            return Ok(());
+            return Ok(None);
         }
-        match self.store.object(&other)? {
-            Some(root) if self.is_root(&root)? => Err(SfError::new(
-                "091479",
-                "42601",
-                format!(
-                    "Cannot finalize graph {} in a different schema.",
-                    shown(&parts)
-                ),
-            )),
-            _ => Ok(()),
+        self.store.object(&other)
+    }
+
+    /// Whether `task` is known to have a predecessor, or to be a finalizer. One
+    /// whose clauses can't be read is not.
+    fn is_known_non_root(&self, task: &CatalogObject) -> SfResult<bool> {
+        let definition = task.definition.as_deref().unwrap_or_default();
+        if task_clauses(definition).is_err() {
+            return Ok(false);
         }
+        if !self.predecessor_names(task)?.is_empty() {
+            return Ok(true);
+        }
+        let (database, schema) = (task.key.database.as_deref(), task.key.schema.as_deref());
+        let beside = self.store.objects(&task.key.kind, database, schema)?;
+        Ok(task
+            .properties
+            .get("FINALIZE")
+            .is_some_and(|named| root_named(named, &task.key, &beside).is_some()))
     }
 
     /// Refuses `ALTER TASK ... SET SCHEDULE` of a task with a predecessor, and
-    /// `SET FINALIZE` with a root of another schema.
+    /// what `SET FINALIZE` refuses.
     pub(crate) fn check_task_set(
         &self,
         task: &CatalogObject,
         properties: &BTreeMap<String, String>,
     ) -> SfResult<()> {
         if task.key.kind == "TASK" {
-            self.check_root(&task.key, properties)?;
+            self.check_root(&task.key, properties, true)?;
         }
         let sets = task.key.kind == "TASK" && properties.contains_key("SCHEDULE");
         if sets && !self.predecessor_names(task)?.is_empty() {

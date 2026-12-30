@@ -707,6 +707,11 @@ fn a_finalizer_has_the_root_of_that_name() {
         "create task b as select 1",
         r#"create task "x.B" as select 1"#,
         r#"create task f finalize = "x.B" as select 1"#,
+        "create database other",
+        "create task other.public.a as select 1",
+        // Only a root whose clauses aren't read is taken from another schema.
+        "create task other.public.b execute as user tester after other.public.a as select 1",
+        "use schema d.public",
         "create task g finalize = other.public.b as select 1",
     ] {
         svc.execute(&token, sql).unwrap();
