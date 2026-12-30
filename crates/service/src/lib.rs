@@ -11122,6 +11122,26 @@ mod tests {
             .execute(&token, "select min(typeof(v)), max(typeof(v)) from t")
             .unwrap();
         assert_eq!(out.rows[0], ["DOUBLE", "DOUBLE"].map(Value::text));
+        // Only the bind that lands there: the other columns are as before.
+        svc.execute(
+            &token,
+            "create or replace table u (v variant, n number(5,2), s varchar)",
+        )
+        .unwrap();
+        let three = |sql: &str| {
+            let real = |v: &str| Bind::new("REAL", Some(v));
+            let binds = [(1, real("1.5")), (2, real("1.005")), (3, real("1000.0"))].into();
+            svc.execute_with_binds(&token, sql, &binds).unwrap();
+        };
+        three("insert into u values (?, ?, ?)");
+        three("insert into u select ?, ?, ?");
+        // An expression: the column isn't told, so nothing changes.
+        three("insert into u select iff(true, ?, null), ?, ?");
+        let out = svc
+            .execute(&token, "select typeof(v), n::varchar, s from u order by 1")
+            .unwrap();
+        let row = |ty: &str| [ty, "1.01", "1000.0"].map(Value::text).to_vec();
+        assert_eq!(out.rows, [row("DECIMAL"), row("DOUBLE"), row("DOUBLE")]);
         // Where a number must be a constant, it still is one.
         run(
             "select percentile_disc(?) within group (order by n) from t",

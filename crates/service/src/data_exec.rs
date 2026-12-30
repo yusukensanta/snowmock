@@ -303,9 +303,10 @@ fn cell_literal(bind: &Bind, row: Option<usize>, in_values: bool) -> SfResult<Bi
     })
 }
 
-/// `literal` of `bind` for a statement that inserts into a semi-structured column: a
+/// `literal` of `bind` where it is inserted into a semi-structured column: a
 /// `VARIANT` holds a `REAL` bind as a `DOUBLE`, so the number is cast (#1362).
-/// Elsewhere it stays a plain number, which `LIMIT`, `SAMPLE` and others need.
+/// Elsewhere it stays a plain number: what Snowflake stores there isn't recorded,
+/// and `LIMIT`, `SAMPLE` and others need one.
 fn kept_float(bind: &Bind, literal: BindLiteral) -> BindLiteral {
     match literal {
         BindLiteral::Number(text) if bind.typed.is_none() && bind.bind_type == "REAL" => {
@@ -847,14 +848,14 @@ impl CatalogExec<'_> {
 
     /// Fills in placeholders from scalar binds.
     fn bound(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
-        self.bound_by(query, &|bind| bind_literal(bind, None))
+        self.bound_by(query, &|_, bind| bind_literal(bind, None))
     }
 
     /// [`Self::bound`] with `literal` for each bind.
     fn bound_by(
         &self,
         query: &SqlQuery,
-        literal: &dyn Fn(&Bind) -> SfResult<BindLiteral>,
+        literal: &dyn Fn(usize, &Bind) -> SfResult<BindLiteral>,
     ) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
         let bound = query.bind(&|pos, placeholder| {
@@ -867,7 +868,7 @@ impl CatalogExec<'_> {
                     "array binding outside INSERT ... VALUES",
                 ));
             }
-            literal(bind)
+            literal(pos, bind)
         })?;
         self.with_results(bound)
     }
@@ -995,7 +996,11 @@ impl CatalogExec<'_> {
 
     /// Fills in an INSERT's placeholders: one row per element when the binds
     /// are arrays (bulk INSERT), otherwise as scalars.
-    fn bound_rows(&self, source: &SqlQuery, semi_structured: bool) -> SfResult<SqlQuery> {
+    fn bound_rows(
+        &self,
+        source: &SqlQuery,
+        semi_structured: &dyn Fn(usize) -> bool,
+    ) -> SfResult<SqlQuery> {
         let source = &self.with_variables(source)?;
         let lengths: Vec<usize> = self
             .binds
@@ -1003,16 +1008,17 @@ impl CatalogExec<'_> {
             .filter_map(|b| b.array.as_ref().map(Vec::len))
             .collect();
         let in_values = source.is_values();
-        let inserted = |bind: &Bind, row, in_values| {
+        let kept = source.placeholders_only_in(semi_structured);
+        let inserted = |pos, bind: &Bind, row, in_values| {
             let literal = cell_literal(bind, row, in_values)?;
-            Ok(if semi_structured {
+            Ok(if kept.contains(&pos) {
                 kept_float(bind, literal)
             } else {
                 literal
             })
         };
         let Some(&rows) = lengths.first() else {
-            return self.bound_by(source, &|bind| inserted(bind, None, in_values));
+            return self.bound_by(source, &|pos, bind| inserted(pos, bind, None, in_values));
         };
         if lengths.iter().any(|&n| n != rows) {
             return Err(SfError::new(
@@ -1026,7 +1032,7 @@ impl CatalogExec<'_> {
                 .binds
                 .get(&pos)
                 .ok_or_else(|| placeholder.missing_bind())?;
-            inserted(bind, Some(row), true)
+            inserted(pos, bind, Some(row), true)
         })?;
         self.with_results(bound)
     }
@@ -1630,13 +1636,15 @@ impl CatalogExec<'_> {
             if let Some((query, held)) = self.held_values(&found.0, &positions, &source)? {
                 (query, Some(held))
             } else {
-                let semi_structured = positions.iter().any(|&p| {
-                    matches!(
-                        found.0.columns[p].ty,
-                        SfType::Variant | SfType::Object | SfType::Array
-                    )
-                });
-                (self.bound_rows(&source, semi_structured)?, None)
+                let semi_structured = |column: usize| {
+                    positions.get(column).is_some_and(|&p| {
+                        matches!(
+                            found.0.columns[p].ty,
+                            SfType::Variant | SfType::Object | SfType::Array
+                        )
+                    })
+                };
+                (self.bound_rows(&source, &semi_structured)?, None)
             };
         drop(source);
         // Here, and not only in `prepare`: a VALUES list is written out again below.

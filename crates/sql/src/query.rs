@@ -22,6 +22,7 @@ use crate::limits::{self, Budget};
 use crate::placeholder::{Placeholder, Positions};
 use crate::print::sql_text;
 use crate::source::{Source, computed_name};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3885,6 +3886,54 @@ impl SqlQuery {
             v.rows = expanded;
         }
         Ok(out)
+    }
+
+    /// The positions of the placeholders whose every use is a whole value of a
+    /// column for which `wanted` answers, counted from 0: a cell of a `VALUES`
+    /// list or an item of a `SELECT` list without `*`. None where the column
+    /// that a placeholder lands in can't be told.
+    #[must_use]
+    pub fn placeholders_only_in(&self, wanted: &dyn Fn(usize) -> bool) -> BTreeSet<usize> {
+        // Each use stands for its position, so the numbering is that of a bind.
+        const MARK: &str = "\u{1}placeholder ";
+        let uses = RefCell::new(BTreeMap::<usize, usize>::new());
+        let Ok(marked) = self.bind(&|position, _| {
+            *uses.borrow_mut().entry(position).or_default() += 1;
+            Ok(BindLiteral::Text(format!("{MARK}{position}")))
+        }) else {
+            return BTreeSet::new();
+        };
+        let rows: Vec<Vec<&Expr>> = match marked.query.body.as_ref() {
+            SetExpr::Values(values) => values.rows.iter().map(|row| row.iter().collect()).collect(),
+            SetExpr::Select(select) => {
+                let items = select.projection.iter().map(|item| match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        Some(e)
+                    }
+                    _ => None,
+                });
+                items.collect::<Option<Vec<_>>>().into_iter().collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut found = BTreeMap::<usize, usize>::new();
+        for row in rows {
+            for (column, cell) in row.into_iter().enumerate() {
+                if let Expr::Value(v) = cell_value(cell)
+                    && let sqlparser::ast::Value::SingleQuotedString(text) = &v.value
+                    && let Some(position) = text.strip_prefix(MARK).and_then(|p| p.parse().ok())
+                    && wanted(column)
+                {
+                    *found.entry(position).or_default() += 1;
+                }
+            }
+        }
+        let uses = uses.into_inner();
+        found
+            .into_iter()
+            .filter(|(position, count)| uses.get(position) == Some(count))
+            .map(|(position, _)| position)
+            .collect()
     }
 
     /// For a `VALUES` list: the same rows with every value cast to text.
