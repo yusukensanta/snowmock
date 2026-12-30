@@ -2358,16 +2358,39 @@ impl<'a> Run<'a> {
         // A text can hold another text, and one of them a transaction's statement.
         let text = crate::immediate::text(sql, binds, &self.session.variables)?;
         let inner = text.as_deref().unwrap_or(sql);
-        let word = snowmock_sql::first_word(inner);
-        let is_block = script::is_block(inner);
-        if self.session.owners_rights && !is_block {
-            self::procedure::check_owners(inner, word.as_deref())?;
+        // Each statement of the pipe operator is held to what one alone is.
+        let chain: Option<Vec<String>> =
+            script::pipe(inner).map(|links| links.iter().map(script::Link::outline).collect());
+        // `BEGIN ->> …` begins a transaction.
+        let is_block = chain.is_none() && script::is_block(inner);
+        let (mut begins, mut ends) = (false, false);
+        for part in chain
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(chain.is_none().then_some(inner))
+        {
+            let word = snowmock_sql::first_word(part);
+            // The text that it runs would get none of the checks here.
+            if chain.is_some() && word.as_deref() == Some("EXECUTE") {
+                return Err(SfError::not_supported(
+                    "EXECUTE IMMEDIATE with the pipe operator in a block",
+                ));
+            }
+            if self.session.owners_rights && !is_block {
+                self::procedure::check_owners(part, word.as_deref())?;
+            }
+            match word.as_deref() {
+                Some("BEGIN" | "START") if !is_block => begins = true,
+                Some("COMMIT" | "ROLLBACK") => ends = true,
+                _ => {}
+            }
         }
-        let (begins, ends) = match word.as_deref() {
-            Some("BEGIN" | "START") if !is_block => (true, false),
-            Some("COMMIT" | "ROLLBACK") => (false, true),
-            _ => (false, false),
-        };
+        if chain.is_some() && (begins || ends) {
+            return Err(SfError::not_supported(
+                "a transaction's statement with the pipe operator in a block",
+            ));
+        }
         if begins && self.inside {
             return Err(SfError::not_supported(
                 "a transaction in a block that runs in another transaction",
@@ -2378,14 +2401,15 @@ impl<'a> Run<'a> {
         }
         let out = self
             .service
-            .run_in(self.session, None, inner, binds, None, Mode::Execute)
+            .run_chain(self.session, None, inner, binds, None, Mode::Execute)
             .map_err(|failed| failed.error);
         // DDL ends one too, also if it fails, and without autocommit the next statement
         // opens another.
         self.opened &= self.session.txn.is_open();
         let out = out?;
         self.opened = (self.opened || begins) && !ends && self.session.txn.is_open();
-        self.affected = affected(inner, &out);
+        let last = chain.as_ref().and_then(|parts| parts.last());
+        self.affected = affected(last.map_or(inner, |part| part.trim_start()), &out);
         Ok(out)
     }
 }
