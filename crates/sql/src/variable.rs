@@ -151,8 +151,11 @@ fn set(sql: &str, tokens: &[&Token], spans: &[Span]) -> SfResult<Compiled> {
 fn is_query_value(multiple: bool, value: &[&Token]) -> bool {
     multiple
         && matches!(value, [Token::Word(w), ..]
-            if w.quote_style.is_none()
-                && matches!(w.value.to_ascii_uppercase().as_str(), "SELECT" | "WITH"))
+        if w.quote_style.is_none()
+            && matches!(
+                w.value.to_ascii_uppercase().as_str(),
+                "SELECT" | "WITH" | "TABLE"
+            ))
 }
 
 /// The text of `sql` from `start` to `end`, behind as many blanks as precede

@@ -75,6 +75,7 @@ impl<'a> Source<'a> {
         // found again, and no item of its list is named as written.
         crate::sample::wrap_table_functions(&mut tokens);
         crate::from_values::wrap(&mut tokens);
+        crate::table_query::rewrite(&mut tokens);
         crate::star::braced(&mut tokens);
         let line_starts = std::iter::once(0)
             .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
