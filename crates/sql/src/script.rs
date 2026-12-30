@@ -777,15 +777,29 @@ fn unquoted(piece: &Piece) -> Option<String> {
     }
 }
 
-/// Whether `tokens` begin a `CREATE [OR …] TASK` or `ALERT`.
+/// Whether `tokens` begin a statement that keeps another one: `CREATE [OR …]
+/// TASK` or `ALERT`, and `ALTER TASK … MODIFY AS` or `ALTER ALERT … MODIFY …`.
 fn keeps_statements(tokens: &[Piece]) -> bool {
-    let mut words = tokens
-        .iter()
-        .map(|piece| unquoted(piece).unwrap_or_default());
-    words.next().as_deref() == Some("CREATE")
-        && words
-            .find(|word| !matches!(word.as_str(), "OR" | "REPLACE" | "ALTER"))
-            .is_some_and(|word| word == "TASK" || word == "ALERT")
+    let words = || {
+        tokens
+            .iter()
+            .map(|piece| unquoted(piece).unwrap_or_default())
+    };
+    let mut first = words();
+    let verb = first.next().unwrap_or_default();
+    let object = first.find(|word| !matches!(word.as_str(), "OR" | "REPLACE" | "ALTER"));
+    let keeps = object.is_some_and(|word| word == "TASK" || word == "ALERT");
+    match verb.as_str() {
+        "CREATE" => keeps,
+        "ALTER" => {
+            let pairs = words().zip(words().skip(1));
+            keeps
+                && pairs.into_iter().any(|(word, next)| {
+                    word == "MODIFY" && matches!(next.as_str(), "AS" | "ACTION" | "CONDITION")
+                })
+        }
+        _ => false,
+    }
 }
 
 fn link(sql: &str, tokens: &[Piece]) -> Option<Link> {

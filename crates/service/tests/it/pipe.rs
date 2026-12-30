@@ -88,6 +88,11 @@ fn a_statement_reads_the_results_before_it() {
             "select 1 a ->> create task tk as select 1 ->> select 2 ->> select count(*) from c2",
             vec![vec![Value::text("Task TK successfully created.")]],
         ),
+        // What a task runs is all of the text, also when it is changed.
+        (
+            "alter task tk modify as select 2 ->> select 3",
+            vec![vec![Value::text("Statement executed successfully.")]],
+        ),
         (
             "begin ->> insert into t values (9) ->> rollback ->> select count(*) from t",
             vec![vec![number(0)]],
