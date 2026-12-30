@@ -7,7 +7,89 @@ use sqlparser::tokenizer::Token;
 
 use crate::clauses::properties_in;
 use crate::generic::{Cursor, is_policy, syntax, takes_property, unknown_property};
+use crate::names::ObjName;
 use crate::stored::{TextAlter, is_whole_expression, policy_clauses, tag_columns};
+
+/// The words that begin an action in Snowflake's pages on `ALTER`, of any type
+/// (2026-12-30).
+const ACTIONS: &[&str] = &[
+    "ABORT",
+    "ADD",
+    "ALTER",
+    "APPLY",
+    "APPROVE",
+    "AS",
+    "CLUSTER",
+    "COMMIT",
+    "CONNECT",
+    "CONVERT",
+    "CREATE",
+    "DECLINE",
+    "DELETE",
+    "DEPLOY",
+    "DEREGISTER",
+    "DISABLE",
+    "DISCONNECT",
+    "DROP",
+    "ENABLE",
+    "ENROLL",
+    "EXECUTE",
+    "FETCH",
+    "FORCE",
+    "FROM",
+    "INCREMENT",
+    "MODIFY",
+    "MOVE",
+    "OPTIMIZE",
+    "PRIMARY",
+    "PUBLISH",
+    "PULL",
+    "PUSH",
+    "RECLUSTER",
+    "REFRESH",
+    "REGISTER",
+    "REMOVE",
+    "RENAME",
+    "REPLACE",
+    "RESET",
+    "RESTART",
+    "RESTORE",
+    "RESUME",
+    "REVERT",
+    "REVIEW",
+    "ROTATE",
+    "SET",
+    "SPECIFICATION",
+    "START",
+    "STOP",
+    "SUSPEND",
+    "SWAP",
+    "TERMINATE",
+    "TRIGGERS",
+    "UNPUBLISH",
+    "UNSET",
+    "UPDATE",
+    "UPGRADE",
+    "VERSION",
+];
+
+/// Refuses an `ALTER` of `ty` whose first word behind the name begins no action, or that
+/// has none. A word that only other types have is taken.
+pub(crate) fn check_action(c: &Cursor<'_>, ty: &ObjectType, name: &ObjName) -> SfResult<()> {
+    let is_action = |word: &str| ACTIONS.contains(&word);
+    // A user and a warehouse can have no name there: `ALTER WAREHOUSE SUSPEND`.
+    if name.0.len() == 1 && is_action(name.last()) {
+        return Ok(());
+    }
+    // Taken without one (recorded 2026-12-30).
+    if ty.name == "RESOURCE MONITOR" && at_end(c) {
+        return Ok(());
+    }
+    match c.word_at(0) {
+        Some(word) if is_action(&word) => Ok(()),
+        _ => Err(c.unexpected()),
+    }
+}
 
 /// Refuses the action of an `ALTER` of `ty`, a tag or a policy. `change` is the one of
 /// its values or its body, if it is that.
@@ -416,6 +498,53 @@ mod tests {
             let verb = if end == "comment" { "unset" } else { "set" };
             let action = format!("{verb} {}{end}", part.repeat(50_000));
             assert_eq!(answer("tag t", &action), "ok");
+        }
+    }
+
+    /// Recorded 2026-12-30 with a name that doesn't exist.
+    #[test]
+    fn an_action_that_no_type_has() {
+        for kind in [
+            "alert",
+            "dynamic table",
+            "external table",
+            "git repository",
+            "network policy",
+            "notebook",
+            "pipe",
+            "secret",
+            "stage",
+            "streamlit",
+            "task",
+            "user",
+            "view",
+            "warehouse",
+        ] {
+            for action in ["foo", "foo = 1", ""] {
+                assert_eq!(
+                    answer(&format!("{kind} n"), action),
+                    "001003",
+                    "{kind} {action}"
+                );
+            }
+        }
+        assert_eq!(answer("function n(int)", "foo"), "001003");
+        for statement in [
+            "resource monitor n",
+            "warehouse suspend",
+            "user abort all queries",
+            "alert a resume",
+            "dynamic table d refresh",
+            "notebook n add live version from last",
+            "git repository g fetch",
+            "listing l as $$x$$",
+            "user u reset password",
+            "model m version v set comment = 'c'",
+            "external table e add partition (a = 'x') location 'y'",
+            "share s add accounts = a",
+            "connection c primary",
+        ] {
+            assert_eq!(answer(statement, ""), "ok", "{statement}");
         }
     }
 
