@@ -104,3 +104,50 @@ fn other_uses_of_the_word() {
     let many = format!("select 1{}", " + qualify".repeat(20_000));
     assert!(code(&many).is_some());
 }
+
+/// The window function may stand in the select list alone (#1343, recorded
+/// 2026-12-30): `QUALIFY` filters by a column beside it.
+#[test]
+fn a_column_is_filtered_beside_a_window_of_the_select_list() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    run("create database d");
+    run("create table t as select column1 x, column2 y from values (1, 'a'), (2, 'b'), (2, 'c')");
+    for (sql, rows) in [
+        (
+            "select x, row_number() over (order by y) from t qualify x = 2",
+            2,
+        ),
+        (
+            "select row_number() over (order by y) from t qualify y > 'a'",
+            2,
+        ),
+        ("select x, sum(x) over () from t qualify x = 1", 1),
+        (
+            "select x, count(*), rank() over (order by x) as r from t group by x qualify count(*) = 2",
+            1,
+        ),
+        // `"$1"` and `$1` are the first column, whatever the alias.
+        (
+            "select x, row_number() over (order by x desc) as \"$1\" from t qualify \"$1\" = 2",
+            2,
+        ),
+        (
+            "select x, row_number() over (order by x) from t qualify $1 = 1",
+            1,
+        ),
+    ] {
+        assert_eq!(run(sql).rows.len(), rows, "{sql}");
+    }
+}

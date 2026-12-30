@@ -344,7 +344,7 @@ fn tasks_streams_and_tags_are_cloned() {
         "create task d.a.tail after d.a.head as select 2",
         "create stream d.a.near on table d.a.p",
         "create stream d.a.away on table d.other.far append_only = true",
-        "create tag d.a.label comment = 'mine'",
+        "create tag d.a.label allowed_values 'it''s' comment = 'mine'",
         "create schema d.b clone d.a",
         "drop schema d.a",
     ] {
@@ -366,6 +366,10 @@ fn tasks_streams_and_tags_are_cloned() {
     assert_eq!(
         s.cells("show tags in schema d.b", &["name", "comment"]),
         ["LABEL|mine"]
+    );
+    assert_eq!(
+        s.rows("select get_ddl('tag', 'd.b.label')"),
+        ["create or replace tag LABEL  allowed_values  'it''s' COMMENT='mine'\n;"]
     );
 }
 

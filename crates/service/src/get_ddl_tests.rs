@@ -5,13 +5,19 @@
 
 use std::sync::Arc;
 
+use snowmock_catalog::MemoryStore;
 use snowmock_core::{SfError, Timestamp, Value, VirtualClock};
 
 use crate::{Credentials, RequestedContext, Service};
 
 pub(crate) fn session() -> (Service, String) {
+    session_on(Arc::new(MemoryStore::default()))
+}
+
+/// [`session`] with a catalog that the test reads or changes itself.
+pub(crate) fn session_on(catalog: Arc<MemoryStore>) -> (Service, String) {
     let clock = VirtualClock::starting_at(Timestamp::from_micros(0));
-    let service = Service::new(Arc::new(clock));
+    let service = Service::with_catalog(Arc::new(clock), catalog);
     let user = Credentials {
         account: None,
         user: Some("alice".into()),

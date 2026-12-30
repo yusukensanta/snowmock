@@ -567,6 +567,9 @@ impl MetadataStore for MemoryStore {
             let kept = grant::set_aside(&mut grants, &key);
             schema.set_aside(&table.name, kept, table.created_on, of_database);
         }
+        if let Some(owner) = grant::future_owner(&grants, &key) {
+            table.owner = owner;
+        }
         grant::created(&mut grants, &key, table.created_on);
         drop(grants);
         schema.partitions.remove(&table.name);

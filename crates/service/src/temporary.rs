@@ -74,7 +74,8 @@ fn future_grants(
     let mut grants = inner.grants()?;
     // Not those on a permanent object of its name.
     grants.retain(|g| !is_on(g, key));
-    grant::created(&mut grants, key, at);
+    // A temporary table keeps its creator as the owner (not recorded).
+    grant::created_owned(&mut grants, key, at, None);
     grants.retain(|g| is_on(g, key));
     Ok(grants)
 }

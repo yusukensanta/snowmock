@@ -2,7 +2,12 @@
 //! account answered to the same statements on 2026-12-27 (the names of database
 //! and schema changed). snowmock keeps these objects and runs none of them.
 
-use crate::get_ddl_tests::{check, ddl, run, session};
+use std::sync::Arc;
+
+use snowmock_catalog::{MemoryStore, MetadataStore, typed};
+use snowmock_core::Value;
+
+use crate::get_ddl_tests::{check, ddl, run, session, session_on};
 
 /// `setup` gives `want`, and so does `want` run again.
 #[track_caller]
@@ -293,4 +298,146 @@ fn file_formats_of_every_type() {
         // here (a difference), so its text isn't compared again.
         run(&session(), &want);
     }
+}
+
+/// Recorded on 2026-12-30.
+#[test]
+fn tags() {
+    for (setup, args, want) in [
+        ("create tag tg", "'tag', 'tg'", "create or replace tag TG ;"),
+        (
+            "create tag tg",
+            "'tag', 'tg', true",
+            "create or replace tag D.S.TG ;",
+        ),
+        (
+            "create tag t1 allowed_values 'b', 'a', 'it''s', 'x\\\\y', 'l1\\nl2' \
+             comment = 'c ''q'' \\\\ z'",
+            "'tag', 't1'",
+            "create or replace tag T1  allowed_values  'b' , 'a' , 'it''s' , 'x\\\\y' , 'l1\\nl2' \
+             COMMENT='c ''q'' \\\\ z'\n;",
+        ),
+        (
+            "create tag \"a b\" comment = 'only'",
+            "'tag', '\"a b\"', true",
+            "create or replace tag D.S.\"a b\" COMMENT='only'\n;",
+        ),
+        (
+            "create tag d3 Allowed_Values 'It''s', /* c */ 'x\\\\y',\n  'l1\nl2' -- c\n  \
+             Comment = 'C ''q'' \\\\ z' ;",
+            "'tag', 'd3'",
+            "create or replace tag D3  allowed_values  'It''s' , 'x\\\\y' , 'l1\\nl2' \
+             COMMENT='C ''q'' \\\\ z'\n;",
+        ),
+        // Each value once.
+        (
+            "create tag t4 allowed_values $$d'd$$, 'a', 'a'",
+            "'tag', 't4'",
+            "create or replace tag T4  allowed_values  'd''d' , 'a' ;",
+        ),
+        (
+            "create tag t5 comment = ''",
+            "'tag', 't5'",
+            "create or replace tag T5 ;",
+        ),
+        (
+            "create tag e1 allowed_values '', 'a\\tb', 'c\\rd', 'é', ' s ' comment = 'l1\\nl2\\tz'",
+            "'tag', 'e1'",
+            "create or replace tag E1  allowed_values  '' , 'a\\tb' , 'c\\rd' , 'é' , ' s ' \
+             COMMENT='l1\\nl2\\tz'\n;",
+        ),
+    ] {
+        again(setup, args, want);
+    }
+}
+
+/// The comment is the one that the tag has now (recorded on 2026-12-30).
+#[test]
+fn a_tag_after_alter() {
+    let s = session();
+    run(&s, "create tag t allowed_values 'a' comment = 'c'");
+    run(&s, "alter tag t set comment = 'new'");
+    let new = "create or replace tag T  allowed_values  'a' COMMENT='new'\n;";
+    check(&s, "'tag', 't'", new);
+    run(&s, "alter tag t unset comment");
+    run(&s, "alter tag t rename to u");
+    let bare = "create or replace tag U  allowed_values  'a' ;";
+    check(&s, "'tag', 'u'", bare);
+    run(&s, "drop tag u");
+    run(&s, "undrop tag u");
+    check(&s, "'tag', 'u'", bare);
+}
+
+/// The old text would be a wrong answer.
+#[test]
+fn a_tag_after_an_alter_that_is_not_applied_is_refused() {
+    for change in [
+        "add allowed_values 'z'",
+        "drop allowed_values 'a'",
+        "unset allowed_values",
+        "set masking policy p",
+        "set propagate = on_dependency",
+        "unset propagate",
+    ] {
+        let s = session();
+        run(&s, "create tag t allowed_values 'a', 'b'");
+        run(&s, &format!("alter tag t {change}"));
+        let err = ddl(&s, "'tag', 't'").unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{change}: {err}");
+        // So is its clone, and a new one is written.
+        run(&s, "create schema d.c clone d.s");
+        let err = ddl(&s, "'tag', 'd.c.t'").unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{change}: {err}");
+        run(&s, "create or replace tag d.s.t allowed_values 'n'");
+        let new = "create or replace tag T  allowed_values  'n' ;";
+        check(&s, "'tag', 'd.s.t'", new);
+    }
+}
+
+#[test]
+fn a_tag_that_is_not_there_or_cant_be_written() {
+    let s = session();
+    let err = ddl(&s, "'tag', 'nope'").unwrap_err();
+    assert_eq!(err.code, "002003", "{err}");
+    let missing = "Tag 'D.S.NOPE' does not exist or not authorized.";
+    assert!(err.message.contains(missing), "{err}");
+    for create in [
+        "create tag a allowed_values ('a', 'b')",
+        "create tag b allowed_values 'a' propagate = on_dependency",
+        "create tag c propagate = on_dependency",
+    ] {
+        run(&s, create);
+        let args = format!("'tag', '{}'", &create[11..12]);
+        let err = ddl(&s, &args).unwrap_err();
+        assert_eq!(err.code, "SNOWMOCK-0001", "{create}: {err}");
+    }
+}
+
+/// `SHOW TAGS` has the comment that stands behind the values (recorded on
+/// 2026-12-30).
+#[test]
+fn show_tags_has_the_comment_behind_the_values() {
+    let s = session();
+    run(
+        &s,
+        "create tag t allowed_values 'a' -- c\n  Comment = 'C ''q'' \\\\ z' ;",
+    );
+    let shown = s.0.execute(&s.1, "show tags").unwrap();
+    let at = shown.columns.iter().position(|c| c.name == "comment");
+    assert_eq!(shown.rows[0][at.unwrap()], Value::Text("C 'q' \\ z".into()));
+}
+
+/// v0.22.0 kept `'it's'` for `'it''s'`, and no mark.
+#[test]
+fn a_tag_that_an_older_version_made_is_refused() {
+    let store = Arc::new(MemoryStore::default());
+    let s = session_on(store.clone());
+    run(&s, "create tag t allowed_values 'it''s'");
+    let mut old = store.objects("TAG", None, None).unwrap().remove(0);
+    old.properties.remove(typed::AS_WRITTEN).unwrap();
+    old.definition = Some("allowed_values 'it's'".into());
+    store.update_object(&old.key.clone(), old).unwrap();
+    let err = ddl(&s, "'tag', 't'").unwrap_err();
+    assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
+    assert!(err.message.contains("older version"), "{err}");
 }
