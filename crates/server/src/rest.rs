@@ -422,7 +422,9 @@ fn task(fields: &mut Fields, above: &[String]) -> SfResult<(String, String)> {
         if !last.is_empty() {
             return Err(invalid("a task has predecessors or finalizes, not both"));
         }
-        let _ = write!(last, " FINALIZE = {within}.{}", identifier(root)?);
+        // Not qualified: the root is looked for beside the finalizer, and a
+        // qualified name would not follow a clone or a rename of the schema.
+        let _ = write!(last, " FINALIZE = {}", identifier(root)?);
     }
     if let Some(condition) = fields.text("condition")? {
         let _ = write!(last, " WHEN {condition}");
@@ -942,11 +944,11 @@ mod tests {
     }
 
     #[test]
-    fn the_root_of_a_finalizer_is_in_the_schema_of_the_path() {
+    fn the_root_of_a_finalizer_stays_a_short_name() {
         let task = json!({"name": "t", "finalize": "a", "definition": "SELECT 1"});
         assert_eq!(
             sql(Kind::Task, &["d", "s"], task).unwrap(),
-            "CREATE TASK d.s.t FINALIZE = d.s.a AS SELECT 1"
+            "CREATE TASK d.s.t FINALIZE = a AS SELECT 1"
         );
     }
 
