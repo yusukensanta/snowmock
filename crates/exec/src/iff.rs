@@ -50,6 +50,7 @@ use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
 use crate::coerce;
+use crate::comparisons;
 use crate::ltz;
 use crate::mixed_texts;
 use crate::widths::{self, Rule, Width};
@@ -183,6 +184,7 @@ impl ExprPlanner for Planner {
         ) {
             return Err(sf(argument_error(&[&condition, &a, &b], schema)?));
         }
+        comparisons::dated_numbers([&a, &b], schema)?;
         let (mut a, mut b) = (a, b);
         mixed_texts::convert(&mut [&mut a, &mut b], schema, &self.width, &self.time_zone)?;
         let result = result_type(branch(&a, schema)?, branch(&b, schema)?);

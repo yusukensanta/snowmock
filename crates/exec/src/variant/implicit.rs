@@ -816,7 +816,12 @@ impl ExprPlanner for Planner {
             }
             (crate::branches::CASE, [arg, ..]) => {
                 if let Expr::Case(c) = arg {
+                    let with_operand = c.expr.is_some();
                     *c = case(c.clone(), schema)?;
+                    // Still a `CASE x WHEN`, which is not typed from the right.
+                    if with_operand && c.expr.is_none() && expr.args.len() == 1 {
+                        expr.args.push(lit(false));
+                    }
                 }
             }
             // The engine makes a boolean of two NULLs without a type, which Snowflake

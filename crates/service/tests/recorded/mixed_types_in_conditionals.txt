@@ -50,7 +50,6 @@ X09 VARCHAR(16777216) null
 
 > select case when c then s1 when b then n else b end a from ~m
 [{"A":"1"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select decode(1,1,s1,2,n,b) a from ~m
 [{"A":true}]

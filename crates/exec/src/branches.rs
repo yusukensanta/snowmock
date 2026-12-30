@@ -20,6 +20,7 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use crate::coerce;
+use crate::comparisons;
 use crate::{mixed_bytes, mixed_texts};
 use arrow::array::{AsArray, Float64Array};
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -50,6 +51,10 @@ pub(crate) fn marker() -> ScalarUDF {
         signature: Signature::variadic_any(Volatility::Immutable),
     })
 }
+
+/// The most `WHEN`s of a `CASE` that is planned as nested ones, each of which is typed
+/// on its own.
+const MOST_NESTED: usize = 32;
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> Vec<ScalarUDF> {
@@ -155,6 +160,99 @@ fn cast_branches(case: Case, ty: &DataType) -> Case {
 }
 
 impl Planner {
+    /// A `CASE` of texts, numbers and booleans, typed two results at a time from the
+    /// right, as the `CASE`s nested in each other's `ELSE` are (recorded on Snowflake
+    /// 2026-12-30, #1373).
+    fn nest_from_right(
+        &self,
+        case: Case,
+        marker: Arc<ScalarUDF>,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let mut pairs = case.when_then_expr;
+        let first = pairs.remove(0);
+        let rest = Expr::Case(Case::new(None, pairs, case.else_expr));
+        let rest = self.planned(Arc::clone(&marker), rest, schema)?;
+        let pair = Expr::Case(Case::new(None, vec![first], Some(Box::new(rest))));
+        Ok(PlannerResult::Planned(self.planned(marker, pair, schema)?))
+    }
+
+    /// Plans `case`, a `CASE` that `marker` stood around. `decode` is what `DECODE` marks
+    /// its own with.
+    fn case(
+        &self,
+        case: &Case,
+        decode: &[Expr],
+        marker: Arc<ScalarUDF>,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let mut case = case.clone();
+        // `DECODE` marks its `CASE`, with TRUE when its conditions are pairs that
+        // are still to be read alike.
+        let written = decode.is_empty() && case.expr.is_none();
+        if matches!(decode, [Expr::Literal(ScalarValue::Boolean(Some(true)), _)]) {
+            let conditions = case.when_then_expr.iter_mut();
+            boolean_numbers::alike(conditions.map(|(when, _)| when.as_mut()), schema)?;
+        }
+        let whens = case.when_then_expr.len();
+        let mut thens: Vec<&mut Expr> = case
+            .when_then_expr
+            .iter_mut()
+            .map(|(_, then)| then.as_mut())
+            .chain(case.else_expr.as_deref_mut())
+            .collect();
+        comparisons::dated_numbers(thens.iter().map(|t| &**t), schema)?;
+        let three = mixed_texts::three_ways(&thens, schema)?;
+        if three && written && (2..=MOST_NESTED).contains(&whens) {
+            return self.nest_from_right(case, marker, schema);
+        }
+        if !three {
+            mixed_texts::convert(&mut thens, schema, &self.width, &self.time_zone)?;
+        }
+        let branches = case_branches(&case);
+        let width = width_of(&branches, schema)?;
+        let number = number_type(&branches, schema)?;
+        let case = Expr::Case(case);
+        let ty = match number {
+            Some((p, s)) => Some(DataType::Decimal128(p, i8::try_from(s).unwrap_or(0))),
+            None => float_type(&branches, schema)?,
+        };
+        let case = match (ty, case) {
+            (Some(ty), Expr::Case(c)) => Expr::Case(cast_branches(c, &ty)),
+            // The scale is known, so each branch can have the type of the result.
+            (None, Expr::Case(mut case)) => {
+                let thens = case.when_then_expr.iter_mut();
+                let mut thens: Vec<&mut Expr> = thens
+                    .map(|(_, then)| then.as_mut())
+                    .chain(case.else_expr.as_deref_mut())
+                    .collect();
+                ltz::meet(&mut thens, schema, &self.time_zone)?;
+                Expr::Case(case)
+            }
+            (_, case) => case,
+        };
+        let case = match case {
+            Expr::Case(c) => Expr::Case(lazy::hide_conditions(c, schema)?),
+            case => case,
+        };
+        Ok(PlannerResult::Planned(match width {
+            Some(_) => format_funcs::tag(&self.width, case, width),
+            None => case,
+        }))
+    }
+
+    /// `case` as [`Self::plan_scalar`] plans it.
+    fn planned(&self, marker: Arc<ScalarUDF>, case: Expr, schema: &DFSchema) -> Result<Expr> {
+        let call = RawScalarExpr {
+            func: marker,
+            args: vec![case],
+        };
+        match self.plan_scalar(call, schema)? {
+            PlannerResult::Planned(planned) => Ok(planned),
+            PlannerResult::Original(_) => internal_err!("a CASE that isn't planned"),
+        }
+    }
+
     /// Plans `GREATEST`, `LEAST` and `NULLIF`, which are compared and returned
     /// as `FLOAT`s when one of them is one.
     fn compared(
@@ -162,6 +260,7 @@ impl Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        comparisons::dated_numbers(&expr.args, schema)?;
         let mut expr = expr;
         // With a written `NULL`, `GREATEST` and `LEAST` read no text as
         // something else (recorded 2026-12-27).
@@ -274,50 +373,7 @@ impl ExprPlanner for Planner {
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let skip = match (expr.func.name(), expr.args.as_slice()) {
             (CASE, [Expr::Case(case), decode @ ..]) => {
-                let mut case = case.clone();
-                if !decode.is_empty() {
-                    let conditions = case.when_then_expr.iter_mut();
-                    boolean_numbers::alike(conditions.map(|(when, _)| when.as_mut()), schema)?;
-                }
-                let mut thens: Vec<&mut Expr> = case
-                    .when_then_expr
-                    .iter_mut()
-                    .map(|(_, then)| then.as_mut())
-                    .chain(case.else_expr.as_deref_mut())
-                    .collect();
-                if !mixed_texts::three_ways(&thens, schema)? {
-                    mixed_texts::convert(&mut thens, schema, &self.width, &self.time_zone)?;
-                }
-                let branches = case_branches(&case);
-                let width = width_of(&branches, schema)?;
-                let number = number_type(&branches, schema)?;
-                let case = Expr::Case(case);
-                let ty = match number {
-                    Some((p, s)) => Some(DataType::Decimal128(p, i8::try_from(s).unwrap_or(0))),
-                    None => float_type(&branches, schema)?,
-                };
-                let case = match (ty, case) {
-                    (Some(ty), Expr::Case(c)) => Expr::Case(cast_branches(c, &ty)),
-                    // The scale is known, so each branch can have the type of the result.
-                    (None, Expr::Case(mut case)) => {
-                        let thens = case.when_then_expr.iter_mut();
-                        let mut thens: Vec<&mut Expr> = thens
-                            .map(|(_, then)| then.as_mut())
-                            .chain(case.else_expr.as_deref_mut())
-                            .collect();
-                        ltz::meet(&mut thens, schema, &self.time_zone)?;
-                        Expr::Case(case)
-                    }
-                    (_, case) => case,
-                };
-                let case = match case {
-                    Expr::Case(c) => Expr::Case(lazy::hide_conditions(c, schema)?),
-                    case => case,
-                };
-                return Ok(PlannerResult::Planned(match width {
-                    Some(_) => format_funcs::tag(&self.width, case, width),
-                    None => case,
-                }));
+                return self.case(case, decode, Arc::clone(&expr.func), schema);
             }
             ("coalesce" | "nvl", [_, ..]) => 0,
             ("nvl2", [_, _, ..]) => 1,
@@ -326,6 +382,7 @@ impl ExprPlanner for Planner {
         };
         let mut args = expr.args;
         mixed_bytes::same_kind(&args[skip..], schema)?;
+        comparisons::dated_numbers(&args[skip..], schema)?;
         if expr.func.name() == "coalesce" && mixed_texts::pairwise(&args, schema)? {
             let rest = args.split_off(1);
             let rest = RawScalarExpr {

@@ -122,10 +122,6 @@ fn a_number_default_widens_the_column() {
         ("lag(true, 1, 0) over (order by g)", "false"),
         // A text beside a number is a NUMBER(18,5) (recorded, #942).
         ("lag(g::varchar, 1, 1000) over (order by g)", "1000.00000"),
-        (
-            "lag('2024-01-02'::date, 1, 0) over (order by g)",
-            "1970-01-01",
-        ),
         ("lag(g, 1, (1000)) over (order by g)", "1000"),
         ("lag(g, 1, -(1000)) over (order by g)", "-1000"),
     ] {
@@ -227,5 +223,96 @@ fn a_string_with_a_number_default_is_a_number_to_what_is_around_it() {
     ] {
         let sql = format!("select x::varchar from (select {column} x {from})");
         assert_eq!(run(&svc, &token, &sql), expected, "{column}");
+    }
+}
+
+/// A searched `CASE` of texts, numbers and booleans takes its results two at a time
+/// from the right (#1373).
+#[test]
+fn a_case_of_three_kinds_is_read_from_the_right() {
+    let (svc, token) = session();
+    for (whens, expected) in [
+        ("when false then 1 when false then true else '2'", "100037"),
+        ("when true then 1 when false then true else '2'", "true"),
+        ("when false then 1 when false then true else 'yes'", "true"),
+        ("when false then 1 when true then '0' else true", "0.00000"),
+        ("when false then '2' when false then 1 else true", "true"),
+    ] {
+        let sql = format!("select (case {whens} end)::varchar");
+        assert_eq!(run(&svc, &token, &sql), expected, "{whens}");
+    }
+    for (whens, ty) in [
+        ("when false then true when false then 1 else '2'", "BOOLEAN"),
+        ("when false then true when false then '2' else 1", "BOOLEAN"),
+        ("when false then '2' when false then true else 1", "VARCHAR"),
+        (
+            "when false then 1 when false then '2' else true",
+            "NUMBER(18,5)",
+        ),
+    ] {
+        let sql = format!("select split_part(system$typeof(case {whens} end), '[', 1)");
+        let answer = run(&svc, &token, &sql);
+        assert!(answer.starts_with(ty), "{whens}: {answer}");
+    }
+    // `DECODE` and `CASE x WHEN` read from the left, which is not done.
+    for sql in [
+        "select decode(3, 1, 1, 2, true, '2')",
+        "select case 3 when 1 then 1 when 2 then true else '2' end",
+        "select case parse_json('1') when 9 then '2' when 8 then true else 1 end",
+        "select decode(to_variant(random()), 1, '2', 2, true, 1)",
+        "select decode(uniform(3, 3, random()), 1, 1, 2, true, '2')",
+    ] {
+        assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001", "{sql}");
+    }
+}
+
+/// A date or a time beside a number or a boolean is refused wherever one type is made of
+/// the two (#1373).
+#[test]
+fn a_date_beside_a_number_is_refused() {
+    let (svc, token) = session();
+    let (date, time) = ("'2026-01-01'::date", "'10:00:00'::time");
+    for sql in [
+        format!("select case when false then {date} else 1 end"),
+        format!("select case when true then '2026-01-02' when false then {date} else 1 end"),
+        "select case when true then null::date else 1 end".to_string(),
+        format!("select case 1 when 2 then 1.5 else {date} end"),
+        format!("select iff(false, 1, {date})"),
+        format!("select decode(1, 2, {date}, 1)"),
+        "select coalesce(null::date, 1)".to_string(),
+        format!("select nvl({time}, 1)"),
+        format!("select ifnull(true, {time})"),
+        format!("select nvl({date}, true)"),
+        format!("select nvl2(1, 1, {date})"),
+        format!("select greatest({date}, 1)"),
+        format!("select least(1, {date})"),
+        format!("select nullif({date}, 1)"),
+        format!("select nullif(1, {date})"),
+        "select lag(d, 1, 0) over (order by id) from t".to_string(),
+        format!("select lag(id, 1, {date}) over (order by id) from t"),
+        "select lead(d, 1, id) over (order by id) from t".to_string(),
+    ] {
+        assert_eq!(run(&svc, &token, &sql), "001038", "{sql}");
+    }
+    for sql in [
+        format!("select {date} union all select 1"),
+        "select 1 union select d from t".to_string(),
+        "select d from t intersect select 1".to_string(),
+        "select d from t except select 1".to_string(),
+        format!("select null::int union all select {date}"),
+        "select 1 as a union all by name select d as a from t".to_string(),
+    ] {
+        assert_eq!(run(&svc, &token, &sql), "001790", "{sql}");
+    }
+    for sql in [
+        format!("select iff(true, {date}, null)::varchar"),
+        format!("select nvl(null, {date})::varchar"),
+        format!("select decode(1, 2, null, {date})::varchar"),
+        format!("select coalesce({date}, parse_json('1'))::varchar"),
+        format!(
+            "select x::varchar from (select null as x union all select {date}) where x is not null"
+        ),
+    ] {
+        assert_eq!(run(&svc, &token, &sql), "2026-01-01", "{sql}");
     }
 }
