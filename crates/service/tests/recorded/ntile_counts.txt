@@ -67,3 +67,45 @@ ERR 100050 22023 Invalid parameter value: -1. Reason: NTILE argument must be at 
 > SELECT NTILE(9223372036854775808) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
 ERR 100038 22018 Numeric value '9223372036854775808' is not recognized
 snowmock: [{"R":1},{"R":2},{"R":3}]
+
+> SELECT NTILE(TRUE) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (BOOLEAN)
+
+> SELECT NTILE(NULL::BOOLEAN) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (BOOLEAN)
+
+> SELECT NTILE(CURRENT_DATE) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (DATE)
+
+> SELECT NTILE('03:04'::TIME) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (TIME(9))
+
+> SELECT NTILE(CURRENT_TIMESTAMP) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (TIMESTAMP_LTZ(9))
+
+> SELECT NTILE('2024-01-01'::TIMESTAMP_NTZ) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (TIMESTAMP_NTZ(9))
+
+> SELECT NTILE(TO_BINARY('41')) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (BINARY(67108864))
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (BINARY(8388608))
+
+> SELECT NTILE(ARRAY_CONSTRUCT(2)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (ARRAY)
+
+> SELECT NTILE(OBJECT_CONSTRUCT('a',2)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n)
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (OBJECT)
+
+> SELECT NTILE(TRUE) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) WHERE FALSE
+ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'NTILE': (BOOLEAN)
