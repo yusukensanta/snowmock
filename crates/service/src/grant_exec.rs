@@ -2686,7 +2686,7 @@ mod tests {
         );
     }
 
-    /// Recorded 2026-12-30: `value` has the names as written, `roles` the other
+    /// Recorded 2026-12-30: `value` has the names in the order written, `roles` the other
     /// way round, the primary role among them; a change of the primary role
     /// keeps the list.
     #[test]

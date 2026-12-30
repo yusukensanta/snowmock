@@ -79,7 +79,7 @@ Recorded on a real account on 2026-12-25, with the statements of `scripts/record
 
 Not verified against Snowflake:
 
-- [ ] Whether `ENABLED_ROLES` has the roles that `USE SECONDARY ROLES ALL` adds. snowmock: no.
+- [ ] Whether `ENABLED_ROLES` has the roles that `USE SECONDARY ROLES ALL` adds. snowmock: no, and it leaves out a listed role too.
 - [ ] `GRANT OWNERSHIP ON TABLE t …`, then `LAST_ALTERED`, `LAST_DDL` and `LAST_DDL_BY`. snowmock: as before; only `TABLE_OWNER` changes. The same for views and sequences.
 - [ ] `USE SCHEMA INFORMATION_SCHEMA`, then `SELECT COUNT(*) FROM TABLES` and `SELECT CURRENT_SCHEMA()`. snowmock: works, `INFORMATION_SCHEMA`.
 - [ ] `DROP SCHEMA INFORMATION_SCHEMA`. snowmock: `002003`.
