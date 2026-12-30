@@ -5,7 +5,8 @@
 //! has (recorded on Snowflake 2026-12-26,
 //! `crates/service/tests/it/number_conversions.rs`).
 //!
-//! `LIKE` and `ILIKE` read one as `'true'` or `'false'`.
+//! `LIKE` and `ILIKE` read one as `'true'` or `'false'`, and a number as
+//! `::VARCHAR` writes it (#1271).
 
 use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
@@ -25,7 +26,8 @@ fn compilation(code: &str, message: &str) -> DataFusionError {
 }
 
 /// `plan` with each written cast of a `BOOLEAN` to a number done or refused as
-/// Snowflake does, and each `BOOLEAN` that is matched read as text. It comes before the engine adds casts of its own.
+/// Snowflake does, and each `BOOLEAN` or number that is matched read as text.
+/// It comes before the engine adds casts of its own.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
@@ -36,7 +38,8 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
                 if let Expr::Like(like) = &mut e {
                     let mut read = false;
                     for side in [&mut like.expr, &mut like.pattern] {
-                        if side.type_of(&schema)? == DataType::Boolean {
+                        let ty = side.type_of(&schema)?;
+                        if ty == DataType::Boolean || ty.is_numeric() {
                             let text = Cast::new(side.clone(), DataType::Utf8);
                             **side = Expr::Cast(text);
                             read = true;

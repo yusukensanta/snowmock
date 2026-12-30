@@ -226,8 +226,8 @@ fn a_column_of_numbers_and_texts_is_a_number() {
     assert!(wrong.is_empty(), "{count}:\n{}", wrong.join("\n"));
 }
 
-/// `UPPER` of a `NUMBER` is refused here, so it has no twin above. Snowflake
-/// gives the number's text.
+/// `UPPER` gives the number's text, so it is not among the expressions above,
+/// whose answers are numbers.
 #[test]
 fn upper_of_the_column_is_the_text_of_its_number() {
     let (svc, token) = session();
@@ -248,6 +248,67 @@ fn minus_a_text_recurses() {
                from values ('5'), ('6')) union all select n - 1, i + 1 from r where i < 2) \
                select n from r";
     assert_eq!(svc.execute(&token, sql).unwrap().rows.len(), 4);
+}
+
+/// A text function or a `LIKE` on the column changes nothing about what a
+/// conditional of it stores (recorded on Snowflake 2026-12-29, #1271).
+#[test]
+fn a_conditional_beside_a_text_function_stores_the_number() {
+    let (svc, token) = session();
+    let run = |sql: &str| svc.execute(&token, sql).map_err(|e| e.error).unwrap();
+    for value in [
+        "iff(true, x, 0)",
+        "case when true then x else 0 end",
+        "coalesce(x, 0)",
+    ] {
+        for condition in ["upper(x) <> 'z'", "x like '%'"] {
+            run("create or replace table w(b varchar)");
+            run(&format!(
+                "insert into w select {value} from (select 1 x union all select '2') \
+                 where {condition}"
+            ));
+            let rows = run("select b from w order by b").rows;
+            let wanted = ["1", "2"].map(|b| vec![Value::Text(b.into())]);
+            assert_eq!(rows, wanted, "{value} where {condition}");
+        }
+    }
+}
+
+/// Typed before planning, a branch that reads the column beside a text that
+/// isn't a number fails, as on Snowflake (recorded 2026-12-29, #1271); up to
+/// v0.20.0 it answered.
+#[test]
+fn a_text_that_is_no_number_beside_the_column_is_refused() {
+    let (svc, token) = session();
+    let sql = "select case when x like '1%' then x else 'no' end \
+               from (select 1 x union all select '2')";
+    let error = svc.execute(&token, sql).unwrap_err().error;
+    assert_eq!(error.code, "100038", "{}", error.message);
+    assert_eq!(error.message, "Numeric value 'no' is not recognized");
+}
+
+/// Under an outer `UNION ALL` the column keeps its type beside `UPPER`, as on
+/// Snowflake (recorded 2026-12-29, #1305).
+#[test]
+fn upper_under_an_outer_union_keeps_the_type() {
+    let (svc, token) = session();
+    for (sql, ty) in [
+        (
+            "with c as (select x from (select 1e20::float x union all select '0.1')) \
+             select x, upper(x) from c union all select 7, 'z'",
+            "FLOAT",
+        ),
+        (
+            "select x, upper(x) from (select x from (select 1 x union all select '2')) \
+             union all select 7, 'z'",
+            "NUMBER(1,0)",
+        ),
+    ] {
+        let out = svc.execute(&token, sql);
+        let out = out.unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+        assert_eq!(out.columns[0].ty.to_string(), ty, "{sql}");
+        assert_eq!(out.rows.len(), 3, "{sql}");
+    }
 }
 
 /// Where a cell can't be marked, or what reads the column can't be planned for a

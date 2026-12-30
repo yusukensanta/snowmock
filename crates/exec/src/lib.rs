@@ -105,6 +105,7 @@ mod null_args;
 mod number_format;
 mod number_funcs;
 mod number_text;
+mod number_texts;
 mod number_write;
 mod on_subqueries;
 mod opposite;
@@ -1175,6 +1176,7 @@ fn context(
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
     byte_funcs::register(&ctx);
+    number_texts::register(&ctx);
     null_args::wrap_all(&ctx);
     register_aliased(&ctx)?;
     variant::register(&ctx);

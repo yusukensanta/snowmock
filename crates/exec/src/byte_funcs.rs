@@ -24,11 +24,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder};
-use arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::internal_err;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::functions::{string, unicode};
-use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
@@ -146,14 +145,10 @@ impl ScalarUDFImpl for ByteFunction {
                 })
                 .collect());
         }
-        let fields: Vec<FieldRef> = types
-            .iter()
-            .map(|t| Arc::new(Field::new("", t.clone(), true)))
-            .collect();
-        Ok(fields_with_udf(&fields, self.inner.as_ref())?
-            .iter()
-            .map(|f| f.data_type().clone())
-            .collect())
+        // A number is read as its text (#1271), which the other functions
+        // here take already.
+        let texts: &[usize] = if self.does == Does::Substr { &[0] } else { &[] };
+        crate::number_texts::coerced(&self.inner, texts, types)
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
@@ -375,6 +370,7 @@ fn padded(value: &[u8], length: usize, pad: &[u8], left: bool) -> Result<Vec<u8>
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use arrow::datatypes::Field;
 
     #[test]
     fn more_than_an_array_holds_is_an_error() {
