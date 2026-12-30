@@ -18,7 +18,7 @@ use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
-use crate::block_body::{AsToken, block_body, block_end};
+use crate::block_body::{AsToken, block_body, block_end, opens_block};
 use crate::names::ObjName;
 use crate::placeholder::Placeholder;
 use crate::{limits, types};
@@ -628,6 +628,52 @@ pub fn block(sql: &str) -> SfResult<Block> {
         return Err(two_statements());
     }
     Ok(block)
+}
+
+/// The statements of `sql`, as a request with `MULTI_STATEMENT_COUNT` runs them: cut at
+/// each `;` that isn't in a string, a comment or the body of a block. A part without a
+/// word, such as a comment behind the last `;`, is none. A text that can't be read into
+/// words is one statement, whose own reader then says what is wrong with it.
+#[must_use]
+pub fn statements(sql: &str) -> Vec<String> {
+    // A path of a stage may hold what starts a string or a comment; lines and the
+    // number of characters stay.
+    let blank = crate::lexical::blank_paths(sql);
+    let Ok(reader) = Reader::new(&blank) else {
+        return vec![sql.to_string()];
+    };
+    // The place in `sql` of each byte offset in `blank`.
+    let ends: Vec<usize> = sql.char_indices().map(|(at, _)| at).collect();
+    let in_sql = |at: usize| {
+        let characters = blank
+            .get(..at)
+            .map_or(ends.len(), |text| text.chars().count());
+        ends.get(characters).copied().unwrap_or(sql.len())
+    };
+    let tokens: Vec<&Token> = reader.tokens.iter().map(|piece| &piece.token).collect();
+    let mut out = Vec::new();
+    let (mut from, mut start) = (0, 0);
+    while start < tokens.len() {
+        // Behind the body of a block, whose `;` end none of these statements.
+        let rest = &tokens[start..];
+        let is_block = matches!(reader.tokens.get(start).map(|t| &t.token), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("DECLARE"))
+            || opens_block(rest, 0);
+        let body = if is_block {
+            block_end(rest, 0)
+        } else {
+            block_body(rest).map(|(_, end)| end)
+        };
+        let after = start + body.unwrap_or(0);
+        let end = (after..tokens.len()).find(|&at| *tokens[at] == Token::SemiColon);
+        let to = end.map_or(sql.len(), |at| in_sql(reader.tokens[at].start));
+        if end != Some(start) {
+            out.push(sql[from..to].trim().to_string());
+        }
+        let Some(end) = end else { break };
+        from = in_sql(reader.tokens[end].end);
+        start = end + 1;
+    }
+    out
 }
 
 /// Whether `sql` is a `CALL` with a `WITH` before it.
@@ -2807,5 +2853,38 @@ impl Visitor for Names {
             _ => {}
         }
         ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod statement_tests {
+    use super::statements;
+
+    #[test]
+    fn a_text_is_cut_where_a_statement_ends() {
+        let cases: [(&str, &[&str]); 10] = [
+            ("select 1", &["select 1"]),
+            ("select 1;;", &["select 1"]),
+            ("select 1; -- c;", &["select 1"]),
+            (";", &[]),
+            ("select ';'; select $$;$$", &["select ';'", "select $$;$$"]),
+            (
+                "list @s/a//b; select 'é;'; x",
+                &["list @s/a//b", "select 'é;'", "x"],
+            ),
+            (
+                "begin return 1; end; declare x int; begin null; end",
+                &["begin return 1; end", "declare x int; begin null; end"],
+            ),
+            ("begin; commit", &["begin", "commit"]),
+            (
+                "create task k as begin select 1; end; select 2",
+                &["create task k as begin select 1; end", "select 2"],
+            ),
+            ("select 'open; select 2", &["select 'open; select 2"]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(statements(sql), expected, "{sql}");
+        }
     }
 }

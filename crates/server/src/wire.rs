@@ -162,6 +162,7 @@ fn statement_type_id(kind: StatementKind) -> u32 {
     match kind {
         // A block's own isn't recorded; it has rows, as a SELECT has.
         StatementKind::Select | StatementKind::Script => statement_type::SELECT,
+        StatementKind::Multi => statement_type::MULTI_STATEMENT,
         StatementKind::Insert => statement_type::INSERT,
         StatementKind::MultiInsert => statement_type::MULTI_TABLE_INSERT,
         StatementKind::Update => statement_type::UPDATE,
@@ -220,6 +221,15 @@ pub(crate) fn query_response(out: &QueryOutcome) -> QueryResponseData {
     data.parameters = session_parameters(&out.time_zone, &out.output_formats, out.autocommit);
     data.number_of_binds = u32::try_from(out.bind_count).unwrap_or(u32::MAX);
     data.array_bind_supported = out.array_bind_supported;
+    if !out.statements.is_empty() {
+        let ids: Vec<&str> = out.statements.iter().map(|(id, _)| id.as_str()).collect();
+        let types = out.statements.iter();
+        let types: Vec<String> = types
+            .map(|(_, kind)| self::statement_type_id(*kind).to_string())
+            .collect();
+        data.result_ids = Some(ids.join(","));
+        data.result_types = Some(types.join(","));
+    }
     data
 }
 

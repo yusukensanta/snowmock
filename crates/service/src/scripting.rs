@@ -471,6 +471,7 @@ impl Service {
                 output_formats: output_formats(&session.parameters),
                 autocommit: session.autocommit(),
                 transfer: None,
+                statements: Vec::new(),
             }),
             Err(error) => Err(QueryError {
                 error,

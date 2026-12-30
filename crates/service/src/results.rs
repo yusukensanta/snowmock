@@ -54,6 +54,8 @@ pub(crate) struct Stored {
     pub(crate) kind: StatementKind,
     pub(crate) columns: Vec<Column>,
     pub(crate) rows: Vec<Vec<Value>>,
+    /// Those of a request of several statements, which a driver asks for by its id.
+    pub(crate) statements: Vec<(String, StatementKind)>,
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +141,7 @@ impl Kept {
                 kind,
                 columns,
                 rows,
+                statements,
                 ..
             }) => {
                 let Some(size) = weight(columns, rows, LIMITS.one) else {
@@ -150,6 +153,7 @@ impl Kept {
                     kind,
                     columns,
                     rows,
+                    statements: statements.clone(),
                 };
                 (size, Some(Arc::new(kept)))
             }

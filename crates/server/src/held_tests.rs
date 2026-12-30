@@ -671,3 +671,28 @@ fn a_describe_is_not_a_resend_of_the_run() {
         assert_eq!(described["data"]["rowset"], json!([]), "{described}");
     });
 }
+
+/// A request of several statements is one request: sent again, none of them runs again.
+#[test]
+fn a_request_of_several_statements_that_is_sent_again_runs_none() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        let body = json!({
+            "sqlText": format!("{INSERT}; {INSERT}"),
+            "parameters": {"MULTI_STATEMENT_COUNT": 2},
+        });
+        let first = server
+            .answered(&token, &request("m", false), body.clone())
+            .await;
+        assert_eq!(first["data"]["statementTypeId"], 40960, "{first}");
+        assert_eq!(first["data"]["resultTypes"], "12544,12544", "{first}");
+        for again in [true, false] {
+            let answer = server
+                .answered(&token, &request("m", again), body.clone())
+                .await;
+            assert_eq!(answer["data"]["resultIds"], first["data"]["resultIds"]);
+        }
+        assert_eq!(server.rows(&token).await, "2");
+    });
+}
