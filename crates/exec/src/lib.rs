@@ -1578,7 +1578,7 @@ fn passes(
         .and_then(|p| tuple_in::rewrite(p, &time.time_zone))
         .and_then(shift::rewrite)
         .and_then(|p| tz_sets::rewrite(p, &time.time_zone))
-        .and_then(format_funcs::from_numbers)
+        .and_then(|p| format_funcs::from_numbers(p, &time.time_zone))
         .and_then(format_funcs::with_scales)
         .and_then(literal::with_lengths)
         // Not an `INSERT`'s own list: its errors name unsized types (recorded 2026-12-27).

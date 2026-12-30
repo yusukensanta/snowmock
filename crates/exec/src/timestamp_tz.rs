@@ -217,13 +217,20 @@ impl ScalarUDFImpl for TimestampTz {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let (scale, try_) = options(
+        let (mut scale, try_) = options(
             args.scalar_arguments.get(1).copied().flatten(),
             args.scalar_arguments.get(2).copied().flatten(),
         )?;
         let Some(input) = args.arg_fields.first() else {
             return internal_err!("{NAME} takes three arguments");
         };
+        // A number has its own decimal places, whatever the type says. The
+        // cast of it is rewritten once the statement is planned
+        // ([`crate::format_funcs::from_numbers`]).
+        let from = input.data_type();
+        if from.is_integer() || matches!(from, DataType::Decimal128(..)) {
+            scale = u32::from(crate::format_funcs::places(from).min(9));
+        }
         let metadata: FieldMetadata =
             BTreeMap::from([(SCALE.to_string(), scale.to_string())]).into();
         Ok(Arc::new(metadata.add_to_field(Field::new(
