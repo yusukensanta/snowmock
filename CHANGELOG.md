@@ -186,6 +186,32 @@
 
 * **service:** a typed COPY loads its records as a table, not as a VALUES list ([#1191](https://github.com/yusukensanta/snowmock/issues/1191)) ([1f7bf99](https://github.com/yusukensanta/snowmock/commit/1f7bf99672cd48a7c7f9477374aa4cfc5048fb11))
 
+
+### Security
+
+* **sql:** v0.19.0 and older kept the API_KEY of an API integration in clear in the data directory, DESCRIBE INTEGRATION showed it and the debug log held it. This version removes it when it opens a data directory and shows ********. If a real key was given to an older version, replace the key: old log files and copies of the data directory still hold it ([#1181](https://github.com/yusukensanta/snowmock/issues/1181)) ([e54990c](https://github.com/yusukensanta/snowmock/commit/e54990c9002b6c91cfaa66ddc4c28ffd5a0fd5d9))
+
+
+### Deletes Data
+
+* **catalog:** opening a data directory removes the stored API_KEY of every API integration. An older version that opens the directory afterwards finds no key ([#1181](https://github.com/yusukensanta/snowmock/issues/1181)) ([e54990c](https://github.com/yusukensanta/snowmock/commit/e54990c9002b6c91cfaa66ddc4c28ffd5a0fd5d9))
+
+
+### Not Readable By Older Versions
+
+* **storage:** a table column that this version filled with a timestamp outside 1677-09-21 to 2262-04-11, in a TIMESTAMP column or inside a VARIANT, ARRAY or OBJECT. v0.19.0 and older fail to read that column (they don't answer with another value) and read the table's other columns and all other tables as before. Tables without such a value are written as before ([#1173](https://github.com/yusukensanta/snowmock/issues/1173)) ([b86603e](https://github.com/yusukensanta/snowmock/commit/b86603ec8df4811320ed2ccd4bfa223bb129665c)) ([#1185](https://github.com/yusukensanta/snowmock/issues/1185)) ([1d199cc](https://github.com/yusukensanta/snowmock/commit/1d199cc4464332280d09880f526b823164226c69))
+
+
+### Changed Answers
+
+* **exec:** a timestamp of the years 0 to 9999 is an answer where it was an error (000013), in casts, DATEADD, constants, table columns and semi-structured values. TRY_CAST, TRY_TO_TIMESTAMP and the like give the timestamp where they gave NULL: TRY_CAST('9999-12-31' AS TIMESTAMP_NTZ) ([#1173](https://github.com/yusukensanta/snowmock/issues/1173)) ([b86603e](https://github.com/yusukensanta/snowmock/commit/b86603ec8df4811320ed2ccd4bfa223bb129665c))
+* **service:** a COPY INTO a table that fails takes one number of a sequence or AUTOINCREMENT column for each row, not two. Snowflake takes none ([#1186](https://github.com/yusukensanta/snowmock/issues/1186)) ([#1191](https://github.com/yusukensanta/snowmock/issues/1191)) ([1f7bf99](https://github.com/yusukensanta/snowmock/commit/1f7bf99672cd48a7c7f9477374aa4cfc5048fb11))
+
+
+### Statements Refused Now
+
+* **storage:** a Parquet file in a stage that gives more than 1 GiB when read (SNOWMOCK-0002). --max-staged-file-size sets the limit ([#1177](https://github.com/yusukensanta/snowmock/issues/1177)) ([10a2360](https://github.com/yusukensanta/snowmock/commit/10a236055a5c437b1b6383cb4e33b1e63fc13074))
+
 ## [0.19.0](https://github.com/yusukensanta/snowmock/compare/v0.18.0...v0.19.0) (2026-12-28)
 
 

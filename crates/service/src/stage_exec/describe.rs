@@ -14,9 +14,6 @@ use snowmock_sql::stage::{OptionValue, Options, format_options};
 
 use super::named_format;
 
-/// More `(` than this in a kept text, and it isn't read.
-const MOST_PARENTHESES: usize = 1000;
-
 /// The list of options that the stage keeps under `key`, empty when it has
 /// none. `None` when the kept text can't be read, so that nothing is made up
 /// for it. A statement keeps any text in parentheses for some of these.
@@ -24,10 +21,6 @@ pub(crate) fn options(stage: &CatalogObject, key: &str) -> Option<Options> {
     let Some(text) = stage.properties.get(key) else {
         return Some(Vec::new());
     };
-    // The reader calls itself for each level of parentheses.
-    if text.matches('(').count() > MOST_PARENTHESES {
-        return None;
-    }
     if text.starts_with('(') {
         format_options(text).ok()
     } else if key == "FILE_FORMAT" {

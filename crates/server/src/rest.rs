@@ -471,8 +471,8 @@ fn task(fields: &mut Fields, above: &[String]) -> SfResult<(String, String)> {
         if !last.is_empty() {
             return Err(invalid("a task has predecessors or finalizes, not both"));
         }
-        // Not qualified: the root is looked for beside the finalizer, and a
-        // qualified name would not follow a clone or a rename of the schema.
+        // Not qualified: the root is looked for beside the finalizer, so a clone
+        // has nothing to rewrite.
         let _ = write!(last, " FINALIZE = {}", identifier(root)?);
     }
     if let Some(condition) = fields.text("condition")? {

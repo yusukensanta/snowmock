@@ -27,6 +27,7 @@
 - **Paths.** `v:a.b`, `v['a']` and `v[0]` read into a value, and `GET` and `GET_PATH` are the functions behind them. Keys are case-sensitive, indexes count from 0, and the result is a `VARIANT`, or NULL when the path leads nowhere.
 
 - **Constructors.** `ARRAY_CONSTRUCT` and `OBJECT_CONSTRUCT` build values from SQL ones, `ARRAY_AGG` collects a group into an array, and `TYPEOF` and the `IS_…` functions tell which kind a `VARIANT` holds.
+- **`ARRAY_CAT`, `ARRAY_COMPACT` and `ARRAY_TO_STRING`** don't wrap a value that isn't an array: they fail with `100098`, also for JSON `null`. A SQL NULL argument makes the result NULL first (recorded 2026-12-30, over constants and columns; up to v0.21.0 `ARRAY_COMPACT` wrapped the value, and all three gave NULL for JSON `null`).
 - **`ARRAY_INTERSECTION`** has each value as often as the array that has fewer of it. The order is that of the longer array, or of the second when both are as long, with SQL NULLs last; where equal values differ in type (`1` and `1.0::FLOAT`), the value is that array's (recorded 2026-12-30; versions up to v0.21.0 sorted the values).
 - **`FLATTEN`** is a table function that gives a row for each element of an array or attribute of an object, with the columns `SEQ`, `KEY`, `PATH`, `INDEX`, `VALUE` and `THIS`. With `RECURSIVE`, a scalar where it starts is one row too. After `LATERAL`, or in `TABLE(…)` beside another table, it reads that table's row.
 
@@ -104,6 +105,7 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
 - **A `DEFAULT` added to a table with rows.** `ALTER TABLE … ADD COLUMN v VARIANT DEFAULT …` works for a string, but reading the column in those rows fails with `SNOWMOCK-0001`. `DEFAULT TRUE` there, and a number or string for an `OBJECT` or `ARRAY`, fail with `002023`, where Snowflake adds the column (recorded 2026-12-26).
 - **String constants written as an expression.** Snowflake computes `'[1' || ']'` before it looks at the column, and reads the result as JSON in an `UPDATE`; here it is `002023`. A table with a string `DEFAULT` that its column can't have fails here only where the `DEFAULT` is used; on Snowflake every later statement on the table fails.
 - **No statistics.** A semi-structured column has no min/max, so nothing is pruned on it.
+- **`ARRAY_TO_STRING` of an array that holds a JSON `null`** is a string here, where the JSON `null` is empty; Snowflake fails with `100071` (recorded 2026-12-30, #1300).
 
 ## Not verified against Snowflake
 
@@ -112,7 +114,6 @@ What the sections above say was recorded on 2026-12-25 over the SQL API (the tex
 - [ ] `SELECT ARRAY_REPEAT(REPEAT('x', 1000000), 1000)`, more than the 128 MiB a value can have. snowmock: `SNOWMOCK-0001`.
 - [ ] A JSON file with U+00A0 between values or an octal escape such as `"\400"`. The parser follows what `PARSE_JSON` gives for each; `COPY INTO` with them isn't recorded.
 - [ ] `UPDATE t SET v = ?` with a string bound, the same with `$x`, `(?)` and `?::VARCHAR`. snowmock: reads the first two as JSON, like a constant, and fails with `002023` for the others.
-- [ ] `SELECT ARRAY_TO_STRING(ARRAY_CONSTRUCT(PARSE_JSON('null')), ',')`. snowmock: an empty string.
 - [ ] The messages of paths other than those in the test of `variant/path.rs`, such as `a['b]`, `a]` and `[1]x`.
 - [ ] `PARSE_JSON` of text with a vertical tab between tokens, `+abc`, `"\u` at the end of the text, and a raw line break after a word. snowmock follows the recorded pattern.
 - [ ] `SELECT v = CURRENT_DATE` where `v` holds a string that is no date. snowmock: `100071`.
