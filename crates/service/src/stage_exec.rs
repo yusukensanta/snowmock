@@ -42,7 +42,7 @@ use snowmock_sql::{
 use snowmock_storage::stage::{StageStore, StagedFile};
 use snowmock_storage::stage::{parquet_schema, read_parquet, read_parquet_values};
 
-pub(crate) use self::describe::{describe_stage, show_stages};
+pub(crate) use self::describe::{describe_stage, options as kept_options, show_stages};
 pub(crate) use self::external::check_stage_change;
 use self::header::Header;
 use self::on_error::{Failure, Job, OnError, Validation};

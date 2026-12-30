@@ -537,6 +537,43 @@ impl CreateMode {
     }
 }
 
+/// What a stage's definition puts before `STAGE` and after its name.
+fn stage_clauses(fields: &mut Fields, before: &mut &str, after: &mut String) -> SfResult<()> {
+    // `snowflake.core` sends the kind with every stage.
+    match fields.text("kind")?.as_deref() {
+        None | Some("PERMANENT") => {}
+        Some("TEMPORARY") => *before = "TEMPORARY ",
+        Some(other) => return Err(SfError::not_supported(format!("the kind {other}"))),
+    }
+    if let Some(url) = fields.text("url")?.filter(|url| !url.is_empty()) {
+        let _ = write!(after, " URL = {}", literal(&url));
+    }
+    // A fetched stage has it, so a client that makes one like it
+    // sends it.
+    if let Some(table) = fields.take("directory_table") {
+        let mut table = Fields::new(table)?;
+        let enable = table.flag("enable")?.unwrap_or(false);
+        let refresh = table.flag("auto_refresh")?.unwrap_or(false);
+        let on_create = table.flag("refresh_on_create")?.unwrap_or(true);
+        table.done()?;
+        // Nothing to say of a table that is as a stage has it anyway.
+        if enable || refresh || !on_create {
+            let word = |flag: bool| if flag { "TRUE" } else { "FALSE" };
+            let _ = write!(
+                after,
+                " DIRECTORY = (ENABLE = {} AUTO_REFRESH = {}",
+                word(enable),
+                word(refresh)
+            );
+            if !on_create {
+                after.push_str(" REFRESH_ON_CREATE = FALSE");
+            }
+            after.push(')');
+        }
+    }
+    Ok(())
+}
+
 /// The `CREATE` statement for `definition`, an object of `kind` below `above`.
 /// `query_kind` is the `kind` of the URL.
 fn statement(
@@ -608,17 +645,7 @@ fn statement(
         Kind::Procedure | Kind::Function => {
             return Err(SfError::not_supported("making a function or a procedure"));
         }
-        Kind::Stage => {
-            // `snowflake.core` sends the kind with every stage.
-            match fields.text("kind")?.as_deref() {
-                None | Some("PERMANENT") => {}
-                Some("TEMPORARY") => before = "TEMPORARY ",
-                Some(other) => return Err(SfError::not_supported(format!("the kind {other}"))),
-            }
-            if let Some(url) = fields.text("url")?.filter(|url| !url.is_empty()) {
-                let _ = write!(after, " URL = {}", literal(&url));
-            }
-        }
+        Kind::Stage => stage_clauses(&mut fields, &mut before, &mut after)?,
     }
     if let Some(comment) = fields.text("comment")? {
         let _ = write!(after, " COMMENT = {}", literal(&comment));
@@ -992,6 +1019,26 @@ mod tests {
             r"CREATE STAGE d.p.s URL = 's3://b/it''s/'"
         );
         assert!(sql(Kind::Stage, &["d", "p"], json!({"name": "s", "kind": "X"})).is_err());
+        let fetched = |enable: bool| {
+            json!({"name": "s", "directory_table": {"enable": enable, "refresh_on_create": true,
+                "auto_refresh": false, "notification_integration": null}})
+        };
+        assert_eq!(
+            sql(Kind::Stage, &["d", "p"], fetched(false)).unwrap(),
+            "CREATE STAGE d.p.s"
+        );
+        assert_eq!(
+            sql(Kind::Stage, &["d", "p"], fetched(true)).unwrap(),
+            "CREATE STAGE d.p.s DIRECTORY = (ENABLE = TRUE AUTO_REFRESH = FALSE)"
+        );
+        let later =
+            json!({"name": "s", "directory_table": {"enable": true, "refresh_on_create": false}});
+        assert_eq!(
+            sql(Kind::Stage, &["d", "p"], later).unwrap(),
+            "CREATE STAGE d.p.s DIRECTORY = (ENABLE = TRUE AUTO_REFRESH = FALSE REFRESH_ON_CREATE = FALSE)"
+        );
+        let queue = json!({"name": "s", "directory_table": {"aws_sns_topic": "t"}});
+        assert!(sql(Kind::Stage, &["d", "p"], queue).is_err());
     }
 
     #[test]
