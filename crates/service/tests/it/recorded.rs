@@ -337,6 +337,7 @@ recorded! {
     merge_clauses
     merge_duplicates
     merge_errors
+    lower_lengths
     merge_results
     merge_sources_and_casts
     minus
