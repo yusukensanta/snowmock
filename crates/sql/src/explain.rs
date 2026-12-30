@@ -1,16 +1,14 @@
 //! `EXPLAIN [ USING { TABULAR | JSON | TEXT } ] <statement>`.
 
+use crate::literals::Tokenizer;
 use snowmock_core::{SfError, SfResult};
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::Token;
 
 use crate::{Compiled, ExplainFormat};
 
 /// `None` for any other statement.
 pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
-    let tokens = Tokenizer::new(&SnowflakeDialect {}, sql)
-        .tokenize_with_location()
-        .ok()?;
+    let tokens = Tokenizer::new(sql).tokenize_with_location().ok()?;
     let mut words = tokens
         .iter()
         .filter(|t| !matches!(t.token, Token::Whitespace(_)));

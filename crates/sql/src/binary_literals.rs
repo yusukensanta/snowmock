@@ -2,9 +2,9 @@
 //! when it compiles a statement, whether or not it is ever computed (recorded
 //! 2026-12-28).
 
+use crate::literals::Tokenizer;
 use snowmock_core::{SfError, SfResult};
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Whitespace};
 
 use crate::generic::MODIFIERS;
 
@@ -82,9 +82,7 @@ fn made(words: &[String]) -> Option<&str> {
 }
 
 fn tokens(sql: &str) -> Option<Vec<TokenWithSpan>> {
-    Tokenizer::new(&SnowflakeDialect {}, sql)
-        .tokenize_with_location()
-        .ok()
+    Tokenizer::new(sql).tokenize_with_location().ok()
 }
 
 fn check(sql: &str, tokens: &[TokenWithSpan]) -> SfResult<()> {

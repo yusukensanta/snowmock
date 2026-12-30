@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::literals::Tokenizer;
 use snowmock_catalog::{ColumnDef, CreateMode, Identity, TableKind, sequence};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{
@@ -11,8 +12,7 @@ use sqlparser::ast::{
     RenameTableNameKind, SchemaName, SelectItem, SetExpr, SqlOption, Statement, TableConstraint,
     UnaryOperator, WrappedCollection,
 };
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::Token;
 
 use crate::key_options::{Kind, Written};
 use crate::names::{ObjName, canon, obj_name};
@@ -106,7 +106,7 @@ pub(crate) fn check_clone(sql: &str) -> SfResult<()> {
         return Ok(());
     }
     // What can't be read is the parser's error.
-    let Ok(tokens) = Tokenizer::new(&SnowflakeDialect {}, sql).tokenize() else {
+    let Ok(tokens) = Tokenizer::new(sql).tokenize() else {
         return Ok(());
     };
     let mut rest = tokens

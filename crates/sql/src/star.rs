@@ -7,6 +7,7 @@
 
 use std::ops::ControlFlow;
 
+use crate::literals::Tokenizer;
 use crate::walk::{Visit, VisitMut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
@@ -15,8 +16,7 @@ use sqlparser::ast::{
     TableFactor, TableWithJoins, UpdateTableFromKind, Visitor, VisitorMut,
     WildcardAdditionalOptions,
 };
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 /// Writes `{*}`, `{t.*}` and `{* EXCLUDE ...}` as `OBJECT_CONSTRUCT(...)`, which
 /// they stand for (recorded 2026-12-27). The added tokens stand where the braces
@@ -58,7 +58,7 @@ pub(crate) fn braced(tokens: &mut Vec<TokenWithSpan>) {
     places.sort_unstable();
     for (place, text) in places.into_iter().rev() {
         let span = tokens[place].span;
-        let Ok(added) = Tokenizer::new(&SnowflakeDialect {}, text).tokenize() else {
+        let Ok(added) = Tokenizer::new(text).tokenize() else {
             continue;
         };
         let added = added.into_iter().map(|token| TokenWithSpan { token, span });
