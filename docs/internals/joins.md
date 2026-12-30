@@ -59,6 +59,10 @@ The columns of some sources aren't known to `snowmock-sql` (a table function, fo
 
 `FROM t, VALUES (1), (2)` is a join with the two rows, without parentheses around them, as in `FROM VALUES …` and `JOIN VALUES …`. The parser reads `VALUES` behind a comma as a reserved word and ends the list, so `from_values.rs` puts the rows in parentheses in the tokens; the text of the statement stays as typed. A comma and a table can follow only where the rows have an alias: without one Snowflake has a syntax error, and so does snowmock (recorded 2026-12-30, #1460).
 
+### `TABLE <name>`
+
+`TABLE t` is a query: it answers as `SELECT * FROM t`, with the same columns and types, alone or wherever a query stands (parentheses, `WITH`, set operations, a view, `CREATE TABLE … AS`, `INSERT`, `RESULTSET`, the pipe operator). `ORDER BY`, `LIMIT` and a set operator can follow the name; `WHERE`, an alias and `SAMPLE` are syntax errors (recorded 2026-12-30, #1464). The parser reads it in few places, with names of at most two parts, so `table_query.rs` writes `SELECT * FROM` in the tokens; the text of the statement stays as typed, also in `GET_DDL`.
+
 ### The order of inner joins
 
 The engine takes a tree of inner, comma and cross joins apart and joins the inputs again (`eliminate_cross_join`): always the first one left that has an `=` with those before it, or else the first one left. Up to DataFusion 56.0.0 that lost conditions, and `snowmock-exec` (`join_order.rs`) has its own version of the rule (#361):

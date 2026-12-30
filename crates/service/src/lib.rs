@@ -77,6 +77,9 @@ mod sequences;
 mod session_format_tests;
 mod show_exec;
 mod stage_exec;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod table_query_tests;
 mod table_writes;
 mod task_rows;
 mod tasks;
