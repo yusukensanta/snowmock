@@ -355,6 +355,20 @@ fn null_compared_with_all_of_literals_is_false() {
     ] {
         assert_eq!(kept(filter), expected, "{filter}");
     }
-    let sql = "select (v > all (select column1 from values (1), (2)))::varchar from v where k = 3";
-    assert_eq!(run(&svc, &token, sql), "false");
+    // Written as a text over every row, the `NULL` one among them.
+    let sql = "create table c as select k, (v > all (select column1 from values (1), (2)))::varchar s from v";
+    svc.execute(&token, sql).ok().unwrap();
+    let sql = "select listagg(s, ',') within group (order by k)::varchar from c";
+    assert_eq!(run(&svc, &token, sql), "false,true,false");
+    for from in [
+        "(select null::int v)",
+        "(select null v)",
+        "(select column1 v from values (null), (null))",
+    ] {
+        let sql = format!(
+            "select coalesce((v > all (select column1 from values (1), (2)))::varchar, 'N') \
+             from {from} limit 1"
+        );
+        assert_eq!(run(&svc, &token, &sql), "N", "{from}");
+    }
 }

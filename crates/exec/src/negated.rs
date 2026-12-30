@@ -38,8 +38,9 @@ fn of_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
     if !matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Projection(_)) {
         return Ok(plan);
     }
+    let inputs: Vec<LogicalPlan> = plan.inputs().into_iter().cloned().collect();
     let names = NamePreserver::new(&plan);
-    plan.map_expressions(|expr| {
+    let changed = plan.map_expressions(|expr| {
         let name = names.save(&expr);
         let changed = expr.transform_up(|e| {
             let Expr::SetComparison(s) = &e else {
@@ -49,22 +50,61 @@ fn of_literals(plan: LogicalPlan) -> Result<LogicalPlan> {
             if s.quantifier != SetQuantifier::All
                 || s.expr.column_refs().is_empty()
                 || s.expr.is_volatile()
+                || inputs
+                    .first()
+                    .is_some_and(|input| constant_null(&s.expr, input))
                 || !s.subquery.outer_ref_columns.is_empty()
                 || !literals_without_null(&s.subquery.subquery, 0)
             {
                 return Ok(Transformed::no(e));
             }
-            let left = s.expr.as_ref().clone();
-            Ok(Transformed::yes(Expr::Case(Case::new(
-                None,
-                vec![(Box::new(left.is_null()), Box::new(lit(false)))],
-                Some(Box::new(e)),
-            ))))
+            // Not a `CASE`, whose result the engine can't always write as a text.
+            let present = s.expr.as_ref().clone().is_not_null();
+            Ok(Transformed::yes(present.and(e)))
         })?;
         Ok(changed.update_data(|e| name.restore(e)))
-    })?
-    .data
-    .recompute_schema()
+    })?;
+    if changed.transformed {
+        changed.data.recompute_schema()
+    } else {
+        Ok(changed.data)
+    }
+}
+
+/// Whether `expr`, over `input`, is a column that is `NULL` whatever the tables hold:
+/// that stays unknown, as a written `NULL` does (recorded 2026-12-30).
+fn constant_null(expr: &Expr, input: &LogicalPlan) -> bool {
+    let mut expr = expr;
+    while let Expr::Cast(c) = expr {
+        expr = &c.expr;
+    }
+    match expr {
+        Expr::Column(c) => input
+            .schema()
+            .maybe_index_of_column(c)
+            .is_some_and(|at| null_column(input, at)),
+        Expr::Alias(a) => constant_null(&a.expr, input),
+        Expr::Literal(value, _) => value.is_null(),
+        _ => false,
+    }
+}
+
+/// [`constant_null`] for column `at` of `plan`.
+fn null_column(plan: &LogicalPlan, at: usize) -> bool {
+    match plan {
+        LogicalPlan::Values(v) => v
+            .values
+            .iter()
+            .all(|row| row.get(at).is_some_and(|cell| constant_null(cell, plan))),
+        LogicalPlan::Projection(p) => p
+            .expr
+            .get(at)
+            .is_some_and(|expr| constant_null(expr, &p.input)),
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) => {
+            matches!(plan.inputs().as_slice(), [input] if null_column(input, at))
+        }
+        _ => false,
+    }
 }
 
 /// Whether column `at` of `plan` is that of a `VALUES` of two rows or more, all
