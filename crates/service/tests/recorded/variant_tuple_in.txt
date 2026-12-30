@@ -32,3 +32,10 @@ ERR 100071 22000 Failed to cast variant value 1 to DATE
 
 > SELECT k FROM ~t WHERE (v::INT, k) IN (SELECT v, k FROM ~t WHERE k IN (1, 5))
 ERR 100071 22000 Failed to cast variant value "x" to FIXED
+
+> WITH x AS (SELECT * FROM ~t)
+  SELECT 'cin' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM x AS o WHERE (v, k) IN (SELECT v, k FROM ~t AS i WHERE i.k <= o.k)
+  UNION ALL SELECT 'cnot' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM x AS o WHERE (v, k) NOT IN (SELECT v, k FROM ~t AS i WHERE i.k <> o.k)
+  UNION ALL SELECT 'cnotnull' AS t, LISTAGG(k, ',') WITHIN GROUP (ORDER BY k) AS r FROM x AS o WHERE (v, k) NOT IN (SELECT v, k + 0 FROM ~t AS i WHERE i.k >= o.k)
+  ORDER BY t
+[{"R":"1,2,3,5","T":"cin"},{"R":"1,2,3,4,5","T":"cnot"},{"R":"","T":"cnotnull"}]
