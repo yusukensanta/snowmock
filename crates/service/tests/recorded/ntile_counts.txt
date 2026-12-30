@@ -1,0 +1,69 @@
+> SELECT NTILE(2) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(2::NUMBER(1,0)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(IFF(TRUE,2,1)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(COALESCE(2,1)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(CASE WHEN TRUE THEN 2 END) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(GREATEST(1,2)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(2::NUMBER(38,0)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(1+1) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(2::NUMBER(3,1)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(2.0) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(2.5) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":2},{"R":3}]
+
+> SELECT NTILE(1.4) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":1}]
+
+> SELECT NTILE(2.5::NUMBER(3,1)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":2},{"R":3}]
+
+> SELECT NTILE('2') OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(2::FLOAT) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(ABS(-2)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+[{"R":1},{"R":1},{"R":2}]
+
+> SELECT NTILE(NULL) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+ERR 100050 22023 Invalid parameter value: 0. Reason: NTILE argument must be at least 1
+
+> SELECT NTILE(NULL::NUMBER) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+ERR 100050 22023 Invalid parameter value: 0. Reason: NTILE argument must be at least 1
+
+> SELECT NTILE(0) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+ERR 100050 22023 Invalid parameter value: 0. Reason: NTILE argument must be at least 1
+
+> SELECT NTILE(-1) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+ERR 100050 22023 Invalid parameter value: -1. Reason: NTILE argument must be at least 1
+
+> SELECT NTILE(IFF(TRUE,0,1)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+ERR 100050 22023 Invalid parameter value: 0. Reason: NTILE argument must be at least 1
+
+> SELECT NTILE(IFF(TRUE,-1,1)) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+ERR 100050 22023 Invalid parameter value: -1. Reason: NTILE argument must be at least 1
+
+> SELECT NTILE(9223372036854775808) OVER (ORDER BY n) R FROM VALUES (1),(2),(3) t(n) ORDER BY R
+ERR 100038 22018 Numeric value '9223372036854775808' is not recognized
+snowmock: [{"R":1},{"R":2},{"R":3}]

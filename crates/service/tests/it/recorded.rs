@@ -359,6 +359,7 @@ recorded! {
     syntax_refused
     system_typeof
     timestamp_tz_casts
+    ntile_counts
     try_cast_temporal
     conditional_lengths
     timestamp_tz_columns
