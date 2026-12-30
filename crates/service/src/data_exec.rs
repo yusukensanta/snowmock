@@ -1394,7 +1394,8 @@ impl CatalogExec<'_> {
     /// `003001` in `INFORMATION_SCHEMA`, `001010` for a type that a column of
     /// the list doesn't take, those of [`Self::define`]; whatever the query
     /// fails with.
-    pub(crate) fn create_table_as(&self, ctas: Compiled) -> SfResult<Output> {
+    #[allow(clippy::too_many_lines)] // one step after another, in Snowflake's order
+    pub(crate) fn create_table_as(&self, ctas: Compiled, check_only: bool) -> SfResult<Output> {
         let Compiled::CreateTableAs {
             name,
             mode,
@@ -1448,7 +1449,12 @@ impl CatalogExec<'_> {
             let _alone = sequence::hold();
             self.define(&mut table.clone(), constraints.clone())?;
         }
-        let (sql, tables) = self.prepared(&query)?;
+        // A description has no values for its binds, as that of a query.
+        let (sql, tables) = if check_only {
+            self.prepare(&self.described(&query)?, "SELECT", None)?
+        } else {
+            self.prepared(&query)?
+        };
         let constants = query.string_constants();
         drop(query);
         let planning = self.planning(stack_for(&sql, &tables));
@@ -1482,6 +1488,7 @@ impl CatalogExec<'_> {
             defines: has_types,
             lengths_of_query: !has_types,
             constants: if has_types { constants } else { Vec::new() },
+            plan_only: check_only,
             ..written_table(&target)
         };
         let planning = self.planning(stack_for(&sql, &tables));
@@ -1489,6 +1496,11 @@ impl CatalogExec<'_> {
         let inserted = self
             .engine
             .insert_as(target, positions, &sql, tables, time, planning)?;
+        if check_only {
+            let _alone = sequence::hold();
+            self.define(&mut table, constraints)?;
+            return Ok(Self::created(Created::AlreadyExisted, "Table", &full[2]));
+        }
         let parts = self.catalog_partitions(inserted.partitions);
         #[cfg(test)]
         replaced_tests::meanwhile(&table.name);
@@ -2063,6 +2075,7 @@ pub(crate) const CHANGE_ATTEMPTS: usize = 16;
 /// Snowflake's errors show it.
 fn written_table(input: &TableInput) -> Target {
     Target {
+        plan_only: false,
         table: input
             .name
             .iter()

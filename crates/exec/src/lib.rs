@@ -756,6 +756,13 @@ impl Engine {
             } else {
                 assign::check_types(pairs)?;
             }
+            if target.plan_only {
+                return Ok(Inserted {
+                    rows: 0,
+                    partitions: Vec::new(),
+                    scan: counter.stats(),
+                });
+            }
             let (schema, batches) = plan
                 .collect()
                 .await

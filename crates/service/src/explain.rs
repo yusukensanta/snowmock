@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use snowmock_catalog::CreateMode;
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use snowmock_exec::TableInput;
 use snowmock_sql::{
@@ -205,8 +206,67 @@ impl CatalogExec<'_> {
                 self.describe(show)?;
                 vec![Operator::new("Result", None)]
             }
+            create @ (Compiled::CreateTable { .. }
+            | Compiled::CreateTableAs { .. }
+            | Compiled::CreateTableLike { .. }
+            | Compiled::CreateTableClone { .. }) => self.plan_of_create(create)?,
+            Compiled::CopyGrants(create) => {
+                self.copy_grants = true;
+                self.plan_of(*create, describe)?
+            }
+            Compiled::WithOptions(create, options) => {
+                self.table_options = options;
+                self.plan_of(*create, describe)?
+            }
             _ => return Err(SfError::not_supported("EXPLAIN of this statement")),
         })
+    }
+
+    /// A `CREATE TABLE`: only one that reads a query has more than a `Result`
+    /// (recorded 2026-12-30). Over a table that `IF NOT EXISTS` keeps, not
+    /// even that one.
+    fn plan_of_create(&mut self, create: Compiled) -> SfResult<Vec<Operator>> {
+        let read = match &create {
+            Compiled::CreateTableAs {
+                name,
+                mode,
+                kind,
+                query,
+                ..
+            } => {
+                let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
+                let kept = *mode == CreateMode::IfNotExists
+                    && self.has_table_of(*kind, (&database, &schema, &name))?;
+                let account = self.facts.account.to_string();
+                let full = [account, database, schema, name].join(".");
+                (!kept).then(|| (full, query.clone()))
+            }
+            _ => None,
+        };
+        // What `COPY GRANTS` adds to the checks; `run` isn't reached here.
+        if self.copy_grants
+            && let Compiled::CreateTable { name, .. }
+            | Compiled::CreateTableAs { name, .. }
+            | Compiled::CreateTableLike { name, .. }
+            | Compiled::CreateTableClone { name, .. } = &create
+        {
+            let key = self.table_key(name)?;
+            self.one_object_of_that_name(&create, &key)?;
+        }
+        self.run_create_table(create, true)?;
+        let mut plan = vec![Operator::new("Result", None)];
+        if let Some((full, query)) = read {
+            let tables = self.described_with_tables(&query)?.1;
+            plan.push(Operator {
+                expression: Some(full),
+                ..Operator::new("CreateTableAsSelect", Some(0))
+            });
+            if tables.is_empty() {
+                plan.push(Operator::new("Generator", Some(1)));
+            }
+            plan.extend(tables.iter().map(|t| scan(t, 1)));
+        }
+        Ok(plan)
     }
 }
 

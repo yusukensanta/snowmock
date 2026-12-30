@@ -342,7 +342,11 @@ impl CatalogExec<'_> {
     /// Grants are looked up and written by name. Where a temporary and a
     /// permanent object would share it, that could be the wrong one's grants,
     /// so the statement is refused.
-    fn one_object_of_that_name(&self, create: &Compiled, key: &ObjectKey) -> SfResult<()> {
+    pub(crate) fn one_object_of_that_name(
+        &self,
+        create: &Compiled,
+        key: &ObjectKey,
+    ) -> SfResult<()> {
         let shared = match create {
             Compiled::CreateTable { kind, .. }
             | Compiled::CreateTableAs { kind, .. }
@@ -377,7 +381,7 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
-    fn table_key(&mut self, name: &ObjName) -> SfResult<ObjectKey> {
+    pub(crate) fn table_key(&mut self, name: &ObjName) -> SfResult<ObjectKey> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
         Ok(grant::table_key(&database, &schema, &name))
     }
