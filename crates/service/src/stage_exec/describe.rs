@@ -223,6 +223,7 @@ fn show_row(stage: &CatalogObject) -> Vec<Value> {
         })
     };
     let enabled = in_list(stage, "DIRECTORY", "ENABLE").map(|enabled| yes(enabled == "TRUE"));
+    let keyed = in_list(stage, "ENCRYPTION", "MASTER_KEY").map(|key| !key.is_empty());
     vec![
         Value::timestamp_ltz(stage.created_on),
         Value::text(&stage.key.name),
@@ -230,9 +231,7 @@ fn show_row(stage: &CatalogObject) -> Vec<Value> {
         Value::opt_text(stage.key.schema.clone()),
         Value::text(url.unwrap_or_default()),
         yes(property("CREDENTIALS").is_some()),
-        yes(in_list(stage, "ENCRYPTION", "MASTER_KEY")
-            .flatten()
-            .is_some()),
+        keyed.map_or(Value::Null, yes),
         Value::text(&stage.owner),
         Value::text(stage.comment.clone().unwrap_or_default()),
         Value::opt_text(region.map(str::to_string)),
