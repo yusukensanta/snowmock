@@ -135,7 +135,8 @@ fn parse_name(name: &str) -> Option<Vec<String>> {
 }
 
 /// The types of object that a schema's text has, tables aside.
-const WRITTEN: [&str; 8] = [
+const WRITTEN: [&str; 11] = [
+    "TAG",
     "SEQUENCE",
     "VIEW",
     "FILE FORMAT",
@@ -144,6 +145,8 @@ const WRITTEN: [&str; 8] = [
     "STREAM",
     "PIPE",
     "TASK",
+    typed::POLICIES[0],
+    typed::POLICIES[1],
 ];
 
 /// Snowflake's types of object that `GET_DDL` knows and snowmock can't write.
@@ -335,9 +338,9 @@ impl CatalogExec<'_> {
         Ok(header + &schemas.join("\n"))
     }
 
-    /// Its sequences, tables, views, file formats, functions, procedures,
-    /// streams, pipes and tasks, each by name, the temporary tables before the
-    /// others. A stage is no part of it.
+    /// Its tags, sequences, tables, views, file formats, functions, procedures,
+    /// streams, pipes, tasks and policies, each by name, the temporary tables before
+    /// the others and the policies of both kinds together. A stage is no part of it.
     fn schema_ddl(&mut self, database: &str, name: &str, full: bool) -> SfResult<String> {
         let shown = format!("{database}.{name}");
         let Some(schema) = self.store.schema(database, name)? else {
@@ -364,6 +367,12 @@ impl CatalogExec<'_> {
             ident(name)
         };
         let mut out = format!("create or replace {transient}schema {written}{comment};\n");
+        let mut tags = self.store.objects("TAG", Some(database), Some(name))?;
+        tags.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        for tag in &tags {
+            out.push('\n');
+            out.push_str(&tag_ddl(tag, full)?);
+        }
         let mut sequences = self.store.objects("SEQUENCE", Some(database), Some(name))?;
         sequences.sort_by(|a, b| a.key.name.cmp(&b.key.name));
         for sequence in &sequences {
@@ -420,6 +429,15 @@ impl CatalogExec<'_> {
                 out.push('\n');
                 out.push_str(&ddl);
             }
+        }
+        let mut policies = Vec::new();
+        for kind in typed::POLICIES {
+            policies.extend(self.store.objects(kind, Some(database), Some(name))?);
+        }
+        policies.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        for policy in &policies {
+            out.push('\n');
+            out.push_str(&policy_ddl(policy, full)?);
         }
         Ok(out)
     }

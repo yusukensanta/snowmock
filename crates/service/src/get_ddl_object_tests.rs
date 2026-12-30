@@ -626,3 +626,42 @@ fn describe_of_a_policy_after_set_body() {
     let (columns, _) = described(&s, "masking policy m");
     assert_eq!(columns, ["property", "value"]);
 }
+
+/// Recorded on 2026-12-30: tags first and policies last, those of both kinds together
+/// by name.
+#[test]
+fn a_schema_with_tags_and_policies() {
+    let s = session();
+    for sql in [
+        "create schema d.x",
+        "use schema d.x",
+        "create table t (a int)",
+        "create sequence sq",
+        "create tag z_tag allowed_values 'it''s' comment = 'c'",
+        "create tag a_tag",
+        "create view vw as select a from d.x.t",
+        "create file format ff type = 'csv'",
+        "create function fn() returns int as '1'",
+        "create task tk warehouse = w as select 1",
+        "create stream st on table d.x.t",
+        "create masking policy p_c as (v int) returns int -> v",
+        "create row access policy p_b as (v int) returns boolean -> v > 0",
+        "create masking policy p_a as (v varchar) returns varchar -> 'x' comment = 'pc'",
+    ] {
+        run(&s, sql);
+    }
+    let want = "create or replace schema X;\n\ncreate or replace tag A_TAG ;\ncreate or replace tag Z_TAG  allowed_values  'it''s' COMMENT='c'\n;\ncreate or replace sequence SQ start with 1 increment by 1 noorder;\ncreate or replace TABLE T (\n\tA NUMBER(38,0)\n);\ncreate or replace view VW(\n\tA\n) as select a from d.x.t;\nCREATE OR REPLACE FILE FORMAT FF\n\tTYPE = csv\n;\nCREATE OR REPLACE FUNCTION \"FN\"()\nRETURNS NUMBER(38,0)\nLANGUAGE SQL\nAS '1';\ncreate or replace stream ST on table T;\ncreate or replace task TK\n\twarehouse=W\n\tas select 1;\ncreate or replace masking policy P_A as (V VARCHAR) \nreturns VARCHAR ->\n'x'\nCOMMENT='pc'\n;\ncreate or replace row access policy P_B as (V NUMBER(38,0)) \nreturns BOOLEAN ->\nv > 0\n;\ncreate or replace masking policy P_C as (V NUMBER(38,0)) \nreturns NUMBER(38,0) ->\nv\n;";
+    check(&s, "'schema', 'x'", want);
+    let full = ddl(&s, "'schema', 'x', true").unwrap();
+    for name in [
+        "tag D.X.A_TAG ;",
+        "masking policy D.X.P_A as",
+        "row access policy D.X.P_B as",
+    ] {
+        assert!(full.contains(name), "{full}");
+    }
+    // One that can't be written makes the whole of it refused.
+    run(&s, "alter masking policy p_a set body -> 'y'");
+    let err = ddl(&s, "'schema', 'x'").unwrap_err();
+    assert_eq!(err.code, "SNOWMOCK-0001", "{err}");
+}
