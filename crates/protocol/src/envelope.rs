@@ -12,7 +12,7 @@ use snowmock_core::SfError;
 pub struct Envelope<T> {
     /// Endpoint-specific payload; error details when `success` is `false`.
     pub data: Option<T>,
-    /// Snowflake error code (`"002003"`) or a progress code such as `"333333"`.
+    /// Snowflake error code (`"002003"`) or a progress code such as `"333334"`.
     pub code: Option<String>,
     /// Human-readable message.
     pub message: Option<String>,
