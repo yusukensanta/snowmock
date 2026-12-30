@@ -693,6 +693,184 @@ pub fn statements(sql: &str) -> Vec<String> {
     out
 }
 
+/// One statement of a chain of the pipe operator, `->>`.
+#[derive(Debug, Clone)]
+pub struct Link {
+    /// Its text, as written.
+    text: String,
+    /// The line it begins on, the first is 1.
+    pub line: u64,
+    /// The character of that line it begins at, the first is 0.
+    pub position: u64,
+    /// Where `$n` stands for a result, in `text`, and `n`.
+    results: Vec<(std::ops::Range<usize>, usize)>,
+    /// The chain up to the link, blank but for its lines, so that a place in the
+    /// link is that of the chain.
+    before: String,
+}
+
+impl Link {
+    /// The link as far as its syntax goes, at its place in the chain.
+    #[must_use]
+    pub fn outline(&self) -> String {
+        let mut text = self.text.clone();
+        for (at, _) in &self.results {
+            // A name of the same length.
+            text.replace_range(at.start..=at.start, "_");
+        }
+        format!("{}{text}", self.before)
+    }
+
+    /// The statement to run, where `id` is the query id of the link so many before
+    /// this one; `None` if it has none for a `$n` of the link.
+    #[must_use]
+    pub fn statement<'a>(&self, id: impl Fn(usize) -> Option<&'a str>) -> Option<String> {
+        let mut text = self.text.clone();
+        for (at, back) in self.results.iter().rev() {
+            text.replace_range(at.clone(), &format!("TABLE(RESULT_SCAN('{}'))", id(*back)?));
+        }
+        Some(text)
+    }
+}
+
+/// The statements of the pipe operator that `sql` is; `None` if it is no chain.
+/// A block, and the statement that a task or an alert is created with, are not
+/// cut, and neither is a chain with an empty link: their own readers say what
+/// is wrong with them.
+#[must_use]
+pub fn pipe(sql: &str) -> Option<Vec<Link>> {
+    if !sql.contains("->>") {
+        return None;
+    }
+    let reader = Reader::new(sql).ok()?;
+    // `BEGIN ->>` begins a transaction, not a block.
+    let transaction = matches!(reader.tokens.get(1), Some(p) if p.token == Token::LongArrow);
+    if !transaction && is_block(sql) {
+        return None;
+    }
+    let mut links = Vec::new();
+    let (mut from, mut depth) = (0, 0_usize);
+    for (at, piece) in reader.tokens.iter().enumerate() {
+        match piece.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            // What a task or an alert runs is the rest of the text.
+            Token::LongArrow if depth == 0 && !keeps_statements(&reader.tokens[from..at]) => {
+                links.push(link(sql, &reader.tokens[from..at])?);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if links.is_empty() {
+        return None;
+    }
+    links.push(link(sql, &reader.tokens[from..])?);
+    Some(links)
+}
+
+/// The word that `piece` is, unless it is quoted.
+fn unquoted(piece: &Piece) -> Option<String> {
+    match &piece.token {
+        Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// Whether `tokens` begin a `CREATE [OR …] TASK` or `ALERT`.
+fn keeps_statements(tokens: &[Piece]) -> bool {
+    let mut words = tokens
+        .iter()
+        .map(|piece| unquoted(piece).unwrap_or_default());
+    words.next().as_deref() == Some("CREATE")
+        && words
+            .find(|word| !matches!(word.as_str(), "OR" | "REPLACE" | "ALTER"))
+            .is_some_and(|word| word == "TASK" || word == "ALERT")
+}
+
+fn link(sql: &str, tokens: &[Piece]) -> Option<Link> {
+    let (first, last) = (tokens.first()?, tokens.last()?);
+    let text = sql.get(first.start..last.end)?;
+    if is_block(text) {
+        return None;
+    }
+    let before = sql.get(..first.start)?;
+    Some(Link {
+        text: text.to_string(),
+        line: first.place.line,
+        position: first.place.position,
+        results: result_names(tokens, first.start),
+        before: before
+            .chars()
+            .map(|c| if c == '\n' { '\n' } else { ' ' })
+            .collect(),
+    })
+}
+
+/// Where `$n` stands where a table's name does: behind `FROM`, `JOIN` or `USING`
+/// of a query or a DML statement, and behind a `,` of its `FROM`. Elsewhere it
+/// is the column at that place.
+fn result_names(tokens: &[Piece], offset: usize) -> Vec<(std::ops::Range<usize>, usize)> {
+    /// What the brackets that are open hold.
+    #[derive(Clone, Copy, Default)]
+    struct Level {
+        query: bool,
+        tables: bool,
+    }
+    let mut levels = vec![Level::default()];
+    let mut found = Vec::new();
+    let (mut before, mut two_before) = (String::new(), String::new());
+    for piece in tokens {
+        let mut word = String::new();
+        match &piece.token {
+            // Brackets where a table's name can stand hold one as well.
+            Token::LParen
+                if matches!(before.as_str(), "FROM" | "JOIN" | ",")
+                    && levels.last().is_some_and(|level| level.tables) =>
+            {
+                levels.push(Level {
+                    query: true,
+                    tables: true,
+                });
+                continue;
+            }
+            Token::LParen => levels.push(Level::default()),
+            Token::RParen if levels.len() > 1 => {
+                levels.pop();
+            }
+            Token::Comma => word.push(','),
+            Token::Word(w) if w.quote_style.is_none() => word = w.value.to_ascii_uppercase(),
+            _ => {}
+        }
+        let Some(level) = levels.last_mut() else {
+            break;
+        };
+        match word.as_str() {
+            "SELECT" | "UPDATE" | "DELETE" | "MERGE" => {
+                (level.query, level.tables) = (true, false);
+            }
+            // Not of `IS DISTINCT FROM`.
+            "FROM" if before != "DISTINCT" => level.tables = level.query,
+            "JOIN" | "USING" => level.tables = level.query,
+            // Not `ON`: more tables can follow a join's condition.
+            "WHERE" | "GROUP" | "HAVING" | "QUALIFY" | "ORDER" | "LIMIT" | "SET" | "UNION"
+            | "EXCEPT" | "MINUS" | "INTERSECT" | "WHEN" => level.tables = false,
+            _ => {}
+        }
+        if let Token::Placeholder(name) = &piece.token
+            && level.tables
+            && (matches!(before.as_str(), "JOIN" | "USING" | ",")
+                || before == "FROM" && two_before != "DISTINCT")
+            && let Some(back) = name.strip_prefix('$').and_then(|n| n.parse().ok())
+            && back > 0
+        {
+            found.push((piece.start - offset..piece.end - offset, back));
+        }
+        two_before = std::mem::replace(&mut before, word);
+    }
+    found
+}
+
 /// Whether `sql` is a `CALL` with a `WITH` before it.
 #[must_use]
 pub fn is_with_call(sql: &str) -> bool {

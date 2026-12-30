@@ -1537,7 +1537,7 @@ impl Service {
             .and_then(|()| {
                 self.start_timeout(session, &admitted.cancel);
                 let done = match parts(session, sql, mode) {
-                    Ok(None) => self.run_in(session, turn, sql, binds, staged_at, mode),
+                    Ok(None) => self.run_chain(session, turn, sql, binds, staged_at, mode),
                     Ok(Some(parts)) => {
                         // Each takes the turn that it needs itself.
                         drop(turn);
@@ -1588,7 +1588,7 @@ impl Service {
         }
         let mut statements = Vec::with_capacity(parts.len());
         let ran = parts.iter().try_for_each(|part| {
-            let out = self.run_in(session, None, part, binds, None, Mode::Execute)?;
+            let out = self.run_chain(session, None, part, binds, None, Mode::Execute)?;
             statements.push((out.query_id, out.kind));
             Ok::<(), QueryError>(())
         });
@@ -1626,6 +1626,97 @@ impl Service {
         });
         self.keep_parent(session, &done);
         done
+    }
+
+    /// Runs a statement, or one after the other those that the pipe operator
+    /// `->>` chains, each a statement of the session with a query id of its own.
+    /// The last one has the request's, and its answer is the request's. The first
+    /// that fails ends the chain; what those before it did stays.
+    fn run_chain(
+        &self,
+        session: &mut Session,
+        turn: Option<Turn<'static>>,
+        sql: &str,
+        binds: &BTreeMap<usize, Bind>,
+        staged_at: Option<&str>,
+        mode: Mode,
+    ) -> Result<QueryOutcome, QueryError> {
+        let Some(links) = snowmock_sql::script::pipe(sql) else {
+            return self.run_in(session, turn, sql, binds, staged_at, mode);
+        };
+        // Each takes the turn that it needs itself.
+        drop(turn);
+        let refused = if mode == Mode::Describe || !binds.is_empty() || staged_at.is_some() {
+            Some(SfError::not_supported(
+                "the pipe operator with bind variables, or only described",
+            ))
+        } else {
+            // Nothing runs for a chain with wrong syntax.
+            links.iter().find_map(|link| self.check_link(link).err())
+        };
+        if let Some(error) = refused {
+            return Err(self.failed_early(session, error, mode));
+        }
+        let own = session.next_id.take().unwrap_or_else(new_query_id);
+        let mut ran: Vec<String> = Vec::with_capacity(links.len());
+        for (at, link) in links.iter().enumerate() {
+            let statement =
+                link.statement(|back| at.checked_sub(back).map(|before| ran[before].as_str()));
+            if at + 1 == links.len() {
+                session.next_id = Some(own.clone());
+            }
+            let done = if let Some(statement) = statement {
+                (self.run_in(session, None, &statement, binds, None, mode))
+                    .map_err(|failed| failed.error)
+            } else {
+                // It counts as a statement, though nothing of it runs.
+                let none = SfError::new("000709", "02000", "Statement null not found");
+                Err(self.failed_early(session, none, mode).error)
+            };
+            match done {
+                Ok(out) if at + 1 == links.len() => return Ok(out),
+                Ok(out) => ran.push(out.query_id),
+                Err(mut error) => {
+                    error.message = format!(
+                        "Uncaught exception of type 'STATEMENT_ERROR' on line {} at position {} : {}",
+                        link.line, link.position, error.message
+                    );
+                    let failed = Err(QueryError {
+                        error: error.clone(),
+                        query_id: Some(own.clone()),
+                        after_others: at > 0,
+                    });
+                    session.next_id = None;
+                    self.keep_parent(session, &failed);
+                    return failed;
+                }
+            }
+        }
+        Err(self.failed_early(session, SfError::internal("an empty chain"), mode))
+    }
+
+    /// Fails for a link of the pipe operator that can't be read, or that moves
+    /// files.
+    fn check_link(&self, link: &snowmock_sql::script::Link) -> SfResult<()> {
+        let outline = link.outline();
+        if matches!(
+            snowmock_sql::first_word(&outline).as_deref(),
+            Some("PUT" | "GET")
+        ) {
+            return Err(SfError::not_supported("PUT or GET with the pipe operator"));
+        }
+        // `compile` doesn't read a procedure that a `WITH` declares.
+        if snowmock_sql::script::is_with_call(&outline) {
+            return Ok(());
+        }
+        let outline = self.redacted(&outline);
+        let read = on_stack(stack_size(&outline), || {
+            snowmock_sql::compile(&outline).map(|_| ())
+        })?;
+        match read {
+            Err(error) if error.code == "001003" => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Keeps the answer of a request of several statements, whose status and result a

@@ -45,6 +45,12 @@ With `MULTI_STATEMENT_COUNT` other than 1, from the request (`num_statements` of
 
 snowmock cuts the text where a statement ends (`snowmock-sql`, `script::statements`: not in a string, a comment or the body of a block) and runs the parts in the request's one turn, one after the other, each as a statement of its own: with a query id, a result for `RESULT_SCAN` and, outside an explicit transaction, committed on its own (#1366). The request's timeout is for all of them together.
 
+## The pipe operator
+
+`->>` [chains statements](https://docs.snowflake.com/en/sql-reference/operators-flow) in one request: `$1` where a table's name stands is the result of the statement before, `$2` of the one before that. Recorded 2026-12-30 (#1404): each is a statement of its own in the query history, what ran before a failure stays, wrong syntax anywhere runs nothing, and a statement that fails gives its own code with `Uncaught exception of type 'STATEMENT_ERROR' on line L at position P : …`, where the statement begins. A `$n` further back than the chain goes is `000709`.
+
+snowmock cuts the text at `->>` (`snowmock-sql`, `script::pipe`), puts `TABLE(RESULT_SCAN('<id>'))` where a `$n` stands for a table, and runs one statement after the other; the last has the request's query id. So the limits of `RESULT_SCAN` below hold for each result that is read, and the query history shows that call where `$n` was written.
+
 ## A request that is sent again
 
 A driver that got no answer sends its request again, with the same `requestId` and `retryCount` (the SQL API: `retry=true`); Snowflake doesn't run a statement that has run already ([SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests)). Recorded 2026-12-30 with the Python connector 4.8.1 (`driver.py --part slow`): an `INSERT` sent three times with one `requestId`, once, then with the retry mark, then without it, leaves one row and each answer is the first one; one sent again with the mark while the first runs is held until that has ended and gets its answer.
@@ -53,6 +59,7 @@ snowmock remembers the `requestId`s of the latest 10,000 requests, counted over 
 
 ## Differences
 
+- **The pipe operator** is not taken in a block, in the text of `EXECUTE IMMEDIATE`, with bind variables, only described, or with a `PUT` or a `GET` (the first two are `001003`), and a `//` or `/*` in the path of a stage hides a `->>` behind it. `$0`, and `$1` in a statement without `->>`, are `001003`, where Snowflake says `001013`. Two `$n` in one `FROM` without aliases are a duplicate alias of `RESULT_SCAN`, not `RESULT_SCAN_PIPE`.
 - **The result of a statement that was answered as in progress**, fetched by its id while its answer is kept, is that answer: with the session's settings as they were then, and for a `PUT` or a `GET` the transfer again. A driver that fetches it by id while it still runs is told that it does.
 - **A request without the retry mark** that has another statement or other binds than the latest one that ran under its `requestId`, or follows one that failed, runs (unless the one it follows had the mark: then the two are taken to have arrived in the wrong order). None of the two is recorded, and neither is a resend without the mark while the first still runs, which waits for it here.
 - **A request that is sent again** after 10,000 later requests, or after its session was closed, runs again.

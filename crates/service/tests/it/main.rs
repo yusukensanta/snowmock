@@ -68,6 +68,7 @@ mod one_name;
 mod order_by_alias;
 mod parse_ip;
 mod percentile_over;
+mod pipe;
 mod pivot_names;
 mod qualify;
 mod recorded;
