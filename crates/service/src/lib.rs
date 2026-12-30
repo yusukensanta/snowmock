@@ -95,6 +95,8 @@ mod table_query_tests;
 mod table_writes;
 mod tag_rows;
 #[cfg(test)]
+mod task_clause_tests;
+#[cfg(test)]
 mod task_finalize_tests;
 mod task_rows;
 mod tasks;

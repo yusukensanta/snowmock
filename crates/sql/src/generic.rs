@@ -1190,6 +1190,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             }
         });
         if ty.name == "TASK" {
+            task::check_create(c.clone())?;
             check_block(definition.as_deref())?;
         } else if ty.name == "TAG" {
             alter_text::check_multi_value(properties.get("MULTI_VALUE").map(String::as_str))?;
