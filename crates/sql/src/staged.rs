@@ -567,7 +567,11 @@ fn joined(tables: &TableWithJoins, sources: &[Source]) -> Option<Vec<Shown>> {
             continue;
         }
         let name = &shown[at].name;
-        let alone = shown.iter().filter(|c| !c.hidden && c.name == *name).count() == 1;
+        let alone = shown
+            .iter()
+            .filter(|c| !c.hidden && c.name == *name)
+            .count()
+            == 1;
         if alone {
             shown[at].source = None;
         } else if merged.contains(name) || shown[at].source.is_none() {
