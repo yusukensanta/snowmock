@@ -905,6 +905,10 @@ mod tests {
             // Recorded 2026-12-23 (#255).
             ("alter session set query_tag = 'x'", 0x4100),
             ("alter session unset query_tag", 0x4100),
+            // Recorded 2026-12-30: a role has ids of its own for these.
+            ("alter role r rename to r2", 0x640B),
+            ("drop role r2", 0x6305),
+            ("drop role if exists r2", 0x6305),
         ] {
             let res = sql(&app, &token, text).await;
             assert_eq!(res["data"]["statementTypeId"], id, "{text}: {res}");

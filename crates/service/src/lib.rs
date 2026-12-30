@@ -418,6 +418,10 @@ pub enum StatementKind {
     CreateTable,
     /// `CREATE ROLE`.
     CreateRole,
+    /// `ALTER ROLE ... RENAME TO`.
+    RenameRole,
+    /// `DROP ROLE`.
+    DropRole,
     /// `CREATE VIEW` (secure or not).
     CreateView,
     /// `CREATE` of any other object type (schema, warehouse, ...).
@@ -524,10 +528,16 @@ impl StatementKind {
             {
                 Self::AlterTableRenameColumn
             }
+            Compiled::AlterObject {
+                ty,
+                action: snowmock_sql::ObjectAlter::RenameTo(_),
+                ..
+            } if ty.name == "ROLE" => Self::RenameRole,
             Compiled::AlterTable { .. }
             | Compiled::AlterObject { .. }
             | Compiled::CommentContainer { .. }
             | Compiled::SetRetention { .. } => Self::AlterOther,
+            Compiled::DropObject { ty, .. } if ty.name == "ROLE" => Self::DropRole,
             Compiled::Drop { .. } | Compiled::DropObject { .. } => Self::Drop,
             Compiled::UndropObject { .. }
             | Compiled::UndropTable(_)

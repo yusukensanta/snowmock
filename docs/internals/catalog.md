@@ -65,10 +65,12 @@ References: [CREATE DATABASE](https://docs.snowflake.com/en/sql-reference/sql/cr
    | `ALTER TABLE ... ADD COLUMN` | `0x6202` | recorded |
    | `ALTER TABLE ... DROP COLUMN` | `0x6203` | recorded |
    | Other `ALTER` (table rename, mixed table changes, other types) | `0x6200` | recorded for `ALTER WAREHOUSE`/`ALTER DATABASE ... SET` |
-   | `DROP` (any type) | `0x6300` | recorded for TABLE, DATABASE, SCHEMA and VIEW |
+   | `DROP` (any type but a role) | `0x6300` | recorded for TABLE, DATABASE, SCHEMA and VIEW |
+   | `DROP ROLE` | `0x6305` | recorded |
+   | `ALTER ROLE ... RENAME TO` | `0x640B` | recorded |
    | `UNDROP` (any type) | `0x6800` | recorded for TABLE and SCHEMA |
 
-   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, DROP, UNDROP), the other variants get it too. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `GRANT` and `REVOKE` report the ids recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`; [grants](grants.md)). `BEGIN` (`0x5400`), `ALTER TABLE ... RENAME COLUMN` reports its recorded id (`0x6402`). `MERGE` (`0x3400`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`.
+   Recordings: Python connector 5.4.0 against Snowflake, tables in #36 and #116. Where every recorded variant of a statement shares one id (USE, SHOW, DESCRIBE, UNDROP, and DROP apart from a role), the other variants get it too; what Snowflake reports for `DROP DATABASE ROLE` or for renaming one is not recorded. CREATE and ALTER ids vary with the object type or the action, so variants snowmock does not tell apart get the value recorded for most types (`0x6100`, `0x6200`); some unrecorded ones (a materialized view, a database role) may differ on Snowflake. `UPDATE` (`0x3200`), `DELETE` (`0x3300`) and `TRUNCATE TABLE` (`0x6210`) report their recorded ids ([micro-partitions](micro-partitions.md#update-delete-and-truncate)). `GRANT` and `REVOKE` report the ids recorded for `GRANT ROLE` and `REVOKE ROLE` (`0x6600`, `0x6700`; [grants](grants.md)). `BEGIN` (`0x5400`), `ALTER TABLE ... RENAME COLUMN` reports its recorded id (`0x6402`). `MERGE` (`0x3400`) and `SET`/`UNSET` of a variable (`0x6901`/`0x6902`) were recorded too, and their constants are in `snowmock-protocol`.
 
 ## `DATA_RETENTION_TIME_IN_DAYS`
 
