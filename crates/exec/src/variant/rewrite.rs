@@ -90,6 +90,7 @@ fn ours(name: &str) -> bool {
         || as_number::is_ours(name)
         || name == url::NAME
         || name == ip::NAME
+        || name == crate::bitmap_ops::TO_ARRAY
         || gives_lists(name)
         || crate::regexp::gives_array(name)
         || matches!(name, compare::KEY | compare::COUNT_KEY)

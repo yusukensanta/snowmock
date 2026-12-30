@@ -26,6 +26,7 @@ mod assign;
 mod average;
 mod bit_funcs;
 mod bitmap;
+mod bitmap_ops;
 mod bitwise;
 mod block_function;
 mod bool_funcs;
@@ -1220,6 +1221,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([collation::function()])
         .chain(bitwise::functions())
         .chain(bit_funcs::functions())
+        .chain(bitmap_ops::functions())
         .chain([bitmap::count(), hash::function()])
         .chain(compress::functions())
         .chain([width_bucket::function(), unpivot::function()])
