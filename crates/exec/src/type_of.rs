@@ -3,8 +3,8 @@
 //! Snowflake writes behind the type how it stores the values, as in
 //! `NUMBER(10,2)[SB2]`, and for a number that depends on the values it holds.
 //! snowmock stores nothing the way Snowflake does, so it writes that only where
-//! every value of the type is stored in one way there: `[LOB]` and `[DOUBLE]`
-//! (recorded 2026-12-27).
+//! the type decides it there: `[LOB]` and `[DOUBLE]` (recorded 2026-12-27), and
+//! the `[SBn]` of dates, times and timestamps (recorded 2026-12-30).
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::ScalarValue;
@@ -104,6 +104,13 @@ fn named(field: &Field) -> Result<String> {
         | SfType::Variant
         | SfType::Object
         | SfType::Array => format!("{ty}[LOB]"),
+        // By the type and its scale alone, whatever the values (recorded 2026-12-30, #1362).
+        SfType::Date => format!("{ty}[SB4]"),
+        SfType::Time { scale } => format!("{ty}[SB{}]", if scale < 5 { 4 } else { 8 }),
+        SfType::TimestampNtz { scale } | SfType::TimestampLtz { scale } => {
+            format!("{ty}[SB{}]", if scale < 8 { 8 } else { 16 })
+        }
+        SfType::TimestampTz { scale } => format!("{ty}[SB{}]", if scale < 4 { 8 } else { 16 }),
         _ => ty.to_string(),
     })
 }
