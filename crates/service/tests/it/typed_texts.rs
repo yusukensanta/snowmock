@@ -258,6 +258,8 @@ fn a_case_of_three_kinds_is_read_from_the_right() {
     for sql in [
         "select decode(3, 1, 1, 2, true, '2')",
         "select case 3 when 1 then 1 when 2 then true else '2' end",
+        "select case parse_json('1') when 9 then '2' when 8 then true else 1 end",
+        "select decode(to_variant(random()), 1, '2', 2, true, 1)",
         "select decode(uniform(3, 3, random()), 1, 1, 2, true, '2')",
     ] {
         assert_eq!(run(&svc, &token, sql), "SNOWMOCK-0001", "{sql}");
