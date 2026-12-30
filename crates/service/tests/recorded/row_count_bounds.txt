@@ -82,3 +82,5 @@ Invalid row count '4611686018427387904' in limit clause
 > SELECT 1 OFFSET 4611686018427387904
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 35 unexpected '<EOF>'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error unexpected '<EOF>'.
