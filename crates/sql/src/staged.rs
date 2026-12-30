@@ -27,8 +27,8 @@ use sqlparser::tokenizer::Span;
 use crate::ctes::Ctes;
 use crate::names::{ObjName, canon};
 use crate::query::{
-    ColumnsOf, SqlQuery, column_ref, engine_tree, known_columns, names_of_both, number_repeats,
-    parts,
+    ColumnsOf, SqlQuery, column_name, column_ref, engine_tree, known_columns, names_of_both,
+    number_repeats, parts, repeat_name,
 };
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
@@ -445,6 +445,51 @@ struct Shown {
     /// A key of one side of an outer join, which `*` leaves out: only its
     /// source reads it.
     hidden: bool,
+}
+
+/// What [`nth_of`] puts after the first of repeated columns: the control
+/// character of `REPEAT` twice, which no name that someone writes has.
+const FIRST: &str = "\u{1f}\u{1f}";
+
+/// The engine name that `$n`, written `name`, reads of a source with `names`;
+/// `None` where a column has that name, or there is no `n`th one. Where the
+/// source has its column's name more than once, the place says which is meant,
+/// so the reference is not ambiguous (recorded 2026-12-30, #743): a repeat is
+/// read by its engine name, and the first one by its name with [`FIRST`], which
+/// [`unmark_places`] takes off after the check for ambiguous names.
+fn nth_of(names: &[String], n: usize, name: &String) -> Option<String> {
+    if names.contains(name) {
+        return None;
+    }
+    let nth = names.get(n.checked_sub(1)?)?;
+    let shown = column_name(nth);
+    let same = |name: &&String| column_name(name) == shown;
+    if names.iter().filter(same).count() < 2 {
+        return Some(nth.clone());
+    }
+    let count = names.iter().take(n).filter(same).count();
+    Some(match count {
+        1 => format!("{shown}{FIRST}"),
+        _ => repeat_name(shown.to_string(), count),
+    })
+}
+
+/// Gives the first of repeated columns, which [`nth_of`] marked, its engine
+/// name back.
+pub(crate) fn unmark_places(query: &mut Query) {
+    let unmark = |id: &mut Ident| {
+        if let Some(name) = id.value.strip_suffix(FIRST) {
+            id.value = name.to_string();
+        }
+    };
+    let _ = crate::walk::visit_expressions_mut(query, |expr| {
+        match expr {
+            Expr::Identifier(id) => unmark(id),
+            Expr::CompoundIdentifier(ids) => ids.iter_mut().for_each(unmark),
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// The columns that `$n` counts over the joins of `tables`, whose sources are
@@ -1333,9 +1378,9 @@ impl Resolver<'_> {
                     // `$01` is `$1`, unless a source has a column of that name.
                     field.map_or_else(|| name.value.clone(), |n| format!("${n}"))
                 }
-                Columns::Known(names) => match field.and_then(|n| names.get(n.checked_sub(1)?)) {
-                    Some(nth) if !names.contains(&name.value) => nth.clone(),
-                    _ => return Ok(None),
+                Columns::Known(names) => match field.and_then(|n| nth_of(names, n, &name.value)) {
+                    Some(nth) => nth,
+                    None => return Ok(None),
                 },
                 Columns::Unknown => return Ok(None),
             };
