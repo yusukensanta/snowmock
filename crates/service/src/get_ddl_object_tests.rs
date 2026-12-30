@@ -596,3 +596,33 @@ fn a_policy_that_is_not_there_or_cant_be_written() {
         assert_eq!(err.code, "SNOWMOCK-0001", "{name}: {err}");
     }
 }
+
+/// The statement that asks is short, and the text that it reads is not.
+#[test]
+fn a_policy_with_a_long_body() {
+    let s = session();
+    let body = vec!["v"; 200_000].join(" || ");
+    run(
+        &s,
+        &format!("create masking policy m as (v varchar) returns varchar -> {body}"),
+    );
+    let text = ddl(&s, "'policy', 'm'").unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "create or replace masking policy M as (V VARCHAR) \nreturns VARCHAR ->\n{body}\n;"
+        )
+    );
+    let (_, row) = described(&s, "masking policy m");
+    assert_eq!(row[3], Value::Text(body));
+}
+
+/// Its text is not what Snowflake has, so `DESCRIBE` answers as v0.22.0 did.
+#[test]
+fn describe_of_a_policy_after_set_body() {
+    let s = session();
+    run(&s, "create masking policy m as (v int) returns int -> v");
+    run(&s, "alter masking policy m set body -> v + 1");
+    let (columns, _) = described(&s, "masking policy m");
+    assert_eq!(columns, ["property", "value"]);
+}
