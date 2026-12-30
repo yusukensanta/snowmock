@@ -30,6 +30,7 @@ mod bitwise;
 mod block_function;
 mod bool_funcs;
 mod boolean_casts;
+mod boolean_numbers;
 mod boolean_text;
 mod branches;
 mod by_row;
@@ -1583,6 +1584,7 @@ fn passes(
         .and_then(as_text::byte_lengths)
         .and_then(boolean_casts::rewrite)
         .and_then(boolean_text::rewrite)
+        .and_then(boolean_numbers::rewrite)
         .and_then(|p| {
             // Before the next step, which can add the engine's implied casts.
             comparisons::check(&p)?;

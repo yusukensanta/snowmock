@@ -26,7 +26,10 @@ use crate::to_boolean;
 /// writes it in a form that it asks about.
 pub(crate) fn about(error: &DataFusionError) -> bool {
     let text = error.to_string();
-    text.contains("DISTINCT FROM") && text.contains("Boolean") && text.contains("Utf8")
+    let compared = ["Utf8", "Int", "Float", "Decimal128"];
+    text.contains("DISTINCT FROM")
+        && text.contains("Boolean")
+        && compared.iter().any(|ty| text.contains(ty))
 }
 
 /// `value`, of the type `to`, as `first`, the type that decides, reads it;
