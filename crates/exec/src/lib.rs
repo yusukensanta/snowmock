@@ -106,6 +106,7 @@ mod mixed_texts;
 mod names;
 mod nan;
 mod negated;
+mod not_in;
 mod now;
 mod null_args;
 mod number_format;
@@ -1616,6 +1617,7 @@ fn passes(
         .and_then(|p| stamp_guard::range_keys(tz_compare::rewrite(p)?))
         .and_then(|p| date_compare::rewrite(p, &time.time_zone))
         .and_then(|p| ltz::rewrite(p, &as_text::Rule::new(time), types))
+        .and_then(not_in::rewrite)
         .and_then(format_funcs::with_fractions)
         .and_then(|p| as_text::exact_cells(p, columns, types, &time.formats))
         .and_then(|p| as_text::Rule::new(time).write_texts(p))

@@ -366,6 +366,7 @@ recorded! {
     star_arguments
     subquery_in_branch
     subquery_joins
+    not_in_nulls
     top
     ungrouped_columns
     union_by_name

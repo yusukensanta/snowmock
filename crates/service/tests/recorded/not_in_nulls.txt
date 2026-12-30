@@ -1,0 +1,99 @@
+> CREATE TABLE ~o (id INT, a INT, b INT)
+ok
+
+> INSERT INTO ~o VALUES (1,1,1),(2,NULL,2),(3,3,NULL),(4,NULL,NULL),(5,5,5)
+[{"#rows inserted":5}]
+
+> CREATE TABLE ~l (c VARCHAR, a INT, b INT)
+ok
+
+> INSERT INTO ~l VALUES ('one',1,1),('nullfirst',NULL,2),('nullsecond',1,NULL),('both',NULL,NULL),('far',9,9),('farnull',9,NULL)
+[{"#rows inserted":6}]
+
+> SELECT 'one' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'one')
+  UNION ALL SELECT 'nullfirst' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'nullfirst')
+  UNION ALL SELECT 'nullsecond' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'nullsecond')
+  UNION ALL SELECT 'both' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'both')
+  UNION ALL SELECT 'far' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'far')
+  UNION ALL SELECT 'farnull' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'farnull')
+  UNION ALL SELECT 'none' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'none')
+  ORDER BY t
+[{"R":"","T":"both"},{"R":"1,5","T":"far"},{"R":"","T":"farnull"},{"R":"1,2,3,4,5","T":"none"},{"R":"","T":"nullfirst"},{"R":"","T":"nullsecond"},{"R":"5","T":"one"}]
+
+> SELECT 'in' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) IN (SELECT a, b FROM ~l)
+  UNION ALL SELECT 'corr' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l AS l WHERE l.a = o.a OR l.c = 'nullfirst' AND o.id = 1)
+  UNION ALL SELECT 'corr_empty' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a, b) NOT IN (SELECT a, b FROM ~l AS l WHERE l.a = o.id + 100)
+  UNION ALL SELECT 'expression' AS t, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~o o WHERE (a + 0, b) NOT IN (SELECT a, b + 0 FROM ~l WHERE c = 'one')
+  ORDER BY t
+[{"R":"2,3,4,5","T":"corr"},{"R":"1,2,3,4,5","T":"corr_empty"},{"R":"5","T":"expression"},{"R":"1","T":"in"}]
+
+> SELECT id FROM ~o o WHERE ((SELECT MAX(a) FROM ~l AS l WHERE l.b = o.b), b) NOT IN (SELECT a, b FROM ~l WHERE c = 'far') ORDER BY id
+[{"ID":1},{"ID":2},{"ID":5}]
+
+> DELETE FROM ~o WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'one')
+[{"#rows deleted":1}]
+
+> SELECT id FROM ~o ORDER BY id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
+
+> UPDATE ~o SET b = 0 WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'nullfirst')
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> UPDATE ~o SET b = 0 WHERE (a, b) NOT IN (SELECT a, b FROM ~l WHERE c = 'far')
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> SELECT id, b FROM ~o ORDER BY id
+[{"B":0,"ID":1},{"B":2,"ID":2},{"B":null,"ID":3},{"B":null,"ID":4}]
+
+> CREATE TABLE ~nt (id INT, a INT, b INT)
+ok
+
+> INSERT INTO ~nt VALUES (1,1,1),(2,1,NULL),(3,NULL,NULL),(4,5,6)
+[{"#rows inserted":4}]
+
+> CREATE TABLE ~nn (c INT, d INT)
+ok
+
+> INSERT INTO ~nn VALUES (1,1),(NULL,8)
+[{"#rows inserted":2}]
+
+> SELECT 'a' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b) NOT IN (SELECT c, d FROM ~nn)
+  UNION ALL SELECT 'b' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b) NOT IN (SELECT c, d FROM ~nn WHERE c IS NULL)
+  UNION ALL SELECT 'c' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b) NOT IN (SELECT c, d FROM ~nn WHERE d = 1)
+  UNION ALL SELECT 'd' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM ~nt WHERE (a, b, id) NOT IN (SELECT c, d, 9 FROM ~nn)
+  ORDER BY k
+[{"K":"a","R":""},{"K":"b","R":""},{"K":"c","R":"4"},{"K":"d","R":""}]
+
+> SELECT id FROM ~nt AS t WHERE (a, b) NOT IN (SELECT c, d FROM ~nn AS n WHERE n.d >= t.id OR t.id = 4) ORDER BY id
+[{"ID":4}]
+
+> CREATE TABLE ~cq (g VARCHAR, c INT, d INT)
+ok
+
+> INSERT INTO ~cq VALUES ('nullc',NULL,8),('nulld',8,NULL),('both',NULL,NULL),('same_c',5,NULL),('same_d',NULL,6),('other',1,1),('match',5,6),('nulld_diff_c',1,NULL)
+[{"#rows inserted":8}]
+
+> SELECT g FROM (SELECT column1 AS g, column2 AS a, column3 AS b FROM VALUES ('nullc',5,6),('nulld',5,6),('both',5,6),('same_c',5,6),('same_d',5,6),('other',5,6),('match',5,6),('nulld_diff_c',5,6),('empty',5,6)) AS o
+  WHERE (a, b) NOT IN (SELECT c, d FROM ~cq AS q WHERE q.g = o.g) ORDER BY g
+[{"G":"empty"},{"G":"nullc"},{"G":"nulld"},{"G":"nulld_diff_c"},{"G":"other"}]
+
+> SELECT g FROM (SELECT column1 AS g, column2 AS a, column3 AS b FROM VALUES ('nullc',NULL,6),('nulld',5,NULL),('other',NULL,NULL),('empty',NULL,6),('same_d',NULL,6),('match',5,NULL),('nulld_diff_c',5,NULL)) AS o
+  WHERE (a, b) NOT IN (SELECT c, d FROM ~cq AS q WHERE q.g = o.g) ORDER BY g
+[{"G":"empty"},{"G":"nullc"},{"G":"nulld"},{"G":"nulld_diff_c"}]
+
+> SELECT g FROM (SELECT column1 AS g, column2 AS a FROM VALUES ('nullc',5),('nulld',5),('other',5),('match',5),('empty',NULL),('other2',NULL)) AS o
+  WHERE a NOT IN (SELECT c FROM ~cq AS q WHERE q.g = o.g) ORDER BY g
+[{"G":"empty"},{"G":"nulld"},{"G":"other"},{"G":"other2"}]
+
+> CREATE TABLE ~nm (c INT, d INT, e INT)
+ok
+
+> INSERT INTO ~nm VALUES (1,1,1),(5,NULL,4),(7,8,NULL),(NULL,NULL,9)
+[{"#rows inserted":4}]
+
+> WITH t AS (SELECT column1 AS id, column2 AS a, column3 AS b FROM VALUES (1,1,1),(2,1,NULL),(3,NULL,NULL),(4,5,6),(5,7,8))
+  SELECT 'all3' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM t WHERE (a, b, id) NOT IN (SELECT c, d, e FROM ~nm AS m WHERE m.c <> t.id)
+  UNION ALL SELECT 'ne' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM t WHERE (a, b) NOT IN (SELECT c, d FROM ~nm AS m WHERE m.c <> t.id)
+  UNION ALL SELECT 'withnull' AS k, LISTAGG(id, ',') WITHIN GROUP (ORDER BY id) AS r FROM t WHERE (a, b) NOT IN (SELECT c, d FROM ~nm AS m WHERE m.c IS NULL OR m.c <> t.id)
+  ORDER BY k
+[{"K":"all3","R":"1,2"},{"K":"ne","R":"1"},{"K":"withnull","R":""}]
