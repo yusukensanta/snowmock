@@ -86,7 +86,9 @@ fn move_references(object: &mut CatalogObject, moved: &Moved<'_>) {
 /// `FINALIZE` is kept as written, without quotes, and is read again beside the
 /// finalizer. `tasks` are the tasks of its schema. A root outside them stays as
 /// written, and so does a name that is the whole name of one of them, which can
-/// have a dot in it. `database` and `schema` are those of the source.
+/// have a dot in it. Where `s.name` in the clone would be such a whole name, the
+/// root is written with its database. `database` and `schema` are those of the
+/// source.
 fn move_root(
     object: &mut CatalogObject,
     (database, schema): (&str, &str),
@@ -106,7 +108,12 @@ fn move_root(
         if *named == format!("{database}.{schema}.{task}") {
             Some(format!("{to_database}.{to_schema}.{task}"))
         } else if *named == format!("{schema}.{task}") {
-            Some(format!("{to_schema}.{task}"))
+            let short = format!("{to_schema}.{task}");
+            Some(if tasks.contains(&short) {
+                format!("{to_database}.{short}")
+            } else {
+                short
+            })
         } else {
             None
         }
