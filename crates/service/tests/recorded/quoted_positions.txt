@@ -44,7 +44,6 @@ ok
 
 > SELECT x, ROW_NUMBER() OVER (ORDER BY x DESC) AS "$1" FROM (SELECT 1 x UNION ALL SELECT 2) t QUALIFY "$1" = 1
 [{"$1":2,"X":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT TRANSFORM([1, 2], "$1" -> "$1" * 10) AS a FROM (SELECT 100 x)
 [{"A":"[
