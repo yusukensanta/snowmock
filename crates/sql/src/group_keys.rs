@@ -88,6 +88,11 @@ fn positions_of(of: &mut SetExpr) {
                 };
                 for key in sets.iter_mut().flatten() {
                     match at_position(key, items) {
+                        // In brackets, a constant item isn't taken for a
+                        // position again.
+                        Some(item @ Expr::Value(_)) => {
+                            *key = Expr::Nested(Box::new(item.clone()));
+                        }
                         Some(item) => *key = item.clone(),
                         None => all &= !is_number(key),
                     }

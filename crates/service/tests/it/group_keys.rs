@@ -227,5 +227,10 @@ fn positions_in_grouping_sets() {
              order by 1, 2",
             "xxy, 3; xxy, 3",
         ),
+        // A constant item is a key like another, also twice.
+        (
+            "select 7, i, count(*) from t group by rollup(1, 2, 2) order by 2, 3, 1",
+            "7, 1, 1; 7, 1, 1; 7, 2, 2; 7, 2, 2; 7, NULL, 3; NULL, NULL, 3",
+        ),
     ]);
 }
