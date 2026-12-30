@@ -256,7 +256,7 @@ fn database_role_twin(table: &str) -> String {
 }
 
 /// What the table beside `table` for future ownership is called. Those rules
-/// are apart because v0.21.0 and earlier would copy them onto new tables as
+/// are apart because v0.22.0 and earlier would copy them onto new tables as
 /// grants.
 fn future_owner_twin(table: &str) -> String {
     format!("future_owner_{table}")

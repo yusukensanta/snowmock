@@ -662,7 +662,7 @@ impl CatalogExec<'_> {
             if g.privilege != OWNERSHIP || g.on != rule.on {
                 continue;
             }
-            // v0.21.0 can have dropped the role and left its rule, which
+            // v0.22.0 can have dropped the role and left its rule, which
             // nothing could revoke.
             if self.role_exists(g.grantee.name())? {
                 holder = Some(&g.grantee);
