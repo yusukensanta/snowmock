@@ -88,6 +88,19 @@ fn blocks_and_stored_text() {
     ] {
         check(&s, sql, "A|B", &["1 x", "3 -"]);
     }
-    check(&s, "execute immediate $$ begin table t; return 1; end $$", "anonymous block", &["1"]);
+    check(
+        &s,
+        "execute immediate $$ begin table t; return 1; end $$",
+        "anonymous block",
+        &["1"],
+    );
     check(&s, "execute immediate 'table t'", "A|B", &["1 x", "3 -"]);
+    check(
+        &s,
+        "execute immediate $$ declare c cursor for table t; begin open c; return table(resultset_from_cursor(c)); end $$",
+        "A|B",
+        &["1 x", "3 -"],
+    );
+    table(&s, "set (p, q) = (table t order by a limit 1)");
+    check(&s, "select $p, $q", "$P|$Q", &["1 x"]);
 }

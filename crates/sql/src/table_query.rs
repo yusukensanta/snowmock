@@ -6,7 +6,17 @@ use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Whitespace};
 
 /// The words that a query can stand behind.
-const BEFORE: [&str; 7] = ["UNION", "ALL", "INTERSECT", "MINUS", "EXCEPT", "AS", "NAME"];
+const BEFORE: [&str; 8] = [
+    "UNION",
+    "ALL",
+    "INTERSECT",
+    "MINUS",
+    "EXCEPT",
+    "AS",
+    "NAME",
+    // `CURSOR FOR TABLE t`
+    "FOR",
+];
 
 /// The words that can follow the name: Snowflake takes no alias, `WHERE` or
 /// `SAMPLE` behind it (recorded 2026-12-30).

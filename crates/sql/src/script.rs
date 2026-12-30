@@ -1777,7 +1777,7 @@ impl<'a> Reader<'a> {
                 }
                 RowsSource::Of(of)
             } else {
-                let starts = self.is(from, "SELECT") || self.is(from, "WITH");
+                let starts = ["SELECT", "WITH", "TABLE"].iter().any(|w| self.is(from, w));
                 if !starts && !self.is_token(from, &Token::LParen) {
                     return Err(self.unexpected(from));
                 }
