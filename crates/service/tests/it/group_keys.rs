@@ -143,3 +143,51 @@ fn a_column_comes_before_an_alias_of_its_name() {
         ),
     ]);
 }
+
+/// `ROLLUP` and `CUBE` are the grouping sets they stand for, also with a key
+/// twice (#1300), as recorded on Snowflake 2026-12-30.
+#[test]
+fn rollup_and_cube_of_a_repeated_key() {
+    check(&[
+        (
+            "select i, count(*), grouping(i) from t group by rollup(i, i) order by 1, 2",
+            "1, 1, 0; 1, 1, 0; 2, 2, 0; 2, 2, 0; NULL, 3, 1",
+        ),
+        (
+            "select i, count(*), grouping_id(i, i) from t group by cube(i, i) order by 1, 2",
+            "1, 1, 0; 1, 1, 0; 1, 1, 0; 2, 2, 0; 2, 2, 0; 2, 2, 0; NULL, 3, 3",
+        ),
+        (
+            "select i, count(*) from t group by rollup(i, t.i) order by 1, 2",
+            "1, 1; 1, 1; 2, 2; 2, 2; NULL, 3",
+        ),
+        (
+            "select i + 1, count(*), grouping(i + 1) from t group by rollup(i + 1, i + 1) \
+             order by 1, 2",
+            "2, 1, 0; 2, 1, 0; 3, 2, 0; 3, 2, 0; NULL, 3, 1",
+        ),
+        (
+            "select i x, count(*) from t group by rollup(x, i) order by 1, 2",
+            "1, 1; 1, 1; 2, 2; 2, 2; NULL, 3",
+        ),
+        (
+            "select i, a, count(*), grouping_id(i, a) from t group by rollup((i, a), i) \
+             order by 1, 2, 3",
+            "1, x, 1, 0; 1, x, 1, 0; 2, x, 1, 0; 2, x, 1, 0; 2, y, 1, 0; 2, y, 1, 0; \
+             NULL, NULL, 3, 3",
+        ),
+        (
+            "select i, a, count(*) from t group by cube((i, a)) order by 1, 2",
+            "1, x, 1; 2, x, 1; 2, y, 1; NULL, NULL, 3",
+        ),
+        (
+            "select i, a, count(*), grouping(a) from t group by i, a, cube(v, v, v, v, v, v) \
+             having i = 1 limit 1",
+            "1, x, 1, 0",
+        ),
+        (
+            "select i, count(*) from t group by rollup(I, t.i) order by 1, 2",
+            "1, 1; 1, 1; 2, 2; 2, 2; NULL, 3",
+        ),
+    ]);
+}
