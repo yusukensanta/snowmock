@@ -4,7 +4,7 @@
 
 Besides SQL, Snowflake has a REST API below `/api/v2`, with JSON definitions of objects: see the [API reference](https://docs.snowflake.com/en/developer-guide/snowflake-rest-api/reference/) and the [OpenAPI specifications](https://github.com/snowflakedb/snowflake-rest-api-specs). Its clients here are the Python package [`snowflake.core`](https://pypi.org/project/snowflake.core/) (which Snowpark's `session.catalog` uses in part) and `snow object create` of the Snowflake CLI. They send the session token of the connector.
 
-SQL reaches the same objects: `SHOW AS RESOURCE <objects>` is a `SHOW` whose one column, `As Resource`, holds each object as the API's JSON. What it answers for databases, schemas and tables was recorded on 2026-12-28 and 2026-12-29 (`crates/service/tests/recorded_resources/`): the fields and their order, that the `database_name` of a schema and the `name` of a table are never in quotes, and that the name of a database or a schema is in quotes only when it has not the shape of an identifier, with a quote inside it not doubled. A lower-case name needs no quotes.
+SQL reaches the same objects: `SHOW AS RESOURCE <objects>` is a `SHOW` whose one column, `As Resource`, holds each object as the API's JSON. What it answers for databases, schemas, tables and views was recorded on 2026-12-28 and 2026-12-29 (`crates/service/tests/recorded_resources/`): the fields and their order, that the `database_name` of a schema and the `name` of a table or a view are never in quotes, and that the name of a database or a schema is in quotes only when it has not the shape of an identifier, with a quote inside it not doubled. A lower-case name needs no quotes.
 
 The REST calls themselves are not recorded. The requests were read in what `snowflake.core` 1.15.0 and Snowflake CLI 3.36.0 send.
 
@@ -14,16 +14,17 @@ The REST calls themselves are not recorded. The requests were read in what `snow
 
 ## How snowmock does it
 
-A request is one statement in the session of its token, so names, checks, grants and errors are those of the SQL. `snowmock-server` writes the statement (`rest.rs`, `rest_containers.rs`); the service builds the JSON of an object from the rows of the `SHOW` (`as_resource.rs`), and for a table also from the columns and constraints of the catalog (`as_resource_table.rs`).
+A request is one statement in the session of its token, so names, checks, grants and errors are those of the SQL. `snowmock-server` writes the statement (`rest.rs`, `rest_containers.rs`); the service builds the JSON of an object from the rows of the `SHOW` (`as_resource.rs`), for a table also from the columns and constraints of the catalog (`as_resource_table.rs`), and for a view from its stored columns and definition (`as_resource_view.rs`).
 
 | Request | Statement |
 |---|---|
 | `GET /api/v2/databases`, with `like`, `startsWith`, `showLimit`, `fromName` | `SHOW AS RESOURCE DATABASES …` |
 | `GET /api/v2/databases/{database}/schemas`, with the same parameters | `SHOW AS RESOURCE SCHEMAS … IN DATABASE …` |
 | `GET /api/v2/databases/{database}/schemas/{schema}/tables`, with the same parameters | `SHOW AS RESOURCE TABLES … IN SCHEMA …` |
-| `GET` of one database, schema or table | the same, for that name |
+| `GET /api/v2/databases/{database}/schemas/{schema}/views`, with the same parameters | `SHOW AS RESOURCE VIEWS … IN SCHEMA …` |
+| `GET` of one database, schema, table or view | the same, for that name |
 | `POST /api/v2/…`, with `createMode`, `kind` | `CREATE …` |
-| `DELETE` of one database, schema or table, with `ifExists`, `restrict` | `DROP DATABASE`, `SCHEMA` or `TABLE` `[IF EXISTS] … [RESTRICT]` |
+| `DELETE` of one database, schema, table or view, with `ifExists`, `restrict` | `DROP DATABASE`, `SCHEMA`, `TABLE` or `VIEW` `[IF EXISTS] … [RESTRICT]` |
 | `GET` of another collection | `SHOW …`, answered with the names alone |
 
 A `POST` answers with the `status` of the statement, as does a `DELETE`. Errors are `message`, `code`, `error_code` and `request_id`, with the HTTP status 409 for an object that exists, 404 for one that doesn't, 403 for a lack of privileges, 401 for the token and 400 otherwise.
@@ -45,9 +46,10 @@ A name is an identifier as SQL writes it: `orders`, or `"Order lines"` in quotes
 
 ## Differences
 
-- **Only databases, schemas and tables are read and dropped.** Of the other types there is the `GET` of a collection, which gives only the `name` of each object and takes no parameters, and the `POST`. There is no `PUT` (`create_or_alter`), and no other action such as `:clone` or `:undrop`.
-- **`SHOW AS RESOURCE`** takes only `DATABASES`, `SCHEMAS` and `TABLES`; `HISTORY` is refused. The `deep=true` of the tables, for what depends on them, is refused too.
+- **Only databases, schemas, tables and views are read and dropped.** Of the other types there is the `GET` of a collection, which gives only the `name` of each object and takes no parameters, and the `POST`. There is no `PUT` (`create_or_alter`), and no other action such as `:clone` or `:undrop`.
+- **`SHOW AS RESOURCE`** takes only `DATABASES`, `SCHEMAS`, `TABLES` and `VIEWS`; `HISTORY` is refused. The `deep=true` of the tables, for what depends on them, is refused too.
 - **A table's** `max_data_extension_time_in_days`, `default_ddl_collation` and `data_metric_schedule` are left out. A column's `collate` is `null`, a key's `deferrability` is `NOT DEFERRABLE` whatever was declared, `row_timestamp`, `error_logging` and `search_optimization` are `false`, and `table_type` is `NORMAL`. What Snowflake gives as `referenced_table_name` for a table of another schema, and in which order it lists several keys of one kind, isn't recorded.
+- **A view's** `data_metric_schedule` is left out and `change_tracking` is `false`. A column that is a whole number the query writes, as in `SELECT 1`, is `NUMBER(38,0)` where Snowflake has the width of the number. A view of `INFORMATION_SCHEMA` has no comments. A view with a clause before `AS` that snowmock can't read, such as `CHANGE_TRACKING`, is listed with `select_query` `null`. What Snowflake gives for a temporary view isn't recorded.
 - **`copyGrants`** of a `POST` is refused unless `false`.
 - **Managed access** of a schema is not kept: `managed_access` is `false`, and `options` never says `MANAGED ACCESS`.
 - **Fields of a database or schema** that snowmock keeps nothing for are left out (`pipe_execution_paused` is one only a schema has): `pipe_execution_paused`, `default_ddl_collation`, `log_level`, `max_data_extension_time_in_days`, `suspend_task_after_num_failures`, `trace_level`, `user_task_managed_initial_warehouse_size`, `user_task_timeout_ms`, `serverless_task_min_statement_size`, `serverless_task_max_statement_size`, `external_volume`, `catalog`, `iceberg_version_default`, `time_travel_timestamp_source`, `iceberg_merge_on_read_behavior`, `storage_serialization_policy`, `catalog_sync`, `enable_data_compaction`, `replace_invalid_characters`, `iceberg_query_freshness_policy`, `iceberg_query_refresh_seconds`, `classification_profile`, `catalog_sync_namespace_mode` and `catalog_sync_namespace_flatten_delimiter`.

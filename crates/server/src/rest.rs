@@ -1,6 +1,6 @@
 //! The REST API (`/api/v2`, `docs/internals/rest-api.md`): a `GET` of a
-//! collection, and a `POST` of a definition as JSON. Databases, schemas and tables
-//! have more, in [`rest_objects`]. Each `POST` is one `CREATE`
+//! collection, and a `POST` of a definition as JSON. Databases, schemas, tables and
+//! views have more, in [`rest_objects`]. Each `POST` is one `CREATE`
 //! statement in the session of the token, so it does what the SQL does.
 //!
 //! A field that snowmock doesn't turn into SQL is refused, not dropped.
@@ -57,7 +57,7 @@ impl Kind {
         }
     }
 
-    fn keyword(self) -> &'static str {
+    pub(crate) fn keyword(self) -> &'static str {
         match self {
             Self::Database => "DATABASE",
             Self::Warehouse => "WAREHOUSE",
@@ -75,9 +75,9 @@ impl Kind {
 pub(crate) enum Resource {
     /// The objects of a type, below the names of a database and a schema.
     Collection(Kind, Vec<String>),
-    /// One object that can be read and dropped: its database, then its schema,
-    /// then the table, as far as the path goes.
-    One(Vec<String>),
+    /// One object that can be read and dropped, and the names that lead to it:
+    /// its database, then its schema, then itself, as far as the path goes.
+    One(Kind, Vec<String>),
 }
 
 /// Whether `name` is one identifier as SQL writes it, so it can go into a
@@ -93,23 +93,30 @@ fn is_identifier(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-/// The one object of these names.
-fn one(names: &[&&str]) -> Option<Resource> {
+/// The one object of this type that the names lead to.
+fn one(kind: Kind, names: &[&&str]) -> Option<Resource> {
     let names = names
         .iter()
         .map(|n| is_identifier(n).then(|| (**n).to_string()));
-    names.collect::<Option<_>>().map(Resource::One)
+    names
+        .collect::<Option<_>>()
+        .map(|names| Resource::One(kind, names))
 }
 
 pub(crate) fn resource(path: &str) -> Option<Resource> {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     let (plural, above): (&str, Vec<&str>) = match parts.as_slice() {
         [plural] => (plural, vec![]),
-        ["databases", database] => return one(&[database]),
+        ["databases", database] => return one(Kind::Database, &[database]),
         ["databases", database, plural] => (plural, vec![database]),
-        ["databases", database, "schemas", schema] => return one(&[database, schema]),
+        ["databases", database, "schemas", schema] => {
+            return one(Kind::Schema, &[database, schema]);
+        }
         ["databases", database, "schemas", schema, "tables", table] => {
-            return one(&[database, schema, table]);
+            return one(Kind::Table, &[database, schema, table]);
+        }
+        ["databases", database, "schemas", schema, "views", view] => {
+            return one(Kind::View, &[database, schema, view]);
         }
         ["databases", database, "schemas", schema, plural] => (plural, vec![database, schema]),
         _ => return None,
@@ -512,8 +519,8 @@ fn names(out: &QueryOutcome) -> Vec<String> {
     cells.map(str::to_string).collect()
 }
 
-/// `GET /api/v2/…`: databases, schemas and tables, or the names in another
-/// collection. The CLI asks this to learn which URL makes an object of a type.
+/// `GET /api/v2/…`: databases, schemas, tables and views, or the names in
+/// another collection. The CLI asks this to learn which URL makes an object of a type.
 pub(crate) async fn get(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -525,10 +532,13 @@ pub(crate) async fn get(
         Err(e) => return failure(&e, None),
     };
     let (kind, above) = match resource(&path) {
-        Some(Resource::One(names)) => return rest_objects::fetch(state, token, &names).await,
-        Some(Resource::Collection(Kind::Database | Kind::Schema | Kind::Table, above)) => {
-            return rest_objects::list(state, token, &above, parameters).await;
+        Some(Resource::One(kind, names)) => {
+            return rest_objects::fetch(state, token, kind, &names).await;
         }
+        Some(Resource::Collection(
+            kind @ (Kind::Database | Kind::Schema | Kind::Table | Kind::View),
+            above,
+        )) => return rest_objects::list(state, token, kind, &above, parameters).await,
         Some(Resource::Collection(kind, above)) => (kind, above),
         None => return not_found(&path),
     };

@@ -185,6 +185,14 @@ fn unwrap_cte_body(statement: &mut Statement) {
     }
 }
 
+/// The query of a view's stored definition, as written: what follows its `AS`.
+///
+/// # Errors
+/// As [`view_definition`] for what stands before the query.
+pub fn view_query(definition: &str) -> SfResult<String> {
+    Ok(generic::view_parts(definition)?.1)
+}
+
 /// [`view_definition`] for `CREATE RECURSIVE VIEW name`, whose query is read
 /// as `WITH RECURSIVE name (columns) AS (query) SELECT * FROM name` (recorded
 /// 2026-12-28).

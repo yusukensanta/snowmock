@@ -9,6 +9,7 @@
 
 mod as_resource;
 mod as_resource_table;
+mod as_resource_view;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod as_text_tests;
