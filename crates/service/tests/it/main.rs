@@ -42,6 +42,7 @@ mod double_dot;
 mod early_formats;
 mod escapes;
 mod failed_copy_numbers;
+mod from_values;
 mod function_lambdas;
 mod generated;
 mod getnextval;
