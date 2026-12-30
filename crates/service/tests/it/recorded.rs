@@ -297,7 +297,7 @@ recorded! {
     timestamp_tz_nullif
     whole_types
     refused_forms
-    counting_types trim_syntax variant_path_lengths window_sums variant_windows
+    counting_types trim_syntax variant_path_lengths window_sums variant_windows frame_intervals
     any_value_variant
     array_compact
     binary

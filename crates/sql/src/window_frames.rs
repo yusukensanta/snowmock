@@ -156,3 +156,66 @@ fn length(written: &str, unit: &str) -> Option<f64> {
         Some(sum + number * seconds)
     })
 }
+
+/// `written`, the text of a frame's `INTERVAL`, as the engine reads it: it
+/// takes no commas and no quarters. `None` to leave the text as it is.
+///
+/// Snowflake applies the parts in the order in which they are written (recorded
+/// 2026-12-30), the engine months, then days, then the time. So a text with
+/// commas is rewritten only if at most its first part is years, quarters or
+/// months, where both give one answer, and has no part below a day: the engine
+/// drops those for a `DATE`.
+pub(crate) fn engine_text(written: &str) -> Option<String> {
+    let mut changed = written.contains(',');
+    let mut parts = Vec::new();
+    for (i, part) in written.split(',').enumerate() {
+        let mut words = part.split_whitespace();
+        let (number, unit) = (words.next()?, words.next()?);
+        if words.next().is_some() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut number: u32 = number.parse().ok()?;
+        let lower = unit.to_ascii_lowercase();
+        let unit = match lower.strip_suffix('s').unwrap_or(&lower) {
+            "year" if i == 0 => "year",
+            "month" if i == 0 => "month",
+            "quarter" if i == 0 => {
+                number = number.checked_mul(3)?;
+                changed = true;
+                "month"
+            }
+            word @ ("week" | "day") => word,
+            _ => return None,
+        };
+        parts.push(format!("{number} {unit}"));
+    }
+    changed.then(|| parts.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine_text;
+
+    #[test]
+    fn commas_and_quarters_are_written_for_the_engine() {
+        for (written, engine) in [
+            ("1 month, 1 day", Some("1 month 1 day")),
+            ("2 Quarters", Some("6 month")),
+            ("1 quarter, 1 week, 2 days", Some("3 month 1 week 2 day")),
+            // As they are.
+            ("1 day", None),
+            ("1 month 1 day", None),
+            // The order would be lost.
+            ("1 day, 1 month", None),
+            ("1 year, 1 month", None),
+            // Not read.
+            ("1 day, 12 hours", None),
+            ("1, 2", None),
+            ("-1 quarter", None),
+            ("1.5 quarter", None),
+            ("2000000000 quarter", None),
+        ] {
+            assert_eq!(engine_text(written).as_deref(), engine, "{written}");
+        }
+    }
+}
