@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use snowmock_catalog::MetadataStore;
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_governance::roles;
-use snowmock_sql::ContextFunction;
+use snowmock_sql::{ContextFunction, SecondaryRoles};
 
 use crate::{Session, SessionContext, grant_exec, txn};
 
@@ -79,16 +79,23 @@ pub(crate) fn value(
     let id = |v: Option<i64>| v.map_or(Value::Null, |id| text(&id.to_string()));
     Ok(match f {
         ContextFunction::SecondaryRoles => {
-            let (active, requested) = if context.secondary_roles {
-                (grant_exec::roles_of(catalog, &context.user)?, "ALL")
-            } else {
-                (Vec::new(), "")
+            let (active, requested) = match &context.secondary_roles {
+                SecondaryRoles::All => {
+                    let mut granted = grant_exec::roles_of(catalog, &context.user)?;
+                    granted.retain(|r| *r != context.role);
+                    (granted, "ALL".to_string())
+                }
+                SecondaryRoles::None => (Vec::new(), String::new()),
+                // In the order recorded for two roles.
+                SecondaryRoles::List(names) => {
+                    (names.iter().rev().cloned().collect(), names.join(","))
+                }
             };
             let json = |v: &str| serde_json::Value::from(v).to_string();
             text(&format!(
                 r#"{{"roles":{},"value":{}}}"#,
                 json(&active.join(",")),
-                json(requested)
+                json(&requested)
             ))
         }
         ContextFunction::Version => text(env!("CARGO_PKG_VERSION")),
@@ -142,8 +149,10 @@ pub(crate) fn roles_in_use(
     catalog: &dyn MetadataStore,
 ) -> SfResult<BTreeSet<String>> {
     let mut active = vec![context.role.clone()];
-    if context.secondary_roles {
-        active.extend(grant_exec::roles_of(catalog, &context.user)?);
+    match &context.secondary_roles {
+        SecondaryRoles::All => active.extend(grant_exec::roles_of(catalog, &context.user)?),
+        SecondaryRoles::None => {}
+        SecondaryRoles::List(names) => active.extend(names.iter().cloned()),
     }
     with_their_roles(catalog, active)
 }
