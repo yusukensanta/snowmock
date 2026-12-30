@@ -1,11 +1,11 @@
 //! What a data directory of an older version holds, brought to today's form
 //! when the service opens it.
 
-use snowmock_catalog::{MetadataStore, routine};
+use snowmock_catalog::{MetadataStore, routine, typed};
 use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{
-    is_foreign, redact, redact_encryption, redact_stored, redact_stored_alert,
-    redact_stored_program, upgraded_routine,
+    is_foreign, redact, redact_encryption, redact_kept, redact_kept_list, redact_stored,
+    redact_stored_alert, redact_stored_program, upgraded_routine,
 };
 
 /// The types of objects that are functions or procedures.
@@ -80,7 +80,8 @@ fn names_foreign(definition: &str) -> bool {
 /// A procedure or a function
 /// keeps its body in a property, a task or a pipe its statement in the
 /// definition. v0.20.0 and earlier also kept there the passwords and keys of
-/// the statements in such a text (#1180).
+/// the statements in such a text (#1180), and v0.22.0 and earlier the secrets that
+/// stood in the list of a property or behind a clause without `=` (#1400).
 pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
     store.rewrite_object_texts(&mut |kind, properties, definition| {
         // The text of a view is one query, which holds no clause in another way.
@@ -114,6 +115,10 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
                     body = Some((value.clone(), kept.clone()));
                     kept
                 })
+            } else if kind != "USER" && value.starts_with('(') && value.ends_with(')') {
+                // And in the list of a property. A string that looks like one is
+                // stored without its quotes: a user has names of any form.
+                Some(redact_kept_list(kind, &masked(value))).filter(|kept| kept != value)
             } else {
                 Some(masked(value)).filter(|kept| kept != value)
             };
@@ -137,6 +142,9 @@ pub(crate) fn secrets(store: &dyn MetadataStore) -> SfResult<Option<SfError>> {
                 _ if program => redact_stored_program(text, false, true, old),
                 _ => masked(text),
             };
+            // v0.22.0 and earlier: a secret in another clause than a leading one.
+            let written = kind == "VIEW" || properties.contains_key(typed::AS_WRITTEN);
+            let kept = redact_kept(kind, &kept, written);
             if kept != *text {
                 *text = kept;
                 changed = true;
@@ -248,6 +256,85 @@ mod tests {
         );
         let integration = &store.objects("INTEGRATION", None, None).unwrap()[0];
         assert_eq!(integration.properties["API_KEY"], "********");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The texts are those that v0.22.0 stored (#1400).
+    #[test]
+    fn what_stood_behind_other_clauses_is_masked_on_open() {
+        let file =
+            std::env::temp_dir().join(format!("snowmock-clauses-{}.sqlite3", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let secret = format!("dummy{:08x}", std::process::id().wrapping_add(4));
+        drop(open(&file));
+        let object = |kind: &str, definition: Option<String>, list: Option<String>| {
+            snowmock_catalog::CatalogObject {
+                key: snowmock_catalog::ObjectKey {
+                    kind: kind.into(),
+                    database: None,
+                    schema: None,
+                    name: "O".into(),
+                    signature: String::new(),
+                },
+                subtype: None,
+                created_on: Timestamp::from_micros(1),
+                owner: "SYSADMIN".into(),
+                comment: None,
+                properties: list
+                    .map(|list| ("REST_AUTHENTICATION".to_string(), list))
+                    .into_iter()
+                    .collect(),
+                definition,
+            }
+        };
+        {
+            let store = SqliteStore::open(&file).unwrap();
+            for made in [
+                object(
+                    "USER",
+                    Some(format!(
+                        "comment = 'it's' password = '{secret}'x' b = 'O'B'"
+                    )),
+                    None,
+                ),
+                object(
+                    "INTEGRATION",
+                    None,
+                    Some(format!("(type = bearer bearer_token = '{secret}')")),
+                ),
+                object(
+                    "VIEW",
+                    Some("as select 1 where token = 'data'".into()),
+                    None,
+                ),
+                object(
+                    "NOTEBOOK",
+                    None,
+                    Some(format!("(a = (password = '{secret}'))")),
+                ),
+            ] {
+                store.create_object(made, CreateMode::Fail).unwrap();
+            }
+            let gone = object("INTEGRATION", Some(format!("foo token = '{secret}'")), None);
+            store.create_object(gone, CreateMode::Replace).unwrap();
+        }
+        assert!(holds(&file, &secret));
+        drop(open(&file));
+        assert!(!holds(&file, &secret));
+        let texts = || {
+            let store = SqliteStore::open(&file).unwrap();
+            ["USER", "INTEGRATION", "VIEW"].map(|kind| store.objects(kind, None, None).unwrap())
+        };
+        let [users, _, views] = texts();
+        let text = |o: &snowmock_catalog::CatalogObject| o.definition.clone().unwrap();
+        assert_eq!(
+            text(&users[0]),
+            "comment = 'it's' password = '********' b = 'O'B'"
+        );
+        assert_eq!(text(&views[0]), "as select 1 where token = 'data'");
+        let once = texts();
+        drop(open(&file));
+        assert_eq!(texts(), once);
         std::fs::remove_file(&file).unwrap();
     }
 

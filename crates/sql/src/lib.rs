@@ -28,6 +28,7 @@ mod ambiguous;
 mod binary_literals;
 mod block_body;
 mod calls;
+mod clauses;
 mod clone;
 mod cluster;
 mod column_names;
@@ -120,6 +121,7 @@ pub use calls::{
     TABLE_FUNCTION, constant_type_of, default_calls, function_body, function_of_block,
     is_query_in_brackets, is_script, with_default_calls,
 };
+pub use clauses::{redact_kept, redact_kept_list};
 pub use cluster::{ClusterKey, KeyColumn, TableOptions};
 pub use computed_once::ONCE;
 pub use connect_by::PATH_FUNCTION;
