@@ -1006,10 +1006,12 @@ impl CatalogExec<'_> {
         let bound = source.bind_rows(rows, &|row, pos, placeholder| {
             let bind = self.binds.get(&pos).ok_or_else(|| {
                 // Staged records with fewer fields than the list has placeholders
-                // are a file with too few columns (#1363).
-                if self.binds.values().any(|b| b.staged) {
-                    let listed = source.placeholder_row().map_or(pos, |row| row.len());
-                    too_few_staged(self.binds.len(), listed)
+                // are a file with too few columns (#1363). Only for a list of one
+                // placeholder for each column is it known what the two counts are.
+                let row = source.placeholder_row().unwrap_or_default();
+                let in_turn = row.iter().copied().eq(1..=row.len());
+                if in_turn && !row.is_empty() && self.binds.values().any(|b| b.staged) {
+                    too_few_staged(self.binds.len(), row.len())
                 } else {
                     placeholder.missing_bind()
                 }

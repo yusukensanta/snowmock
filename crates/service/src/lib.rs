@@ -9475,7 +9475,7 @@ mod tests {
         );
     }
 
-    /// Recorded on Snowflake (#1363).
+    /// Recorded on Snowflake with staged binds (#1363).
     #[test]
     fn a_query_takes_no_array_bind() {
         let svc = service();
