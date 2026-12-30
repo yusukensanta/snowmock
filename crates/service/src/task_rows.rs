@@ -89,8 +89,9 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// One row of `task`, whose predecessors are `after` and whose schema has `graph`. A definition with a clause
-/// that isn't read is shown whole, without predecessors and condition.
+/// One row of `task`, whose predecessors are `after` and whose schema has
+/// `graph`. A definition with a clause that isn't read is shown whole, without
+/// predecessors and condition.
 fn row(task: &CatalogObject, after: &[String], graph: &Graph) -> Vec<Value> {
     let key = &task.key;
     let database = key.database.as_deref().unwrap_or_default();
