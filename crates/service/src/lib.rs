@@ -72,6 +72,9 @@ mod nth_from_tests;
 #[allow(clippy::unwrap_used)]
 mod pivot_tests;
 mod queue;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod resample_tests;
 mod results;
 mod running;
 #[cfg(test)]
