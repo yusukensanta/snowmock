@@ -742,8 +742,16 @@ fn answer(name: &str, args: Vec<Option<Json>>) -> SfResult<Option<Json>> {
                     None | Some(Json::Undefined) => Json::Null,
                     Some(value) => value,
                 };
-                if let Some(name) = name.varchar() {
-                    out.push((name, value));
+                match name {
+                    Json::String(name) => out.push((name, value)),
+                    Json::Undefined => {}
+                    _ => {
+                        return Err(SfError::new(
+                            "215002",
+                            "22000",
+                            "Key supplied for ARRAYS_TO_OBJECT does not have string type",
+                        ));
+                    }
                 }
             }
             Ok(Some(Json::object(out)))

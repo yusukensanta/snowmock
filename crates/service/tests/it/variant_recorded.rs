@@ -404,6 +404,35 @@ fn functions_over_arrays() {
             r#"1,a,,1.5,true,{"k":1}|-|10"#,
         ),
         ("select array_to_string([[1,2], 3], '-')", "100071"),
+        // Recorded 2026-12-30: the keys of ARRAYS_TO_OBJECT are strings; a SQL
+        // NULL key leaves its value out, and a JSON `null` is no string.
+        ("select arrays_to_object([1], [1])", "215002"),
+        ("select arrays_to_object([true], [1])", "215002"),
+        (
+            "select arrays_to_object([parse_json('null')], [1])",
+            "215002",
+        ),
+        ("select arrays_to_object(['a', 1], [1, 2])", "215002"),
+        ("select arrays_to_object([['a']], [1])", "215002"),
+        ("select arrays_to_object([{'a': 1}], [1])", "215002"),
+        (
+            "select arrays_to_object(['2026-01-02'::date], [1])",
+            "215002",
+        ),
+        (
+            "select arrays_to_object(['2026-01-02'::timestamp_ltz], [1])",
+            "215002",
+        ),
+        ("select arrays_to_object(j:l, [1, 2]) from w", "215002"),
+        ("select arrays_to_object(j:n, [1]) from w", "215002"),
+        (
+            "select arrays_to_object([null], [1]), arrays_to_object([null, 'a'], [1, 2]), arrays_to_object(['a'], [parse_json('null')]), arrays_to_object(j:s, [1]) from w",
+            r#"{}|{"a":2}|{"a":null}|{"12":1}"#,
+        ),
+        (
+            "select iff(is_varchar(j:n), arrays_to_object(j:n, [1]), null) from w",
+            "-",
+        ),
         (
             "select arrays_zip([1,2], array_construct('a')), arrays_to_object(array_construct('a','b'), array_construct(1,null))",
             r#"[{"$1":1,"$2":"a"},{"$1":2,"$2":null}]|{"a":1,"b":null}"#,
