@@ -656,3 +656,18 @@ fn a_result_that_was_too_large_to_keep_is_not_made_again() {
         assert_eq!(answer["code"], "SNOWMOCK-0005", "{answer}");
     });
 }
+
+/// A request that only describes asks for something else than one that runs.
+#[test]
+fn a_describe_is_not_a_resend_of_the_run() {
+    run(async {
+        let server = Server::new();
+        let token = server.with_table().await;
+        server
+            .answered(&token, &request("r", false), json!({ "sqlText": INSERT }))
+            .await;
+        let body = json!({ "sqlText": INSERT, "describeOnly": true });
+        let described = server.answered(&token, &request("r", false), body).await;
+        assert_eq!(described["data"]["rowset"], json!([]), "{described}");
+    });
+}

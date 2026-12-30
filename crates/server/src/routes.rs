@@ -332,7 +332,7 @@ fn ran_before(
 /// A hash of what a request asks to run: its statement and its binds.
 fn content_of(request: &run::Request) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (&request.sql, &request.staged_at).hash(&mut hasher);
+    (&request.sql, &request.staged_at, request.describe_only).hash(&mut hasher);
     for (position, bind) in &request.binds {
         (position, &bind.bind_type, &bind.value, &bind.array).hash(&mut hasher);
     }
