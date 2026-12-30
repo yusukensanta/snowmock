@@ -27,6 +27,7 @@ Everything here was recorded on 2026-12-26. Documentation: [`GENERATOR`](https:/
 - **`ZIPF`** doesn't exist in snowmock.
 - **Errors.** `001044` has no place in the statement. `NORMAL` with a column for its mean is `001015`, where Snowflake fails with an internal error.
 - **The alias of a `SEQn` in a `WHERE`**, as in `SELECT SEQ4() a … WHERE a > 1`, is refused; Snowflake gives the rows whose `a` is above 1. So is one in a window or an aggregate function, as `ROW_NUMBER() OVER (ORDER BY a)`. Any other later item of the `SELECT` list can read it, and so can a query around it.
+- **`RESAMPLE`** (`FROM t RESAMPLE (USING …)`), which adds the rows missing from a time series, is `SNOWMOCK-0001` (#1463).
 
 ## Try it
 
