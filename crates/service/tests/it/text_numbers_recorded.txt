@@ -1,0 +1,102 @@
+# Snowflake's answers for a number where a text is read, recorded 2026-12-29 (#1271).
+# A line is an expression and its answers, separated by tabs; NULL is the value NULL.
+# The column lines have one answer for each of the rows of the test's table; in all of
+# them the fourth row, of NULLs, is NULL. A FLOAT here reads the same through the SQL
+# API, which recorded it, and through a driver.
+upper(n)	1.50	-0.50	100.00	NULL
+lower(n)	1.50	-0.50	100.00	NULL
+substr(n, 2)	.50	0.50	00.00	NULL
+substr(n, 1, 2)	1.	-0	10	NULL
+substring(n, -2)	50	50	00	NULL
+trim(n)	1.50	-0.50	100.00	NULL
+trim(n, '0')	1.5	-0.5	100.	NULL
+ltrim(n, '-1')	.50	0.50	00.00	NULL
+rtrim(n, '0.')	1.5	-0.5	1	NULL
+split_part(n, '.', 1)	1	-0	100	NULL
+octet_length(n)	4	5	6	NULL
+n like '1%'	true	false	true	NULL
+n not like '%0'	false	false	false	NULL
+n ilike '%E%'	false	false	false	NULL
+n like any ('1%', '-%')	true	true	true	NULL
+n ilike any ('%5%')	true	true	false	NULL
+n like all ('%0', '1%')	true	false	true	NULL
+'1.50' like n	true	false	false	NULL
+n like n	true	true	true	NULL
+bit_length(n)	32	40	48	NULL
+bit_length(i)	24	16	8	NULL
+bit_length(f)	24	40	40	NULL
+upper(i)	100	-7	0	NULL
+lower(i)	100	-7	0	NULL
+substr(i, 2)	00	7		NULL
+substr(i, 1, 2)	10	-7	0	NULL
+substring(i, -2)	00	-7		NULL
+trim(i)	100	-7	0	NULL
+trim(i, '0')	1	-7		NULL
+ltrim(i, '-1')	00	7	0	NULL
+rtrim(i, '0.')	1	-7		NULL
+split_part(i, '.', 1)	100	-7	0	NULL
+octet_length(i)	3	2	1	NULL
+i like '1%'	true	false	false	NULL
+i not like '%0'	false	true	false	NULL
+i ilike '%E%'	false	false	false	NULL
+i like any ('1%', '-%')	true	true	false	NULL
+i ilike any ('%5%')	false	false	false	NULL
+i like all ('%0', '1%')	true	false	false	NULL
+'100' like i	true	false	false	NULL
+i like i	true	true	true	NULL
+upper(f)	1.5	-2.25	1E+20	NULL
+lower(f)	1.5	-2.25	1e+20	NULL
+substr(f, 2)	.5	2.25	e+20	NULL
+substr(f, 1, 2)	1.	-2	1e	NULL
+substring(f, -2)	.5	25	20	NULL
+trim(f)	1.5	-2.25	1e+20	NULL
+trim(f, '0')	1.5	-2.25	1e+2	NULL
+ltrim(f, '-1')	.5	2.25	e+20	NULL
+rtrim(f, '0.')	1.5	-2.25	1e+2	NULL
+split_part(f, '.', 1)	1	-2	1e+20	NULL
+octet_length(f)	3	5	5	NULL
+f like '1%'	true	false	true	NULL
+f not like '%0'	true	true	false	NULL
+f ilike '%E%'	false	false	true	NULL
+f like any ('1%', '-%')	true	true	true	NULL
+f ilike any ('%5%')	true	true	false	NULL
+f like all ('%0', '1%')	false	false	true	NULL
+'1.5' like f	true	false	false	NULL
+f like f	true	true	true	NULL
+upper(1.50)	1.5
+lower(-0.50)	-0.5
+substr(1.50, 2)	.5
+substr(100, 1, 2)	10
+trim(1.50)	1.5
+trim(100, '0')	1
+ltrim(-7, '-')	7
+rtrim(1.50, '0')	1.5
+split_part(1.50, '.', 2)	5
+split_part('a1b', 1, 2)	b
+split_part('a.5.b', .5, 2)	
+octet_length(1.50)	3
+1.50 like '1%'	true
+100 ilike '1%'	true
+1.5::float like '1.5'	true
+'1.5' like 1.50	true
+'100' like 100	true
+100 like any (1, 100)	true
+1.50 like any ('1%', '2%')	true
+'100' like any (1, 100)	true
+100 like all ('1%', '%0')	true
+100 like '1__'	true
+100 like '1!%' escape '!'	false
+upper(null::number)	NULL
+substr(null::float, 1)	NULL
+trim(null::number(10,2))	NULL
+split_part(null::int, '.', 1)	NULL
+octet_length(null::number)	NULL
+null::number like '1'	NULL
+'1' like null::number	NULL
+upper(1.5::float)	1.5
+substr(-2.25::float, 2)	2.25
+trim(1e20::float)	1e+20
+substring(123.45, 2, 3)	23.
+substr(1.5, 1.0)	1.5
+bit_length(1.50)	24
+bit_length(null::number)	NULL

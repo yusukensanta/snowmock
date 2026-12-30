@@ -75,7 +75,6 @@ ERR 1104 42601 SQL compilation error: error line 1 at position 15
 > SELECT id, UPPER(x) FROM ~a GROUP BY id
 ERR 1104 42601 SQL compilation error: error line 1 at position 17
 'A.X' in select clause is neither an aggregate nor in the group by clause.
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT id, CASE WHEN x > 1 THEN 1 END c FROM ~a GROUP BY id
 ERR 1104 42601 SQL compilation error: error line 1 at position 21

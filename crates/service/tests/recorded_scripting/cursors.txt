@@ -189,7 +189,6 @@ declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y :=
 => [["1.50a"]] VARCHAR(134217728)
 declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := upper(x.p); return y; end for; end
 => [["1.50"]] VARCHAR(134217728)
-snowmock: ERR SNOWMOCK-0001 0A000 this query in the engine (Error during planning: Function 'upper' requires String, but received Decimal(5, 2) (DataType: Decimal128(5, 2)).. No function matches the given name and argument types 'upper(Decimal128(5, 2))'. You might need to add explicit type casts.\n
 declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := case when 1 = 1 then x.p end; return y; end for; end
 => ERR 92228 P0000 SQL compilation error: error line 1 at position 72\n variable 'Y' cannot have its type inferred from initializer
 declare c cursor for select 1.50::number(5,2) as p; begin for x in c do let y := x.p > 1; return y; end for; end
