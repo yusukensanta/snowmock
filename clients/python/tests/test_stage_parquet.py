@@ -139,3 +139,17 @@ def test_int96_counts_nanoseconds_in_64_bits(cur, tmp_path):
         ("TIMESTAMP_NTZ", "2024-01-02 03:04:05.123456000"),
         ("TIMESTAMP_NTZ", "1816-03-30 05:56:08.066276376"),
     ]
+
+
+def test_infer_schema_ignoring_case(cur, tmp_path):
+    stage(cur, tmp_path, "mixed", {"Id": [1, 2], "name": ["a", "b"]})
+    cur.execute("create file format plain type = parquet")
+    cur.execute(
+        "select * from table(infer_schema(location => '@p/mixed', "
+        "file_format => 'plain', ignore_case => true, max_file_count => 10))"
+    )
+    columns = [(row[0], row[1], row[3]) for row in cur.fetchall()]
+    assert [c[0] for c in columns] == ["ID", "NAME"]
+    cur.execute(f"create table t ({', '.join(f'{c[0]} {c[1]}' for c in columns)})")
+    cur.execute(f"copy into t from (select {', '.join(c[2] for c in columns)} from @p/mixed)")
+    assert cur.execute("select id, name from t order by id").fetchall() == [(1, "a"), (2, "b")]

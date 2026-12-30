@@ -22,7 +22,7 @@ pub(crate) mod unload;
 pub(crate) use query::texts_of;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::sync::{Mutex, PoisonError};
 
@@ -1348,7 +1348,8 @@ fn csv_format(options: &Options) -> SfResult<CsvFormat> {
 
 /// `INFER_SCHEMA` of Parquet files.
 fn infer_parquet(
-    infer: &InferSchema,
+    ordered: bool,
+    ignore_case: bool,
     options: ParquetOptions,
     stage: &Stage,
     mut files: Vec<(Selected, Vec<u8>)>,
@@ -1367,7 +1368,7 @@ fn infer_parquet(
         // With files that differ, Snowpark's order is not the order found,
         // and it asks again without its `PATTERN` when it gets an error.
         // Refused, it reads each record as one `VARIANT`.
-        if infer.ordered {
+        if ordered {
             let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
             if *names_of_first.get_or_insert_with(|| names.clone()) != names {
                 return Err(SfError::not_supported(format!(
@@ -1375,7 +1376,9 @@ fn infer_parquet(
                 )));
             }
         }
+        let mut of_file = HashSet::new();
         for (order, field) in schema.fields().iter().enumerate() {
+            let column_name = column_name(field.name(), ignore_case, &mut of_file, name)?;
             let ty = load::parquet_type(field.data_type()).ok_or_else(|| {
                 SfError::not_supported(format!(
                     "INFER_SCHEMA of the Parquet column '{}' of type {} ('{name}')",
@@ -1383,7 +1386,7 @@ fn infer_parquet(
                     field.data_type(),
                 ))
             })?;
-            match found.iter_mut().find(|c| c.name == *field.name()) {
+            match found.iter_mut().find(|c| c.name == column_name) {
                 Some(column) if column.ty != ty => {
                     return Err(SfError::not_supported(format!(
                         "INFER_SCHEMA over files whose column '{}' has the types {} and {ty}",
@@ -1395,7 +1398,7 @@ fn infer_parquet(
                     column.files.push(name);
                 }
                 None => found.push(Inferred {
-                    name: field.name().clone(),
+                    name: column_name,
                     ty,
                     nullable: field.is_nullable(),
                     files: vec![name],
@@ -1404,10 +1407,105 @@ fn infer_parquet(
             }
         }
     }
-    Ok(inferred(found, count, |c| {
+    Ok(inferred(found, count, |c| field_expression(c, ignore_case)))
+}
+
+/// The expression that reads the column `c` of a record that is one value.
+fn field_expression(c: &Inferred<'_>, ignore_case: bool) -> String {
+    if ignore_case {
+        let name = c.name.replace('\\', "\\\\").replace('\'', "''");
+        format!("GET_IGNORE_CASE($1, '{name}')::{}", c.ty)
+    } else {
         // As recorded, the name is not quoted, whatever is in it.
         format!("$1:{}::{}", c.name, c.ty)
-    }))
+    }
+}
+
+/// A column's name in `INFER_SCHEMA`: with `IGNORE_CASE` in upper case
+/// (recorded 2026-12-30). `of_file` holds those that the file has had.
+fn column_name(
+    written: &str,
+    ignore_case: bool,
+    of_file: &mut HashSet<String>,
+    path: &str,
+) -> SfResult<String> {
+    if !ignore_case {
+        return Ok(written.to_string());
+    }
+    let name = written.to_uppercase();
+    // `GET_IGNORE_CASE` compares in lower case, which wouldn't find `straße`
+    // by `STRASSE`.
+    if name.to_lowercase() != written.to_lowercase() {
+        return Err(SfError::not_supported(format!(
+            "INFER_SCHEMA with IGNORE_CASE over the column '{written}' ('{path}')"
+        )));
+    }
+    if !of_file.insert(name.clone()) {
+        return Err(SfError::not_supported(format!(
+            "INFER_SCHEMA with IGNORE_CASE over columns that differ in case only ('{path}')"
+        )));
+    }
+    Ok(name)
+}
+
+/// `MAX_FILE_COUNT` or `MAX_RECORDS_PER_FILE`: a number above zero.
+fn count(key: &str, value: Option<&OptionValue>) -> SfResult<Option<u64>> {
+    let refused = |value: &str| {
+        // Recorded 2026-12-30.
+        Err(SfError::new(
+            "001422",
+            "22023",
+            format!("SQL compilation error:\ninvalid value '{value}' for property '{key}'"),
+        ))
+    };
+    match value {
+        None => Ok(None),
+        Some(OptionValue::Word(w)) => match w.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => refused(w),
+        },
+        Some(OptionValue::Text(t)) => refused(t),
+        Some(_) => refused("?"),
+    }
+}
+
+/// The files that the `FILES` of an `INFER_SCHEMA` names, each once. A `/`
+/// stands between the location and a name (recorded 2026-12-30), unlike in a
+/// `COPY`.
+fn named_files(
+    stages: &StageStore,
+    stage: &Stage,
+    location: &str,
+    files: &OptionValue,
+) -> SfResult<Vec<Selected>> {
+    let names = match files {
+        OptionValue::Text(name) => std::slice::from_ref(name),
+        OptionValue::List(names) => names.as_slice(),
+        _ => return Err(invalid("FILES", "a value that is not a string or a list")),
+    };
+    let base = location.trim_end_matches('/');
+    let mut found: Vec<Selected> = Vec::new();
+    for name in names {
+        let name = name.trim_start_matches('/');
+        let path = if base.is_empty() {
+            name.to_string()
+        } else {
+            format!("{base}/{name}")
+        };
+        let shown = format!("{}{path}", stage.shown);
+        let Some(file) = stages.head(&stage.key(&path)?)? else {
+            // The code is recorded; Snowflake's message names its own storage.
+            return Err(SfError::new(
+                "100112",
+                "22000",
+                format!("Remote file '@{shown}' was not found."),
+            ));
+        };
+        if !found.iter().any(|f| f.file.key == file.key) {
+            found.push(Selected { file, shown });
+        }
+    }
+    Ok(found)
 }
 
 /// The result of an `INFER_SCHEMA` over `count` files.
@@ -2675,17 +2773,54 @@ impl CatalogExec<'_> {
             "FORMAT_NAME".to_string(),
             OptionValue::Text(argument("FILE_FORMAT", &infer.format)?),
         )];
+        let ignore_case = match &infer.ignore_case {
+            None => false,
+            Some(OptionValue::Word(w)) if w.eq_ignore_ascii_case("TRUE") => true,
+            Some(OptionValue::Word(w)) if w.eq_ignore_ascii_case("FALSE") => false,
+            // Recorded 2026-12-30.
+            Some(OptionValue::Text(text)) => {
+                return Err(SfError::new(
+                    "001007",
+                    "22023",
+                    format!(
+                        "SQL compilation error:\ninvalid type [VARCHAR({})] for parameter \
+                         'IGNORE_CASE'",
+                        text.chars().count()
+                    ),
+                ));
+            }
+            Some(_) => return Err(invalid("IGNORE_CASE", "a value that is not a boolean")),
+        };
+        let max_files = count("MAX_FILE_COUNT", infer.max_file_count.as_ref())?;
+        let max_records = count("MAX_RECORDS_PER_FILE", infer.max_records_per_file.as_ref())?;
         let stage = self.stage(&location, user, "INFER_SCHEMA")?;
         let format = self.format_of(Some(&OptionValue::Options(format)), &stage)?;
-        let listed = select(stages, &stage, &location.path, None)?;
+        let mut listed = match &infer.files {
+            None => select(stages, &stage, &location.path, None)?,
+            Some(files) => named_files(stages, &stage, &location.path, files)?,
+        };
+        if let Some(most) = max_files {
+            listed.truncate(usize::try_from(most).unwrap_or(usize::MAX));
+        }
         match file_format(&format)? {
+            // It doesn't count the records of a Parquet file (recorded).
             FileFormat::Parquet(options) => {
-                infer_parquet(infer, options, &stage, read_listed(stages, listed)?)
+                let files = read_listed(stages, listed)?;
+                infer_parquet(infer.ordered, ignore_case, options, &stage, files)
             }
             format => {
+                if max_records.is_some() {
+                    return Err(SfError::not_supported(
+                        "INFER_SCHEMA with MAX_RECORDS_PER_FILE over CSV or JSON files",
+                    ));
+                }
                 let files = read_listed(stages, listed)?;
-                let limit = stages.max_decompressed();
-                infer::text_columns(infer.ordered, &format, &stage, files, limit)
+                let how = infer::How {
+                    ordered: infer.ordered,
+                    ignore_case,
+                    limit: stages.max_decompressed(),
+                };
+                infer::text_columns(&how, &format, &stage, files)
             }
         }
     }
@@ -3566,6 +3701,53 @@ fn nothing() -> Output {
     }
 }
 
+/// Runs an `INFER_SCHEMA` with its binds filled in.
+fn infer_statement(
+    exec: &mut CatalogExec<'_>,
+    mut infer: InferSchema,
+    user: &str,
+    stages: &StageStore,
+    mode: Mode,
+) -> SfResult<Output> {
+    let names_and_types = infer.names_and_types;
+    for (name, value) in [
+        ("LOCATION", &mut infer.location),
+        ("FILE_FORMAT", &mut infer.format),
+    ] {
+        let one = vec![(name.to_string(), value.clone())];
+        if let Some((_, filled)) = bound(one, exec.binds)?.pop() {
+            *value = filled;
+        }
+    }
+    // A bind would be read as a string, whatever its type is.
+    let others = [
+        &infer.files,
+        &infer.ignore_case,
+        &infer.max_file_count,
+        &infer.max_records_per_file,
+    ];
+    if others
+        .into_iter()
+        .any(|v| matches!(v, Some(OptionValue::Bind(_))))
+    {
+        return Err(SfError::not_supported(
+            "a bind for an INFER_SCHEMA argument other than LOCATION and FILE_FORMAT",
+        ));
+    }
+    let mut out = exec.infer_schema(&infer, user, stages)?;
+    if names_and_types {
+        out.columns.truncate(2);
+        out.rows.iter_mut().for_each(|row| row.truncate(2));
+    }
+    Ok(match mode {
+        Mode::Execute => out,
+        Mode::Describe => Output {
+            rows: Vec::new(),
+            ..out
+        },
+    })
+}
+
 /// Runs or describes a statement for the catalog executor: a statement about
 /// staged files here, any other by `exec` itself. A `PUT` and a `GET`
 /// give the transfer they ask the driver for, and no rows.
@@ -3592,35 +3774,7 @@ pub(crate) fn run(
             rows: Vec::new(),
             ..exec.list(&list, user, stages)?
         },
-        (Compiled::InferSchema(infer), mode) => {
-            let names_and_types = infer.names_and_types;
-            let both = vec![
-                ("LOCATION".to_string(), infer.location),
-                ("FILE_FORMAT".to_string(), infer.format),
-            ];
-            let mut both = bound(both, exec.binds)?.into_iter().map(|(_, value)| value);
-            let (Some(location), Some(format)) = (both.next(), both.next()) else {
-                return Err(SfError::internal("INFER_SCHEMA arguments"));
-            };
-            let infer = InferSchema {
-                location,
-                format,
-                names_and_types,
-                ordered: infer.ordered,
-            };
-            let mut out = exec.infer_schema(&infer, user, stages)?;
-            if names_and_types {
-                out.columns.truncate(2);
-                out.rows.iter_mut().for_each(|row| row.truncate(2));
-            }
-            match mode {
-                Mode::Execute => out,
-                Mode::Describe => Output {
-                    rows: Vec::new(),
-                    ..out
-                },
-            }
-        }
+        (Compiled::InferSchema(infer), mode) => infer_statement(exec, infer, user, stages, mode)?,
         (Compiled::CopyInto(mut copy), Mode::Execute) => {
             refuse_bound_format(&copy.options)?;
             copy.options = bound(std::mem::take(&mut copy.options), exec.binds)?;
@@ -4637,6 +4791,57 @@ pub(crate) mod tests {
             f.run(&format!("copy into t from @st {format} force = true"));
             assert_eq!(f.texts("select id, name from t"), [["1", "x"]], "{format}");
         }
+    }
+
+    /// Recorded 2026-12-30.
+    #[test]
+    fn infer_schema_takes_files_case_and_counts() {
+        let f = Fixture::new();
+        f.run("create file format h type = csv parse_header = true");
+        f.run("create file format j type = json");
+        f.put("PUT file:///a.csv @s/d", "a.csv", "id,Name\n1,ab\n22,c\n");
+        f.put("PUT file:///b.csv @s/d", "b.csv", "id,Name\n3.5,d\n");
+        f.put("PUT file:///a.json @s/j", "a.json", "{\"id\": 1}\n");
+        let infer = |location: &str, format: &str, more: &str| {
+            format!(
+                "select * from table(infer_schema(location => '{location}', \
+                 file_format => '{format}'{more}))"
+            )
+        };
+        let first = |more: &str| f.texts(&infer("@s/d", "h", more))[0].clone();
+        assert_eq!(first("")[..2], ["id", "NUMBER(3, 1)"]);
+        for files in ["'a.csv'", "('a.csv', '/a.csv')", "'/a.csv'"] {
+            let row = first(&format!(", files => {files}"));
+            assert_eq!(row[1], "NUMBER(2, 0)", "{files}");
+            assert_eq!(row[4], "d/a.csv", "{files}");
+        }
+        assert_eq!(first(", max_file_count => 1")[4], "d/a.csv");
+        let rows = f.texts(&infer("@s/d", "h", ", ignore_case => true"));
+        assert_eq!(rows[1][..2], ["NAME", "TEXT"]);
+        assert_eq!(rows[1][3], "$2::TEXT");
+        let rows = f.texts(&infer("@s/j", "j", ", ignore_case => true"));
+        assert_eq!(rows[0][3], "GET_IGNORE_CASE($1, 'ID')::NUMBER(1, 0)");
+        for (more, code) in [
+            (", files => 'nope.csv'", "100112"),
+            (", files => ('a.csv', 'nope.csv')", "100112"),
+            (", files => 'd/a.csv'", "100112"),
+            (", max_file_count => 0", "001422"),
+            (", max_file_count => -1", "001422"),
+            (", max_records_per_file => 0", "001422"),
+            (", ignore_case => 'TRUE'", "001007"),
+            (", max_records_per_file => 1", "SNOWMOCK-0001"),
+            (", max_file_count => ?", "SNOWMOCK-0001"),
+        ] {
+            assert_eq!(f.error(&infer("@s/d", "h", more)).code, code, "{more}");
+        }
+        // A backslash in a name is one in the expression's string too.
+        f.put("PUT file:///b.json @s/b", "b.json", "{\"a\\\\b\": 1}\n");
+        let row = f.texts(&infer("@s/b", "j", ", ignore_case => true"))[0].clone();
+        assert_eq!(row[0], "A\\B");
+        assert_eq!(row[3], "GET_IGNORE_CASE($1, 'A\\\\B')::NUMBER(1, 0)");
+        f.put("PUT file:///c.json @s/c", "c.json", "{\"straße\": 1}\n");
+        let sharp = infer("@s/c", "j", ", ignore_case => true");
+        assert_eq!(f.error(&sharp).code, "SNOWMOCK-0001");
     }
 
     #[test]
