@@ -67,10 +67,27 @@ pub(crate) fn functions() -> impl Iterator<Item = AggregateUDF> {
     NAMES.into_iter().map(|(summary, _, aliases)| {
         AggregateUDF::from(Function {
             summary,
+            window: false,
             aliases: aliases.iter().map(ToString::to_string).collect(),
             signature: Signature::user_defined(Volatility::Immutable),
         })
     })
+}
+
+/// `SKEW` or `KURTOSIS` as a window calls it, by its name: their mean is that of
+/// a window `AVG`.
+pub(crate) fn windowed(name: &str) -> Option<AggregateUDF> {
+    let summary = match name {
+        "skew" => Summary::Skew,
+        "kurtosis" => Summary::Kurtosis,
+        _ => return None,
+    };
+    Some(AggregateUDF::from(Function {
+        summary,
+        window: true,
+        aliases: Vec::new(),
+        signature: Signature::user_defined(Volatility::Immutable),
+    }))
 }
 
 /// Whether the aggregate `name` takes a `VARIANT` as it is.
@@ -89,6 +106,8 @@ pub(crate) fn takes_values(name: &str) -> bool {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Function {
     summary: Summary,
+    /// Called over a window.
+    window: bool,
     aliases: Vec<String>,
     signature: Signature,
 }
@@ -252,6 +271,7 @@ impl AggregateUDFImpl for Function {
         };
         Ok(Box::new(Group {
             summary: self.summary,
+            window: self.window,
             values: Vec::new(),
             ty,
             number,
@@ -390,6 +410,7 @@ fn one_zero(value: ScalarValue) -> ScalarValue {
 #[derive(Debug)]
 struct Group {
     summary: Summary,
+    window: bool,
     values: Vec<ScalarValue>,
     /// The type of the values.
     ty: DataType,
@@ -516,7 +537,8 @@ impl Group {
 
     /// Each value's distance from the mean, all in one unit, and for numbers of
     /// scale `s` the variance in that unit as Snowflake rounds it. Numbers have
-    /// the mean as `AVG` rounds it too, which shows in a shape of a few values.
+    /// the mean as `AVG` gives it too ([`rounded_mean`]), which shows in a shape
+    /// of a few values.
     fn distances(&self) -> Result<(Vec<f64>, Option<f64>)> {
         let values = self.owned()?;
         let DataType::Decimal128(_, scale) = self.ty else {
@@ -542,7 +564,13 @@ impl Group {
             .collect();
         let float = |v: i256| v.to_string().parse::<f64>().unwrap_or(f64::NAN);
         let variance = rounded_variance(&exact, scale);
-        let (far, unit) = if let Some((mean, places)) = rounded_mean(sum, n, scale) {
+        // Not recorded: Snowflake fails inside for `DISTINCT`.
+        let mean = if self.distinct {
+            None
+        } else {
+            rounded_mean(sum, n, scale, self.window)
+        };
+        let (far, unit) = if let Some((mean, places)) = mean {
             let finer = i256::from_i128(10)
                 .wrapping_pow(u32::try_from(places - i32::from(scale)).unwrap_or(0));
             let far = values
@@ -550,7 +578,7 @@ impl Group {
                 .map(|v| float(v.wrapping_mul(finer).wrapping_sub(mean)));
             (far.collect(), 10_f64.powi(places))
         } else {
-            // Numbers too large for it are read against their exact mean.
+            // Read against the exact mean.
             #[allow(clippy::cast_precision_loss)]
             let unit = exact.len() as f64 * 10_f64.powi(i32::from(scale));
             (exact.into_iter().map(float).collect(), unit)
@@ -661,21 +689,32 @@ fn rounded_variance(far: &[i256], scale: i8) -> Option<(i256, i32)> {
     Some((rounded, i32::from(places)))
 }
 
-/// The mean of `count` values of `scale` places that add up to `sum`, rounded to
-/// the places that Snowflake's `AVG` has, and how many those are.
-fn rounded_mean(sum: i256, count: i256, scale: i8) -> Option<(i256, i32)> {
-    let places = scale.max(scale.saturating_add(6).min(12));
-    let finer = i256::from_i128(10).checked_pow(u32::try_from(places - scale).ok()?)?;
-    let numerator = sum.checked_mul(finer)?;
-    // Half a unit goes away from zero.
-    let half = count.checked_div(i256::from_i128(2))?;
-    let half = if numerator < i256::ZERO {
-        half.checked_neg()?
+/// The mean of `count` values of `scale` places that add up to `sum`, at the
+/// places that Snowflake's `AVG` has, and how many those are: rounded half away
+/// from zero, but cut in a `window` (recorded 2026-12-30). `None` above 8 places,
+/// where Snowflake fails for values that are close together and what it computes
+/// isn't known.
+fn rounded_mean(sum: i256, count: i256, scale: i8, window: bool) -> Option<(i256, i32)> {
+    if scale > 8 {
+        return None;
+    }
+    let places = if window {
+        scale + 3
     } else {
-        half
+        (scale + 6).min(12)
     };
-    let mean = numerator.checked_add(half)?.checked_div(count)?;
-    Some((mean, i32::from(places)))
+    let finer = i256::from_i128(10).checked_pow(u32::try_from(places - scale).ok()?)?;
+    let mut numerator = sum.checked_mul(finer)?;
+    if !window {
+        // Half a unit goes away from zero.
+        let half = count.checked_div(i256::from_i128(2))?;
+        numerator = if numerator < i256::ZERO {
+            numerator.checked_sub(half)?
+        } else {
+            numerator.checked_add(half)?
+        };
+    }
+    Some((numerator.checked_div(count)?, i32::from(places)))
 }
 
 /// A value as an element of an array, and where it stands among others.
