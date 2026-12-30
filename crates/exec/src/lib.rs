@@ -1625,6 +1625,7 @@ fn passes(
         // Last: the steps before look for the comparisons themselves.
         .and_then(negated::rewrite)
         .and_then(whole_counts::declare)
+        .and_then(merge::keep_lengths)
         .and_then(type_of::mark)
 }
 

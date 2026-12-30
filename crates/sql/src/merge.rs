@@ -66,6 +66,10 @@ pub const TARGET: &str = "__SNOWMOCK_TARGET";
 /// The column of [`TARGET`] with the number of the row.
 pub const ROW_NUMBER: &str = "__SNOWMOCK_ROW";
 
+/// How the names of a `MERGE` source's columns of new values begin. Each is in a
+/// `CASE` of the statement's clause, unlike those of an `UPDATE`.
+pub const MERGE_VALUE: &str = "__SNOWMOCK_SET_";
+
 /// The alias of a source that has none of its own (a subquery).
 const USING: &str = "__SNOWMOCK_USING";
 /// What an expression of the statement stands in for in the template, and a number.
@@ -875,8 +879,8 @@ fn changed(
     let mut outer = String::new();
     let mut inner = String::new();
     for (n, value) in values.into_iter().enumerate() {
-        let _ = write!(outer, ", {NEW}.\"__SNOWMOCK_SET_{n}\"");
-        let _ = write!(inner, ", {} AS \"__SNOWMOCK_SET_{n}\"", slots.slot(value));
+        let _ = write!(outer, ", {NEW}.\"__SNOWMOCK_NEW_{n}\"");
+        let _ = write!(inner, ", {} AS \"__SNOWMOCK_NEW_{n}\"", slots.slot(value));
     }
     let condition = condition.map_or_else(String::new, |c| format!(" WHERE {}", slots.slot(c)));
     let changed = format!("\"{TARGET}\" AS {target}");

@@ -210,16 +210,16 @@ impl ExprPlanner for Planner {
             vec![(Box::new(self.condition.call(vec![condition])), Box::new(a))],
             Some(Box::new(b)),
         ));
-        let sized = |udf: &Arc<ScalarUDF>, length: usize| {
+        let sized = |udf: &Arc<ScalarUDF>, length: usize, try_: Expr| {
             udf.call(vec![
                 case.clone(),
                 lit(i64::try_from(length).unwrap_or(i64::MAX)),
-                lit(false),
+                try_,
             ])
         };
         Ok(PlannerResult::Planned(match result {
-            Typing::Text(length) => sized(&self.varchar, length),
-            Typing::Binary(length) => sized(&self.binary, length),
+            Typing::Text(length) => sized(&self.varchar, length, lit(sized::SIZES_A_RESULT)),
+            Typing::Binary(length) => sized(&self.binary, length, lit(false)),
             Typing::Number(_) => case,
             Typing::Engine => format_funcs::tag(&self.width, case, width),
         }))
