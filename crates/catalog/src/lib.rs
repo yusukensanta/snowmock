@@ -22,6 +22,7 @@ pub mod sequence;
 pub mod show;
 pub mod sqlite;
 pub mod store;
+pub mod stream_log;
 pub mod typed;
 
 pub use grant::{CurrentGrants, Grant, Grantee, NewOwner, Revoke, Securable};
@@ -36,11 +37,14 @@ pub use object_types::{ObjectType, Scope, Verb};
 pub use partition::{ColumnStats, PartitionMeta};
 pub use sqlite::SqliteStore;
 pub use store::{DroppedVersion, MetadataStore, TextChange};
+pub use stream_log::{Added, StreamRows};
 
 /// Conformance tests every [`MetadataStore`] must pass, run against each implementation.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod conformance {
+    use std::collections::BTreeMap;
+
     use snowmock_core::{SfType, Timestamp};
 
     use super::*;
@@ -131,6 +135,7 @@ mod conformance {
         objects(store);
         object_cascade(store);
         partitions(store);
+        streams(store);
         loads(store);
         grants(store);
         retention_times(store);
@@ -456,9 +461,11 @@ mod conformance {
         let key = ("PDB", "S", "T");
         assert_eq!(store.partitions(key).unwrap(), Vec::new());
         store
-            .add_partitions(key, vec![part("a", 2), part("b", 3)])
+            .add_partitions(key, vec![part("a", 2), part("b", 3)], Added::none())
             .unwrap();
-        store.add_partitions(key, vec![part("c", 1)]).unwrap();
+        store
+            .add_partitions(key, vec![part("c", 1)], Added::none())
+            .unwrap();
         let paths: Vec<String> = store
             .partitions(key)
             .unwrap()
@@ -477,7 +484,7 @@ mod conformance {
         );
         assert_eq!(
             store
-                .add_partitions(("PDB", "S", "NOPE"), vec![part("x", 1)])
+                .add_partitions(("PDB", "S", "NOPE"), vec![part("x", 1)], Added::none())
                 .unwrap_err()
                 .code,
             "002003"
@@ -488,25 +495,35 @@ mod conformance {
         let stale = ["a".to_string(), "b".to_string()];
         assert!(
             !store
-                .replace_partitions(key, Some(&stale), vec![part("z", 1)])
+                .replace_partitions(key, Some(&stale), vec![part("z", 1)], Added::none())
                 .unwrap()
         );
         assert_eq!(store.partitions(key).unwrap().len(), 3);
         let current = ["a".to_string(), "b".to_string(), "c".to_string()];
         assert!(
             store
-                .replace_partitions(key, Some(&current), vec![part("e", 4), part("f", 1)])
+                .replace_partitions(
+                    key,
+                    Some(&current),
+                    vec![part("e", 4), part("f", 1)],
+                    Added::none()
+                )
                 .unwrap()
         );
         assert_eq!(store.partitions(key).unwrap(), [part("e", 4), part("f", 1)]);
         assert!(
             store
-                .replace_partitions(key, None, vec![part("a", 2), part("b", 3), part("c", 1)])
+                .replace_partitions(
+                    key,
+                    None,
+                    vec![part("a", 2), part("b", 3), part("c", 1)],
+                    Added::none()
+                )
                 .unwrap()
         );
         assert_eq!(
             store
-                .replace_partitions(("PDB", "S", "NOPE"), None, Vec::new())
+                .replace_partitions(("PDB", "S", "NOPE"), None, Vec::new(), Added::none())
                 .unwrap_err()
                 .code,
             "002003"
@@ -523,7 +540,7 @@ mod conformance {
             .unwrap();
         assert_eq!(store.partitions(("PDB", "S", "T2")).unwrap(), Vec::new());
         store
-            .add_partitions(("PDB", "S", "T2"), vec![part("d", 1)])
+            .add_partitions(("PDB", "S", "T2"), vec![part("d", 1)], Added::none())
             .unwrap();
         store.drop_schema("PDB", "S").unwrap();
         store
@@ -537,6 +554,227 @@ mod conformance {
             Vec::new(),
             "gone with the schema"
         );
+    }
+
+    fn stream(schema: &str, name: &str) -> ObjectKey {
+        ObjectKey {
+            kind: "STREAM".into(),
+            database: Some("STDB".into()),
+            schema: Some(schema.into()),
+            name: name.into(),
+            signature: String::new(),
+        }
+    }
+
+    /// Makes a stream on a table of `STDB`.
+    fn make_stream(store: &dyn MetadataStore, key: &ObjectKey, table: (&str, &str, &str)) {
+        let made = CatalogObject {
+            key: key.clone(),
+            subtype: None,
+            created_on: Timestamp::from_micros(9),
+            owner: "SYSADMIN".into(),
+            comment: None,
+            properties: BTreeMap::new(),
+            definition: Some("on table t append_only = true".into()),
+        };
+        store.create_object(made, CreateMode::Replace).unwrap();
+        store
+            .start_stream(key, table, Timestamp::from_micros(9))
+            .unwrap();
+    }
+
+    /// The paths that a stream has to give, or why it can't.
+    fn given(store: &dyn MetadataStore, key: &ObjectKey) -> String {
+        match store.stream_rows(key).unwrap() {
+            StreamRows::Since(parts) => {
+                let paths: Vec<String> = parts.into_iter().map(|p| p.path).collect();
+                paths.join(" ")
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    const LOGGED: (&str, &str, &str) = ("STDB", "S", "T");
+    const RENAMED: (&str, &str, &str) = ("STDB", "S", "T2");
+
+    /// Adds a partition for each path, with new rows only.
+    fn add(
+        store: &dyn MetadataStore,
+        table: (&str, &str, &str),
+        paths: &[&str],
+        mark: Option<u32>,
+    ) {
+        let parts: Vec<_> = paths.iter().map(|p| part(p, 1)).collect();
+        let added = Added::all(&parts);
+        let added = match mark {
+            Some(mark) => added.in_transaction(mark),
+            None => added,
+        };
+        store.add_partitions(table, parts, added).unwrap();
+    }
+
+    /// The log of the rows that were added (ADR 0020).
+    fn streams(store: &dyn MetadataStore) {
+        streams_get_what_is_added(store);
+        streams_follow_their_table(store);
+        streams_let_entries_go(store);
+    }
+
+    fn streams_get_what_is_added(store: &dyn MetadataStore) {
+        store.create_database(db("STDB"), CreateMode::Fail).unwrap();
+        for name in ["S", "X"] {
+            store
+                .create_schema(schema("STDB", name), CreateMode::Fail)
+                .unwrap();
+        }
+        let mut kept = table("STDB", "S", "T");
+        kept.settings.retention_days = Some(1);
+        store.create_table(kept, CreateMode::Fail).unwrap();
+        let (a, b) = (stream("X", "A"), stream("X", "B"));
+
+        // Nothing is logged without a stream.
+        add(store, LOGGED, &["old"], None);
+        assert_eq!(store.logged_partitions(LOGGED).unwrap(), []);
+        make_stream(store, &a, LOGGED);
+        assert_eq!(given(store, &a), "");
+        add(store, LOGGED, &["l1", "l2"], None);
+        make_stream(store, &b, LOGGED);
+        add(store, LOGGED, &["l3"], None);
+        assert_eq!(given(store, &a), "l1 l2 l3");
+        assert_eq!(given(store, &b), "l3");
+        assert_eq!(given(store, &stream("X", "NONE")), "NoOffset");
+
+        // A rewrite adds only what it says, and what it removes stays.
+        let new = vec![part("again", 3), part("l4", 1)];
+        let added = Added::all(&new[1..]);
+        assert!(store.replace_partitions(LOGGED, None, new, added).unwrap());
+        assert_eq!(given(store, &b), "l3 l4");
+        let parts = vec![part("l5", 1)];
+        let (expected, added) = (Some(&["other".to_string()][..]), Added::all(&parts));
+        let stale = Partitions::Replace {
+            expected,
+            parts,
+            added,
+        };
+        let none = || History::Add(Vec::new());
+        assert!(!store.write_table(LOGGED, stale, none()).unwrap());
+        assert_eq!(given(store, &b), "l3 l4");
+        let empty = Partitions::Replace {
+            expected: None,
+            parts: Vec::new(),
+            added: Added::none(),
+        };
+        assert!(store.write_table(LOGGED, empty, none()).unwrap());
+        assert_eq!(given(store, &b), "l3 l4");
+
+        // Two transactions: nobody sees an entry before its own ends, and then
+        // it is behind those that came meanwhile.
+        add(store, LOGGED, &["t1", "t2"], Some(1));
+        add(store, LOGGED, &["u1"], Some(2));
+        add(store, LOGGED, &["l6"], None);
+        assert_eq!(given(store, &b), "l3 l4 l6");
+        assert_eq!(store.logged_partitions(LOGGED).unwrap().len(), 8);
+        make_stream(store, &stream("X", "LATE"), LOGGED);
+        store.settle_added(1, &["t2".to_string()]).unwrap();
+        assert_eq!(given(store, &b), "l3 l4 l6 t1");
+        assert_eq!(given(store, &stream("X", "LATE")), "t1");
+        store.settle_added(2, &["u1".to_string()]).unwrap();
+        store.settle_added(3, &[]).unwrap();
+        assert_eq!(given(store, &b), "l3 l4 l6 t1");
+        store
+            .drop_object(&stream("X", "LATE"), Timestamp::from_micros(9))
+            .unwrap();
+    }
+
+    fn streams_follow_their_table(store: &dyn MetadataStore) {
+        let b = stream("X", "B");
+        // The offset stays through an ALTER, also with another name.
+        let mut altered = store.object(&b).unwrap().unwrap();
+        altered.comment = Some("changed".into());
+        altered.key = stream("X", "B2");
+        store.update_object(&b, altered).unwrap();
+        let b = stream("X", "B2");
+        assert_eq!(given(store, &b), "l3 l4 l6 t1");
+
+        // The table keeps its log under another name.
+        let mut renamed = store.table("STDB", "S", "T").unwrap().unwrap();
+        renamed.name = "T2".into();
+        store.update_table(LOGGED, renamed).unwrap();
+        store
+            .create_table(table("STDB", "S", "T"), CreateMode::Fail)
+            .unwrap();
+        add(store, LOGGED, &["another table's"], None);
+        add(store, RENAMED, &["l7"], None);
+        assert_eq!(given(store, &b), "l3 l4 l6 t1 l7");
+
+        // Dropped and back, also as the second of two of its name.
+        let at = Timestamp::from_micros(10);
+        assert!(store.drop_table("STDB", "S", "T2", at).unwrap());
+        assert_eq!(given(store, &b), "Gone");
+        let mut kept = table("STDB", "S", "T2");
+        kept.settings.retention_days = Some(1);
+        store.create_table(kept, CreateMode::Fail).unwrap();
+        add(store, RENAMED, &["of the new one"], None);
+        assert_eq!(given(store, &b), "Gone");
+        assert!(store.drop_table("STDB", "S", "T2", at).unwrap());
+        store.undrop_table("STDB", "S", "T2").unwrap();
+        assert_eq!(given(store, &b), "Gone");
+        store.drop_table("STDB", "S", "T2", at).unwrap();
+        // The older one is under the newer: only the last dropped comes back.
+        store.undrop_table("STDB", "S", "T2").unwrap();
+        assert_eq!(given(store, &b), "Gone");
+        let mut away = store.table("STDB", "S", "T2").unwrap().unwrap();
+        away.name = "AWAY".into();
+        store.update_table(RENAMED, away).unwrap();
+        store.undrop_table("STDB", "S", "T2").unwrap();
+        assert_eq!(given(store, &b), "l3 l4 l6 t1 l7");
+        add(store, RENAMED, &["l8"], None);
+        assert_eq!(given(store, &b), "l3 l4 l6 t1 l7 l8");
+
+        // With its schema, and with its database, and the stream with those.
+        store.drop_schema("STDB", "S").unwrap();
+        assert_eq!(given(store, &b), "Gone");
+        store.undrop_schema("STDB", "S").unwrap();
+        store.drop_schema("STDB", "X").unwrap();
+        assert_eq!(given(store, &b), "NoOffset");
+        add(store, RENAMED, &["l9"], None);
+        store.undrop_schema("STDB", "X").unwrap();
+        store.drop_database("STDB").unwrap();
+        store.undrop_database("STDB").unwrap();
+        assert_eq!(given(store, &b), "l3 l4 l6 t1 l7 l8 l9");
+        assert_eq!(
+            given(store, &stream("X", "A")),
+            "l1 l2 l3 l4 l6 t1 l7 l8 l9"
+        );
+    }
+
+    fn streams_let_entries_go(store: &dyn MetadataStore) {
+        let (a, b) = (stream("X", "A"), stream("X", "B2"));
+        let at = Timestamp::from_micros(10);
+        // An entry goes with the last stream that needs it.
+        let count = || store.logged_partitions(RENAMED).unwrap().len();
+        assert_eq!(count(), 9);
+        store.drop_object(&a, at).unwrap();
+        assert_eq!(given(store, &a), "NoOffset");
+        assert_eq!(count(), 7);
+        make_stream(store, &b, RENAMED);
+        assert_eq!(given(store, &b), "");
+        assert_eq!(count(), 0);
+        add(store, RENAMED, &["l10"], None);
+        // A transaction logs each table, and what no stream needs goes.
+        add(store, LOGGED, &["w1"], Some(4));
+        assert_eq!(store.logged_partitions(LOGGED).unwrap().len(), 1);
+        store.settle_added(4, &[]).unwrap();
+        assert_eq!(store.logged_partitions(LOGGED).unwrap(), []);
+        assert_eq!(given(store, &b), "l10");
+
+        // Replaced: another table.
+        let mut other = table("STDB", "S", "T2");
+        other.settings.retention_days = Some(0);
+        store.create_table(other, CreateMode::Replace).unwrap();
+        assert_eq!(given(store, &b), "Gone");
+        store.drop_object(&b, at).unwrap();
+        assert_eq!(given(store, &b), "NoOffset");
     }
 
     fn loaded(file: &str, md5: &str) -> crate::LoadedFile {

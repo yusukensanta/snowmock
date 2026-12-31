@@ -21,8 +21,8 @@ use snowmock_catalog::grant::{self, Securable};
 use snowmock_catalog::model::not_to_restore;
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
-    CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
-    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, Table,
+    Added, CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
+    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamRows, Table,
 };
 use snowmock_core::cancel::commit;
 use snowmock_core::{SfError, SfResult, Timestamp};
@@ -294,6 +294,7 @@ impl Transaction {
             let partitions = Partitions::Replace {
                 expected: Some(&paths),
                 parts: partitions,
+                added: Added::none(),
             };
             let history = if left == loads {
                 History::Add(Vec::new())
@@ -524,7 +525,7 @@ impl MetadataStore for Recording<'_> {
         match self.temporary.tables.create(self.inner, table, mode)? {
             Ok(created) => {
                 if created != Created::AlreadyExisted {
-                    self.add_partitions((&key[0], &key[1], &key[2]), parts)?;
+                    self.add_partitions((&key[0], &key[1], &key[2]), parts, Added::none())?;
                 }
                 Ok(created)
             }
@@ -723,23 +724,51 @@ impl MetadataStore for Recording<'_> {
         }
         Ok(())
     }
-    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+    fn add_partitions(
+        &self,
+        table: (&str, &str, &str),
+        parts: Vec<PartitionMeta>,
+        added: Added,
+    ) -> SfResult<()> {
         commit()?;
-        self.changing(table, &[], |store| store.add_partitions(table, parts))
+        self.changing(table, &[], |store| {
+            store.add_partitions(table, parts, added)
+        })
     }
     fn replace_partitions(
         &self,
         table: (&str, &str, &str),
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
+        added: Added,
     ) -> SfResult<bool> {
         commit()?;
         self.changing(table, &[], |store| {
-            store.replace_partitions(table, expected, parts)
+            store.replace_partitions(table, expected, parts, added)
         })
     }
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
         self.at(table)?.partitions(table)
+    }
+    fn start_stream(
+        &self,
+        stream: &ObjectKey,
+        table: (&str, &str, &str),
+        at: Timestamp,
+    ) -> SfResult<()> {
+        commit()?;
+        let _writes = Writes::hold()?;
+        self.inner.start_stream(stream, table, at)
+    }
+    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows> {
+        self.inner.stream_rows(stream)
+    }
+    fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
+        self.at(table)?.logged_partitions(table)
+    }
+    fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()> {
+        commit()?;
+        self.inner.settle_added(mark, undone)
     }
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
         commit()?;
@@ -751,7 +780,10 @@ impl MetadataStore for Recording<'_> {
     }
     fn clear_loads(&self, table: (&str, &str, &str)) -> SfResult<()> {
         commit()?;
-        let none = Partitions::Append(Vec::new());
+        let none = Partitions::Append {
+            parts: Vec::new(),
+            added: Added::none(),
+        };
         self.write_table(table, none, History::Replace(Vec::new()))
             .map(drop)
     }

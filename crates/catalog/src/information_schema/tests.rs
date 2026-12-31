@@ -110,7 +110,11 @@ fn store() -> MemoryStore {
         columns: Vec::new(),
     };
     store
-        .add_partitions(("DB", "S", "T"), vec![part.clone(), part])
+        .add_partitions(
+            ("DB", "S", "T"),
+            vec![part.clone(), part],
+            crate::Added::none(),
+        )
         .unwrap();
     add(
         &store,
