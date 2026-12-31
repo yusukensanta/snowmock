@@ -93,6 +93,8 @@ fn read_anew(step: &Arc<LogicalPlan>, name: &str) -> Result<Arc<LogicalPlan>> {
     Ok(Arc::new(step.data))
 }
 
+pub(crate) const AS_READ: &str = "snowmock_as_read";
+
 /// Gives its argument, under the schema of the plan that reads it.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct AsRead {
@@ -101,7 +103,7 @@ struct AsRead {
 
 impl ScalarUDFImpl for AsRead {
     fn name(&self) -> &'static str {
-        "snowmock_as_read"
+        AS_READ
     }
 
     fn signature(&self) -> &Signature {
@@ -113,16 +115,18 @@ impl ScalarUDFImpl for AsRead {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        match args.arg_fields.first() {
-            Some(field) => Ok(Arc::clone(field)),
-            None => internal_err!("snowmock_as_read takes one value"),
+        if let Some(field) = args.arg_fields.first() {
+            Ok(Arc::clone(field))
+        } else {
+            internal_err!("{AS_READ} takes one value")
         }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        match args.args.into_iter().next() {
-            Some(value) => Ok(value),
-            None => internal_err!("snowmock_as_read takes one value"),
+        if let Some(value) = args.args.into_iter().next() {
+            Ok(value)
+        } else {
+            internal_err!("{AS_READ} takes one value")
         }
     }
 }
