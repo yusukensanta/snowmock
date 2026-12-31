@@ -221,16 +221,38 @@ fn positions_in_grouping_sets() {
             "select i + 1, count(*) from t group by rollup(1) order by 1, 2",
             "2, 1; 3, 2; NULL, 3",
         ),
-        // An aggregate is no key: the statement stays as it was.
+        // A number that names no key is refused.
         (
-            "select listagg(a) within group (order by a), count(*) from t group by rollup(1) \
-             order by 1, 2",
-            "xxy, 3; xxy, 3",
+            "select count(*) from t group by rollup(3)",
+            "ERR 000979 SQL compilation error:\n[3] is not a valid group by expression",
         ),
-        // A constant item is a key like another, also twice.
         (
-            "select 7, i, count(*) from t group by rollup(1, 2, 2) order by 2, 3, 1",
-            "7, 1, 1; 7, 1, 1; 7, 2, 2; 7, 2, 2; 7, NULL, 3; NULL, NULL, 3",
+            "select count(*) from t group by rollup(0)",
+            "ERR 000979 SQL compilation error:\n[0] is not a valid group by expression",
+        ),
+        (
+            "select count(*) from t group by cube(-1)",
+            "ERR 000979 SQL compilation error:\n[-1] is not a valid group by expression",
+        ),
+        (
+            "select i, count(*) from t group by grouping sets ((i), 5)",
+            "ERR 000979 SQL compilation error:\n[5] is not a valid group by expression",
+        ),
+        (
+            "select sum(i) from t group by rollup(1)",
+            "ERR 000979 SQL compilation error:\n[SUM(I)] is not a valid group by expression",
+        ),
+        (
+            "select listagg(a), count(*) from t group by rollup(1)",
+            "ERR 000979 SQL compilation error:\n[LISTAGG(A)] is not a valid group by expression",
+        ),
+        (
+            "select rank() over (order by 1) from t group by rollup(1)",
+            "ERR 002063 SQL compilation error:\nWindow function [rank() OVER (ORDER BY 1)] appears outside of SELECT, QUALIFY, and ORDER BY clauses.",
+        ),
+        (
+            "select (select max(1)), count(*) from t group by rollup(1)",
+            "1, 3; 1, 3",
         ),
     ]);
 }

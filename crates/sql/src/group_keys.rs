@@ -14,7 +14,7 @@ use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
     GroupByWithModifier, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
-    TableWithJoins, Value, Visitor, VisitorMut,
+    TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
 };
 
 use crate::query::ColumnsOf;
@@ -54,30 +54,39 @@ fn body(of: &mut SetExpr, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_
 
 /// Puts in the place of each position in a `ROLLUP`, `CUBE` or `GROUPING SETS`
 /// the item of the SELECT list that it names: the engine reads it as a constant.
-/// With a position of an aggregate, a window function or a subquery, past a
-/// wildcard or past the list, the statement's keys are left as they are.
-pub(crate) fn resolve_positions(query: &mut Query) {
-    let _ = VisitMut::visit(query, &mut Positions);
+/// With a wildcard in the list, or a position of a subquery, the statement's
+/// keys are left as they are.
+///
+/// # Errors
+/// `000979` / `42601` for a number that names no item or an aggregate, and
+/// `002063` / `42601` for one of a window function, as on Snowflake (#1300).
+pub(crate) fn resolve_positions(query: &mut Query) -> SfResult<()> {
+    match VisitMut::visit(query, &mut Positions) {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
 }
 
 struct Positions;
 
 impl VisitorMut for Positions {
-    type Break = ();
+    type Break = SfError;
 
-    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        positions_of(&mut query.body);
-        ControlFlow::Continue(())
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<SfError> {
+        match positions_of(&mut query.body) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
     }
 }
 
 /// The selects of `body`, as [`body`] has them.
-fn positions_of(of: &mut SetExpr) {
+fn positions_of(of: &mut SetExpr) -> SfResult<()> {
     match of {
         SetExpr::Select(select) => {
             let items = &select.projection;
             let GroupByExpr::Expressions(by, _) = &mut select.group_by else {
-                return;
+                return Ok(());
             };
             let mut named = by.clone();
             let mut all = true;
@@ -87,7 +96,7 @@ fn positions_of(of: &mut SetExpr) {
                     continue;
                 };
                 for key in sets.iter_mut().flatten() {
-                    match at_position(key, items) {
+                    match at_position(key, items)? {
                         // In brackets, a constant item isn't taken for a
                         // position again.
                         Some(item @ Expr::Value(_)) => {
@@ -98,55 +107,107 @@ fn positions_of(of: &mut SetExpr) {
                     }
                 }
             }
-            // With a number that names no key, Snowflake refuses the statement.
             if all {
                 *by = named;
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
-            positions_of(left);
-            positions_of(right);
+            positions_of(left)?;
+            positions_of(right)?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn is_number(key: &Expr) -> bool {
     matches!(key, Expr::Value(v) if matches!(v.value, Value::Number(..)))
 }
 
-/// The item that `key` names by its position, if it can be a key.
-fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> Option<&'a Expr> {
-    let Expr::Value(value) = key else {
-        return None;
+/// The item that `key` names by its position, if it is a number and that item
+/// can be told.
+fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> SfResult<Option<&'a Expr>> {
+    let (sign, value) = match key {
+        Expr::Value(value) => ("", value),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(value) => ("-", value),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
     };
     let Value::Number(number, _) = &value.value else {
-        return None;
+        return Ok(None);
     };
-    let at = number.parse::<usize>().ok()?.checked_sub(1)?;
+    let Ok(at) = number.parse::<usize>() else {
+        return Ok(None);
+    };
     // Past a wildcard a position doesn't say which item it names.
-    let mut found = None;
-    for item in items.get(..=at)? {
-        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
-            return None;
-        };
-        found = Some(expr);
+    let Some(exprs) = items
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let found = at.checked_sub(1).filter(|_| sign.is_empty());
+    let Some((at, item)) = found.and_then(|at| Some((at, exprs.get(at)?))) else {
+        return Err(not_a_key(&format!("{sign}{number}")));
+    };
+    let mut reads = Reads::default();
+    let _ = Visit::visit(*item, &mut reads);
+    if reads.window {
+        return Err(SfError::new(
+            "002063",
+            "42601",
+            format!(
+                "SQL compilation error:\nWindow function [{item}] appears outside of SELECT, \
+                 QUALIFY, and ORDER BY clauses."
+            ),
+        ));
     }
-    let item = found?;
-    let mut computed = OverRows(false);
-    let _ = Visit::visit(item, &mut computed);
-    (!computed.0).then_some(item)
+    if reads.query {
+        return Ok(None);
+    }
+    if reads.aggregate {
+        // By the item's name: the expression may have snowmock's own by now.
+        return Err(not_a_key(&match items.get(at) {
+            Some(SelectItem::ExprWithAlias { alias, .. }) => {
+                crate::query::column_name(&alias.value).to_owned()
+            }
+            _ => item.to_string(),
+        }));
+    }
+    Ok(Some(*item))
 }
 
-/// Whether an expression reads more than its own row.
-struct OverRows(bool);
+fn not_a_key(shown: &str) -> SfError {
+    SfError::new(
+        "000979",
+        "42601",
+        format!("SQL compilation error:\n[{shown}] is not a valid group by expression"),
+    )
+}
 
-impl Visitor for OverRows {
+/// What an expression reads beyond its own row.
+#[derive(Default)]
+struct Reads {
+    query: bool,
+    window: bool,
+    aggregate: bool,
+}
+
+impl Visitor for Reads {
     type Break = ();
 
     fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-        self.0 = true;
-        ControlFlow::Continue(())
+        self.query = true;
+        ControlFlow::Break(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
@@ -154,9 +215,9 @@ impl Visitor for OverRows {
             // Two aggregates have a name of snowmock's own by now.
             let renamed = ["snowmock_listagg", "snowmock_percentile_disc"];
             let name = function.name.to_string();
-            self.0 |= function.over.is_some()
-                || renamed.contains(&name.as_str())
-                || crate::aliases::is_aggregate(function);
+            self.window |= function.over.is_some();
+            self.aggregate |= function.over.is_none()
+                && (renamed.contains(&name.as_str()) || crate::aliases::is_aggregate(function));
         }
         ControlFlow::Continue(())
     }
@@ -576,7 +637,7 @@ pub(crate) fn sort_by_alias(query: &mut Query) {
         // Two items of one name are ambiguous to the `ORDER BY` (`002028`).
         let called = |item: &SelectItem| {
             matches!(item, SelectItem::ExprWithAlias { alias, .. }
-                if crate::column_name(&alias.value) == name)
+                if crate::query::column_name(&alias.value) == name)
         };
         if select.projection.iter().filter(|item| called(item)).count() > 1 {
             continue;

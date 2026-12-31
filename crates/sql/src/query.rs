@@ -946,7 +946,13 @@ fn tuple_of_subquery(expr: &mut Expr, query: &mut Query) {
         return;
     };
     // A column's number would mean another column.
-    let numbered = |e: &Expr| matches!(e, Expr::Value(_));
+    let numbered = |e: &Expr| match e {
+        Expr::Value(_) => true,
+        Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets) => {
+            sets.iter().flatten().any(|e| matches!(e, Expr::Value(_)))
+        }
+        _ => false,
+    };
     // `ALL` would group by the constant, so no input would give no row.
     let by_number = match &select.group_by {
         GroupByExpr::Expressions(groups, _) => groups.iter().any(numbered),
@@ -3831,7 +3837,7 @@ impl SqlQuery {
         budget.check()?;
         crate::unnamed::hide_inner_names(&mut query, columns, budget)?;
         crate::aliases::expand(&mut query, columns)?;
-        crate::group_keys::resolve_positions(&mut query);
+        crate::group_keys::resolve_positions(&mut query)?;
         crate::group_keys::name_apart(&mut query, columns);
         crate::group_keys::write_out_sets(&mut query, columns);
         crate::group_keys::check_sorted(&query)?;
