@@ -394,6 +394,15 @@ fn a_call_with_wrong_arguments_fails_for_those() {
 }
 
 const WRONG_ARGUMENTS: &[&str] = &[
+    "random(), n102",
+    "null, n102), (power(1::int, n102), n102",
+    "length('a'), n102",
+    "length(n102)",
+    "length('a')), (booland(true, false)",
+    "upper(replace('a', 'a', 'b')) || n102",
+    "length(booland(true, false))",
+    "round(length('a', 'b'))",
+    "sqrt(t.x)",
     "booland(true, false)",
     "boolor(true, false)",
     "boolnot(true)",
@@ -421,6 +430,12 @@ const WRONG_ARGUMENTS: &[&str] = &[
 ];
 
 const RIGHT_ARGUMENTS: &[&str] = &[
+    "length(current_user)",
+    "length('a')), (current_user",
+    "length('a')), (sq.nextval",
+    "length('a')), (trunc(current_date, 'mm')",
+    "length('a')), (datediff(yrs, current_date, current_date)",
+    "length('a')), (dateadd(mons, 1, current_date)",
     "datediff('day', '2026-01-01'::date, '2026-02-01'::date)",
     "base64_encode('abc', 0, '+/=')",
     "bitand(x'0F', x'F0', 'LEFT')",

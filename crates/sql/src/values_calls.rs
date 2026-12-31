@@ -11,7 +11,8 @@ use std::ops::ControlFlow;
 use snowmock_core::SfError;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, UnaryOperator, Value, Visitor,
+    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Query, UnaryOperator, Value,
+    Visitor,
 };
 
 use crate::walk::Visit;
@@ -154,8 +155,190 @@ const UNLESS_NULL: &[&str] = &[
 
 /// `002014` for what a `VALUES` list takes not, in `values`, which are in one.
 pub(crate) fn check(values: &impl Visit) -> ControlFlow<SfError> {
+    // What fails to compile fails for that, wherever it is in the list.
+    if values.visit(&mut Unfit::default()).is_break() {
+        return ControlFlow::Continue(());
+    }
     values.visit(&mut Refuse::default())
 }
+
+/// Breaks at a name that no list knows, or at a call whose arguments don't fit its
+/// function: Snowflake reports those first (recorded 2026-12-31).
+#[derive(Default)]
+struct Unfit {
+    /// How many subqueries the walk is in: they have names of their own.
+    queries: usize,
+}
+
+impl Visitor for Unfit {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        let unfit = match expr {
+            Expr::Identifier(name) => self.queries == 0 && !is_word(&name.value),
+            // A sequence's next value is no column.
+            Expr::CompoundIdentifier(parts) => {
+                let next = parts
+                    .last()
+                    .is_some_and(|part| part.value.eq_ignore_ascii_case("NEXTVAL"));
+                self.queries == 0 && !next
+            }
+            Expr::Function(f) => name_of(f).is_some_and(|name| {
+                let args = arguments(f);
+                match name.as_str() {
+                    // `TRUNC` also cuts dates, to a part.
+                    "CEIL" | "ROUND" => {
+                        args.len() > 3 || !args.first().is_some_and(|a| shape::is_number(a))
+                    }
+                    name => {
+                        (WITH_NULL_TOO.contains(&name) || UNLESS_NULL.contains(&name))
+                            && !shape::fits(name, &args)
+                    }
+                }
+            }),
+            _ => false,
+        };
+        if unfit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// The functions that are written without brackets.
+const BARE_CALLS: &[&str] = &[
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+];
+
+/// Whether a bare word isn't a column: a call, a part of a date, or the place of a
+/// `DEFAULT`.
+fn is_word(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    crate::default_value::is_marker(&name)
+        || BARE_CALLS.contains(&name.as_str())
+        || DATE_PARTS.contains(&name.as_str())
+}
+
+/// The parts of a date as the engine reads them (`date_trunc.rs` and `date_part.rs`).
+const DATE_PARTS: &[&str] = &[
+    "D",
+    "DAY",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFWEEKISO",
+    "DAYOFWEEK_ISO",
+    "DAYOFYEAR",
+    "DAYS",
+    "DD",
+    "DOW",
+    "DOW_ISO",
+    "DOY",
+    "DW",
+    "DW_ISO",
+    "DY",
+    "EPOCH",
+    "EPOCH_MICROSECOND",
+    "EPOCH_MICROSECONDS",
+    "EPOCH_MILLISECOND",
+    "EPOCH_MILLISECONDS",
+    "EPOCH_NANOSECOND",
+    "EPOCH_NANOSECONDS",
+    "EPOCH_SECOND",
+    "EPOCH_SECONDS",
+    "H",
+    "HH",
+    "HOUR",
+    "HOURS",
+    "HR",
+    "HRS",
+    "M",
+    "MI",
+    "MICROSECOND",
+    "MICROSECONDS",
+    "MILLISECON",
+    "MILLISECOND",
+    "MILLISECONDS",
+    "MIN",
+    "MINS",
+    "MINUTE",
+    "MINUTES",
+    "MM",
+    "MON",
+    "MONS",
+    "MONTH",
+    "MONTHS",
+    "MS",
+    "MSEC",
+    "MSECONDS",
+    "MSECS",
+    "NANOSEC",
+    "NANOSECOND",
+    "NANOSECONDS",
+    "NANOSECS",
+    "NS",
+    "NSEC",
+    "NSECOND",
+    "NSECONDS",
+    "NSECS",
+    "Q",
+    "QTR",
+    "QTRS",
+    "QUARTER",
+    "QUARTERS",
+    "S",
+    "SEC",
+    "SECOND",
+    "SECONDS",
+    "SECS",
+    "TIMEZONE_HOUR",
+    "TIMEZONE_MINUTE",
+    "TZH",
+    "TZM",
+    "US",
+    "USEC",
+    "USECONDS",
+    "USECS",
+    "W",
+    "WEEK",
+    "WEEKDAY",
+    "WEEKDAY_ISO",
+    "WEEKISO",
+    "WEEKOFYEAR",
+    "WEEKS",
+    "WEEK_ISO",
+    "WK",
+    "WOY",
+    "WY",
+    "Y",
+    "YEAR",
+    "YEARDAY",
+    "YEAROFWEEK",
+    "YEAROFWEEKISO",
+    "YEARS",
+    "YEAR_OF_WEEK",
+    "YEAR_OF_WEEK_ISO",
+    "YR",
+    "YRS",
+    "YY",
+    "YYY",
+    "YYYY",
+];
 
 #[derive(Default)]
 struct Refuse {

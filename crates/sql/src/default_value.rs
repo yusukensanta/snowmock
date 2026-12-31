@@ -68,6 +68,11 @@ pub(crate) fn mark_values(source: &mut Query) {
     }
 }
 
+/// Whether `name`, in capitals, is that of a marker.
+pub(crate) fn is_marker(name: &str) -> bool {
+    name.starts_with(MARKER)
+}
+
 /// The place that a marker says; `None` for any other expression.
 pub(crate) fn marked(expr: &Expr) -> Option<usize> {
     let Expr::Identifier(Ident { value, .. }) = expr else {
