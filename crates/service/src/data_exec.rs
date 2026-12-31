@@ -485,7 +485,7 @@ impl CatalogExec<'_> {
                             self.take_turn()?;
                         }
                     }
-                    None => gone = gone.or_else(|| Some(name.clone())),
+                    None => gone = gone.or_else(|| Some((name.clone(), full.clone()))),
                 }
             }
             names.push((name, full));
@@ -493,7 +493,8 @@ impl CatalogExec<'_> {
         if !any {
             return Ok(None);
         }
-        if let Some(name) = gone {
+        if let Some((name, full)) = gone {
+            views::check_no_stream(self.store, &full)?;
             return Err(missing(&name));
         }
         let (store, variables) = (self.store, self.variables);
@@ -670,6 +671,10 @@ impl CatalogExec<'_> {
                 } else if let Some(target) = target.filter(|t| t.name == full) {
                     target.clone()
                 } else {
+                    let [d, s, t] = &full;
+                    if self.store.table(d, s, t)?.is_none() {
+                        views::check_no_stream(self.store, &full)?;
+                    }
                     self.table_input(&name, action)?.1
                 }
             };
