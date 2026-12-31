@@ -19,6 +19,8 @@ pub(crate) struct Use {
     pub reads: Cell<Reads>,
     /// Whether it is described without the value of a bind.
     pub lacks_bind: Cell<bool>,
+    /// Whether it was refused because a transaction is open.
+    pub refused: Cell<bool>,
     /// The streams that nobody else consumes until it ends.
     turns: RefCell<Vec<StreamTurn>>,
     /// What it has read of each stream that it consumes.
@@ -50,6 +52,7 @@ impl Use {
         Self {
             reads: Cell::new(reads),
             lacks_bind: Cell::new(false),
+            refused: Cell::new(false),
             turns: RefCell::new(turns),
             read: RefCell::new(Vec::new()),
             busy: RefCell::new(BTreeSet::new()),
@@ -154,14 +157,6 @@ impl CatalogExec<'_> {
         let read = self.streams.read.borrow();
         if read.is_empty() {
             return write();
-        }
-        // Not before, so that a statement that is wrong says that.
-        if self.facts.txn.is_open() {
-            let streams = read.iter().map(|r| r.stream.key.qualified());
-            return Err(SfError::not_supported(format!(
-                "reading stream {} in a statement that writes in a transaction",
-                streams.collect::<Vec<_>>().join(", ")
-            )));
         }
         let move_offsets = || {
             read.iter().try_for_each(|read| {

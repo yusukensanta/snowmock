@@ -1328,19 +1328,41 @@ pub fn changes_rows_of_a_table(sql: &str) -> bool {
             Some("INTO") => selects(&mut scanner),
             _ => false,
         },
-        Some("CREATE") => {
-            // The words before `TABLE`: `OR REPLACE`, and the kind.
-            for _ in 0..5 {
-                match word().as_deref() {
-                    Some("TABLE") => return selects(&mut scanner),
-                    Some(_) => {}
-                    None => return false,
-                }
+        Some("CREATE") => loop {
+            match word().as_deref() {
+                Some("TABLE") => return is_from_a_query(&mut scanner),
+                Some(
+                    "OR" | "REPLACE" | "LOCAL" | "GLOBAL" | "TEMP" | "TEMPORARY" | "VOLATILE"
+                    | "TRANSIENT",
+                ) => {}
+                _ => return false,
             }
-            false
-        }
+        },
         _ => false,
     }
+}
+
+/// Whether an `AS` with a query behind it comes. A `WITH` alone is a tag's or a
+/// policy's.
+fn is_from_a_query(scanner: &mut Scanner<'_>) -> bool {
+    let mut after_as = false;
+    while let Ok(Some(token)) = scanner.next() {
+        after_as = match token {
+            Tok::Word {
+                text,
+                quoted: false,
+            } => {
+                let is = |word: &str| text.eq_ignore_ascii_case(word);
+                if after_as && (is("SELECT") || is("WITH")) {
+                    return true;
+                }
+                is("AS")
+            }
+            Tok::LParen => after_as,
+            _ => false,
+        };
+    }
+    false
 }
 
 /// Whether a query comes before a `VALUES`, whose rows can be long.
@@ -1974,6 +1996,7 @@ mod first_words_tests {
             "insert into t with c as (select 1) select * from c",
             "create or replace local temporary table if not exists t (a int) as (select 1)",
             "create table t copy grants as select 1",
+            "create table t (a int) with tag (x = 'y') as with c as (select 1) select * from c",
         ] {
             assert!(changes_rows_of_a_table(sql), "{sql}");
         }
@@ -1982,6 +2005,9 @@ mod first_words_tests {
             "insert into t values (1)",
             "insert into t (a) values ('select')",
             "create table t (a int default 1)",
+            "create table t (a int with tag (x = 'y')) with tag (x = 'as select')",
+            "create external table t with location = @s",
+            "create dynamic table t as select 1",
             "create view v as select 1",
             "select 'update'",
             "begin update t set a = 1; end",

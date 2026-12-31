@@ -765,6 +765,13 @@ impl CatalogExec<'_> {
                 )));
             }
             streams::Reads::Consumes => {
+                if self.facts.txn.is_open() {
+                    self.streams.refused.set(true);
+                    return Err(SfError::not_supported(format!(
+                        "reading stream {} in a statement that writes in a transaction",
+                        full.join(".")
+                    )));
+                }
                 let id = self.take_stream(&stream)?;
                 let until = self.streams.read_to(&id);
                 let given = streams::given(self.store, &stream, until, place)?;
@@ -1840,10 +1847,13 @@ impl CatalogExec<'_> {
                 return Ok(done);
             }
             next.clone_from(&again);
-            match self.read_again(&found.0, &found.1.name, |name| self.insert_target(name))? {
-                Some(now) => found = now,
-                None => return Ok(done),
-            }
+            let now = self.read_again(&found.0, &found.1.name, |name| self.insert_target(name))?;
+            let Some(now) = now else {
+                // The rows are gone with the table that they were for.
+                self.consuming(false, || Ok(true))?;
+                return Ok(done);
+            };
+            found = now;
         }
         Err(SfError::internal(format!(
             "INSERT OVERWRITE: table '{}' kept changing while the statement ran",

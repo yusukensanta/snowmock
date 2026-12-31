@@ -249,3 +249,85 @@ fn another_server_is_first() {
     drop(f);
     let _ = std::fs::remove_file(&file);
 }
+
+/// An overwrite starts again because its table changed, and then finds that it is gone:
+/// it has consumed, as when it is gone at once.
+#[test]
+fn a_target_that_goes_while_an_overwrite_starts_again() {
+    let f = fixture("C_LATE");
+    let (writer, dropper) = (f.other_session(), f.other_session());
+    let change = move || {
+        writer.then("insert into C_LATE_K values (11)");
+        let gone = move || drop(dropper.then("drop table C_LATE_K"));
+        before_the_write("C_LATE_K", 0, Box::new(gone));
+    };
+    before_the_write("C_LATE_K", 0, Box::new(change));
+    f.then(
+        "insert overwrite into C_LATE_K \
+         select id from C_LATE_K union all select id from C_LATE_S",
+    );
+    assert_eq!(f.error("select id from C_LATE_K").code, "002003");
+    assert_eq!(ids(&f, "C_LATE_S"), [0; 0]);
+}
+
+/// A `CREATE TABLE ... AS` that has committed a transaction can be cancelled while it waits
+/// for a stream: nothing of it is written yet. When it goes on instead, it still reads the
+/// stream as it was in the transaction.
+#[test]
+fn a_statement_that_waits_after_a_commit() {
+    let f = fixture("C_COMMITS");
+    f.then("create table C_COMMITS_O (id int)");
+    for cancelled in [true, false] {
+        let busy = f.busy_stream("C_COMMITS_S");
+        let session = f.other_session();
+        let id = session.run("select current_session()").rows[0][0].clone();
+        let Value::Text(id) = id else {
+            panic!("{id:?}")
+        };
+        session.then("begin");
+        session.then("insert into C_COMMITS_O values (1)");
+        session.then("insert into C_COMMITS values (3)");
+        let waiting = std::thread::spawn(move || {
+            let sql = "create table C_COMMITS_N as select id from C_COMMITS_S";
+            session.try_run(sql).map(drop)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished());
+        if cancelled {
+            f.run(&format!("select system$cancel_all_queries({id})"));
+            assert_eq!(waiting.join().unwrap().unwrap_err().code, "000604");
+            drop(busy);
+            assert_eq!(ids(&f, "C_COMMITS_O"), [1]);
+            assert_eq!(ids(&f, "C_COMMITS_S"), [1, 2, 3]);
+        } else {
+            drop(busy);
+            waiting.join().unwrap().unwrap();
+            assert_eq!(ids(&f, "C_COMMITS_N"), [1, 2, 3]);
+            assert_eq!(ids(&f, "C_COMMITS_S"), [3]);
+        }
+    }
+}
+
+/// An `INSERT` in a transaction is refused before it waits for a stream or runs, and an
+/// error of its own comes first.
+#[test]
+fn an_insert_in_a_transaction_is_refused_at_once() {
+    let f = fixture("C_OPEN");
+    f.then("create table C_OPEN_I (n int identity, id int)");
+    let busy = f.busy_stream("C_OPEN_S");
+    f.then("begin");
+    let refused = f.error("insert into C_OPEN_I (id) select id from C_OPEN_S");
+    assert_eq!(refused.code, "SNOWMOCK-0001");
+    for (sql, code) in [
+        ("insert into C_OPEN_K select nosuch from C_OPEN_S", "000904"),
+        ("insert into C_OPEN_K select id, id from C_OPEN_S", "002020"),
+        ("insert into C_NOSUCH select id from C_OPEN_S", "002003"),
+    ] {
+        assert_eq!(f.error(sql).code, code, "{sql}");
+    }
+    f.then("rollback");
+    drop(busy);
+    f.then("insert into C_OPEN_I (id) select 7");
+    let first = f.run("select n from C_OPEN_I").rows;
+    assert!(matches!(first[0][0], Value::Number { unscaled: 1, .. }));
+}

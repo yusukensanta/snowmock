@@ -4040,10 +4040,6 @@ pub(crate) mod tests {
             self.svc.stages.list(kind).unwrap().len()
         }
 
-        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
-            self.svc.execute(&self.token, sql).map_err(|e| e.error)
-        }
-
         pub(crate) fn run(&self, sql: &str) -> QueryOutcome {
             self.svc
                 .execute(&self.token, sql)
@@ -4059,6 +4055,10 @@ pub(crate) mod tests {
 
         pub(crate) fn error(&self, sql: &str) -> SfError {
             self.svc.execute(&self.token, sql).unwrap_err().error
+        }
+
+        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
+            self.svc.execute(&self.token, sql).map_err(|e| e.error)
         }
 
         /// What a driver does with a `PUT`: asks where to upload, then uploads.

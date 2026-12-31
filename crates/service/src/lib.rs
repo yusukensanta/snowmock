@@ -2350,6 +2350,7 @@ impl Service {
     ) -> SfResult<(catalog_exec::Output, Option<stage_exec::Transfer>)> {
         let (sql, query_id) = written;
         let mut next = Some(compiled);
+        let is_large = turn.is_some();
         let (mut turn, mut again) = (turn, consuming::Again::default());
         loop {
             let (other, (copy_grants, table_options)) = match next.take() {
@@ -2391,15 +2392,26 @@ impl Service {
                 }
                 other => grant_exec::run(&mut exec, other, around, mode, &session.account),
             };
+            if ran.is_err() && exec.streams.refused.get() {
+                // What is wrong with the statement itself comes first.
+                let (statement, _) = without_options(snowmock_sql::compile(sql)?);
+                exec.streams.reads.set(streams::Reads::Within);
+                let format = snowmock_sql::ExplainFormat::Text;
+                return exec.explain(format, statement, false).and(ran);
+            }
             // Another statement consumes a stream that this one read.
             let waits_for = ran.is_err().then(|| exec.streams.start_over()).flatten();
             let Some((streams, along)) = waits_for else {
                 return ran;
             };
-            // That one can need a turn as a large one.
-            let had_turn = exec.turn.take().map(drop).is_some();
+            // That one can need a turn as a large one. This one can have given
+            // its turn up while it was evaluated, and needs one again.
+            let had_turn = exec.turn.take().map(drop).is_some() || is_large;
             drop(exec);
             again = along;
+            // Nothing of it is written, so it can be cancelled while it waits,
+            // also when it has committed a transaction before.
+            snowmock_core::cancel::current().next_statement();
             again.turns = stream_turns::StreamTurn::wait_for(streams)?;
             turn = if had_turn {
                 Some(self.large.enter()?)
