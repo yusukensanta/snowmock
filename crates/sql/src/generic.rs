@@ -1140,11 +1140,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 ""
             }));
         }
-        let mut properties = if ty.name == "SEQUENCE" {
-            sequence_options(c, false)?
-        } else {
-            properties_of(c, ty.name)?
-        };
+        let (mut properties, tag) = properties_and_tag(c, ty)?;
         if PROPERTIES_ONLY.contains(&ty.name) {
             properties.extend(tags_and_properties(c.clone())?);
         }
@@ -1181,6 +1177,10 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let as_written = matches!(ty.name, "STREAM" | "TASK" | "PIPE" | "TAG") || is_policy(ty);
         if as_written {
             properties.insert(typed::AS_WRITTEN.to_string(), "TRUE".to_string());
+            // `GET_DDL` doesn't write tags, and refuses an object that has this.
+            if let Some(tag) = tag {
+                properties.insert("TAG".to_string(), tag);
+            }
         }
         let definition = (!c.done()).then(|| {
             if ty.name == "VIEW" || as_written {
@@ -1213,6 +1213,52 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
+/// The properties of a `CREATE` of `ty`, also those behind `[WITH] TAG (...)`, which
+/// were lost (#1538), and the list of its first such clause. Views and routines read
+/// their clauses themselves. A task takes its tags before any property only
+/// (`001003`, recorded 2026-12-31).
+fn properties_and_tag(
+    c: &mut Cursor<'_>,
+    ty: &ObjectType,
+) -> SfResult<(BTreeMap<String, String>, Option<String>)> {
+    let mut tag = None;
+    if ty.name == "SEQUENCE" {
+        return Ok((sequence_options(c, false)?, tag));
+    }
+    let mut read = properties_of(c, ty.name)?;
+    if ty.signature || matches!(ty.name, "VIEW" | "MATERIALIZED VIEW") {
+        return Ok((read, tag));
+    }
+    loop {
+        let mut after = c.clone();
+        let _ = after.eat(&["WITH"]);
+        if after.word_at(0).as_deref() != Some("TAG") || after.peek_at(1) != Some(&Token::LParen) {
+            return Ok((read, tag));
+        }
+        if ty.name == "TASK" && !read.is_empty() {
+            return Err(c.unexpected());
+        }
+        after.pos += 1;
+        let list = after.group_text()?;
+        tag.get_or_insert(list);
+        *c = after;
+        let mut more = properties(c)?;
+        without_adaptive(ty.name, &mut more);
+        read.extend(more);
+    }
+}
+
+/// Snowflake takes these two of a warehouse, which snowmock's don't have: behind `WITH`
+/// or tags they are left out, as everything there was.
+fn without_adaptive(ty: &str, read: &mut BTreeMap<String, String>) {
+    if ty == "WAREHOUSE" {
+        read.retain(|key, value| {
+            !(key == "AUTO_SUSPEND" && value == "NULL"
+                || key == "WAREHOUSE_TYPE" && value.eq_ignore_ascii_case("ADAPTIVE"))
+        });
+    }
+}
+
 /// The properties of a `CREATE` of `ty`. A warehouse and a resource monitor can have
 /// `WITH` before them.
 fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, String>> {
@@ -1230,12 +1276,7 @@ fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, Stri
     }
     c.pos += 1;
     let mut read = properties(c)?;
-    // Snowflake takes these two, which snowmock's warehouses don't have: they are
-    // left out, as everything behind `WITH` was.
-    read.retain(|key, value| {
-        !(key == "AUTO_SUSPEND" && value == "NULL"
-            || key == "WAREHOUSE_TYPE" && value.eq_ignore_ascii_case("ADAPTIVE"))
-    });
+    without_adaptive(ty, &mut read);
     Ok(read)
 }
 

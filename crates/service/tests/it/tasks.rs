@@ -372,3 +372,52 @@ fn a_schedule_and_overlapping_are_refused_as_on_snowflake() {
         assert_eq!(code(sql), expected, "{sql}");
     }
 }
+
+/// What stands behind `WITH TAG` is read (#1538), and `GET_DDL` still refuses to
+/// write a task that has a tag.
+#[test]
+fn properties_behind_a_tag_are_kept() {
+    let (svc, token) = session();
+    run(&svc, &token, "create tag g");
+    for sql in [
+        "create task t with tag (g = 'v') schedule = '1 hour' comment = 'c' as select 1",
+        "create task u tag (g = 'v') comment = 'c' after a as select 1",
+        "create role r with tag (g = 'v') comment = 'c'",
+        "create stream s with tag (g = 'v') on table x comment = 'c'",
+    ] {
+        if sql.contains("stream") {
+            run(&svc, &token, "create table x (n int)");
+        }
+        run(&svc, &token, sql);
+    }
+    for (sql, column, expected) in [
+        ("describe task t", "schedule", "1 hour"),
+        ("describe task t", "comment", "c"),
+        ("describe task t", "definition", "select 1"),
+        ("describe task u", "definition", "select 1"),
+        ("show roles like 'r'", "comment", "c"),
+    ] {
+        let out = svc.execute(&token, sql).unwrap();
+        let at = out.columns.iter().position(|c| c.name == column).unwrap();
+        assert_eq!(
+            out.rows[0][at],
+            Value::Text(expected.into()),
+            "{sql} {column}"
+        );
+    }
+    for (sql, code) in [
+        (
+            "create task v comment = 'c' with tag (g = 'v') as select 1",
+            "001003",
+        ),
+        (
+            "create task v with tag (g = 'v') schedule = 'bad' as select 1",
+            "091086",
+        ),
+        ("select get_ddl('task', 't')", "SNOWMOCK-0001"),
+        ("select get_ddl('stream', 's')", "SNOWMOCK-0001"),
+    ] {
+        let error = svc.execute(&token, sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(error.code, code, "{sql}: {error}");
+    }
+}
