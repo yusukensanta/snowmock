@@ -186,11 +186,11 @@ struct LogEntry {
     source: u64,
     part: PartitionMeta,
     /// The mark of the open transaction that wrote it.
-    open: Option<i64>,
+    open: Option<u32>,
 }
 
 impl Log {
-    fn enter(&mut self, source: u64, part: PartitionMeta, open: Option<i64>) {
+    fn enter(&mut self, source: u64, part: PartitionMeta, open: Option<u32>) {
         self.position += 1;
         self.entries.push(LogEntry {
             position: self.position,
@@ -1239,14 +1239,14 @@ impl MetadataStore for MemoryStore {
         Ok(of.map(|e| e.part.clone()).collect())
     }
 
-    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
+    fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()> {
         let mut dbs = self.lock()?;
         let mut dropped = self.lock_dropped()?;
         let objects = self.lock_objects()?;
         let mut log = self.lock_log()?;
         let (own, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut log.entries)
             .into_iter()
-            .partition(|e| e.open == Some(mark) || undone.contains(&e.part.path));
+            .partition(|e| e.open == Some(mark));
         log.entries = rest;
         if own.is_empty() {
             return Ok(());

@@ -294,7 +294,7 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Ends the transaction with this mark ([`Added::in_transaction`]) in the
     /// log: the partitions `undone` were never added, and the others are added
     /// now.
-    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()>;
+    fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()>;
 
     /// Adds staged files to a table's load history. Errors with 002003 if the
     /// table does not exist. Dropping, replacing or renaming the table drops

@@ -61,7 +61,7 @@ An append-only stream gives each row as it was added, also when the row was chan
 
 - **Where**: `stream_sources` has the tables, `stream_rows` the entries and `stream_offsets` the streams (`sqlite/streams.rs`; the memory store has the same). An entry refers to the table's own file. It goes when no stream needs it, and the files stay, as all do.
 - **What is logged**: the partitions with new rows only. Each write names them to the catalog (`Added`), which enters them in the commit that changes the table's list.
-- **A transaction's entries** are marked, and no stream has them until `settle_added` ends it. A server that starts settles those that an earlier one left open, since their rows are in the tables.
+- **A transaction's entries** are marked, and no stream has them until `settle_added` ends it. A server that starts settles those that a stopped one left open, since their rows are in the tables. It leaves those of a server that runs on the same directory alone, which it knows by a locked file `metadata.sqlite3.open-<number>` (`sqlite/server.rs`). A server makes that file with its first such entry and takes it away when it ends, unless a statement was cut off. The lock goes with the process, so a file that is left holds nothing, and the next start deletes it. An older version doesn't look at it. Where the file can't be made or locked, the statement works and the server's log has a warning.
 - **An older version** writes without the log. Two triggers in the database, which run in that version too, raise a counter of the table. Every change by this version puts it back, so a stream whose table has another count is known to miss rows.
 
 ## Statements that change one table at once

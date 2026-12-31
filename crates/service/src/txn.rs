@@ -766,7 +766,7 @@ impl MetadataStore for Recording<'_> {
     fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
         self.at(table)?.logged_partitions(table)
     }
-    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
+    fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()> {
         commit()?;
         self.inner.settle_added(mark, undone)
     }

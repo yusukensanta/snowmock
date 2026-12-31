@@ -1,9 +1,12 @@
 //! The log of added rows, its sources and the offsets of streams (ADR 0020).
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{
+    Connection, OptionalExtension as _, Transaction as Immediate, TransactionBehavior, params,
+};
 use snowmock_core::{SfError, SfResult, Timestamp};
 
-use super::{HIDDEN, PARTITION_COLUMNS, read_partitions, sql_err};
+use super::server::{Server, number_of, take_write_lock};
+use super::{HIDDEN, PARTITION_COLUMNS, exists, read_partitions, sql_err};
 use crate::partition::PartitionMeta;
 use crate::stream_log::{Added, StreamRows};
 
@@ -12,6 +15,9 @@ use crate::stream_log::{Added, StreamRows};
 ///
 /// `dropped` is emptied with the kept version of the table, whose id SQLite
 /// can give to another one afterwards.
+///
+/// `open` is the mark of the open transaction that wrote an entry, with the
+/// number of its server in the upper half ([`Server::mark`]).
 pub(super) const STREAMS_SQL: &str = "
 CREATE TABLE IF NOT EXISTS stream_sources (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -37,7 +43,6 @@ CREATE TABLE IF NOT EXISTS stream_rows (
 );
 CREATE INDEX IF NOT EXISTS stream_rows_of ON stream_rows (source, position);
 CREATE INDEX IF NOT EXISTS stream_rows_open ON stream_rows (open) WHERE open IS NOT NULL;
-CREATE INDEX IF NOT EXISTS stream_rows_path ON stream_rows (path);
 CREATE TABLE IF NOT EXISTS stream_offsets (
     stream   INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
     source   INTEGER NOT NULL REFERENCES stream_sources(id),
@@ -124,6 +129,7 @@ pub(super) fn log(
     table: Name<'_>,
     parts: &[PartitionMeta],
     added: &Added,
+    server: &Server,
 ) -> SfResult<()> {
     if added.paths().is_empty() {
         return Ok(());
@@ -134,6 +140,10 @@ pub(super) fn log(
             Some(source) => source,
             None => return Ok(()),
         },
+    };
+    let open = match added.transaction() {
+        Some(mark) => Some(server.mark_to_write(conn, mark)?),
+        None => None,
     };
     for p in added.among(parts) {
         let columns =
@@ -148,7 +158,7 @@ pub(super) fn log(
                 i64::try_from(p.bytes).unwrap_or(i64::MAX),
                 p.created_on.as_micros(),
                 columns,
-                added.transaction()
+                open
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -258,24 +268,24 @@ fn numbers(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> SfResul
 
 /// Ends a transaction in the log: the entries of `undone` go, and the others
 /// get a new position at the end, behind each offset that was set meanwhile.
-///
-/// Those of `undone` go without a look at their mark: a second server that
-/// was started on the same directory has settled them ([`open`]).
 pub(super) fn settle(conn: &Connection, mark: i64, undone: &[String]) -> SfResult<()> {
-    let mut sources = numbers(
+    take_write_lock(conn)?;
+    let sources = numbers(
         conn,
         "SELECT DISTINCT source FROM stream_rows WHERE open = ?1",
         [mark],
     )?;
+    if sources.is_empty() {
+        return Ok(());
+    }
     for path in undone {
-        let of = "SELECT source FROM stream_rows WHERE path = ?1";
-        sources.extend(numbers(conn, of, [path])?);
-        conn.execute("DELETE FROM stream_rows WHERE path = ?1", [path])
-            .map_err(|e| sql_err(&e))?;
+        conn.execute(
+            "DELETE FROM stream_rows WHERE open = ?1 AND path = ?2",
+            params![mark, path],
+        )
+        .map_err(|e| sql_err(&e))?;
     }
     add_at_the_end(conn, mark)?;
-    sources.sort_unstable();
-    sources.dedup();
     sources.into_iter().try_for_each(|id| purge(conn, id))
 }
 
@@ -291,23 +301,47 @@ fn add_at_the_end(conn: &Connection, mark: i64) -> SfResult<()> {
     Ok(())
 }
 
-/// Puts the log in order when a server starts. What an earlier one left open
-/// is in the tables, so it is added now. An older version that dropped or
-/// replaced a stream left its offset, which would hold the log for ever.
-pub(super) fn open(conn: &Connection) -> SfResult<()> {
+/// Puts the log in order when a server starts. What a stopped one left open is
+/// in the tables, so it is added now. What one that runs has open is left
+/// alone. An older version that dropped or replaced a stream left its offset,
+/// which would hold the log for ever.
+pub(super) fn open(conn: &Connection, server: &Server) -> SfResult<()> {
+    let any = "SELECT 1 FROM stream_rows WHERE open IS NOT NULL \
+               UNION ALL SELECT 1 FROM stream_offsets \
+                   WHERE stream IN (SELECT id FROM objects WHERE dropped_on IS NOT NULL) \
+               UNION ALL SELECT 1 FROM stream_sources \
+                   WHERE id NOT IN (SELECT source FROM stream_offsets) \
+               UNION ALL SELECT 1 FROM stream_sources s WHERE EXISTS \
+                   (SELECT 1 FROM stream_rows WHERE source = s.id AND open IS NULL AND position <= \
+                       (SELECT min(position) FROM stream_offsets WHERE source = s.id))";
+    // Nearly always there is nothing to do, and nobody is waited for.
+    if !server.any_file() && !exists(conn, any, &[])? {
+        return Ok(());
+    }
+    // From the start with the write lock: nobody else writes entries, or makes
+    // or takes away the files of servers, until this is done. A transaction
+    // that reads first fails at once where this waits.
+    let tx =
+        Immediate::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| sql_err(&e))?;
     let marks = "SELECT open FROM stream_rows WHERE open IS NOT NULL \
                  GROUP BY open ORDER BY min(position)";
-    for mark in numbers(conn, marks, [])? {
-        add_at_the_end(conn, mark)?;
+    let marks = numbers(&tx, marks, [])?;
+    let running = server.running(&marks.iter().copied().map(number_of).collect());
+    for mark in marks {
+        if !running.contains(&number_of(mark)) {
+            add_at_the_end(&tx, mark)?;
+        }
     }
-    conn.execute(
+    tx.execute(
         "DELETE FROM stream_offsets WHERE stream IN \
              (SELECT id FROM objects WHERE dropped_on IS NOT NULL)",
         [],
     )
     .map_err(|e| sql_err(&e))?;
-    let sources = numbers(conn, "SELECT id FROM stream_sources", [])?;
-    sources.into_iter().try_for_each(|id| purge(conn, id))
+    for source in numbers(&tx, "SELECT id FROM stream_sources", [])? {
+        purge(&tx, source)?;
+    }
+    tx.commit().map_err(|e| sql_err(&e))
 }
 
 /// Remembers with the source of a table which kept version it is. The name goes
@@ -500,7 +534,7 @@ mod tests {
             .unwrap();
     }
 
-    fn insert(store: &SqliteStore, path: &str, mark: Option<i64>) {
+    fn insert(store: &SqliteStore, path: &str, mark: Option<u32>) {
         let parts = vec![PartitionMeta {
             path: path.into(),
             row_count: 1,
@@ -640,20 +674,6 @@ mod tests {
         assert_eq!(store.logged_partitions(T).unwrap(), []);
     }
 
-    /// Two servers can have one directory, and a start settles what the other
-    /// one has open. Its `ROLLBACK` takes the rows out all the same.
-    #[test]
-    fn a_rollback_after_another_server_has_started() {
-        let file = File::new("two");
-        let store = filled(&file);
-        insert(&store, "a", Some(7));
-        insert(&store, "b", None);
-        let second = file.open();
-        assert_eq!(given(&second, "A"), "b a");
-        store.settle_added(7, &["a".to_string()]).unwrap();
-        assert_eq!(given(&second, "A"), "b");
-    }
-
     /// Each change of the partitions or the columns that is no added row
     /// raises the counter, as one of an older version does, and has to put it
     /// back.
@@ -688,5 +708,186 @@ mod tests {
         store.drop_table("D", "S", "T2", made).unwrap();
         store.undrop_table("D", "S", "T2").unwrap();
         assert_eq!(given(&store, "A"), "a");
+    }
+
+    /// The start of a second server on the directory must not end what the
+    /// first one has open.
+    #[test]
+    fn a_second_server_leaves_an_open_transaction_alone() {
+        for with_stream in [true, false] {
+            let file = File::new(&format!("alive-{with_stream}"));
+            let store = filled(&file);
+            if !with_stream {
+                let at = Timestamp::from_micros(5);
+                store.drop_object(&key("A"), at).unwrap();
+            }
+            insert(&store, "a", Some(7));
+            let second = file.open();
+            stream(&second, "LATE");
+            assert_eq!(given(&second, "LATE"), "");
+            // The same mark in the other server is another transaction.
+            insert(&second, "b", Some(7));
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&second, "LATE"), "a", "{with_stream}");
+            second.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "LATE"), "a b", "{with_stream}");
+            // A third start, with one server stopped and one running.
+            insert(&store, "c", Some(8));
+            insert(&second, "d", Some(8));
+            drop(store);
+            let third = file.open();
+            assert_eq!(given(&third, "LATE"), "a b c", "{with_stream}");
+            second.settle_added(8, &["d".to_string()]).unwrap();
+            assert_eq!(given(&third, "LATE"), "a b c", "{with_stream}");
+            drop((second, third));
+            // No lock file is left.
+            let name = file.0.file_name().unwrap().to_str().unwrap().to_string();
+            let left = std::fs::read_dir(file.0.parent().unwrap()).unwrap();
+            let left = left.flatten().map(|e| e.file_name());
+            let left: Vec<_> = left
+                .filter(|n| n.to_str().is_some_and(|n| n.starts_with(&name)))
+                .collect();
+            assert_eq!(left, [name.as_str()]);
+        }
+    }
+
+    /// A process that is killed leaves its lock file, but not the lock.
+    #[test]
+    fn the_file_of_a_killed_server_holds_nothing() {
+        let file = File::new("killed");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        let of = |number: i64| {
+            let mut name = file.0.file_name().unwrap().to_os_string();
+            name.push(format!(".open-{number}"));
+            file.0.with_file_name(name)
+        };
+        let conn = Connection::open(&file.0).unwrap();
+        let open = "SELECT open >> 32 FROM stream_rows";
+        let number: i64 = conn.query_row(open, [], |r| r.get(0)).unwrap();
+        assert!(of(number).exists());
+        drop(store);
+        std::fs::write(of(number), "").unwrap();
+        assert_eq!(given(&file.open(), "A"), "a");
+        assert!(!of(number).exists());
+    }
+
+    const FILE_OF_CHILD: &str = "SNOWMOCK_TEST_STREAMS_FILE";
+
+    /// Not a test: the server that the next one kills.
+    #[test]
+    #[ignore = "run by the_lock_goes_with_a_killed_process"]
+    fn a_server_to_kill() {
+        let Some(file) = std::env::var_os(FILE_OF_CHILD) else {
+            return;
+        };
+        let store = SqliteStore::open(std::path::Path::new(&file)).unwrap();
+        insert(&store, "a", Some(7));
+        println!("open");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_lock_goes_with_a_killed_process() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        let file = File::new("process");
+        drop(filled(&file));
+        let test = "sqlite::streams::tests::a_server_to_kill";
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .env(FILE_OF_CHILD, &file.0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let opened = lines.map(Result::unwrap).any(|line| line.contains("open"));
+        let while_it_runs = given(&file.open(), "A");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(opened);
+        assert_eq!(while_it_runs, "");
+        assert_eq!(given(&file.open(), "A"), "a");
+    }
+
+    /// Another server that writes makes a start wait, and not fail; a start
+    /// that has nothing to do doesn't wait either.
+    #[test]
+    fn a_start_beside_a_server_that_writes() {
+        let file = File::new("busy");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        drop(store);
+        let (locked, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let conn = Connection::open(&file.0).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            });
+            wait.recv().unwrap();
+            assert_eq!(given(&file.open(), "A"), "a");
+        });
+        let conn = Connection::open(&file.0).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(given(&file.open(), "A"), "a");
+    }
+
+    /// So does the end of a transaction.
+    #[test]
+    fn a_commit_beside_a_server_that_writes() {
+        let file = File::new("commit");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        let (locked, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let conn = Connection::open(&file.0).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            });
+            wait.recv().unwrap();
+            store.settle_added(7, &[]).unwrap();
+        });
+        assert_eq!(given(&store, "A"), "a");
+    }
+
+    /// The `ALTER STREAM` of an older version takes the offset away.
+    #[test]
+    fn entries_that_only_a_lost_offset_held_go() {
+        let file = File::new("lost");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        stream(&store, "B");
+        insert(&store, "b", None);
+        drop(store);
+        file.older(
+            "DELETE FROM stream_offsets WHERE stream = (SELECT id FROM objects WHERE name = 'A')",
+        );
+        let store = file.open();
+        assert_eq!(store.logged_partitions(T).unwrap().len(), 1);
+        assert_eq!(given(&store, "B"), "b");
+    }
+
+    #[test]
+    fn many_starts_at_once_settle_once() {
+        let file = File::new("starts");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        let running = file.open();
+        insert(&running, "b", Some(7));
+        drop(store);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert_eq!(given(&file.open(), "A"), "a"));
+            }
+        });
+        running.settle_added(7, &[]).unwrap();
+        assert_eq!(given(&running, "A"), "a b");
     }
 }
