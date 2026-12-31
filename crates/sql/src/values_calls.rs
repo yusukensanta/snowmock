@@ -16,6 +16,8 @@ use sqlparser::ast::{
 
 use crate::walk::Visit;
 
+mod shape;
+
 /// The functions that give new values: refused wherever they are written, also with a seed.
 const GENERATORS: &[&str] = &[
     "NORMAL",
@@ -393,12 +395,13 @@ fn has_fraction(value: &Expr) -> bool {
 /// runs, and a text as the second is a part of a date for `TRUNC`.
 fn rounds(floor: bool, args: &[&Expr]) -> bool {
     match args {
+        _ if args.len() > 3 || !args.first().is_some_and(|a| shape::is_number(a)) => false,
         [value] => !floor && !may_be_null(value) && has_fraction(value),
         [value, scale, ..] => {
             let part = matches!(scale, Expr::Identifier(_))
                 || matches!(scale, Expr::Value(v)
                     if matches!(v.value, Value::SingleQuotedString(_)));
-            !part && !may_be_null(value) && !may_be_null(scale)
+            !part && !may_be_null(value) && !may_be_null(scale) && shape::is_number(scale)
         }
         [] => false,
     }
@@ -412,9 +415,10 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
         let no = match name.as_str() {
             name if GENERATORS.contains(&name) => true,
             _ if folded => false,
+            "ROUND" | "TRUNC" | "TRUNCATE" => rounds(false, &args),
+            name if !shape::fits(name, &args) => false,
             name if WITH_NULL_TOO.contains(&name) => true,
             name if UNLESS_NULL.contains(&name) => !args.iter().any(|a| may_be_null(a)),
-            "ROUND" | "TRUNC" | "TRUNCATE" => rounds(false, &args),
             _ => false,
         };
         return no.then(|| {
@@ -436,7 +440,8 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
             expr: value,
             field: CeilFloorKind::Scale(scale),
         } => scale.value != Value::Null && !may_be_null(value),
-        Expr::Position { .. } | Expr::RLike { .. } => true,
+        Expr::Position { expr, r#in } => shape::is_text(expr) && shape::is_text(r#in),
+        Expr::RLike { expr, pattern, .. } => shape::is_text(expr) && shape::is_text(pattern),
         Expr::ILike {
             expr: value,
             pattern,
