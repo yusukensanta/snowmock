@@ -199,15 +199,15 @@ ERR SNOWMOCK-0001
 ok
 
 > select a.id from ~rv a start with a.id = 1 connect by a.parent = prior a.id
-[]
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 snowmock: ERR SNOWMOCK-0001
 
 > select id from (select id, parent, random() as r from ~h) start with id = 1 connect by parent = prior id
-[]
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 snowmock: ERR SNOWMOCK-0001
 
 > select id from (select id, parent from ~h order by id limit 3) start with id = 1 connect by parent = prior id
-[]
+[{"ID":1},{"ID":2},{"ID":3}]
 snowmock: ERR SNOWMOCK-0001
 
 > select id from (select id, parent, seq4() as n from ~h) start with id = 1 connect by parent = prior id
