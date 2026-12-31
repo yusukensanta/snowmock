@@ -942,7 +942,7 @@ pub(crate) fn write_typed(value: &Typed, format: &str, scale: u8) -> SfResult<St
             seconds / 60,
         ),
         Typed::Tz(instant, offset, _) => (*instant + minutes(*offset), i32::from(*offset)),
-        Typed::Binary(_) => return Ok(value.text()),
+        Typed::Binary(_) | Typed::Uuid(_) => return Ok(value.text()),
     };
     Ok(Format::new(format).write(&on_clock(wall, offset, scale)))
 }

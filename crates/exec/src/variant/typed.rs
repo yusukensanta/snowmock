@@ -1,5 +1,5 @@
 //! The values in a `VARIANT` that JSON has no form for: dates, times,
-//! timestamps and binary.
+//! timestamps, binary and `UUID`s.
 //!
 //! Such a value keeps its type: `TYPEOF` names it, and a cast to another type
 //! mostly fails (recorded 2026-12-25). In JSON it is printed as a string. The
@@ -8,6 +8,7 @@
 
 use arrow::array::timezone::Tz;
 use snowmock_core::civil;
+use uuid::Uuid;
 
 use crate::date_trunc::{instant, local};
 use crate::{as_text, ltz};
@@ -50,6 +51,8 @@ pub enum Typed {
     Tz(i128, i16, Scale),
     /// A `BINARY`.
     Binary(Vec<u8>),
+    /// A `UUID` (ADR 0019).
+    Uuid([u8; 16]),
 }
 
 /// The wall clock of an instant at an offset in minutes.
@@ -86,6 +89,7 @@ impl Typed {
             Self::Ltz(..) => "TIMESTAMP_LTZ",
             Self::Tz(..) => "TIMESTAMP_TZ",
             Self::Binary(_) => "BINARY",
+            Self::Uuid(_) => "UUID",
         }
     }
 
@@ -96,7 +100,7 @@ impl Typed {
             | Self::Ntz(_, scale)
             | Self::Ltz(_, _, scale)
             | Self::Tz(_, _, scale) => scale.0,
-            Self::Date(_) | Self::Binary(_) => 0,
+            Self::Date(_) | Self::Binary(_) | Self::Uuid(_) => 0,
         }
     }
 
@@ -115,6 +119,7 @@ impl Typed {
                 ltz::format_ltz(at(*instant, *offset), i128::from(*offset) * 60 * SECOND)
             }
             Self::Binary(bytes) => civil::hex_text(bytes),
+            Self::Uuid(bytes) => Uuid::from_bytes(*bytes).hyphenated().to_string(),
         }
     }
 
@@ -128,6 +133,10 @@ impl Typed {
             Self::Ltz(instant, offset, scale) => (format!("@l{instant}/{offset}"), *scale),
             Self::Tz(instant, offset, scale) => (format!("@z{instant}/{offset}"), *scale),
             Self::Binary(bytes) => (format!("@b{}", civil::hex_text(bytes)), Scale::FULL),
+            Self::Uuid(bytes) => (
+                format!("@u{}", Uuid::from_bytes(*bytes).simple()),
+                Scale::FULL,
+            ),
         };
         if scale.0 < 9 {
             word.push('~');
@@ -160,6 +169,8 @@ impl Typed {
                 let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
                 Self::Binary(digits.map(byte).collect::<Option<_>>()?)
             }
+            // Only the 32 digits that [`Self::stored`] writes.
+            "u" if rest.len() == 32 => Self::Uuid(Uuid::try_parse(rest).ok()?.into_bytes()),
             _ => return None,
         })
     }
@@ -212,10 +223,21 @@ mod tests {
             Typed::Tz(253_402_214_400_000_000_000, -480, Scale::FULL),
             Typed::Binary(vec![0, 255]),
             Typed::Binary(Vec::new()),
+            Typed::Uuid([0xF0; 16]),
         ] {
             assert_eq!(Typed::read(&value.stored()), Some(value));
         }
-        for bad in ["", "@", "@x1", "@d", "@z1", "@b0G", "d1"] {
+        for bad in [
+            "",
+            "@",
+            "@x1",
+            "@d",
+            "@z1",
+            "@b0G",
+            "d1",
+            "@u",
+            "@u0190f3c2",
+        ] {
             assert_eq!(Typed::read(bad), None, "{bad}");
         }
     }

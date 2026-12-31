@@ -35,6 +35,7 @@ use snowmock_core::SfError;
 use crate::instants::{self, Stamp};
 use crate::ltz::{input_schema, map_named};
 use crate::variant::json::{self, Json, Number};
+use crate::variant::typed::Typed;
 use crate::variant::{Kind as Semi, columns_for_stars};
 use crate::{args, int_args};
 
@@ -127,6 +128,12 @@ fn semi(value: &Json, out: &mut Vec<u8>) -> Result<()> {
         }
         Json::Number(Number::Double(v)) => float(*v, out)?,
         Json::String(s) => bytes(s.as_bytes(), out),
+        // Its form is to be chosen, as the values never change (ADR 0018).
+        Json::Typed(Typed::Uuid(_)) => {
+            return Err(DataFusionError::External(Box::new(SfError::not_supported(
+                "HASH of a UUID",
+            ))));
+        }
         Json::Typed(_) => {
             // Its stored text, without the scale it was declared with.
             let mut value = value.clone();

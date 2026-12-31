@@ -256,7 +256,7 @@ impl Takes {
             Self::Array | Self::OnlyArray => variant || kind == Some(Kind::Array),
             Self::Object => variant || kind == Some(Kind::Object),
             Self::Variant => variant || kind.is_some(),
-            Self::Element => json_type(t) && !text,
+            Self::Element => (json_type(t) && !text) || crate::uuid_type::is_uuid(t),
             Self::Any => convertible(t),
             Self::Text => variant || (convertible(t) && !is_binary(t) && kind.is_none()),
             Self::Number => variant || t.is_numeric(),
@@ -531,7 +531,11 @@ fn strings(parts: impl IntoIterator<Item = String>) -> Json {
 fn named(args: impl Iterator<Item = Option<Json>>) -> Vec<String> {
     args.flatten()
         .flat_map(|arg| match arg {
-            Json::Array(items) => items,
+            Json::Array(mut items) => {
+                // In an array a `UUID` names no key; alone it does (recorded 2026-12-31).
+                items.retain(|item| !matches!(item, Json::Typed(Typed::Uuid(_))));
+                items
+            }
             other => vec![other],
         })
         .filter_map(Json::varchar)

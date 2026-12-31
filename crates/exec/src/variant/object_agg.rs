@@ -54,8 +54,15 @@ impl AggregateUDFImpl for ObjectAgg {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.iter().all(json_type) {
+        let value = |t: &DataType| json_type(t) || crate::uuid_type::is_uuid(t);
+        if arg_types.iter().take(1).all(json_type) && arg_types.iter().skip(1).all(value) {
             return Ok(Kind::Object.data_type());
+        }
+        // Snowflake takes its text for the key.
+        if arg_types.first().is_some_and(crate::uuid_type::is_uuid) {
+            return Err(sf(SfError::not_supported(
+                "OBJECT_AGG with a UUID as the key",
+            )));
         }
         let name = |t: &DataType| sf_type_of(t).map_or_else(|_| t.to_string(), |t| t.to_string());
         let types: Vec<String> = arg_types.iter().map(name).collect();

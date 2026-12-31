@@ -34,7 +34,7 @@ use crate::format_funcs::{self, Target};
 use crate::instants::{self, Stamp};
 use crate::session_formats::{OWN_TEXT, Storing};
 use crate::sized::{self, Encoding};
-use crate::timestamp_tz;
+use crate::{timestamp_tz, uuid_type};
 
 use super::arrays::invalid_types;
 use super::json::{self, Duplicates, Json, Number};
@@ -120,7 +120,7 @@ fn call(which: Which, args: Vec<Expr>) -> Expr {
 
 /// A call of `snowmock_variant_scalar` over `value` for a cast to `target`.
 /// [`set_format`] can add the session's format for that type.
-pub(super) fn scalar_call(value: Expr, target: &str) -> Expr {
+pub(crate) fn scalar_call(value: Expr, target: &str) -> Expr {
     call(Which::Scalar, vec![value, lit(target), lit(DEFAULT_ZONE)])
 }
 
@@ -144,7 +144,7 @@ pub(super) fn to_kind_call(value: Expr, kind: Kind) -> Expr {
 }
 
 /// `value` as a `VARIANT`.
-pub(super) fn to_variant_call(value: Expr) -> Expr {
+pub(crate) fn to_variant_call(value: Expr) -> Expr {
     call(Which::To(Kind::Variant), vec![value])
 }
 
@@ -347,6 +347,9 @@ pub(crate) fn values_of_scale(array: &ArrayRef, scale: u8) -> SfResult<Vec<Optio
             each(&|i| Ok(Json::Typed(Typed::Binary(bytes.value(i).to_vec()))))
         }
         t if Stamp::of(t).is_some() => timestamps(array, Scale(scale)),
+        t if uuid_type::is_uuid(t) => Ok((0..n)
+            .map(|i| uuid_type::bytes_at(array, i).map(|bytes| Json::Typed(Typed::Uuid(bytes))))
+            .collect()),
         t if is_text(t) => {
             let text = cast(array, &DataType::Utf8)
                 .map_err(|e| SfError::internal(format!("text: {e}")))?;
@@ -399,6 +402,7 @@ pub(super) fn convertible(t: &DataType) -> bool {
     json_type(t)
         || Stamp::of(t).is_some()
         || is_binary(t)
+        || uuid_type::is_uuid(t)
         || matches!(t, DataType::Date32 | DataType::Time64(TimeUnit::Nanosecond))
 }
 
@@ -526,6 +530,7 @@ fn converts(text: &str, target: &str) -> bool {
         "DATE" => detect::date(text).is_some(),
         "TIME" => detect::time(text).is_some(),
         "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => detect::timestamp(text).is_some(),
+        "UUID" => uuid_type::parse(text).is_some(),
         "BINARY" => text.len().is_multiple_of(2) && text.bytes().all(|b| b.is_ascii_hexdigit()),
         _ => true,
     }
@@ -735,6 +740,7 @@ fn scalar(
             .ok_or_else(|| {
                 SfError::not_supported(format!("a timestamp of {} seconds", n.text()))
             })?,
+        ("UUID", Json::Typed(v @ Typed::Uuid(_))) => v.text(),
         (_, Json::Typed(v)) => match v.cast(target, zone) {
             Some(text) => readable(text),
             None => return Err(failed_cast(&Json::Typed(v), target)),
@@ -801,7 +807,7 @@ impl Function {
                     && !is_binary(first)
                     && matches!(Kind::of(first), None | Some(Kind::Variant))
             }
-            Which::ToJson => json_type(first) && !is_text(first),
+            Which::ToJson => (json_type(first) && !is_text(first)) || uuid_type::is_uuid(first),
             Which::To(Kind::Object) => {
                 matches!(Kind::of(first), Some(Kind::Object | Kind::Variant))
                     || *first == DataType::Null
