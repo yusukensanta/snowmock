@@ -4,13 +4,14 @@
 
 Everything here was recorded on 2026-12-30 and 2026-12-31. Documentation: [`RESAMPLE`](https://docs.snowflake.com/en/sql-reference/constructs/resample).
 
-`<source> RESAMPLE (USING <column> INCREMENT BY <literal> [PARTITION BY …])` gives the rows of the source and adds rows where a step of the increment is missing.
+`<source> RESAMPLE (USING <column> INCREMENT BY <literal> [PARTITION BY …] [METADATA_COLUMNS …])` gives the rows of the source and adds rows where a step of the increment is missing.
 
 - **Steps** run, in each partition, from the step of the smallest value of the column to the step of the largest. A step that no row has exactly gets a row, also when other rows belong to it: `1, 4, 5` by 3 adds `0` and `3`.
 - **An added row** has the step in the `USING` column and the values of the columns that `PARTITION BY` names; every other column is NULL. A partition by an expression divides the rows, and adds no value.
 - **A NULL** in the `USING` column keeps its row and adds nothing. NULL is a partition like any value.
 - **The step of a number** is the multiple of the increment, cut toward zero. The increment is cast to the column's type first, so `1.5` acts as `2` on a whole number.
 - **The step of a date or a `TIMESTAMP_NTZ`** is cut toward the past, from 1970-01-01; weeks from Monday 1969-12-29; months, quarters and years count months from January 1970.
+- **Metadata columns** come last, in the order written: `BUCKET_START()`, the step that the row belongs to (NULL where the value is), and `IS_GENERATED()`, true in an added row. Without an alias they have the function's name. A name can be taken already: the columns are both there, and reading one by name is `002028`.
 - **An interval** is a text: `'5 minute'`, `'1 day, 2 hour'`, `'2'` (seconds). A fraction of a part is cut off. Weeks, months with quarters and years, and days with smaller parts don't mix.
 - **Names.** The column of `USING` has no qualifier. The result has no name of the source: after the clause `t.a` is `000904`, and only an alias behind it qualifies a column.
 - **Errors** are `009952` to `009959` for the type of the column and the increment, `000904` for an unknown column and `002028` for a source with two columns of one name.
@@ -21,7 +22,7 @@ The parser doesn't know the clause, so `snowmock_sql` (`resample.rs`) writes it 
 
 ## Differences
 
-- **`METADATA_COLUMNS`** is `SNOWMOCK-0001`.
+- **An argument** of a metadata function, which Snowflake takes, is `SNOWMOCK-0001`.
 - **A `TIMESTAMP_LTZ` or `TIMESTAMP_TZ` column** in `USING` is `SNOWMOCK-0001`. Snowflake takes the steps in the wall time of the session's time zone.
 - **A million rows.** Adding more than a million rows for one batch of source rows is `SNOWMOCK-0002`. Snowflake adds them.
 - **Wide rows.** Each added row is made from a copy of the row before it, so a long value in that row counts for each one. A gap after such a row can be `SNOWMOCK-0001` (more than 2 GB in a batch) below a million rows; a subquery that leaves the column out avoids it.

@@ -331,13 +331,6 @@ fn columns_and_text_are_checked() {
                 "54000",
                 "a RESAMPLE that adds more than 1000000 rows at once",
             ),
-            (
-                "select * from t resample (using a increment by 1 \
-                 metadata_columns is_generated())",
-                "SNOWMOCK-0001",
-                "0A000",
-                "METADATA_COLUMNS of RESAMPLE is not supported by snowmock yet",
-            ),
         ],
     );
 }
@@ -458,4 +451,112 @@ fn errors_show_none_of_the_rewrite() {
     );
     let got = message(&s, "select snowmock_resample(1, 2, 3, 'é')");
     assert!(!got.contains("panicked"), "{got}");
+}
+
+#[test]
+fn metadata_columns_follow_the_others() {
+    let s = session(&[
+        "create table t (a number(10,2), k varchar(1))",
+        "insert into t values (1.5,'x'), (3.5,'x'), (null,'y')",
+    ]);
+    check(
+        &s,
+        "select * from t resample (using a increment by 1 partition by k \
+         metadata_columns is_generated(), bucket_start() as b, Is_Generated() \"g\") \
+         order by a, b",
+        "A|K|IS_GENERATED|B|g",
+        &[
+            "1.00 x true 1.00 true",
+            "1.50 x false 1.00 false",
+            "2.00 x true 2.00 true",
+            "3.00 x true 3.00 true",
+            "3.50 x false 3.00 false",
+            "- y false - false",
+        ],
+    );
+    // A name that is taken is taken again, and reads neither.
+    let taken = "from (select 1 a, 5 bucket_start) resample (using a increment by 1 \
+                 metadata_columns bucket_start())";
+    let (names, _) = table(&s, &format!("select * {taken}"));
+    assert_eq!(names, "A|BUCKET_START|BUCKET_START");
+    for (sql, code, state, message) in [
+        (
+            format!("select bucket_start {taken}"),
+            "002028",
+            "42601",
+            "ambiguous column name 'BUCKET_START'",
+        ),
+        (
+            format!("create table u as select * {taken}"),
+            "002025",
+            "42S21",
+            "duplicate column name 'BUCKET_START'",
+        ),
+    ] {
+        errors(&s, &[(&sql, code, state, message)]);
+    }
+    // The names of an alias reach them too.
+    check(
+        &s,
+        "select * from (select column1 a from values (1), (3)) resample (using a increment by 1 \
+         metadata_columns bucket_start() as x, is_generated() x) as y(c1, c2) order by 1",
+        "C1|C2|X",
+        &["1 1 false", "2 2 true", "3 3 false"],
+    );
+    check(
+        &s,
+        "select d::varchar d, b::varchar b from (select column1::date d from values \
+         ('2024-01-03'), ('2024-01-16')) resample (using d increment by interval '1 week' \
+         metadata_columns bucket_start() b) order by 1",
+        "D|B",
+        &[
+            "2024-01-01 2024-01-01",
+            "2024-01-03 2024-01-01",
+            "2024-01-08 2024-01-08",
+            "2024-01-15 2024-01-15",
+            "2024-01-16 2024-01-15",
+        ],
+    );
+}
+
+#[test]
+fn metadata_columns_are_written_as_snowflake_takes_them() {
+    let s = session(&["create table t (a int)"]);
+    for (clause, code, state, message) in [
+        ("metadata_columns", "001003", "42000", "unexpected ')'."),
+        (
+            "metadata_columns bucket_start",
+            "001003",
+            "42000",
+            "unexpected 'bucket_start'.",
+        ),
+        (
+            "metadata_columns nope()",
+            "001002",
+            "42000",
+            "unexpected 'NOPE'.",
+        ),
+        (
+            "metadata_columns bucket_start() as 'x'",
+            "001003",
+            "42000",
+            "unexpected ''x''.",
+        ),
+        (
+            "metadata_columns bucket_start() partition by a",
+            "001003",
+            "42000",
+            "unexpected 'by'.",
+        ),
+        (
+            "metadata_columns bucket_start(a)",
+            "SNOWMOCK-0001",
+            "0A000",
+            "an argument of BUCKET_START in METADATA_COLUMNS of RESAMPLE is not supported by \
+             snowmock yet",
+        ),
+    ] {
+        let sql = format!("select * from t resample (using a increment by 1 {clause})");
+        errors(&s, &[(&sql, code, state, message)]);
+    }
 }
