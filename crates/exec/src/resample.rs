@@ -1,9 +1,10 @@
 //! The functions of `FROM … RESAMPLE` (#1463), which `snowmock_sql` writes. All
 //! rules were recorded on Snowflake (2026-12-30 and 2026-12-31).
 //!
-//! `snowmock_resample(value, previous, next, increment)` gets each row's value
-//! of the `USING` column, and those of the rows before and behind it in its
-//! partition, in order. It gives a list: NULL, which stands for the row itself,
+//! `snowmock_resample(value, previous, next, lowest, highest, increment)` gets
+//! each row's value of the `USING` column, those of the rows before and behind
+//! it in its partition, in order, and the ends of the partition, which the
+//! steps of a `FLOAT` are counted between. It gives a list: NULL, which stands for the row itself,
 //! and then each step of the increment that is to be added behind this row.
 //! `snowmock_resample_value` and `snowmock_resample_keep` make the columns of a
 //! row from one item of that list, and `snowmock_resample_bucket(value, item,
@@ -12,11 +13,11 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Date32Array, Decimal128Array, ListArray, new_null_array,
+    Array, ArrayRef, AsArray, Date32Array, Decimal128Array, Float64Array, ListArray, new_null_array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::kernels::zip::zip;
-use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef};
+use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef, Float64Type};
 use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -46,7 +47,7 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
         .into_iter()
         .map(|kind| {
             let arguments = match kind {
-                Kind::Steps => 4,
+                Kind::Steps => 6,
                 Kind::Bucket => 3,
                 Kind::Value | Kind::Keep => 2,
             };
@@ -162,6 +163,65 @@ fn added(
         }
         push(out, most, point)?;
         k += 1;
+    }
+}
+
+/// The steps of a `FLOAT`: `start + i * step`, for `i` up to `last`. Snowflake
+/// counts them from the step of the smallest value of the partition to that of
+/// the largest, and rounds the count.
+#[derive(Debug, Clone, Copy)]
+struct Floats {
+    step: f64,
+    start: f64,
+    last: f64,
+}
+
+/// A multiple of the step, cut toward zero.
+fn float_step_of(step: f64, v: f64) -> f64 {
+    (v / step).trunc() * step
+}
+
+impl Floats {
+    fn new(step: f64, lowest: f64, highest: f64) -> Result<Self> {
+        // Beyond it not every whole number is a FLOAT.
+        const EXACT: f64 = 9_007_199_254_740_992.0;
+        let within = |v: f64| (v / step).abs() < EXACT;
+        if !within(lowest) || !within(highest) {
+            return Err(sf(SfError::not_supported(
+                "RESAMPLE over a FLOAT that is NaN, infinite or past 2^53 steps",
+            )));
+        }
+        let start = float_step_of(step, lowest);
+        let last = ((float_step_of(step, highest) - start) / step).round();
+        Ok(Self { step, start, last })
+    }
+
+    /// As [`added`]: the steps between a value and the one behind it, or all
+    /// behind the last one, and for the first row those below it.
+    fn added(
+        self,
+        v: f64,
+        first: bool,
+        next: Option<f64>,
+        most: usize,
+        out: &mut Vec<Option<f64>>,
+    ) -> Result<()> {
+        let mut i = if first {
+            0.0
+        } else {
+            ((v - self.start) / self.step).floor().max(0.0)
+        };
+        while i <= self.last {
+            let point = self.start + i * self.step;
+            if point > v && next.is_some_and(|next| point >= next) {
+                break;
+            }
+            if point > v || (first && point < v) {
+                push(out, most, point)?;
+            }
+            i += 1.0;
+        }
+        Ok(())
     }
 }
 
@@ -328,14 +388,23 @@ fn column_of(ty: &DataType) -> Result<Column> {
     })
 }
 
-/// The grid that `increment` (`N` and a number, or `I` and the text of an
+/// How the values of a column step.
+#[derive(Debug, Clone, Copy)]
+enum Stepping {
+    /// Along a grid of whole numbers: units of a scale, days, nanoseconds.
+    Whole(Grid),
+    /// By this much in `FLOAT`.
+    Float(f64),
+}
+
+/// The steps that `increment` (`N` and a number, or `I` and the text of an
 /// `INTERVAL`) makes for a column.
-fn grid(column: Column, increment: &str) -> Result<Grid> {
+fn stepping(column: Column, increment: &str) -> Result<Stepping> {
     let time = matches!(column, Column::Date | Column::Ntz);
     // Anyone can call the function, with any text.
     let (kind, text) = increment.split_at_checked(1).unwrap_or_default();
     match (kind, time) {
-        ("I", true) => time_grid(text, matches!(column, Column::Date)),
+        ("I", true) => time_grid(text, matches!(column, Column::Date)).map(Stepping::Whole),
         ("N", true) => Err(wrong(
             "009953",
             "RESAMPLE INCREMENT BY has to be interval type when USING parameter is date or \
@@ -348,12 +417,11 @@ fn grid(column: Column, increment: &str) -> Result<Grid> {
         ("N", false) => {
             if let Column::Float = column {
                 let step: f64 = text.parse().map_err(|_| not_positive())?;
-                if step <= 0.0 {
-                    return Err(not_positive());
-                }
-                // Snowflake counts its steps from the smallest value of the
-                // partition, which a row isn't given here.
-                return Err(sf(SfError::not_supported("RESAMPLE over a FLOAT column")));
+                return if step > 0.0 {
+                    Ok(Stepping::Float(step))
+                } else {
+                    Err(not_positive())
+                };
             }
             let scale = match column {
                 Column::Decimal(_, scale) => u32::try_from(scale).unwrap_or(0),
@@ -363,7 +431,7 @@ fn grid(column: Column, increment: &str) -> Result<Grid> {
             let step = scaled(text, scale)
                 .unwrap_or_else(|| if text.starts_with('-') { -1 } else { i128::MAX });
             if step > 0 {
-                Ok(Grid::Number(step))
+                Ok(Stepping::Whole(Grid::Number(step)))
             } else {
                 Err(not_positive())
             }
@@ -453,12 +521,12 @@ impl ScalarUDFImpl for Resample {
             let field = column.as_ref().clone().with_nullable(true);
             return Ok(Arc::new(field.with_name(self.name())));
         }
-        let increment = args.scalar_arguments.get(3).copied().flatten();
+        let increment = args.scalar_arguments.get(5).copied().flatten();
         let Some(increment) = increment.and_then(|v| v.try_as_str().flatten()) else {
             return internal_err!("a RESAMPLE without an increment");
         };
         // The errors are of the statement, so they come without any row too.
-        grid(column_of(column.data_type())?, increment)?;
+        stepping(column_of(column.data_type())?, increment)?;
         let item = Field::new_list_field(column.data_type().clone(), true);
         Ok(Arc::new(Field::new(
             self.name(),
@@ -490,20 +558,15 @@ impl ScalarUDFImpl for Resample {
             }
             Kind::Bucket => {
                 let gap = next_array()?;
-                let increment = text_of(args.next())?;
-                let grid = grid(column_of(value.data_type())?, &increment)?;
-                let own = whole(&value)?
-                    .into_iter()
-                    .map(|v| v.map(|v| grid.step_of(v)))
-                    .collect();
-                let added = arrow::compute::is_not_null(&gap)?;
-                zip(&added, &gap, &array_of(value.data_type(), own)?)?
+                bucket(&value, &gap, &text_of(args.next())?)?
             }
             Kind::Steps => {
                 let previous = next_array()?;
                 let next = next_array()?;
+                let lowest = next_array()?;
+                let highest = next_array()?;
                 let increment = text_of(args.next())?;
-                steps(&value, &previous, &next, &increment)?
+                steps(&value, [&previous, &next, &lowest, &highest], &increment)?
             }
         };
         Ok(ColumnarValue::Array(out))
@@ -524,28 +587,72 @@ fn text_of(arg: Option<ColumnarValue>) -> Result<String> {
     }
 }
 
-/// The list of each row, see the module.
-fn steps(
-    value: &ArrayRef,
-    previous: &ArrayRef,
-    next: &ArrayRef,
-    increment: &str,
-) -> Result<ArrayRef> {
-    let ty = value.data_type().clone();
-    let grid = grid(column_of(&ty)?, increment)?;
-    let mut lengths = Vec::with_capacity(value.len());
-    let (value, next) = (whole(value)?, whole(next)?);
-    let mut out = Vec::new();
-    for (row, (v, next)) in value.into_iter().zip(next).enumerate() {
-        let start = out.len();
-        out.push(None);
-        if let Some(v) = v {
-            let most = MOST_ADDED + row + 1;
-            added(grid, v, previous.is_null(row), next, most, &mut out)?;
+fn floats(array: &ArrayRef) -> Result<Float64Array> {
+    let array = arrow::compute::cast(array, &DataType::Float64)?;
+    Ok(array.as_primitive::<Float64Type>().clone())
+}
+
+/// The step of each row, which of an added one is that of its value `gap`.
+fn bucket(value: &ArrayRef, gap: &ArrayRef, increment: &str) -> Result<ArrayRef> {
+    let ty = value.data_type();
+    let added = arrow::compute::is_not_null(gap)?;
+    let filled = zip(&added, gap, value)?;
+    Ok(match stepping(column_of(ty)?, increment)? {
+        Stepping::Whole(grid) => {
+            let own = whole(&filled)?
+                .into_iter()
+                .map(|v| v.map(|v| grid.step_of(v)))
+                .collect();
+            array_of(ty, own)?
         }
-        lengths.push(out.len() - start);
-    }
-    let items = array_of(&ty, out)?;
+        Stepping::Float(step) => {
+            let own: Float64Array = floats(&filled)?
+                .iter()
+                .map(|v| v.map(|v| float_step_of(step, v)))
+                .collect();
+            arrow::compute::cast(&(Arc::new(own) as ArrayRef), ty)?
+        }
+    })
+}
+
+/// The list of each row, see the module.
+fn steps(value: &ArrayRef, around: [&ArrayRef; 4], increment: &str) -> Result<ArrayRef> {
+    let [previous, next, lowest, highest] = around;
+    let ty = value.data_type().clone();
+    let mut lengths = Vec::with_capacity(value.len());
+    let items = match stepping(column_of(&ty)?, increment)? {
+        Stepping::Whole(grid) => {
+            let (value, next) = (whole(value)?, whole(next)?);
+            let mut out = Vec::new();
+            for (row, (v, next)) in value.into_iter().zip(next).enumerate() {
+                let start = out.len();
+                out.push(None);
+                if let Some(v) = v {
+                    let most = MOST_ADDED + row + 1;
+                    added(grid, v, previous.is_null(row), next, most, &mut out)?;
+                }
+                lengths.push(out.len() - start);
+            }
+            array_of(&ty, out)?
+        }
+        Stepping::Float(step) => {
+            let (value, next) = (floats(value)?, floats(next)?);
+            let (lowest, highest) = (floats(lowest)?, floats(highest)?);
+            let mut out = Vec::new();
+            for (row, v) in value.iter().enumerate() {
+                let start = out.len();
+                out.push(None);
+                if let Some(v) = v {
+                    let points = Floats::new(step, lowest.value(row), highest.value(row))?;
+                    let next = next.is_valid(row).then(|| next.value(row));
+                    let most = MOST_ADDED + row + 1;
+                    points.added(v, previous.is_null(row), next, most, &mut out)?;
+                }
+                lengths.push(out.len() - start);
+            }
+            arrow::compute::cast(&(Arc::new(Float64Array::from(out)) as ArrayRef), &ty)?
+        }
+    };
     let field = Arc::new(Field::new_list_field(ty, true));
     Ok(Arc::new(ListArray::try_new(
         field,

@@ -417,10 +417,11 @@ fn the_columns_keep_their_types() {
     errors(
         &s,
         &[(
-            "select * from t resample (using f increment by 1)",
+            "select * from (select 1::float f union all select 3) resample (using f increment by 1e-20)",
             "SNOWMOCK-0001",
             "0A000",
-            "RESAMPLE over a FLOAT column is not supported by snowmock yet",
+            "RESAMPLE over a FLOAT that is NaN, infinite or past 2^53 steps is not supported by \
+             snowmock yet",
         )],
     );
     let ltz = "select * from (select '2024-01-01'::timestamp_ltz l) \
@@ -571,4 +572,76 @@ fn metadata_columns_are_written_as_snowflake_takes_them() {
         let sql = format!("select * from t resample (using a increment by 1 {clause})");
         errors(&s, &[(&sql, code, state, message)]);
     }
+}
+
+#[test]
+fn a_float_steps_as_snowflakes_does() {
+    let s = session(&[]);
+    for (values, by, rows) in [
+        // Steps from the smallest value's, not multiples of the increment.
+        (
+            "(0.7, 1), (0.9, 1), (0.95, 1)",
+            "0.1",
+            &[
+                "Float(0.6000000000000001) Float(0.6000000000000001) true",
+                "Float(0.7) Float(0.6000000000000001) false",
+                "Float(0.7000000000000001) Float(0.7000000000000001) true",
+                "Float(0.8) Float(0.8) true",
+                "Float(0.9) Float(0.9) false",
+                "Float(0.9000000000000001) Float(0.9) true",
+                "Float(0.95) Float(0.9) false",
+            ][..],
+        ),
+        // Their number is rounded, so the last step can be left out.
+        (
+            "(0.05, 1), (0.35000000000000003, 1)",
+            "0.1",
+            &[
+                "Float(0.0) Float(0.0) true",
+                "Float(0.05) Float(0.0) false",
+                "Float(0.1) Float(0.1) true",
+                "Float(0.2) Float(0.2) true",
+                "Float(0.30000000000000004) Float(0.30000000000000004) true",
+                "Float(0.35000000000000003) Float(0.30000000000000004) false",
+            ],
+        ),
+        (
+            "(0.7, 1), (1.0, 1), (0.25, 2), (0.55, 2)",
+            "0.3",
+            &[
+                "Float(0.0) Float(0.0) true",
+                "Float(0.25) Float(0.0) false",
+                "Float(0.3) Float(0.3) true",
+                "Float(0.55) Float(0.3) false",
+                "Float(0.6) Float(0.6) true",
+                "Float(0.7) Float(0.6) false",
+                "Float(0.8999999999999999) Float(0.8999999999999999) true",
+                "Float(1.0) Float(0.8999999999999999) false",
+            ],
+        ),
+        ("(-5, 1)", "2.5", &["Float(-5.0) Float(-5.0) false"]),
+    ] {
+        check(
+            &s,
+            &format!(
+                "select f, b, g from (select column1::float f, column2 k \
+                 from values {values}) resample (using f increment by {by} partition by k \
+                 metadata_columns bucket_start() b, is_generated() g) as r order by r.f"
+            ),
+            "F|B|G",
+            rows,
+        );
+    }
+}
+
+#[test]
+fn a_long_run_of_floats_has_snowflakes_count() {
+    let s = session(&[]);
+    check(
+        &s,
+        "select count(*) c, count_if(f <> 0.7::float) d from (select column1::float f \
+         from values (0.7), (1000.0)) resample (using f increment by 0.1)",
+        "C|D",
+        &["9997 9996"],
+    );
 }

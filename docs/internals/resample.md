@@ -10,6 +10,7 @@ Everything here was recorded on 2026-12-30 and 2026-12-31. Documentation: [`RESA
 - **An added row** has the step in the `USING` column and the values of the columns that `PARTITION BY` names; every other column is NULL. A partition by an expression divides the rows, and adds no value.
 - **A NULL** in the `USING` column keeps its row and adds nothing. NULL is a partition like any value.
 - **The step of a number** is the multiple of the increment, cut toward zero. The increment is cast to the column's type first, so `1.5` acts as `2` on a whole number.
+- **The steps of a `FLOAT`** are `s + i * increment` in FLOAT arithmetic, where `s` is the step of the partition's smallest value and `i` runs to the number of increments up to the step of the largest, rounded: over `0.7` and `0.9` by `0.1` it adds `0.6000000000000001`, `0.7000000000000001`, `0.8` and `0.9000000000000001`. `BUCKET_START` is the multiple of the increment, cut toward zero, also in an added row.
 - **The step of a date or a `TIMESTAMP_NTZ`** is cut toward the past, from 1970-01-01; weeks from Monday 1969-12-29; months, quarters and years count months from January 1970.
 - **Metadata columns** come last, in the order written: `BUCKET_START()`, the step that the row belongs to (NULL where the value is), and `IS_GENERATED()`, true in an added row. Without an alias they have the function's name. A name can be taken already: the columns are both there, and reading one by name is `002028`.
 - **An interval** is a text: `'5 minute'`, `'1 day, 2 hour'`, `'2'` (seconds). A fraction of a part is cut off. Weeks, months with quarters and years, and days with smaller parts don't mix.
@@ -29,7 +30,8 @@ The parser doesn't know the clause, so `snowmock_sql` (`resample.rs`) writes it 
 - **In a correlated subquery** the clause fails with `SNOWMOCK-0001`.
 - **An interval part of a billion or more** is `SNOWMOCK-0001`. Snowflake refuses it with another message.
 - **A source in brackets** that is no subquery (`(t)`, `TABLE(…)`) is `SNOWMOCK-0001`, as is a source whose columns aren't known.
-- **A `FLOAT` column** in `USING` is `SNOWMOCK-0001`. Snowflake's steps are `s + i * increment` in FLOAT arithmetic, where `s` is the step of the partition's smallest value and `i` runs to the rounded number of increments up to the step of the largest: over `0.7` and `0.9` by `0.1` it adds `0.6000000000000001`, `0.7000000000000001`, `0.8` and `0.9000000000000001`.
+- **A `FLOAT`** that is NaN, infinite or 2^53 or more increments from zero is `SNOWMOCK-0001`.
+- **An alias named like the `USING` column** on an expression over it, as `SELECT TO_VARCHAR(at) AS at … FROM r RESAMPLE (USING at …)`, gave NULL in the added rows on Snowflake (seen with `PARTITION BY` and a NULL in `at`, not with every such query). snowmock gives the step.
 - **`$n`** in `PARTITION BY` is `SNOWMOCK-0001`.
 - **An interval** that cuts to zero, such as `'0.5 second'`, is `009958`; Snowflake fails with a message about a slice length.
 
