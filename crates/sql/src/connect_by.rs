@@ -513,17 +513,24 @@ struct Condition {
 const FUNCTIONS: &[&str] = &[
     "ABS",
     "ASCII",
-    "CHR",
     "CEIL",
     "CHARINDEX",
+    "CHR",
     "COALESCE",
     "CONCAT",
     "CONCAT_WS",
     "CONTAINS",
+    "CURRENT_ACCOUNT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "CURRENT_WAREHOUSE",
     "DECODE",
     "ENDSWITH",
     "EQUAL_NULL",
     "FLOOR",
+    "GETDATE",
     "GREATEST",
     "IFF",
     "IFNULL",
@@ -531,6 +538,8 @@ const FUNCTIONS: &[&str] = &[
     "LEFT",
     "LEN",
     "LENGTH",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
     "LOWER",
     "LPAD",
     "LTRIM",
@@ -556,6 +565,8 @@ const FUNCTIONS: &[&str] = &[
     "STARTSWITH",
     "SUBSTR",
     "SUBSTRING",
+    "SYSDATE",
+    "SYSTIMESTAMP",
     "TO_CHAR",
     "TO_DATE",
     "TO_DECIMAL",
@@ -585,8 +596,11 @@ fn arguments(function: &mut Function) -> Option<Vec<&mut Expr>> {
     {
         return None;
     }
-    let FunctionArguments::List(list) = &mut function.args else {
-        return None;
+    let list = match &mut function.args {
+        FunctionArguments::List(list) => list,
+        // `CURRENT_TIMESTAMP` and its like without brackets.
+        FunctionArguments::None => return Some(Vec::new()),
+        FunctionArguments::Subquery(_) => return None,
     };
     if !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
         return None;
@@ -629,6 +643,8 @@ impl<'a> Qualify<'a> {
     fn expr(&mut self, expr: &mut Expr) -> SfResult<()> {
         let other = || unsupported("with this condition");
         match expr {
+            // One value for the whole statement.
+            Expr::Identifier(id) if is_context(id) => {}
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 let column = own_column(expr, self.table).ok_or_else(other)?;
                 *expr = Expr::CompoundIdentifier(vec![quoted(self.table), column]);
@@ -1509,6 +1525,11 @@ fn slice_part(function: &Function) -> Option<&Expr> {
         }
         _ => None,
     }
+}
+
+/// A time or the user, written without brackets.
+fn is_context(id: &Ident) -> bool {
+    id.quote_style.is_none() && (is_niladic(id) || canonical(id).starts_with("LOCALTIME"))
 }
 
 /// `CURRENT_USER` and its like, which parse as names and are no columns.
