@@ -478,6 +478,42 @@ fn an_end_that_fails_can_be_tried_again() {
     }
 }
 
+/// The tables in memory can't be put back, so a `ROLLBACK` that fails hasn't undone them.
+#[test]
+fn a_rollback_that_fails_leaves_temporary_tables() {
+    let f = Fixture::on_disk();
+    let count = |table: &str| {
+        let sql = format!("select id from {table}");
+        f.svc.execute(&f.token, &sql).unwrap().rows.len()
+    };
+    f.run("create temporary table a_first (id int)");
+    f.run("begin");
+    f.run("insert into a_first values (1)");
+    f.run("insert into t values (2, 'b')");
+    let refused = || Err(snowmock_core::SfError::internal("refused"));
+    f.sqlite.as_ref().unwrap().at_change(1, refused).unwrap();
+    f.fails("rollback");
+    assert_eq!((count("a_first"), count("t")), (1, 2));
+    f.run("rollback");
+    assert_eq!((count("a_first"), count("t")), (0, 1));
+}
+
+/// A block that ends with its transaction open rolls it back. When that fails, no
+/// transaction is left for what the session does next.
+#[test]
+fn a_block_whose_rollback_fails_leaves_no_transaction() {
+    let f = Fixture::on_disk();
+    f.run("create table plain (id int)");
+    // The first change is the INSERT's, the second its note of the time.
+    let refused = || Err(snowmock_core::SfError::internal("refused"));
+    f.sqlite.as_ref().unwrap().at_change(2, refused).unwrap();
+    f.fails("begin begin transaction; insert into plain values (1); end");
+    f.run("insert into plain values (2)");
+    f.run("rollback");
+    let rows = f.svc.execute(&f.token, "select id from plain").unwrap();
+    assert_eq!(rows.rows.len(), 2);
+}
+
 /// Beside another server that writes, a transaction that did nothing ends at once.
 #[test]
 fn an_empty_transaction_waits_for_nobody() {

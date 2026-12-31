@@ -47,6 +47,8 @@ struct Change {
     /// The paths of the partitions with new rows that the transaction wrote,
     /// also of those it removed again: the log of the streams has them.
     logged: Vec<String>,
+    /// Whether the table is a temporary one, which is in memory.
+    temporary: bool,
 }
 
 impl Change {
@@ -300,7 +302,7 @@ impl Transaction {
         // marked there for rows that the tables have.
         let done = store.atomically(&mut || {
             kept.clear();
-            let undone = Self::undo(store, &changes, &mut kept)?;
+            let undone = Self::undo(store, &changes, false, &mut kept)?;
             match mark.filter(|_| logged) {
                 Some(mark) => store.settle_added(mark, &undone),
                 None => Ok(()),
@@ -313,6 +315,8 @@ impl Transaction {
         }
         self.end();
         done?;
+        // Those in memory can't be put back, so they are undone last.
+        Self::undo(store, &changes, true, &mut kept)?;
         if kept.is_empty() {
             return Ok(());
         }
@@ -324,15 +328,30 @@ impl Transaction {
         )))
     }
 
-    /// Takes `changes` out of `store`, but for those of the tables that it
+    /// Rolls the transaction back when nobody is there to try it again, and so
+    /// ends it in any case. When it can't be undone its rows stay in the
+    /// tables, and the streams get them now or at the next start.
+    pub(crate) fn close(&self, store: &dyn MetadataStore) -> SfResult<()> {
+        let done = self.rollback(store);
+        if self.is_open() && self.commit(store).is_err() {
+            *self.changes.lock().map_err(|_| poisoned())? = None;
+            self.end();
+        }
+        done
+    }
+
+    /// Takes `changes` of the permanent or of the temporary tables out of
+    /// `store`, but for those of the tables that it
     /// adds to `kept`. Gives the partitions with new rows that no table has
     /// any more.
     fn undo(
         store: &dyn MetadataStore,
         changes: &BTreeMap<TableKey, Change>,
+        temporary: bool,
         kept: &mut Vec<String>,
     ) -> SfResult<Vec<String>> {
         let mut undone = Vec::new();
+        let changes = changes.iter().filter(|(_, c)| c.temporary == temporary);
         for (([d, s, t], created_on), change) in changes {
             let created_on = *created_on;
             // It can have been renamed. A table that is gone, or another one
@@ -513,6 +532,7 @@ impl<'a> Recording<'a> {
                 loaded: Vec::new(),
                 emptied: None,
                 logged: Vec::new(),
+                temporary: !std::ptr::addr_eq(store, self.inner),
             });
             entry.add(&before, &after);
             entry.loaded.extend_from_slice(loaded);

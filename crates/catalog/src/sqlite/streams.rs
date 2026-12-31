@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS stream_offsets (
     moved_on INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS stream_offsets_of ON stream_offsets (source, position);
+CREATE INDEX IF NOT EXISTS tables_made ON tables (created_on);
 CREATE TRIGGER IF NOT EXISTS stream_unlogged_rows AFTER INSERT ON partitions BEGIN
     UPDATE stream_sources SET unlogged = unlogged + 1
         WHERE database = NEW.database AND schema = NEW.schema AND tbl = NEW.tbl;
@@ -161,12 +162,15 @@ impl Held {
             .map_err(|e| sql_err(&e))
     }
 
-    /// The name that the table has now.
+    /// The name that the table has now. The time alone tells it only when no
+    /// other table was made at that moment.
     fn name(&self, conn: &Connection) -> SfResult<Option<[String; 3]>> {
         self.find(
             conn,
             "SELECT database, schema, name FROM tables WHERE created_on = ?1 \
-             ORDER BY (database = ?2 AND schema = ?3 AND name = ?4) DESC LIMIT 1",
+             AND (database = ?2 AND schema = ?3 AND name = ?4 \
+                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
             |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
         )
     }
@@ -186,7 +190,9 @@ impl Held {
             conn,
             "SELECT s.id FROM stream_sources s JOIN dropped_tables d ON d.id = s.dropped \
              WHERE d.created_on = ?1 \
-             ORDER BY (d.database = ?2 AND d.schema = ?3 AND d.name = ?4) DESC LIMIT 1",
+             AND (d.database = ?2 AND d.schema = ?3 AND d.name = ?4 \
+                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
             |r| r.get(0),
         )
     }
@@ -674,6 +680,10 @@ mod tests {
     }
 
     fn stream(store: &SqliteStore, name: &str) {
+        stream_on(store, name, T);
+    }
+
+    fn stream_on(store: &SqliteStore, name: &str, table: (&str, &str, &str)) {
         let object = CatalogObject {
             key: key(name),
             subtype: None,
@@ -685,7 +695,7 @@ mod tests {
         };
         store.create_object(object, CreateMode::Replace).unwrap();
         store
-            .start_stream(&key(name), T, Timestamp::from_micros(1))
+            .start_stream(&key(name), table, Timestamp::from_micros(1))
             .unwrap();
     }
 
@@ -1136,6 +1146,33 @@ mod tests {
                 store.settle_added(7, &[]).unwrap();
                 assert_eq!(given(&second, "B"), gives, "{nth} {of_other}");
             }
+        }
+    }
+
+    /// Two tables of one moment: a wrong row is worse than a missing one.
+    #[test]
+    fn held_entries_of_two_tables_made_at_once() {
+        for renamed in [true, false] {
+            let file = File::new(&format!("at-once-{renamed}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            insert(&store, "a", Some(7));
+            // As old as T.
+            store.create_table(table("U"), CreateMode::Fail).unwrap();
+            if renamed {
+                let mut away = store.table("D", "S", "T").unwrap().unwrap();
+                away.name = "AWAY".into();
+                store.update_table(T, away).unwrap();
+            } else {
+                store.drop_table("D", "S", "T", at).unwrap();
+            }
+            let mut other = store.table("D", "S", "U").unwrap().unwrap();
+            other.name = "V".into();
+            store.update_table(("D", "S", "U"), other).unwrap();
+            stream_on(&store, "A", ("D", "S", "V"));
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "A"), "", "{renamed}");
         }
     }
 
