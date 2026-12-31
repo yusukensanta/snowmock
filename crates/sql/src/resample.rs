@@ -96,6 +96,8 @@ impl<'a> Reader<'a> {
                 Token::RParen | Token::Comma if depth == 0 => break,
                 Token::EOF | Token::SemiColon => return Err(syntax(token)),
                 token if depth == 0 && is_word(token, "metadata_columns") => break,
+                // The list it is written into would take an alias.
+                token if depth == 0 && is_word(token, "as") => return Err(syntax(token)),
                 _ => {}
             }
             self.at = at + 1;

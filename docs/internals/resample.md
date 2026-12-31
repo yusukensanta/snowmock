@@ -24,6 +24,7 @@ The parser doesn't know the clause, so `snowmock_sql` (`resample.rs`) writes it 
 - **`METADATA_COLUMNS`** is `SNOWMOCK-0001`.
 - **A `TIMESTAMP_LTZ` or `TIMESTAMP_TZ` column** in `USING` is `SNOWMOCK-0001`. Snowflake takes the steps in the wall time of the session's time zone.
 - **A million rows.** Adding more than a million rows for one batch of source rows is `SNOWMOCK-0002`. Snowflake adds them.
+- **Wide rows.** Each added row is made from a copy of the row before it, so a long value in that row counts for each one. A gap after such a row can be `SNOWMOCK-0001` (more than 2 GB in a batch) below a million rows; a subquery that leaves the column out avoids it.
 - **In a correlated subquery** the clause fails with `SNOWMOCK-0001`.
 - **An interval part of a billion or more** is `SNOWMOCK-0001`. Snowflake refuses it with another message.
 - **A source in brackets** that is no subquery (`(t)`, `TABLE(…)`) is `SNOWMOCK-0001`, as is a source whose columns aren't known.

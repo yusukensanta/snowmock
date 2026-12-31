@@ -325,7 +325,8 @@ fn column_of(ty: &DataType) -> Result<Column> {
 /// `INTERVAL`) makes for a column.
 fn grid(column: Column, increment: &str) -> Result<Grid> {
     let time = matches!(column, Column::Date | Column::Ntz);
-    let (kind, text) = increment.split_at(increment.len().min(1));
+    // Anyone can call the function, with any text.
+    let (kind, text) = increment.split_at_checked(1).unwrap_or_default();
     match (kind, time) {
         ("I", true) => time_grid(text, matches!(column, Column::Date)),
         ("N", true) => Err(wrong(

@@ -275,6 +275,12 @@ fn columns_and_text_are_checked() {
         ),
         ("a increment by +1", "001003", "42000", "unexpected '+'."),
         (
+            "a increment by 1 partition by v as z",
+            "001003",
+            "42000",
+            "unexpected 'as'.",
+        ),
+        (
             "a increment by 1 partition by $1",
             "SNOWMOCK-0001",
             "0A000",
@@ -309,20 +315,6 @@ fn columns_and_text_are_checked() {
             ),
         ],
     );
-    // Neither the source's name nor the alias before the clause reads it.
-    for (sql, name) in [
-        (
-            "select t.a from t resample (using a increment by 1)",
-            "'T.A'",
-        ),
-        (
-            "select x.a from t x resample (using a increment by 1)",
-            "'X.A'",
-        ),
-    ] {
-        let got = message(&s, sql);
-        assert!(got.ends_with(name), "{sql}: {got}");
-    }
     errors(
         &s,
         &[
@@ -348,6 +340,25 @@ fn columns_and_text_are_checked() {
             ),
         ],
     );
+}
+
+#[test]
+fn no_name_of_the_source_is_left() {
+    let s = session(&["create table t (a int)"]);
+    // Neither the source's name nor the alias before the clause reads it.
+    for (sql, name) in [
+        (
+            "select t.a from t resample (using a increment by 1)",
+            "'T.A'",
+        ),
+        (
+            "select x.a from t x resample (using a increment by 1)",
+            "'X.A'",
+        ),
+    ] {
+        let got = message(&s, sql);
+        assert!(got.ends_with(name), "{sql}: {got}");
+    }
 }
 
 #[test]
@@ -430,4 +441,21 @@ fn the_columns_keep_their_types() {
             "RESAMPLE over a TIMESTAMP_LTZ or TIMESTAMP_TZ column is not supported by snowmock yet",
         )],
     );
+}
+
+#[test]
+fn errors_show_none_of_the_rewrite() {
+    let s = session(&["create table t (a int)", "create table u (a int)"]);
+    errors(
+        &s,
+        &[(
+            "merge into u using t resample (using a increment by 1) s on u.a = s.a \
+             when matched then delete",
+            "SNOWMOCK-0001",
+            "0A000",
+            "MERGE with RESAMPLE in its source outside a subquery is not supported by snowmock yet",
+        )],
+    );
+    let got = message(&s, "select snowmock_resample(1, 2, 3, 'é')");
+    assert!(!got.contains("panicked"), "{got}");
 }
