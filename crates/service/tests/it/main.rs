@@ -27,6 +27,7 @@ mod comment_containers;
 mod comments;
 mod comparison_types;
 mod connect_by_binds;
+mod connect_by_counting;
 mod connect_by_refused;
 mod convert_timezone;
 mod copy_order;
