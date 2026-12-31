@@ -34,3 +34,25 @@ ok
 > CREATE OR REPLACE VIEW ~v AS WITH c AS (SELECT * FROM ~base), e AS (SELECT * FROM c) SELECT *, a FROM e
 ERR 2025 42S21 SQL compilation error:
 duplicate column name 'A'
+
+> with c as (select * from ~base union all select * from ~base) select *, a from c order by 1
+[{"A":1,"A":1,"B":10},{"A":1,"A":1,"B":10},{"A":2,"A":2,"B":20},{"A":2,"A":2,"B":20}]
+
+> with c as (with d as (select * from ~base) select * from d) select *, a from c order by 1
+[{"A":1,"A":1,"B":10},{"A":2,"A":2,"B":20}]
+
+> select *, a from (select * from ~base union all select * from ~base) order by 1
+[{"A":1,"A":1,"B":10},{"A":1,"A":1,"B":10},{"A":2,"A":2,"B":20},{"A":2,"A":2,"B":20}]
+
+> select *, a from (with d as (select * from ~base) select * from d) order by 1
+[{"A":1,"A":1,"B":10},{"A":2,"A":2,"B":20}]
+
+> with d as (select 5 q) select *, q from (with d as (select 1 a, 2 b) select * from d)
+[{"Q":5,"Q":5}]
+
+> with c as (select 1 a union all select 2 a) select * from (with c as (select 9 z) select *, a from (select * from c union all select * from c)) order by 1
+[{"A":1,"A":1},{"A":1,"A":1},{"A":2,"A":2},{"A":2,"A":2}]
+
+> CREATE OR REPLACE VIEW ~v2 AS SELECT *, a FROM (SELECT * FROM ~base UNION ALL SELECT * FROM ~base)
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
