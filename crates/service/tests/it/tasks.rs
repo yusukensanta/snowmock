@@ -660,3 +660,73 @@ fn a_streams_source_has_to_exist() {
         run(&svc, &token, sql);
     }
 }
+
+/// What can't be the source of a stream (#1570, recorded 2026-12-31).
+#[test]
+fn what_cant_be_a_streams_source() {
+    let (svc, token) = session();
+    for sql in [
+        "create table src (a int)",
+        "create materialized view mv as select a from src",
+        "create stage plain",
+        "create stage off directory = (enable = false auto_refresh = true)",
+        "create stage st directory = (enable = true)",
+        "create stream s on table src",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let error = |sql: &str| svc.execute(&token, sql).map(|_| ()).unwrap_err().error;
+    let unsupported = |kind: &str| {
+        format!(
+            "Stream target type \"{kind}\" unsupported. Expected one of the following: Table, View, \
+             External Table, Directory Table, Event Table, Dynamic Table, Interactive Table."
+        )
+    };
+    for (on, kind) in [
+        ("table s", "STREAM"),
+        ("view s", "STREAM"),
+        ("materialized view mv", "Materialized View"),
+    ] {
+        let found = error(&format!("create stream x on {on}"));
+        assert_eq!(
+            (found.code.as_str(), found.sqlstate.as_str(), found.message),
+            ("091063", "42601", unsupported(kind)),
+            "{on}"
+        );
+    }
+    for (clauses, code, state) in [
+        ("on stage plain", "393901", "55000"),
+        ("on stage off", "393901", "55000"),
+        ("on directory table plain", "002003", "02000"),
+        ("", "091062", "42601"),
+        ("comment = 'c'", "091062", "42601"),
+        ("copy grants", "091062", "42601"),
+        ("zzz = 1", "001420", "22023"),
+        ("garbage", "001003", "42000"),
+        ("on", "001003", "42000"),
+        ("on stream s", "001003", "42000"),
+        ("on sequence q", "001003", "42000"),
+        ("on secure view v", "001003", "42000"),
+        ("on transient table src", "001003", "42000"),
+        ("on iceberg table src", "001003", "42000"),
+        ("on hybrid table src", "001003", "42000"),
+        ("on interactive table src", "001003", "42000"),
+        ("on table", "001003", "42000"),
+        ("on table;", "001003", "42000"),
+    ] {
+        let sql = format!("create or replace stream x {clauses}");
+        let found = error(&sql);
+        assert_eq!(
+            (found.code.as_str(), found.sqlstate.as_str()),
+            (code, state),
+            "{sql}: {found}"
+        );
+    }
+    let message = error("create stream x on stage plain").message;
+    assert_eq!(message, "DIRECTORY not enabled for the stage PLAIN");
+    // The name is not looked at first.
+    assert_eq!(error("create stream s").code, "091062");
+    for (i, on) in ["stage st", "directory table st"].into_iter().enumerate() {
+        run(&svc, &token, &format!("create stream ok{i} on {on}"));
+    }
+}

@@ -105,6 +105,7 @@ mod staged_source;
 mod star;
 mod stored;
 mod stream;
+pub use stream::unsupported_target as unsupported_stream_target;
 mod table_query;
 mod task;
 mod transaction;

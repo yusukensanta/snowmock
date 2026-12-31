@@ -1,9 +1,11 @@
-//! The source of a new stream has to exist (recorded on Snowflake 2026-12-31, #1560).
+//! The source of a new stream has to exist, and be one that can have a stream
+//! (recorded on Snowflake 2026-12-31, #1560 and #1570).
 
 use snowmock_catalog::{CreateMode, ObjectKey, does_not_exist};
 use snowmock_core::{SfError, SfResult};
 
 use super::{CatalogExec, found_type};
+use crate::stage_exec::has_directory;
 
 /// What is stored beside the tables and could be named as one. Whether Snowflake
 /// takes each as `ON TABLE` isn't recorded, so none is refused.
@@ -41,7 +43,7 @@ impl CatalogExec<'_> {
         let (database, schema, name) = self.resolve_table(&source, "CREATE STREAM")?;
         self.require_database(&database)?;
         self.require_schema(&database, &schema)?;
-        let is = |kind: &str| {
+        let stored = |kind: &str| {
             let key = ObjectKey {
                 kind: kind.to_string(),
                 database: Some(database.clone()),
@@ -49,8 +51,9 @@ impl CatalogExec<'_> {
                 name: name.clone(),
                 signature: String::new(),
             };
-            Ok::<_, SfError>(self.store.object(&key)?.is_some())
+            self.store.object(&key)
         };
+        let is = |kind: &str| Ok::<_, SfError>(stored(kind)?.is_some());
         let table = || Ok::<_, SfError>(self.store.table(&database, &schema, &name)?.is_some());
         let found = match kind {
             "TABLE" => {
@@ -61,13 +64,26 @@ impl CatalogExec<'_> {
                 found
             }
             "VIEW" => is("VIEW")?,
-            "STAGE" | "DIRECTORY TABLE" => is("STAGE")?,
+            "STAGE" => match stored("STAGE")? {
+                Some(stage) if !has_directory(&stage) => {
+                    return Err(SfError::new(
+                        "393901",
+                        "55000",
+                        format!("DIRECTORY not enabled for the stage {name}"),
+                    ));
+                }
+                stage => stage.is_some(),
+            },
+            "DIRECTORY TABLE" => stored("STAGE")?.is_some_and(|stage| has_directory(&stage)),
             other => is(other)?,
         };
         if found {
             return Ok(());
         }
         if matches!(kind, "TABLE" | "VIEW") {
+            if is("STREAM")? {
+                return Err(snowmock_sql::unsupported_stream_target("STREAM"));
+            }
             if is("MATERIALIZED VIEW")? {
                 return Err(found_type("MATERIALIZED_VIEW", kind));
             }

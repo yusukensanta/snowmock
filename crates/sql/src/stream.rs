@@ -12,12 +12,27 @@ use crate::generic::{Cursor, name};
 /// one of several with another value (recorded 2026-12-31).
 const BOOLEANS: [&str; 3] = ["APPEND_ONLY", "SHOW_INITIAL_ROWS", "INSERT_ONLY"];
 
+/// `091063`: what a stream can't be on.
+#[must_use]
+pub fn unsupported_target(kind: &str) -> SfError {
+    SfError::new(
+        "091063",
+        "42601",
+        format!(
+            "Stream target type \"{kind}\" unsupported. Expected one of the following: Table, \
+             View, External Table, Directory Table, Event Table, Dynamic Table, \
+             Interactive Table."
+        ),
+    )
+}
+
 /// The comment of a stream whose `ON` is next, where `before` are the properties that
-/// were read before it. Another type than `STREAM`, another word than `ON`, or a source that isn't known, leaves the
-/// statement as it is.
+/// were read before it. Another type than `STREAM`, or a name of the source that can't
+/// be read, leaves the statement as it is.
 ///
 /// # Errors
-/// - `001003` for a property before `ON`, and for anything behind the source but
+/// - `091062` without `ON`, `091063` for a materialized view as the source.
+/// - `001003` for another kind of source, for a property before `ON`, and for anything behind the source but
 ///   `AT (...)`, `BEFORE (...)` and `<property> = <value> [,] ...`.
 /// - `001424` for a property written twice.
 /// - `001008` for a number as the comment, and for a boolean property whose value
@@ -29,18 +44,41 @@ pub(crate) fn comment(
 ) -> SfResult<Option<String>> {
     // Before `ON` only: behind the source it is `001003`.
     c.eat(&["COPY", "GRANTS"]);
-    if ty != "STREAM" || c.word_at(0).as_deref() != Some("ON") {
+    if ty != "STREAM" {
         return Ok(None);
+    }
+    if c.word_at(0).as_deref() != Some("ON") {
+        if matches!(c.peek(), None | Some(Token::SemiColon)) {
+            return Err(SfError::new(
+                "091062",
+                "42601",
+                "Stream target table name is not specified.",
+            ));
+        }
+        // A word that no `=` follows.
+        c.pos += 1;
+        return Err(c.unexpected());
     }
     if !before.is_empty() {
         return Err(c.unexpected());
     }
     c.pos += 1;
-    // `EXTERNAL TABLE`, `DYNAMIC TABLE` and the like.
-    if c.word_at(1).as_deref() == Some("TABLE") {
+    if c.eat(&["MATERIALIZED", "VIEW"]) {
+        return Err(unsupported_target("Materialized View"));
+    }
+    let of_tables = ["EXTERNAL", "DYNAMIC", "EVENT", "DIRECTORY"];
+    if c.word_at(1).as_deref() == Some("TABLE")
+        && c.word_at(0)
+            .is_some_and(|w| of_tables.contains(&w.as_str()))
+    {
         c.pos += 1;
     }
-    if !(c.eat(&["TABLE"]) || c.eat(&["VIEW"]) || c.eat(&["STAGE"])) || name(&mut c, 3).is_err() {
+    if !(c.eat(&["TABLE"]) || c.eat(&["VIEW"]) || c.eat(&["STAGE"]))
+        || matches!(c.peek(), None | Some(Token::SemiColon))
+    {
+        return Err(c.unexpected());
+    }
+    if name(&mut c, 3).is_err() {
         return Ok(None);
     }
     if c.eat(&["AT"]) || c.eat(&["BEFORE"]) {

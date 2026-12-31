@@ -238,6 +238,11 @@ fn show_row(stage: &CatalogObject) -> Vec<Value> {
     ]
 }
 
+/// Whether the stage has a directory table.
+pub(crate) fn has_directory(stage: &CatalogObject) -> bool {
+    in_list(stage, "DIRECTORY", "ENABLE").is_some_and(|enabled| enabled == "TRUE")
+}
+
 /// `SHOW STAGES` of these stages.
 pub(crate) fn show_stages(stages: &[CatalogObject]) -> ShowResult {
     ShowResult {
