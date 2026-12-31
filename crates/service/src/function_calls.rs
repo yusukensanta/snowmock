@@ -835,6 +835,50 @@ fn unknown_table_function(call: &FunctionCall) -> Option<SfError> {
 }
 
 impl CatalogExec<'_> {
+    /// `query` with each `$n` made the column that it names, where an argument of
+    /// a function has one; `None` where none does. In the body of the function,
+    /// which takes the argument's place, it would name a column of the body's
+    /// tables (#1476).
+    ///
+    /// # Errors
+    /// `000904` for a place that no source has, `002028` for one that several have.
+    pub(crate) fn with_argument_places(
+        &self,
+        query: &SqlQuery,
+        depth: usize,
+        action: &str,
+        target: Option<&TableInput>,
+    ) -> SfResult<Option<Expanded>> {
+        // Before the other thread, which can't reach the session.
+        let made_up =
+            |name: &ObjName| matches!(name.0.as_slice(), [one] if one == snowmock_sql::TARGET);
+        let names: Vec<(ObjName, ObjName)> = Self::catalog_tables(query)
+            .filter(|name| !made_up(name))
+            .filter_map(|name| {
+                let (d, s, t) = self.resolve_table(&name, action).ok()?;
+                Some((name, ObjName(vec![d, s, t])))
+            })
+            .collect();
+        let resolve = |name: &ObjName| {
+            let full = names.iter().find(|(written, _)| written == name);
+            full.map_or_else(|| name.clone(), |(_, full)| full.clone())
+        };
+        let store = self.store;
+        // What a data change calls the table that it changes has its columns.
+        let changed: Option<Vec<String>> = target.map(|t| {
+            let columns = t.columns.iter().map(|c| c.name.clone());
+            columns.collect()
+        });
+        let columns = |full: &[String]| match full {
+            [one] if one == snowmock_sql::TARGET => changed.clone(),
+            _ => columns_of(store, full),
+        };
+        on_stack(depth, || {
+            let placed = query.with_argument_places(&resolve, &columns)?;
+            Ok::<_, SfError>(placed.map(|query| Expanded::new(query, depth)))
+        })?
+    }
+
     /// `query` with the body of the function in place of each call of a function
     /// written in SQL, and every table of a body with its full name; `None` when
     /// it calls none. Views were put in before. `depth` is the stack that the

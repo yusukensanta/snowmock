@@ -69,6 +69,48 @@ impl Session {
     }
 }
 
+/// The columns of these sources aren't known when the places of arguments are
+/// looked for, so such a statement is read as before.
+#[test]
+fn a_place_over_a_table_function_still_answers() {
+    let s = Session::new(&["create function one() returns table(m int) as 'select 5'"]);
+    s.check(&[
+        ("select twice($1) from table(one())", &["10"]),
+        ("select twice(\"$1\") from table(one())", &["10"]),
+        (
+            "with c as (select * from table(one())) select twice($1) from c",
+            &["10"],
+        ),
+    ]);
+}
+
+/// A `$n` of an argument is a column of the statement, not of the body's table
+/// (#1476). Snowflake answers 11 and 21 (recorded 2026-12-30).
+#[test]
+fn a_place_in_an_argument_is_the_callers_column() {
+    let s = Session::new(&[
+        "create table r as select 1 a, 2 b",
+        "create table o as select 10 x, 20 y",
+        "create function plus(v int) returns int as 'select a + v from r'",
+        "create function rows_of(v int) returns table(n int) as 'select a + v from r'",
+    ]);
+    s.check(&[
+        ("select n from o, table(rows_of($1))", &["11"]),
+        ("select n from o, table(rows_of($2))", &["21"]),
+        // A body that reads no table takes a column anywhere.
+        ("select twice($1), twice($2) from o", &["20|40"]),
+    ]);
+    for sql in [
+        "select plus($1) from o",
+        "select plus(\"$1\") from o",
+        "select plus($1) from r",
+    ] {
+        assert_eq!(s.fails(sql).code, "002031", "{sql}");
+    }
+    s.rows("update o set x = twice($2)");
+    s.check(&[("select x from o", &["40"])]);
+}
+
 #[test]
 fn names_of_an_argument_are_not_those_of_the_body() {
     let s = Session::new(&[

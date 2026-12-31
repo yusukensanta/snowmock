@@ -611,6 +611,8 @@ impl CatalogExec<'_> {
             0
         };
         let query = expanded.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let placed = self.with_argument_places(query, depth, action, target)?;
+        let query = placed.as_ref().and_then(Expanded::query).unwrap_or(query);
         let called = self.with_functions(query, depth, action, target)?;
         let depth = if called.is_some() {
             stack::STATEMENT
