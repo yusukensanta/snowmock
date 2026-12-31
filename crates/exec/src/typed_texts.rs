@@ -18,15 +18,16 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Cast;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, lit};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, lit};
 use std::sync::Arc;
 
 use snowmock_core::SfError;
 
+use crate::comparisons::is_comparison;
 use crate::format_funcs::scale_of;
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::{self, is_timestamp_tz};
-use crate::{mixed_bytes, mixed_texts, widths};
+use crate::{boolean_numbers, mixed_bytes, mixed_texts, widths};
 
 /// Makes the default of a `TIMESTAMP_TZ` in `LAG` or `LEAD` one too, if it is a
 /// text, date or timestamp (recorded 2026-12-27, #918). Whether it did. The other
@@ -126,6 +127,58 @@ fn shifted(
     Ok(true)
 }
 
+/// Whether `expr`, a `BOOLEAN`, is what a condition is made of, or one with such a part:
+/// Snowflake takes no such default beside a value of another type, where it takes a
+/// column, a literal or a cast (recorded 2026-12-31, #1596). What isn't recorded is taken.
+fn is_predicate(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryExpr(binary) => match binary.op {
+            Operator::And | Operator::Or => {
+                is_predicate(&binary.left) || is_predicate(&binary.right)
+            }
+            op => is_comparison(op),
+        },
+        // The engine names a call that was written by another of its names, as `RLIKE`.
+        Expr::Alias(alias) => is_predicate(&alias.expr),
+        Expr::Not(inner) => is_predicate(inner),
+        Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::InList(_)
+        | Expr::Between(_)
+        | Expr::Like(_) => true,
+        // `regexp_like` is what `RLIKE` is planned as.
+        Expr::ScalarFunction(f) => matches!(
+            f.func.name(),
+            "contains"
+                | "equal_null"
+                | "startswith"
+                | "starts_with"
+                | "endswith"
+                | "ends_with"
+                | "regexp_like"
+        ),
+        _ => false,
+    }
+}
+
+/// Reads the value of `LAG` or `LEAD` beside a `BOOLEAN` default of another type: a
+/// number becomes one, and a predicate is no default of a number or a text (`001038`).
+/// Whether it changed the value.
+fn beside_a_boolean(value: &mut Expr, default: &Expr, schema: &DFSchema) -> Result<bool> {
+    let ty = value.type_of(schema)?;
+    if default.type_of(schema)? != DataType::Boolean || !(ty.is_numeric() || ty.is_string()) {
+        return Ok(false);
+    }
+    if is_predicate(default) {
+        return Err(mixed_bytes::unlike(value, default, schema)?);
+    }
+    if !ty.is_numeric() {
+        return Ok(false);
+    }
+    boolean_numbers::read(value, &ty);
+    Ok(true)
+}
+
 /// The values of a tuple.
 fn tuple(expr: &mut Expr) -> Option<&mut Vec<Expr>> {
     match expr {
@@ -176,7 +229,8 @@ fn expr(
                         return Err(mixed_bytes::unlike(value, default, schema)?);
                     }
                 }
-                changed = zoned(value, default, schema, cast)?
+                changed = beside_a_boolean(value, default, schema)?
+                    || zoned(value, default, schema, cast)?
                     || typed(default, value, schema)?
                     || shifted(value, default, schema, time_zone)?;
             }
