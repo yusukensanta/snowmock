@@ -831,6 +831,7 @@ fn type_json(ty: SfType, nullable: bool) -> String {
         SfType::Variant => plain("VARIANT"),
         SfType::Object => plain("OBJECT"),
         SfType::Array => plain("ARRAY"),
+        SfType::Unknown(text) => plain(&text.replace('\\', "\\\\").replace('"', "\\\"")),
     }
 }
 

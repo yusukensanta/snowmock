@@ -734,7 +734,7 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
         .map(|c| {
             Ok(ColumnDef {
                 id: c.id,
-                ty: c.ty.parse::<SfType>().map_err(SfError::internal)?,
+                ty: SfType::stored(&c.ty),
                 name: c.name,
                 nullable: c.nullable,
                 default: c.default,
@@ -2048,6 +2048,14 @@ impl MetadataStore for SqliteStore {
     }
 
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
+        let table = self.listed_table(database, schema, name)?;
+        if let Some(table) = &table {
+            table.check_types()?;
+        }
+        Ok(table)
+    }
+
+    fn listed_table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
         let raw = self
             .conn()?
             .query_row(

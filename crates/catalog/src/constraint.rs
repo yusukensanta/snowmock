@@ -220,7 +220,7 @@ pub fn is_alive(store: &dyn MetadataStore, constraint: &Constraint) -> SfResult<
         keys.any(|c| c.name == *key && c.created_on == *made)
     };
     // The one it means can be behind a temporary table.
-    let parent = store.table(database, schema, name)?;
+    let parent = store.listed_table(database, schema, name)?;
     Ok(parent.is_some_and(has) || store.hidden_table(database, schema, name)?.is_some_and(has))
 }
 

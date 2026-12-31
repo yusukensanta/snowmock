@@ -309,6 +309,7 @@ impl CatalogExec<'_> {
             key(a).cmp(&key(b))
         });
         for table in &tables {
+            table.check_types()?;
             out.push('\n');
             out.push_str(&self.table_ddl(table, full)?);
         }
@@ -448,7 +449,7 @@ impl CatalogExec<'_> {
             .ok_or_else(|| SfError::not_supported("GET_DDL of this view"))?;
         let definition = view.definition.as_deref().unwrap_or_default();
         // `ALTER VIEW` keeps the columns' comments apart from the definition.
-        let (comments, kept) = match typed::view_columns(view)? {
+        let (comments, kept) = match typed::listed_view_columns(view)? {
             Some(kept) => kept.into_iter().map(|c| (c.comment, c.name)).unzip(),
             None => (snowmock_sql::view_comments(definition)?, Vec::new()),
         };

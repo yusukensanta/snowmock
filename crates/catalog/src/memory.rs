@@ -705,6 +705,11 @@ impl MetadataStore for MemoryStore {
             .cloned())
     }
 
+    /// The types of what is made in memory are known.
+    fn listed_table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
+        self.table(database, schema, name)
+    }
+
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>> {
         let dbs = self.lock()?;
         Ok(dbs

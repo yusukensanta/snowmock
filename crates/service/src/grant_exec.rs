@@ -354,7 +354,10 @@ impl CatalogExec<'_> {
             | Compiled::CreateTableClone { kind, .. } => {
                 let database = key.database.as_deref().unwrap_or_default();
                 let schema = key.schema.as_deref().unwrap_or_default();
-                let found = self.store.table(database, schema, &key.name)?.is_some();
+                let found = self
+                    .store
+                    .listed_table(database, schema, &key.name)?
+                    .is_some();
                 let temporary = found
                     && self
                         .temporary
@@ -1013,7 +1016,7 @@ impl CatalogExec<'_> {
     /// `called` is what the error calls it.
     fn table_or_view(&self, called: &str, name: &ObjName, action: &str) -> SfResult<Resolved> {
         let (d, s, t) = self.resolve_table(name, action)?;
-        if self.store.table(&d, &s, &t)?.is_some() {
+        if self.store.listed_table(&d, &s, &t)?.is_some() {
             return Ok(Resolved::object(grant::table_key(&d, &s, &t)));
         }
         for kind in TABLE_LIKE {
@@ -1315,7 +1318,7 @@ impl CatalogExec<'_> {
                 .schema(database, &key.name)?
                 .map(|s| (s.owner, s.created_on)),
             // Also a table that a temporary view hides, which the lists have.
-            TABLE => match self.store.table(database, schema, &key.name)? {
+            TABLE => match self.store.listed_table(database, schema, &key.name)? {
                 Some(table) => Some(table),
                 None => self.store.hidden_table(database, schema, &key.name)?,
             }

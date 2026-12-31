@@ -249,27 +249,34 @@ pub fn keep_view_columns(
 /// weren't kept.
 ///
 /// # Errors
-/// When what is stored can't be read.
+/// When what is stored can't be read, and `SNOWMOCK-0001` for a type that this
+/// version doesn't know.
 pub fn view_columns(object: &CatalogObject) -> SfResult<Option<Vec<ColumnDef>>> {
+    let columns = listed_view_columns(object)?;
+    if let Some(columns) = &columns {
+        crate::model::check_types(columns, || object.key.qualified())?;
+    }
+    Ok(columns)
+}
+
+/// [`view_columns`] for a list, or for their names alone: one can have an
+/// unknown type.
+///
+/// # Errors
+/// When what is stored can't be read.
+pub fn listed_view_columns(object: &CatalogObject) -> SfResult<Option<Vec<ColumnDef>>> {
     let Some(json) = object.properties.get(COLUMNS) else {
         return Ok(None);
     };
     let stored: Vec<StoredViewColumn> =
         serde_json::from_str(json).map_err(|e| SfError::internal(e.to_string()))?;
-    stored
-        .into_iter()
-        .zip(1..)
-        .map(|(c, id)| {
-            let ty = c.ty.parse::<SfType>().map_err(SfError::internal)?;
-            Ok(ColumnDef {
-                id,
-                nullable: c.nullable,
-                comment: c.comment,
-                ..ColumnDef::new(c.name, ty)
-            })
-        })
-        .collect::<SfResult<Vec<_>>>()
-        .map(Some)
+    let columns = stored.into_iter().zip(1..).map(|(c, id)| ColumnDef {
+        id,
+        nullable: c.nullable,
+        comment: c.comment,
+        ..ColumnDef::new(c.name, SfType::stored(&c.ty))
+    });
+    Ok(Some(columns.collect()))
 }
 
 /// The views among `objects` whose columns were kept, each as a table with
@@ -277,7 +284,7 @@ pub fn view_columns(object: &CatalogObject) -> SfResult<Option<Vec<ColumnDef>>> 
 /// one of the `tables`, which is what the name means.
 ///
 /// # Errors
-/// As [`view_columns`].
+/// As [`listed_view_columns`].
 pub fn views_as_tables(objects: Vec<CatalogObject>, hidden: &[Table]) -> SfResult<Vec<Table>> {
     let taken = |key: &crate::ObjectKey| {
         hidden.iter().any(|t| {
@@ -288,7 +295,7 @@ pub fn views_as_tables(objects: Vec<CatalogObject>, hidden: &[Table]) -> SfResul
     };
     let mut tables = Vec::new();
     for object in objects {
-        let Some(columns) = view_columns(&object)? else {
+        let Some(columns) = listed_view_columns(&object)? else {
             continue;
         };
         // A temporary view is listed beside the table it hides.

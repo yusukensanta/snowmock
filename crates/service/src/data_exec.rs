@@ -540,7 +540,7 @@ impl CatalogExec<'_> {
     /// had when the view was made, and `002334` for a `SELECT *` view whose
     /// columns have other names now (recorded). Their types may change.
     fn check_columns(&self, view: &CatalogObject, name: &Full, stars: Stars) -> SfResult<()> {
-        let Some(declared) = typed::view_columns(view)? else {
+        let Some(declared) = typed::listed_view_columns(view)? else {
             return Ok(());
         };
         // Found to be so before, and nothing it reads has changed since.

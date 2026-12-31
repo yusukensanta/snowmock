@@ -95,6 +95,8 @@ fn column_meta(col: &Column) -> ColumnMeta {
         SfType::Variant => ColumnMeta::semi_structured(&col.name, SfTypeName::Variant),
         SfType::Object => ColumnMeta::semi_structured(&col.name, SfTypeName::Object),
         SfType::Array => ColumnMeta::semi_structured(&col.name, SfTypeName::Array),
+        // No result has it: a table with such a column can't be read.
+        SfType::Unknown(_) => ColumnMeta::text(&col.name, 0),
     };
     if col.nullable { meta } else { meta.not_null() }
 }

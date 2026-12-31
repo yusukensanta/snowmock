@@ -21,7 +21,7 @@ fn column(name: &str, comment: Option<&str>, datatype: &str) -> String {
 pub(crate) fn view(row: &Row<'_>, stored: Option<&CatalogObject>) -> SfResult<String> {
     let name = row.text("name");
     let (columns, select, modifiers) = if let Some(view) = stored {
-        let columns = typed::view_columns(view)?.unwrap_or_default();
+        let columns = typed::listed_view_columns(view)?.unwrap_or_default();
         let columns = columns
             .iter()
             .map(|c| column(&c.name, c.comment.as_deref(), &c.ty.to_string()))

@@ -344,12 +344,14 @@ impl CatalogExec<'_> {
             if table.kind == TableKind::Temporary {
                 continue;
             }
+            table.check_types()?;
             constraint::drop_dead(self.store, &mut table)?;
             let parts = self.store.partitions((&database, &name, &table.name))?;
             tables.push((table, parts));
         }
         for (mut table, parts) in self.store.hidden_tables(&database)? {
             if table.schema == name {
+                table.check_types()?;
                 constraint::drop_dead(self.store, &mut table)?;
                 tables.push((table, parts));
             }

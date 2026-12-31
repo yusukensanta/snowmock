@@ -3,7 +3,7 @@
 //! Names are stored in canonical form (see `snowmock_core::Ident`): unquoted
 //! names upper-cased, quoted names exact.
 
-use snowmock_core::{SfError, SfType, Timestamp};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
 /// A database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +231,31 @@ impl Table {
             c.id = next;
         }
     }
+
+    /// Fails for a table with a column whose type this version doesn't know,
+    /// which can only be listed, renamed around and dropped.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001`.
+    pub fn check_types(&self) -> SfResult<()> {
+        check_types(&self.columns, || {
+            format!("{}.{}.{}", self.database, self.schema, self.name)
+        })
+    }
+}
+
+/// [`Table::check_types`] for the `columns` of the table or view `name`.
+pub(crate) fn check_types(columns: &[ColumnDef], name: impl Fn() -> String) -> SfResult<()> {
+    let unknown = columns.iter().find_map(|c| match c.ty {
+        SfType::Unknown(ty) => Some((ty, &c.name)),
+        _ => None,
+    });
+    unknown.map_or(Ok(()), |(ty, column)| {
+        Err(SfError::not_supported(format!(
+            "the type {ty} of the column {column} of {}, which another version of snowmock wrote,",
+            name()
+        )))
+    })
 }
 
 /// What to do when an object being created already exists.

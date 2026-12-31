@@ -58,7 +58,7 @@ Tried with the released v0.23.0 on data directories in which the catalog's type 
 | A column whose default is `UUIDV7()` | An `INSERT` that needs the default fails with `002139` |
 | A function with a `UUID` argument | A call fails with `002040` |
 
-So no value is read wrongly and none is lost: after an upgrade everything is there again. The price is higher than the one table: as long as it is there, listings of its schema, its database and the account fail, and so do the grants of every role, and a rename anywhere is reported as failed though it was done. Who has to stay on v0.23.0 with such a directory drops the tables and views that have the type. Releases that are out can't be changed; that a later version should let an unknown type fail only its own table is a question of its own.
+So no value is read wrongly and none is lost: after an upgrade everything is there again. The price is higher than the one table: as long as it is there, listings of its schema, its database and the account fail, and so do the grants of every role, and a rename anywhere is reported as failed though it was done. Who has to stay on v0.23.0 with such a directory drops the tables and views that have the type. Releases that are out can't be changed. The version after v0.23.0 lets a type that it doesn't know fail only its own table or view ([catalog](../internals/catalog.md)), which helps whoever goes back to that version from a later one.
 
 A **newer version** has nothing to convert, as no data directory has a column of the type. But v0.23.0 takes `UUID` in the definition of a function, a procedure, a view, a task, a policy or a column's default (`DEFAULT 'a'::UUID`) without looking at it. A function with such an argument, a procedure and a default fail when they are used, and will work. A function that only *returns* a `UUID` runs today, and its type is ignored: `RETURNS UUID AS 'x'` gives the number `x`. The pull request that gives such a function the type compares it with Snowflake and says in its upgrade notes what changes.
 
@@ -69,7 +69,6 @@ A **newer version** has nothing to convert, as no data directory has a column of
 - Skipping partitions by a filter on a `UUID`.
 - `UUID_STRING()`, which stays text, as on Snowflake.
 - `UUID` in the columns of external, dynamic and Iceberg tables, whose definitions snowmock only keeps.
-- A change to how v0.23.0 or a later version lists tables with a type it doesn't know.
 
 ## Consequences
 
