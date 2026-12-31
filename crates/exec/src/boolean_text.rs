@@ -15,7 +15,7 @@ use datafusion::common::{DFSchema, NullEquality};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, InSubquery, SetComparison};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery};
 
 use crate::comparisons::{is_comparison, typed};
 use crate::ltz::input_schema;
@@ -45,9 +45,30 @@ fn read_as(first: &DataType, value: &Expr, to: &DataType) -> Option<Expr> {
     }
 }
 
+/// [`typed`], or `NOT`, `AND` or `OR`, which give a `BOOLEAN` whatever they are
+/// over.
+fn known(expr: &Expr) -> bool {
+    match expr {
+        Expr::Not(_) => true,
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => true,
+        other => typed(other),
+    }
+}
+
+/// [`known`] for the value that decides, which can also be a comparison or a
+/// test for `NULL`: Snowflake refuses one of those behind a string, `'abc' =
+/// (x > 1)` (recorded 2026-12-31).
+fn deciding(expr: &Expr) -> bool {
+    match expr {
+        Expr::IsNull(_) | Expr::IsNotNull(_) => true,
+        Expr::BinaryExpr(b) if is_comparison(b.op) => true,
+        other => known(other),
+    }
+}
+
 /// Reads `value` as `first` does, and whether that changed it.
 pub(crate) fn pair(first: &Expr, value: &mut Expr, schema: &DFSchema) -> Result<bool> {
-    if !(typed(first) && typed(value)) {
+    if !(deciding(first) && known(value)) {
         return Ok(false);
     }
     let read = read_as(&first.type_of(schema)?, value, &value.type_of(schema)?);

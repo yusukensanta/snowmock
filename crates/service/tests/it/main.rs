@@ -33,6 +33,7 @@ mod create_or_alter;
 mod ctas_mixed;
 mod date_compare;
 mod ddl_transaction;
+mod decode_arguments;
 mod default_keyword;
 mod default_types;
 mod describe_stage;
