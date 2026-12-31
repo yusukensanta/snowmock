@@ -38,10 +38,12 @@ use sqlparser::ast::{
     SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value,
     VisitorMut, WildcardAdditionalOptions, With,
 };
+use sqlparser::tokenizer::Token;
 
 use crate::aliases::{Kind, is_aggregate};
 use crate::ambiguous::date_part;
 use crate::limits;
+use crate::literals::Tokenizer;
 use crate::query::{call, canon_ident};
 use crate::source::{OnDemand, computed_name};
 
@@ -73,6 +75,10 @@ const SUBQUERY: &str = "\u{1d}SUBQUERY";
 /// `000904` where Snowflake fails so, and `SNOWMOCK-0001` for a form that
 /// isn't supported.
 pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
+    // The parser drops a `CONNECT_BY_ROOT` in front of a `*`.
+    if root_of_star(sql) {
+        return Err(syntax("CONNECT BY has no CONNECT_BY_ROOT of *"));
+    }
     // The rewrite moves and repeats parts of the statement, so each `?` gets its
     // number while they are in the order of the text.
     if crate::walk::Visit::visit(statement, &mut Hierarchies).is_break() {
@@ -85,6 +91,44 @@ pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
     };
     let _ = VisitMut::visit(statement, &mut rewrite);
     rewrite.error.map_or(Ok(()), Err)
+}
+
+/// Whether `CONNECT_BY_ROOT` stands in front of a `*` that is all the columns,
+/// which Snowflake refuses (recorded 2026-12-31). In `connect_by_root * 2` the
+/// `*` multiplies.
+fn root_of_star(sql: &str) -> bool {
+    const WORD: &str = "CONNECT_BY_ROOT";
+    // Few statements have the word, and only they are read into tokens.
+    let written = sql.as_bytes().windows(WORD.len());
+    if !written
+        .into_iter()
+        .any(|w| w.eq_ignore_ascii_case(WORD.as_bytes()))
+    {
+        return false;
+    }
+    let Ok(mut tokens) = Tokenizer::new(sql).tokenize() else {
+        return false;
+    };
+    tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
+    tokens.iter().enumerate().any(|(at, token)| {
+        let root = matches!(token, Token::Word(w)
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(WORD));
+        // Behind the names of a qualified `*`.
+        let mut star = at + 1;
+        while matches!(tokens.get(star), Some(Token::Word(_)))
+            && tokens.get(star + 1) == Some(&Token::Period)
+        {
+            star += 2;
+        }
+        root && tokens.get(star) == Some(&Token::Mul)
+            && match tokens.get(star + 1) {
+                None | Some(Token::Comma | Token::RParen | Token::SemiColon) => true,
+                Some(Token::Word(w)) => {
+                    w.quote_style.is_none() && w.value.eq_ignore_ascii_case("FROM")
+                }
+                _ => false,
+            }
+    })
 }
 
 /// Without `CONNECT BY`, an item that is `CONNECT_BY_ROOT` of a column is that

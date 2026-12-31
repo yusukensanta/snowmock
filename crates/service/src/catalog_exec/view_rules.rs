@@ -27,8 +27,14 @@ pub(super) fn exists_as(name: &str, kind: &str) -> SfError {
 pub(super) const LIKE_TABLES: [&str; 3] = ["DYNAMIC TABLE", "EVENT TABLE", "MATERIALIZED VIEW"];
 
 /// The codes of a query with `CONNECT BY` that `CREATE VIEW` fails with
-/// (recorded 2026-12-28, `001108` 2026-12-31).
-const NO_HIERARCHY: [&str; 4] = ["000979", "001108", "001109", "001123"];
+/// (recorded 2026-12-28, `001108` 2026-12-31), beside its syntax errors.
+const NO_HIERARCHY: [&str; 5] = ["000979", "001108", "001109", "001123", "002139"];
+
+/// Whether `error` is one that a query with `CONNECT BY` fails `CREATE VIEW` with.
+fn no_hierarchy(error: &SfError) -> bool {
+    NO_HIERARCHY.contains(&error.code.as_str())
+        || (error.code == "001003" && error.message.contains("CONNECT BY"))
+}
 
 impl CatalogExec<'_> {
     /// The one of [`LIKE_TABLES`] that has the name `name`, as `001998` names
@@ -217,7 +223,7 @@ impl CatalogExec<'_> {
                 return Err(error);
             }
             // What a query with `CONNECT BY` can't have (recorded 2026-12-28).
-            Err(error) if NO_HIERARCHY.contains(&error.code.as_str()) => return Err(error),
+            Err(error) if no_hierarchy(&error) => return Err(error),
             // A type that there isn't (#1303).
             Err(error) if ["001811", "001812", "000922"].contains(&error.code.as_str()) => {
                 return Err(error);

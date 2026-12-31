@@ -570,12 +570,10 @@ PRIOR keyword is missing in Connect By statement.
 > create or replace view ~v11 as select max(sys_connect_by_path(name, '/')) c from ~t as t start with id = 1 connect by parent = prior id
 ERR 2139 02000 SQL compilation error:
 Unknown function SYS_CONNECT_BY_PATH.
-snowmock: ok
 
 > create or replace view ~v12 as select id from ~t as t start with id = 1 connect by nocycle parent = prior id
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 89 unexpected 'parent'.
-snowmock: ok
 
 > CREATE TABLE ~g (id INT, tag VARCHAR(10))
 ok
