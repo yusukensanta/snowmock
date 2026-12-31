@@ -2167,7 +2167,10 @@ fn decode_case(expr: &mut Expr) {
         let condition = if once {
             search
         } else {
-            Expr::IsNotDistinctFrom(Box::new(subject.clone()), Box::new(search))
+            Expr::IsNotDistinctFrom(
+                Box::new(grouped(subject.clone())),
+                Box::new(grouped(search)),
+            )
         };
         conditions.push(CaseWhen { condition, result });
     }
@@ -2184,6 +2187,36 @@ fn decode_case(expr: &mut Expr) {
         let case = std::mem::replace(expr, Expr::value(sqlparser::ast::Value::Null));
         let decode = Expr::value(sqlparser::ast::Value::Boolean(true));
         *expr = call("snowmock_case", vec![case, decode]);
+    }
+}
+
+/// `expr` in parentheses if it has an operator that binds less tightly than
+/// `IS`. The rewritten statement is parsed again from its text, where `NOT a IS
+/// NOT DISTINCT FROM b` would be `NOT (a IS NOT DISTINCT FROM b)` (#1523).
+fn grouped(expr: Expr) -> Expr {
+    use sqlparser::ast::{BinaryOperator as Binary, UnaryOperator as Unary};
+    let loose = matches!(
+        expr,
+        Expr::BinaryOp {
+            op: Binary::And | Binary::Or | Binary::Xor,
+            ..
+        } | Expr::UnaryOp { op: Unary::Not, .. }
+            | Expr::Exists { negated: true, .. }
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsTrue(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::IsDistinctFrom(..)
+            | Expr::IsNotDistinctFrom(..)
+    );
+    if loose {
+        Expr::Nested(Box::new(expr))
+    } else {
+        expr
     }
 }
 
