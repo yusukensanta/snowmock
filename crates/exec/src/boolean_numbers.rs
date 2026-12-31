@@ -32,7 +32,7 @@ pub(crate) fn mixed(a: &DataType, b: &DataType) -> bool {
 }
 
 /// Makes `value`, of the type `ty`, a `BOOLEAN` if it is a number.
-fn read(value: &mut Expr, ty: &DataType) {
+pub(crate) fn read(value: &mut Expr, ty: &DataType) {
     if let DataType::Decimal128(precision, scale) = ty {
         // The engine casts no `NUMBER` to a `BOOLEAN`.
         let zero = lit(ScalarValue::Decimal128(Some(0), *precision, *scale));
