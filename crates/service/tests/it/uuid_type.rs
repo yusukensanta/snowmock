@@ -359,7 +359,9 @@ fn a_value_that_comes_back_is_still_one() {
         "select * from values ($U), ('a')",
     ] {
         let got = s.shown(sql);
-        let refused = ["SNOWMOCK-0001", "0", "260024 22018"].iter().any(|c| got.starts_with(c));
+        let refused = ["SNOWMOCK-0001", "0", "260024 22018"]
+            .iter()
+            .any(|c| got.starts_with(c));
         assert!(refused && got.contains(' '), "{sql}: {got}");
     }
 }
