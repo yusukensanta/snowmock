@@ -186,3 +186,66 @@ fn a_deep_link_does_not_overflow() {
     let sql = format!("select 1 ->> select 1{}", " union all select 1".repeat(500));
     assert_eq!(svc.execute(&token, &sql).unwrap().rows.len(), 501);
 }
+
+/// Recorded on Snowflake 2026-12-30 (#1439): these fail before anything runs.
+#[test]
+fn a_dollar_that_names_no_result() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql).map_err(|e| e.error);
+    run("create database d").unwrap();
+    run("create table t (a int)").unwrap();
+    run("create stage s").unwrap();
+
+    let named = |line: u64, position: u64, n: u64| {
+        format!(
+            "SQL compilation error: error line {line} at position {position}\n\
+             invalid pipe reference 'SqlNamedExpression{{ aliasName=<null>, expression={n}}}'"
+        )
+    };
+    let none = "SQL compilation error: error line 0 at position {1}\ninvalid pipe reference '{2}'";
+    for (sql, message) in [
+        ("select * from $1", named(1, 14, 1)),
+        ("select * from $01", named(1, 14, 1)),
+        ("select * from t,\n $2", named(2, 1, 2)),
+        ("delete from t using $1", named(1, 20, 1)),
+        ("select 1 where exists (select * from $1)", named(1, 37, 1)),
+        ("select * from $0", none.to_string()),
+        (
+            "insert into t values (1) ->> select * from $0",
+            none.to_string(),
+        ),
+    ] {
+        let error = run(sql).unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str(), error.message),
+            ("001013", "42601", message),
+            "{sql}"
+        );
+    }
+    let error = run("insert into t values (1) ->> select * from $3").unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.sqlstate.as_str()),
+        ("000904", "42000")
+    );
+    assert_eq!(
+        error.message,
+        "SQL compilation error: error line 0 at position -1\ninvalid identifier 'SQL_PIPE_3'"
+    );
+    // A statement that can't be read stays that error.
+    assert_eq!(run("select * from $1 where").unwrap_err().code, "001003");
+    assert_eq!(run("select count(*) from t").unwrap().rows[0][0], number(0));
+
+    // A `//` or `/*` in the path of a stage is no comment.
+    for path in ["@s//x", "@s/x/*y", "@s/x//y", "@s/x--y"] {
+        let sql = format!("list {path} ->> select count(*) from $1");
+        assert_eq!(run(&sql).unwrap().rows, vec![vec![number(0)]], "{sql}");
+    }
+}
