@@ -130,6 +130,14 @@ impl CatalogExec<'_> {
         if read.is_empty() {
             return write();
         }
+        // Not before, so that a statement that is wrong says that.
+        if self.facts.txn.is_open() {
+            let streams = read.iter().map(|r| r.stream.key.qualified());
+            return Err(SfError::not_supported(format!(
+                "reading stream {} in a statement that writes in a transaction",
+                streams.collect::<Vec<_>>().join(", ")
+            )));
+        }
         let move_offsets = || {
             read.iter().try_for_each(|read| {
                 if self.store.consume_stream(read, self.now, None)? {

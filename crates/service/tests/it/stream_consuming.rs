@@ -238,7 +238,10 @@ fn a_transaction_consumes_nothing_yet() {
         f.run("alter session set autocommit = true");
         f.run("begin");
         f.run("insert into k values (7)");
-        f.fails("create table made as select nosuch from s");
+        assert_eq!(
+            f.fails("create table made as select nosuch from s"),
+            "000904"
+        );
         f.run("rollback");
         assert_eq!(ids(&f, "k"), [0; 0]);
         // A `CREATE TABLE` commits, and is no part of a transaction (recorded).

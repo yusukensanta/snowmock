@@ -753,23 +753,18 @@ impl CatalogExec<'_> {
             return Ok(None);
         };
         let place = self.place_in(statement, std::slice::from_ref(full), action, false);
-        let refused = |what: &str| {
-            let stream = full.join(".");
-            SfError::not_supported(format!("reading stream {stream} in {what}"))
-        };
         let given = match self.streams.reads.get() {
             streams::Reads::Yes | streams::Reads::Within => {
                 streams::given(self.store, &stream, None, place)?
             }
             streams::Reads::No => {
                 streams::given(self.store, &stream, None, place)?;
-                return Err(refused("a statement that writes"));
+                return Err(SfError::not_supported(format!(
+                    "reading stream {} in a statement that writes",
+                    full.join(".")
+                )));
             }
             streams::Reads::Consumes => {
-                if self.facts.txn.is_open() {
-                    streams::given(self.store, &stream, None, place)?;
-                    return Err(refused("a statement that writes in a transaction"));
-                }
                 let id = self.take_stream(&stream)?;
                 let until = self.streams.read_to(&id);
                 let given = streams::given(self.store, &stream, until, place)?;
