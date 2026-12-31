@@ -32,6 +32,10 @@ const GAP: &str = "__SNOWMOCK_GAP";
 const PREVIOUS: &str = "__SNOWMOCK_PREVIOUS";
 const NEXT: &str = "__SNOWMOCK_NEXT";
 
+/// The smallest and the largest value of the partition.
+const LOWEST: &str = "__SNOWMOCK_LOWEST";
+const HIGHEST: &str = "__SNOWMOCK_HIGHEST";
+
 fn syntax(found: &dyn std::fmt::Display) -> SfError {
     SfError::new(
         "001003",
@@ -576,7 +580,10 @@ fn stepped(
     let mut query = template(&format!(
         "SELECT 1 FROM (SELECT *, unnest(snowmock_resample(1)) AS \"{GAP}\" FROM \
          (SELECT 1, lag(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{PREVIOUS}\", \
-         lead(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{NEXT}\" FROM t) AS a) AS b"
+         lead(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{NEXT}\", \
+         first_value(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{LOWEST}\", \
+         last_value(k) IGNORE NULLS OVER (ORDER BY k ASC NULLS LAST ROWS BETWEEN \
+         UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS \"{HIGHEST}\" FROM t) AS a) AS b"
     ))?;
     let value = Expr::Identifier(quoted(&columns[using]));
     let mut call = call_of("SELECT snowmock_resample(1)")?;
@@ -586,6 +593,8 @@ fn stepped(
             value.clone(),
             Expr::Identifier(quoted(PREVIOUS)),
             Expr::Identifier(quoted(NEXT)),
+            Expr::Identifier(quoted(LOWEST)),
+            Expr::Identifier(quoted(HIGHEST)),
             Expr::value(Value::SingleQuotedString(increment)),
         ],
     );
