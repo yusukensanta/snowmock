@@ -142,7 +142,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > select id, level from ~h start with id = 1 connect by prior id = parent or prior id = id - 3 order by id, level
 [{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":2},{"ID":4,"LEVEL":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, level from ~h start with id = 1 connect by parent >= prior id and id > prior id and prior id < 3 order by id, level
 [{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":2},{"ID":4,"LEVEL":3}]

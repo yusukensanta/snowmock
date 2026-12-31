@@ -1352,7 +1352,8 @@ fn guard_first(filter: Filter) -> Result<Transformed<LogicalPlan>> {
 
 /// Functions that have a result for all arguments and that Snowflake evaluates
 /// where they are written.
-const PLAIN: [&str; 53] = [
+const PLAIN: [&str; 54] = [
+    crate::recursive_types::AS_READ,
     LISTED,
     sign::NAME,
     crate::opposite::NAME,

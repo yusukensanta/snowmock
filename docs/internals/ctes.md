@@ -35,6 +35,8 @@ As recorded on Snowflake 2026-12-27 (#1042): a list that names fewer columns tha
 
 A `WITH` query is computed once: every place that reads it has the same values of `RANDOM()`, `UUID_STRING()`, `SEQ4()` and `seq.NEXTVAL`, also through other `WITH` queries (recorded 2026-12-26, #634). The engine plans the query in each place. `SEQn` counts the rows of its place and so gives the same there; for the others `computed_once.rs` refuses a statement that would compute such a query more than once. It runs when the statement is rendered, with sequences and SQL functions written out.
 
+The rows a step reads back have the lengths and nullability of the CTE's result, which the engine's plan of the self-reference hasn't, so the step reads them through a projection of its own (`recursive_types.rs`). Without it a step joined by `OR`, as `CONNECT BY a OR b` writes one, failed with `SNOWMOCK-0001` (#1269).
+
 ## CONNECT BY
 
 A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/constructs/connect-by)), recorded on 2026-12-26 and 2026-12-28 (#661) and replayed by `crates/service/tests/recorded/connect_by.txt`:
