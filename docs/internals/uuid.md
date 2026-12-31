@@ -42,6 +42,7 @@ A [`UUID`](https://docs.snowflake.com/en/sql-reference/data-types-uuid) is a typ
 - A function that v0.23.0 stored with `RETURNS UUID` and a body of another type still gives what the body gives. `CREATE FUNCTION` refuses a new one with `090207`, as Snowflake does (recorded 2026-12-31).
 - Bytes of another size than 16 for a `UUID`, in a `VARIANT` or a Parquet file, are `SNOWMOCK-0001`; Snowflake fails with an internal error.
 - How Snowflake reads 16 bytes that a Parquet file marks as Parquet's own `UUID`, or that are in a list, a struct or a map, isn't recorded. snowmock reads them as any other bytes: as text with `BINARY_AS_TEXT = TRUE`, the default.
+- In a `COPY` of a Parquet file into a `UUID` column, a list, a struct or a map, and bytes that are no UTF-8 in a column of another form, are `SNOWMOCK-0001`; Snowflake says `100146` for the second. The `100071` for a `FLOAT` shows `0.10000000149011612` where Snowflake shows `1.000000014901161e-01`.
 - What length a driver gets for the column isn't recorded; snowmock says 0, as the SQL API does.
 
 ## Try it
