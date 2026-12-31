@@ -573,8 +573,6 @@ ok
 
 > select id, level from ~t start with id = 1 connect by (parent > prior id and id > prior id) or parent = prior id
 [{"ID":1,"LEVEL":1},{"ID":4,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":2,"LEVEL":2},{"ID":5,"LEVEL":2},{"ID":6,"LEVEL":2},{"ID":5,"LEVEL":3},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3}]
-snowmock: ERR 1003 42000 SQL compilation error:
-syntax error: Expected: ), found: id
 
 > select id, level from ~t start with id = 1 connect by parent = prior (id + 0)
 ERR 1109 42601 SQL compilation error: error line 1 at position 76
