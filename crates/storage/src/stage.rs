@@ -23,9 +23,9 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
-use parquet::basic::{LogicalType, Repetition, TimeUnit};
+use parquet::basic::{ConvertedType, LogicalType, Repetition, TimeUnit};
 
 use futures::TryStreamExt;
 use md5::{Digest, Md5};
@@ -508,7 +508,7 @@ pub fn read_parquet(
     limit: u64,
 ) -> Result<Vec<RecordBatch>, Unread> {
     let builder = as_written(bytes).ok_or(Unread::NotParquet)?;
-    let schema = typed_schema(&builder, logical_types);
+    let schema = marked(&typed_schema(&builder, logical_types), &builder);
     decoded(builder, limit)?
         .into_iter()
         .map(|batch| {
@@ -614,6 +614,37 @@ fn only_logical(ty: Option<&LogicalType>) -> bool {
         if !time.is_adjusted_to_u_t_c || time.unit == TimeUnit::NANOS)
 }
 
+/// In the metadata of a field that [`is_plain_uuid`].
+const PLAIN_UUID: &str = "snowmock_plain_uuid";
+
+/// Whether `field`, a column that [`read_parquet`] or [`read_parquet_values`] read, is in the
+/// file as Snowflake writes a `UUID`: `FIXED_LEN_BYTE_ARRAY(16)` without a logical or converted
+/// type (recorded 2026-12-31).
+#[must_use]
+pub fn is_plain_uuid(field: &Field) -> bool {
+    field.metadata().contains_key(PLAIN_UUID)
+}
+
+/// `schema`, that of the file of `builder`, with a mark on each field that [`is_plain_uuid`].
+/// One in a list, a struct or a map gets none: how Snowflake reads that isn't recorded.
+fn marked(schema: &Schema, builder: &ParquetRecordBatchReaderBuilder<bytes::Bytes>) -> SchemaRef {
+    let written = builder.parquet_schema().root_schema().get_fields();
+    let fields = schema.fields().iter().zip(written).map(|(field, written)| {
+        let info = written.get_basic_info();
+        let plain = *field.data_type() == DataType::FixedSizeBinary(16)
+            && info.logical_type_ref().is_none()
+            && info.converted_type() == ConvertedType::NONE;
+        if !plain {
+            return field.clone();
+        }
+        let mut metadata = field.metadata().clone();
+        metadata.insert(PLAIN_UUID.to_string(), String::new());
+        Arc::new(field.as_ref().clone().with_metadata(metadata))
+    });
+    let fields = fields.collect::<Vec<_>>();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
 /// The Arrow schema of the file of `builder` as [`read_parquet`] reads it.
 fn typed_schema(
     builder: &ParquetRecordBatchReaderBuilder<bytes::Bytes>,
@@ -656,7 +687,11 @@ pub fn read_parquet_values(
     let numbers = columns
         .map(|c| only_logical(c.logical_type_ref()))
         .collect();
-    Ok((decoded(reader, limit)?, numbers))
+    let schema = marked(reader.schema(), &reader);
+    let batches = decoded(reader, limit)?.into_iter();
+    let batches = batches.map(|batch| batch.with_schema(schema.clone()));
+    let batches = batches.collect::<Result<_, _>>();
+    Ok((batches.map_err(|_| Unread::NotParquet)?, numbers))
 }
 
 /// The columns of a staged Parquet file, as an Arrow schema, with the types
@@ -689,6 +724,50 @@ pub fn write_parquet(batch: &RecordBatch) -> SfResult<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::PartitionStore;
+
+    #[test]
+    fn only_unmarked_bytes_of_16_are_a_plain_uuid() {
+        use parquet::file::writer::SerializedFileWriter;
+        let message = "message m {
+            optional fixed_len_byte_array(16) plain;
+            optional fixed_len_byte_array(16) marked (UUID);
+            optional fixed_len_byte_array(17) longer;
+            optional binary free;
+            optional fixed_len_byte_array(16) number (DECIMAL(38, 0));
+            optional group g { optional fixed_len_byte_array(16) inner; }
+        }";
+        let schema = parquet::schema::parser::parse_message_type(message).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        while let Some(mut column) = group.next_column().unwrap() {
+            let null = &[0_i16];
+            match column.untyped() {
+                parquet::column::writer::ColumnWriter::ByteArrayColumnWriter(w) => {
+                    w.write_batch(&[], Some(null), None).unwrap()
+                }
+                parquet::column::writer::ColumnWriter::FixedLenByteArrayColumnWriter(w) => {
+                    w.write_batch(&[], Some(null), None).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let plain = |batch: &RecordBatch| -> Vec<bool> {
+            let schema = batch.schema();
+            schema.fields().iter().map(|f| is_plain_uuid(f)).collect()
+        };
+        let want = [true, false, false, false, false, false];
+        for logical in [false, true] {
+            let read = read_parquet(bytes.clone(), logical, u64::MAX).unwrap();
+            assert_eq!(plain(&read[0]), want);
+        }
+        let (read, _) = read_parquet_values(bytes, u64::MAX).unwrap();
+        assert_eq!(plain(&read[0]), want);
+    }
 
     #[test]
     fn a_put_that_is_cut_leaves_no_file_with_the_bytes_of_another() {

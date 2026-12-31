@@ -606,6 +606,29 @@ fn a_uuid_in_a_file_is_no_timestamp() {
     }
 }
 
+/// How Snowflake reads 16 bytes in a struct isn't recorded, so they are text as other bytes are.
+#[test]
+fn sixteen_bytes_in_a_struct_stay_text() {
+    let f = Fixture::new();
+    f.run("create stage p file_format = (type = parquet)");
+    let one = std::iter::once(b"abcdefghijklmnop".to_vec());
+    let column = Arc::new(FixedSizeBinaryArray::try_from_iter(one).unwrap()) as ArrayRef;
+    let field = Field::new("u", column.data_type().clone(), true);
+    let outer = StructArray::from(vec![(Arc::new(field), column.clone())]);
+    f.put_bytes(
+        "PUT file:///u @p/types",
+        "t.parquet",
+        file(vec![("s", Arc::new(outer)), ("u", column)]),
+    );
+    let read = "select $1:s:u::varchar, $1:u::varchar from @p/types";
+    let hex = "6162636465666768696A6B6C6D6E6F70";
+    assert_eq!(f.texts(read), [["abcdefghijklmnop", hex]]);
+    assert_eq!(
+        loaded(&f, "s", "variant", ""),
+        "{\"u\":\"abcdefghijklmnop\"}"
+    );
+}
+
 /// A column that goes to a typed column is converted as a `VARIANT` value of
 /// it is (recorded 2026-12-26).
 #[test]

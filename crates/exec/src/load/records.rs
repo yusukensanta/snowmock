@@ -207,7 +207,6 @@ impl Reader<'_> {
 
     /// The values of a column that isn't nested.
     fn leaf(&mut self, name: &str, column: &ArrayRef) -> SfResult<Vec<Json>> {
-        let as_text = reads_text(column.data_type(), self.format.binary_as_text);
         let is_number = self.numbers.next().copied().unwrap_or(false);
         let (column, in_utc) = if is_number && !self.format.logical_types {
             (as_stored(name, column)?, false)
@@ -261,7 +260,7 @@ impl Reader<'_> {
             }
             DataType::Binary => each(&|i| {
                 let bytes = column.as_binary::<i32>().value(i);
-                if !as_text {
+                if !self.format.binary_as_text {
                     return Ok(Json::Typed(Typed::Binary(bytes.to_vec())));
                 }
                 String::from_utf8(bytes.to_vec())
@@ -331,7 +330,9 @@ impl ParquetRows<'_> {
                 numbers: self.numbers.iter(),
                 zone: self.zone,
             };
-            for ((name, values), column) in columns.iter_mut().zip(batch.columns()) {
+            let read = columns.iter_mut().zip(batch.columns());
+            for (((name, values), column), field) in read.zip(schema.fields()) {
+                reader.format.binary_as_text = reads_text(field, format.binary_as_text);
                 if wanted(name) {
                     values.extend(reader.values(name, column)?);
                 } else {
