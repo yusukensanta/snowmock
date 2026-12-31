@@ -50,6 +50,7 @@ mod dml;
 mod dml_errors;
 mod double_dot;
 mod dynamic;
+mod event_table_words;
 mod execute_immediate;
 mod explain;
 mod first_branch;
