@@ -164,7 +164,6 @@ Failure during expansion of view 'VP': Base table '~P' dropped, cannot read from
 
 > insert into k select id from sp
 ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP' in line 1 position 29.
-snowmock: ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP'.
 
 > create or replace view vq as select * from sp
 ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP' in line 1 position 43.

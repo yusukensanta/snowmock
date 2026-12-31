@@ -159,7 +159,7 @@ pub(crate) struct CatalogExec<'a> {
     /// The settings that the statement's `CREATE TABLE` gives.
     pub table_options: TableOptions,
     /// What the statement may do with streams.
-    pub streams: crate::streams::Use,
+    pub streams: crate::consuming::Use,
 }
 
 /// Whether an object is a role that can own things. A stored role with a system

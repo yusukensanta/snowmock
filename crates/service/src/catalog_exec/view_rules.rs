@@ -316,7 +316,7 @@ impl CatalogExec<'_> {
         let name = [database.clone(), schema.clone(), name.clone()];
         let stream = streams::find(self.store, &name)?;
         Ok(stream.is_some_and(|stream| {
-            let failed = streams::given(self.store, &stream, None).err();
+            let failed = streams::given(self.store, &stream, None, None).err();
             failed.is_some_and(|e| e.code != "091901")
         }))
     }

@@ -7,6 +7,7 @@ use snowmock_core::SfResult;
 use snowmock_sql::{Compiled, DropKind, ObjName};
 
 use super::{CatalogExec, written_twice};
+use crate::streams::Reads;
 use crate::temporary::is_temporary;
 use crate::views;
 
@@ -54,12 +55,16 @@ impl CatalogExec<'_> {
                 query,
                 ..
             } => {
-                self.table_stands(name, *mode, *kind)?
-                    // What the query fails with before it reads a value.
-                    || matches!(
-                        self.describe_query(query),
-                        Err(e) if ["000904", "002003", "002027", "002028"].contains(&e.code.as_str())
-                    )
+                if self.table_stands(name, *mode, *kind)? {
+                    return Ok(true);
+                }
+                // It only asks, also about a stream.
+                let reads = self.streams.reads.replace(Reads::Within);
+                let described = self.describe_query(query);
+                self.streams.reads.set(reads);
+                // What the query fails with before it reads a value.
+                let not_compiled = ["000904", "002003", "002027", "002028"];
+                matches!(described, Err(e) if not_compiled.contains(&e.code.as_str()))
             }
             Compiled::CreateObject {
                 ty,

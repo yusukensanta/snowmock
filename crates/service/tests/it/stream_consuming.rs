@@ -1,0 +1,250 @@
+//! Consuming an append-only stream (ADR 0020), beyond the recorded file
+//! `append_only_stream_consumed.txt`: two sessions, a commit that fails and a server
+//! that stops, which can't be recorded.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use snowmock_core::{SfError, Value};
+
+use crate::stream_log::{Fixture, login, on_both};
+
+/// The `ID`s of a table, in their order.
+fn ids(f: &Fixture, table: &str) -> Vec<i128> {
+    let sql = format!("select id from {table} order by id");
+    let out = f.svc.execute(&f.token, &sql).unwrap();
+    let id = |row: &Vec<Value>| match row[0] {
+        Value::Number { unscaled, .. } => unscaled,
+        _ => panic!("{row:?}"),
+    };
+    out.rows.iter().map(id).collect()
+}
+
+/// Both the rows and the offset, or neither, whichever change of the store fails.
+#[test]
+fn a_commit_that_fails_consumes_nothing() {
+    let f = Fixture::on_disk();
+    f.run("create table k (id int)");
+    f.run("insert into t values (2, 'b'), (3, 'c')");
+    let sqlite = f.sqlite.clone().unwrap();
+    for sql in [
+        "insert into k select id from s",
+        "insert overwrite into k select id from s",
+        "create or replace table k as select id from s",
+    ] {
+        let mut failed = 0;
+        for nth in 1.. {
+            let refused = || Err(SfError::internal("refused"));
+            sqlite.at_change(nth, refused).unwrap();
+            if f.svc.execute(&f.token, sql).is_ok() {
+                break;
+            }
+            failed += 1;
+            assert_eq!(f.log("s"), "2-3/2", "{sql}, change {nth}");
+            assert_eq!(ids(&f, "k"), [0; 0], "{sql}, change {nth}");
+        }
+        assert!(failed >= 2, "{sql}: the rows, and then the offset");
+        // The hook that is left is for the change after the last one.
+        let _ = f.svc.execute(&f.token, "create table hook (id int)");
+        f.run("create or replace table hook (id int)");
+        assert_eq!(
+            (f.log("s").as_str(), ids(&f, "k")),
+            ("", vec![2, 3]),
+            "{sql}"
+        );
+        f.run("truncate table k");
+        f.run("insert into t values (2, 'b'), (3, 'c')");
+    }
+}
+
+/// A temporary table can't give back what it got, so the offset is moved first: when that
+/// fails nothing is written.
+#[test]
+fn a_temporary_table_gets_the_rows_after_the_offset() {
+    let f = Fixture::on_disk();
+    f.run("create temporary table k (id int)");
+    f.run("insert into t values (2, 'b')");
+    let sqlite = f.sqlite.clone().unwrap();
+    for sql in [
+        "insert into k select id from s",
+        "create or replace temporary table k as select id from s",
+    ] {
+        let refused = || Err(SfError::internal("refused"));
+        sqlite.at_change(1, refused).unwrap();
+        f.fails(sql);
+        assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("2", vec![]), "{sql}");
+        f.run(sql);
+        assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("", vec![2]), "{sql}");
+        f.run("truncate table k");
+        f.run("insert into t values (2, 'b')");
+    }
+}
+
+/// Many sessions that consume one stream while rows are added: each row is given once.
+/// They read a second stream too, in another order, and some change the table that they
+/// read, so that they wait for each other in every way there is.
+#[test]
+fn each_row_is_given_once() {
+    on_both(|f| {
+        f.run("create stream s2 on table t append_only = true");
+        f.run("create table k (id int, n int)");
+        f.run("create table o (id int, n int)");
+        f.run("create table a (id int, n int)");
+        f.run("create transient table made (id int, n int)");
+        let done = AtomicBool::new(false);
+        let consumers = [
+            "insert into k select id, n from (select id, 1 n from s union all select id, 2 from s2)",
+            "insert into k select id, n from (select id, 2 n from s2 union all select id, 1 from s)",
+            "insert overwrite into o select id, n from o union all select id, 1 from s \
+             union all select id, 2 from s2",
+            "insert overwrite into o select id, n from o union all select id, 2 from s2 \
+             union all select id, 1 from s",
+            "create or replace transient table made copy grants comment = 'c' as \
+             select id, 1 n from s union all select id, 2 from s2",
+        ];
+        std::thread::scope(|scope| {
+            let (f, done) = (&f, &done);
+            let running: Vec<_> = consumers
+                .iter()
+                .map(|sql| {
+                    scope.spawn(move || {
+                        let token = login(&f.svc);
+                        loop {
+                            let last = done.load(Ordering::SeqCst);
+                            if sql.starts_with("create") {
+                                // What the table has goes with the next one.
+                                f.run_as(&token, "begin insert into a select id, n from made; end");
+                            }
+                            f.run_as(&token, sql);
+                            if sql.starts_with("create") && last {
+                                f.run_as(&token, "insert into a select id, n from made");
+                            }
+                            if last {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let token = login(&f.svc);
+            for id in 100..160 {
+                f.run_as(&token, &format!("insert into t values ({id}, 'x')"));
+            }
+            done.store(true, Ordering::SeqCst);
+            for one in running {
+                one.join().unwrap();
+            }
+        });
+        let sql = "select id * 10 + n from k union all select id * 10 + n from o \
+                   union all select id * 10 + n from a";
+        let mut given: BTreeMap<i128, u32> = BTreeMap::new();
+        for row in f.svc.execute(&f.token, sql).unwrap().rows {
+            let Value::Number { unscaled, .. } = row[0] else {
+                panic!("{row:?}")
+            };
+            *given.entry(unscaled).or_default() += 1;
+        }
+        let all = (100..160).flat_map(|id| [(id * 10 + 1, 1), (id * 10 + 2, 1)]);
+        assert_eq!(given, all.collect());
+        assert_eq!((f.log("s"), f.log("s2")), (String::new(), String::new()));
+    });
+}
+
+/// A statement that ends lets the others in, also when it fails.
+#[test]
+fn a_statement_that_fails_lets_the_stream_go() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("insert into t values (2, 'b')");
+        assert_eq!(f.fails("insert into k select 1 / 0 from s"), "100051");
+        let token = login(&f.svc);
+        f.run_as(&token, "insert into k select id from s");
+        assert_eq!(ids(&f, "k"), [2]);
+    });
+}
+
+/// However it is run, and with a `SELECT` of the rows or without.
+#[test]
+fn every_way_to_run_an_insert_consumes() {
+    on_both(|f| {
+        f.run("create table k (id int, n int)");
+        f.run("create view w as select * from s");
+        f.run("create function f() returns number as $$ select count(*) from s $$");
+        for sql in [
+            "insert into k select id, 0 from w",
+            "insert into k select 1, 1 where exists (select 1 from s where false)",
+            "insert overwrite into k select id, f() from t",
+            "execute immediate 'insert into k select id, 0 from s'",
+            "execute immediate 'begin insert into k select id, 0 from s; end'",
+            "begin create or replace table made as select * from w; end",
+            "insert into k with c as (select id from s) select 1, 1",
+        ] {
+            f.run("insert into t values (2, 'b')");
+            assert_eq!(f.log("s"), "2");
+            f.run(sql);
+            assert_eq!(f.log("s"), "", "{sql}");
+        }
+        // None of these does.
+        f.run("insert into t values (2, 'b')");
+        for sql in [
+            "explain insert into k select id, 0 from s",
+            "explain create table x as select id from s",
+            "explain create or replace table made copy grants data_retention_time_in_days = 0 \
+             as select id from s",
+            "insert into k select iff(system$stream_has_data('s'), 1, 0), 0",
+            "create or replace view w as select * from s",
+            "create table if not exists k as select id from s",
+            "create or replace table made like w",
+            "execute immediate 'declare c cursor for select id from s; begin open c; end'",
+        ] {
+            f.run(sql);
+            assert_eq!(f.log("s"), "2", "{sql}");
+        }
+    });
+}
+
+/// What is consumed stays consumed after a stop.
+#[test]
+fn an_offset_is_in_the_data_directory() {
+    let f = Fixture::on_disk();
+    f.run("create table k (id int)");
+    f.run("insert into t values (2, 'b')");
+    f.run("insert into k select id from s");
+    f.run("insert into t values (3, 'c')");
+    let f = f.stopped();
+    assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("3", vec![2]));
+}
+
+/// It would have to be taken back by a `ROLLBACK`, which isn't built yet (#1562).
+#[test]
+fn a_transaction_consumes_nothing_yet() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("insert into t values (2, 'b')");
+        for begin in ["begin", "alter session set autocommit = false"] {
+            f.run(begin);
+            for sql in [
+                "insert into k select id from s",
+                "insert overwrite into k select id from s",
+            ] {
+                assert_eq!(f.fails(sql), "SNOWMOCK-0001", "{sql}");
+            }
+            f.run("rollback");
+            assert_eq!(f.log("s"), "2");
+        }
+        // One that doesn't compile leaves the transaction as it is.
+        f.run("alter session set autocommit = true");
+        f.run("begin");
+        f.run("insert into k values (7)");
+        f.fails("create table made as select nosuch from s");
+        f.run("rollback");
+        assert_eq!(ids(&f, "k"), [0; 0]);
+        // A `CREATE TABLE` commits, and is no part of a transaction (recorded).
+        f.run("insert into t values (3, 'c')");
+        f.run("create table made as select id from s");
+        f.run("rollback");
+        assert_eq!((f.log("s").as_str(), ids(&f, "made")), ("", vec![2, 3]));
+    });
+}

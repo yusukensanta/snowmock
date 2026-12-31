@@ -84,19 +84,15 @@ ok
 
 > insert into ~sink select id, v from ~s
 [{"#rows inserted":9}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S in a statement that writes is not supported by snowmock yet
 
 > select id, v from ~sink order by id
 [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"g"},{"ID":7,"V":"g"},{"ID":8,"V":"h"},{"ID":8,"V":"h"}]
-snowmock: []
 
 > select id, v from ~s order by id
 []
-snowmock: [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"g"},{"ID":7,"V":"g"},{"ID":8,"V":"h"},{"ID":8,"V":"h"}]
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
-snowmock: [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
 
 > select id, v from ~t order by id
 [{"ID":7,"V":"g"},{"ID":8,"V":"h"}]
@@ -106,11 +102,9 @@ snowmock: [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
 
 > select id, v from ~s order by id
 []
-snowmock: [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"g"},{"ID":7,"V":"g"},{"ID":8,"V":"h"},{"ID":8,"V":"h"}]
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
-snowmock: [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
 
 > create or replace table ~t2 (id int, v varchar)
 ok
@@ -129,44 +123,37 @@ ok
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":2}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~a
 [{"COUNT(*)":0}]
-snowmock: [{"COUNT(*)":2}]
 
 > select count(*) from ~b
 [{"COUNT(*)":2}]
 
 > create or replace table ~ctas as select id, v from ~b
 ok
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~B in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~b
 [{"COUNT(*)":0}]
-snowmock: [{"COUNT(*)":2}]
 
 > insert into ~t2 values (3,'c')
 [{"#rows inserted":1}]
 
 > insert into ~sink2 select id, v from ~a where id = 99
 [{"#rows inserted":0}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~a
 [{"COUNT(*)":0}]
-snowmock: [{"COUNT(*)":3}]
 
 > insert into ~t2 values (4,'d')
 [{"#rows inserted":1}]
 
 > insert into ~sink2 select 1/0, v from ~a
 ERR 100051 22012 DML operation to table ~SINK2 failed on column ID with error: Division by zero
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
+snowmock: ERR 100051 22012 Division by zero
 
 > select count(*) from ~a
 [{"COUNT(*)":1}]
-snowmock: [{"COUNT(*)":4}]
 
 > begin
 [{"status":"Statement executed successfully."}]
@@ -177,7 +164,6 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select count(*) from ~a
 [{"COUNT(*)":1}]
-snowmock: [{"COUNT(*)":4}]
 
 > select system$stream_has_data('~a')
 [{"SYSTEM$STREAM_HAS_DATA('~A')":true}]
@@ -187,7 +173,6 @@ snowmock: [{"COUNT(*)":4}]
 
 > select count(*) from ~a
 [{"COUNT(*)":1}]
-snowmock: [{"COUNT(*)":4}]
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":1}]
@@ -198,7 +183,6 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 [{"ID":4}]
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > select id from ~t2 order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
@@ -212,29 +196,26 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 [{"ID":4}]
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > insert into ~t2 values (6,'f')
 [{"#rows inserted":1}]
 
 > select id from ~a order by id
 [{"ID":4}]
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > commit
 [{"status":"Statement executed successfully."}]
 
 > select id from ~a order by id
 [{"ID":6}]
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6}]
+snowmock: [{"ID":4},{"ID":6}]
 
 > select id from ~b order by id
 [{"ID":3},{"ID":4},{"ID":6}]
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6}]
 
 > select id from ~sink2 order by id
 [{"ID":1},{"ID":2},{"ID":4}]
-snowmock: []
+snowmock: [{"ID":1},{"ID":2}]
 
 > update ~sink2 set v = 'x' where id in (select id from ~a)
 [{"#multi-joined rows updated":0,"#rows updated":0}]
@@ -242,7 +223,7 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6}]
+snowmock: [{"ID":4},{"ID":6}]
 
 > insert into ~t2 values (7,'g')
 [{"#rows inserted":1}]
@@ -253,7 +234,7 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6},{"ID":7}]
+snowmock: [{"ID":4},{"ID":6},{"ID":7}]
 
 > insert into ~t2 values (8,'h')
 [{"#rows inserted":1}]
@@ -268,11 +249,11 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6},{"ID":7},{"ID":8}]
+snowmock: [{"ID":4},{"ID":6},{"ID":7},{"ID":8}]
 
 > select id from ~sink2 order by id
 [{"ID":1},{"ID":2},{"ID":4},{"ID":8}]
-snowmock: []
+snowmock: [{"ID":1},{"ID":2}]
 
 > create or replace table ~t3 (id int not null, v varchar(10) default 'z')
 ok
@@ -449,48 +430,39 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes 
 
 > insert into ~k4 select id, v from ~s4 limit 1
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
-snowmock: [{"ID":2},{"ID":3}]
 
 > insert into ~t4 values (4,'d')
 [{"#rows inserted":1}]
 
 > insert into ~t4 select id + 10, v from ~s4
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 [{"ID":14}]
-snowmock: [{"ID":2},{"ID":3},{"ID":4}]
 
 > create or replace view ~v4 as select id, v from ~s4
 ok
 
 > select id from ~v4 order by id
 [{"ID":14}]
-snowmock: [{"ID":2},{"ID":3},{"ID":4}]
 
 > insert into ~k4 select id, v from ~v4
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
-snowmock: [{"ID":2},{"ID":3},{"ID":4}]
 
 > insert into ~t4 values (5,'e')
 [{"#rows inserted":1}]
 
 > insert into ~k4 with c as (select * from ~s4) select c.id, c.v from c join ~s4 x on c.id = x.id
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
-snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5}]
 
 > insert into ~t4 values (6,'f')
 [{"#rows inserted":1}]
@@ -501,7 +473,7 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes 
 
 > select id from ~s4 order by id
 []
-snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6}]
+snowmock: [{"ID":6}]
 
 > insert into ~t4 values (7,'g')
 [{"#rows inserted":1}]
@@ -511,7 +483,7 @@ ok
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
+snowmock: [{"ID":6},{"ID":7}]
 
 > create table ~k4 as select id, v from ~s4
 ERR 2002 42710 SQL compilation error:
@@ -521,22 +493,22 @@ Object 'K4' already exists.
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
+snowmock: [{"ID":6},{"ID":7}]
 
 > create or replace table ~bad as select 1/0 x from ~s4
 ERR 100051 22012 DML operation to table <account>.~BAD failed on column X with error: Division by zero
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
+snowmock: ERR 100051 22012 Division by zero
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
+snowmock: [{"ID":6},{"ID":7}]
 
 > create stream if not exists ~s4 on table ~t4 append_only = true
 ok
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
+snowmock: [{"ID":6},{"ID":7}]
 
 > create or replace stream ~s4c clone ~s4
 ok
@@ -674,11 +646,9 @@ Object '~S5' does not exist or not authorized.
 
 > insert into ~t5 select 1, 'q' where exists (select 1 from ~s5 where false)
 [{"#rows inserted":0}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S5 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s5 order by id
 []
-snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > create or replace stream ~i5 on table ~t5 append_only = true show_initial_rows = true
 ok
@@ -693,7 +663,6 @@ snowmock: ERR SNOWMOCK-0001 0A000 ALTER TABLE ... SWAP WITH ~c5 is not supported
 
 > select id from ~s5 order by id
 []
-snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > show tables like 'T5' in schema REC_DB.REC_SCHEMA
 [{"automatic_clustering":"OFF","bytes":"1536","change_tracking":"ON","cluster_by":"","comment":"","created_on":"2026-12-31 02:24:52.358","database_name":"REC_DB","enable_schema_evolution":"N","error_logging":"OFF","is_cluster_by_auto":"N","is_dynamic":"N","is_event":"N","is_external":"N","is_hybrid":"N","is_iceberg":"N","is_immutable":"N","is_interactive":"N","kind":"TABLE","name":"T5","owner":"OWNER_ROLE","owner_role_type":"ROLE","retention_time":"1","row_timestamp":"OFF","rows":"4","schema_name":"REC_SCHEMA","search_optimization":"OFF","search_optimization_bytes":null,"search_optimization_progress":null}]
@@ -837,7 +806,6 @@ ok
 
 > insert into ~k6 select id, v from ~s7
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S7 in a statement that writes is not supported by snowmock yet
 
 > show streams like 'S7' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"~T7","comment":"","created_on":"2026-12-31 02:26:02.359","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S7","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:26:04.405","table_name":"~T7","type":"DELTA"}]

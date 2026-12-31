@@ -2,11 +2,8 @@
 //! reads the partitions of the table's log behind its offset, with the columns
 //! that the table has now and three of its own.
 //!
-//! Only a statement that writes nothing can read one so far: one that writes
-//! moves the offset on Snowflake, and reading without that would give the rows
-//! twice.
-
-use std::cell::Cell;
+//! A statement that writes moves the offset too ([`crate::consuming`]). Those that
+//! can't do that yet are refused: they would give the rows twice.
 
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey, PartitionMeta, StreamRows, Table};
 use snowmock_core::Value;
@@ -18,6 +15,7 @@ use snowmock_sql::{
     no_stream_name, stream_name_not_constant,
 };
 
+use crate::Mode;
 use crate::catalog_exec::CatalogExec;
 
 use crate::data_exec::spec;
@@ -27,8 +25,10 @@ use crate::views::{Full, within};
 /// Whether a statement can read a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reads {
-    /// It writes, or it isn't known what it does.
+    /// It writes and can't move an offset yet, or it isn't known what it does.
     No,
+    /// It writes, and consumes what it reads.
+    Consumes,
     /// It is a query.
     Yes,
     /// It has a query in it, whose places in the text aren't the statement's.
@@ -41,7 +41,12 @@ impl Reads {
     pub(crate) fn of(compiled: &Compiled) -> Self {
         match compiled {
             Compiled::Query(_) => Self::Yes,
-            Compiled::Explain { statement, .. } if Self::of(statement) == Self::Yes => Self::Within,
+            Compiled::CopyGrants(create) | Compiled::WithOptions(create, _) => Self::of(create),
+            // It runs nothing, so it consumes nothing either (recorded).
+            Compiled::Explain { statement, .. } if Self::of(statement) != Self::No => Self::Within,
+            Compiled::Insert { .. }
+            | Compiled::InsertOverwrite { .. }
+            | Compiled::CreateTableAs { .. } => Self::Consumes,
             // `LIKE` takes the columns of a view, and no rows.
             Compiled::DescribeTable(_)
             | Compiled::DescribeObject { .. }
@@ -52,20 +57,12 @@ impl Reads {
             _ => Self::No,
         }
     }
-}
 
-/// What a statement may do with streams.
-pub(crate) struct Use {
-    pub reads: Reads,
-    /// Whether it is described without the value of a bind.
-    pub lacks_bind: Cell<bool>,
-}
-
-impl From<Reads> for Use {
-    fn from(reads: Reads) -> Self {
-        Self {
-            reads,
-            lacks_bind: Cell::new(false),
+    /// One that is only described writes nothing.
+    pub(crate) fn when(self, mode: Mode) -> Self {
+        match (self, mode) {
+            (Self::Consumes, Mode::Describe) => Self::Within,
+            (reads, _) => reads,
         }
     }
 }
@@ -82,8 +79,18 @@ pub(crate) fn find(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<Ca
     })
 }
 
-/// The table and the partitions that a stream gives. `place` is where the
-/// statement names it.
+/// What a stream gives.
+pub(crate) struct Given {
+    /// Its table as it is now.
+    pub table: Table,
+    pub parts: Vec<PartitionMeta>,
+    /// The offset, and the position up to which it was read.
+    pub from: u64,
+    pub to: u64,
+}
+
+/// What a stream gives, up to the position `until` of the log. `place` is where
+/// the statement names it.
 ///
 /// # Errors
 /// `091901` when its table is gone; `SNOWMOCK-0001` for a stream that can't be
@@ -91,20 +98,21 @@ pub(crate) fn find(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<Ca
 pub(crate) fn given(
     store: &dyn MetadataStore,
     stream: &CatalogObject,
+    until: Option<u64>,
     place: Option<RelationPlace>,
-) -> SfResult<(Table, Vec<PartitionMeta>)> {
+) -> SfResult<Given> {
     // The table and its rows are two reads, and another statement can change or
     // rename the table in between: they have to belong together. What only rows
     // change of a table doesn't count.
     for _ in 0..100 {
         // Nothing is behind the start of the log, so this is cheap.
-        let (before, _) = given_until(store, stream, Some(0), place)?;
-        let (after, parts) = given_until(store, stream, None, place)?;
-        if let (Some(before), Some(after)) = (before, after)
-            && before.created_on == after.created_on
-            && spec(&before) == spec(&after)
+        let before = given_until(store, stream, Some(0), place)?;
+        let after = given_until(store, stream, until, place)?;
+        if let (Some(Given { table: before, .. }), Some(after)) = (before, after)
+            && before.created_on == after.table.created_on
+            && spec(&before) == spec(&after.table)
         {
-            return Ok((after, parts));
+            return Ok(after);
         }
     }
     Err(SfError::internal(
@@ -119,7 +127,7 @@ fn given_until(
     stream: &CatalogObject,
     until: Option<u64>,
     place: Option<RelationPlace>,
-) -> SfResult<(Option<Table>, Vec<PartitionMeta>)> {
+) -> SfResult<Option<Given>> {
     let name = || {
         let key = &stream.key;
         let parts = [key.database.as_deref(), key.schema.as_deref()];
@@ -145,14 +153,24 @@ fn given_until(
              rows it added. Create the stream again",
             name()
         )),
-        StreamRows::Since { table, parts, .. } => {
+        StreamRows::Since {
+            table,
+            parts,
+            from,
+            to,
+        } => {
             // The source is the permanent table, also behind a temporary one.
             let [d, s, t] = &table;
             let now = match store.hidden_table(d, s, t)? {
                 None => store.table(d, s, t)?,
                 hidden => hidden,
             };
-            Ok((now, parts))
+            Ok(now.map(|table| Given {
+                table,
+                parts,
+                from,
+                to,
+            }))
         }
     }
 }
@@ -160,7 +178,7 @@ fn given_until(
 /// The names of the columns that a stream gives, if it can be read.
 pub(crate) fn columns(store: &dyn MetadataStore, name: &Full) -> Option<Vec<String>> {
     let stream = find(store, name).ok()??;
-    let read = input(store, name.clone(), &stream, None).ok()?;
+    let read = input(name.clone(), given(store, &stream, None, None).ok()?).ok()?;
     Some(read.columns.into_iter().map(|c| c.name).collect())
 }
 
@@ -250,7 +268,7 @@ impl CatalogExec<'_> {
         let Some(stream) = stream else {
             return Err(no_stream_name(&format!("'{name}'")));
         };
-        let (_, parts) = given(self.store, &stream, None).map_err(|e| {
+        let given = given(self.store, &stream, None, None).map_err(|e| {
             if e.code != "091901" {
                 return e;
             }
@@ -258,7 +276,7 @@ impl CatalogExec<'_> {
             let message = format!("{message}{ONLY_ASKED}");
             SfError::new(e.code, e.sqlstate, message)
         })?;
-        Ok(parts.iter().any(|p| p.row_count > 0))
+        Ok(given.parts.iter().any(|p| p.row_count > 0))
     }
 }
 
@@ -316,18 +334,13 @@ pub(crate) fn sampled(what: Sampled, place: Option<RelationPlace>) -> SfError {
     )
 }
 
-/// What the engine reads for the stream `name`.
+/// What the engine reads for the stream `name`, which gives `given`.
 ///
 /// # Errors
-/// Those of [`given`]; `002025` when the table has a column with the name of
+/// `002025` when the table has a column with the name of
 /// one of the stream's.
-pub(crate) fn input(
-    store: &dyn MetadataStore,
-    name: Full,
-    stream: &CatalogObject,
-    place: Option<RelationPlace>,
-) -> SfResult<TableInput> {
-    let (table, partitions) = given(store, stream, place)?;
+pub(crate) fn input(name: Full, given: Given) -> SfResult<TableInput> {
+    let (table, partitions) = (given.table, given.parts);
     let mut columns = spec(&table);
     for column in &mut columns {
         // A row from before a `NOT NULL` column without a default: the table

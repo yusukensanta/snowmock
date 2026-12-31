@@ -311,6 +311,7 @@ recorded! {
     refused_forms
     counting_types trim_syntax variant_path_lengths window_sums variant_windows frame_intervals get_path_columns variant_set_comparisons negated_any all_correlated
     any_value_variant
+    append_only_stream_consumed
     append_only_stream_reads
     append_only_streams
     array_compact

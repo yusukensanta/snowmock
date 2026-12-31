@@ -16,15 +16,15 @@ use snowmock_storage::PartitionStore;
 
 static DIRS: AtomicUsize = AtomicUsize::new(0);
 
-struct Fixture {
-    svc: Service,
+pub(crate) struct Fixture {
+    pub(crate) svc: Service,
     catalog: Arc<dyn MetadataStore>,
-    token: String,
+    pub(crate) token: String,
     clock: Arc<VirtualClock>,
     /// The same store as `catalog`, for a test that has it fail.
-    sqlite: Option<Arc<SqliteStore>>,
+    pub(crate) sqlite: Option<Arc<SqliteStore>>,
     /// The data directory, for a store that has one.
-    dir: Option<PathBuf>,
+    pub(crate) dir: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -47,7 +47,7 @@ impl Fixture {
         }
     }
 
-    fn on_disk() -> Self {
+    pub(crate) fn on_disk() -> Self {
         let nth = DIRS.fetch_add(1, Ordering::Relaxed);
         let name = format!("snowmock-stream-log-{}-{nth}", std::process::id());
         let dir = std::env::temp_dir().join(name);
@@ -78,7 +78,7 @@ impl Fixture {
     }
 
     /// The server is stopped and started again, without an end of its sessions.
-    fn stopped(mut self) -> Self {
+    pub(crate) fn stopped(mut self) -> Self {
         let dir = self.dir.take().unwrap();
         drop(self);
         let catalog = SqliteStore::open(&dir.join("metadata.sqlite3")).unwrap();
@@ -87,7 +87,7 @@ impl Fixture {
         this
     }
 
-    fn run_as(&self, token: &str, sql: &str) {
+    pub(crate) fn run_as(&self, token: &str, sql: &str) {
         // A transaction knows a table by the time it was made.
         self.clock.advance_micros(1_000);
         if let Err(e) = self.svc.execute(token, sql) {
@@ -95,17 +95,17 @@ impl Fixture {
         }
     }
 
-    fn run(&self, sql: &str) {
+    pub(crate) fn run(&self, sql: &str) {
         self.run_as(&self.token, sql);
     }
 
-    fn fails(&self, sql: &str) -> String {
+    pub(crate) fn fails(&self, sql: &str) -> String {
         self.svc.execute(&self.token, sql).unwrap_err().error.code
     }
 
     /// The smallest and largest `ID` and the number of rows of each partition
     /// that a stream has to give, or why it can't.
-    fn log(&self, stream: &str) -> String {
+    pub(crate) fn log(&self, stream: &str) -> String {
         let key = ObjectKey {
             kind: "STREAM".into(),
             database: Some("D".into()),
@@ -139,7 +139,7 @@ impl Drop for Fixture {
     }
 }
 
-fn login(svc: &Service) -> String {
+pub(crate) fn login(svc: &Service) -> String {
     let credentials = Credentials {
         account: None,
         user: Some("tester".into()),
@@ -152,7 +152,7 @@ fn login(svc: &Service) -> String {
 }
 
 /// Runs a test on both stores.
-fn on_both(test: impl Fn(Fixture)) {
+pub(crate) fn on_both(test: impl Fn(Fixture)) {
     test(Fixture::in_memory());
     test(Fixture::on_disk());
 }
@@ -195,14 +195,9 @@ fn each_statement_logs_the_rows_it_adds() {
         f.fails("insert into t select 1 / 0, 'x'");
         f.run("insert into t select 1, 'x' where 1 = 0");
         assert_eq!(f.log("m"), "30-31/2 40 41 50");
-        // Each stream for itself, and none is consumed yet.
+        // Each stream for itself.
         f.run("create or replace stream m on table t append_only = true");
         assert_eq!(f.log("m"), "");
-        f.run("select * from m");
-        assert_eq!(
-            f.fails("insert into t select id, v from m"),
-            "SNOWMOCK-0001"
-        );
     });
 }
 

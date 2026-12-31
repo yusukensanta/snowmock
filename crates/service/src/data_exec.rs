@@ -17,7 +17,8 @@ use std::collections::BTreeSet;
 use snowmock_catalog::show;
 use snowmock_catalog::{
     Added, CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, History, LoadedFile,
-    PartitionMeta, Partitions, Table, already_exists, model::does_not_exist, sequence, typed,
+    PartitionMeta, Partitions, StreamRead, Table, TableKind, already_exists, model::does_not_exist,
+    sequence, typed,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -42,6 +43,8 @@ use crate::view_memo;
 use crate::views::{self, Expanded, Full, Starred, Views};
 use crate::{Bind, Column};
 
+#[cfg(test)]
+mod consuming_tests;
 mod insert_multi;
 mod merge;
 pub(crate) use merge::actions;
@@ -715,7 +718,10 @@ impl CatalogExec<'_> {
         action: &str,
         sampled: bool,
     ) -> Option<RelationPlace> {
-        if self.streams.reads != streams::Reads::Yes {
+        if !matches!(
+            self.streams.reads.get(),
+            streams::Reads::Yes | streams::Reads::Consumes
+        ) {
             return None;
         }
         let is = |name: &ObjName| {
@@ -729,7 +735,10 @@ impl CatalogExec<'_> {
     /// does. `statement` is the query as it was written.
     ///
     /// # Errors
-    /// Those of [`streams::input`]; `SNOWMOCK-0001` in a statement that writes.
+    /// Those of [`streams::given`] and [`streams::input`]; `SNOWMOCK-0001` in a
+    /// statement that writes and can't consume it. One that has to wait for
+    /// another that consumes it fails too, and starts over
+    /// ([`crate::consuming::Use::start_over`]).
     fn stream_input(
         &self,
         statement: &SqlQuery,
@@ -744,14 +753,35 @@ impl CatalogExec<'_> {
             return Ok(None);
         };
         let place = self.place_in(statement, std::slice::from_ref(full), action, false);
-        let input = streams::input(self.store, full.clone(), &stream, place)?;
-        if self.streams.reads == streams::Reads::No {
-            return Err(SfError::not_supported(format!(
-                "reading stream {} in a statement that writes",
-                full.join(".")
-            )));
-        }
-        Ok(Some(input))
+        let refused = |what: &str| {
+            let stream = full.join(".");
+            SfError::not_supported(format!("reading stream {stream} in {what}"))
+        };
+        let given = match self.streams.reads.get() {
+            streams::Reads::Yes | streams::Reads::Within => {
+                streams::given(self.store, &stream, None, place)?
+            }
+            streams::Reads::No => {
+                streams::given(self.store, &stream, None, place)?;
+                return Err(refused("a statement that writes"));
+            }
+            streams::Reads::Consumes => {
+                if self.facts.txn.is_open() {
+                    streams::given(self.store, &stream, None, place)?;
+                    return Err(refused("a statement that writes in a transaction"));
+                }
+                let id = self.take_stream(&stream)?;
+                let until = self.streams.read_to(&id);
+                let given = streams::given(self.store, &stream, until, place)?;
+                self.streams.note(StreamRead {
+                    stream: id,
+                    from: given.from,
+                    to: given.to,
+                });
+                given
+            }
+        };
+        streams::input(full.clone(), given).map(Some)
     }
 
     /// The engine's SQL of `query`, whose tables `names` resolves to `inputs`.
@@ -1590,8 +1620,17 @@ impl CatalogExec<'_> {
         // Something else can have taken the name in between.
         self.check_no_view(kind, [&full[0], &full[1], &full[2]])?;
         self.define(&mut table, constraints)?;
+        // What a temporary table can fail with, before the offset of a stream
+        // moves; nobody changes that in between.
+        let _writes = Writes::hold()?;
+        self.require_database(&full[0])?;
+        self.require_stored_schema(&full[0], &full[1])?;
         // When another session made the table in between, nothing changes.
-        let created = self.store.create_filled_table(table, mode, parts)?;
+        let mut created = Created::AlreadyExisted;
+        self.consuming(table.kind == TableKind::Temporary, || {
+            created = self.store.create_filled_table(table, mode, parts)?;
+            Ok(created != Created::AlreadyExisted)
+        })?;
         Ok(Self::created(created, "Table", &full[2]))
     }
 
@@ -1903,7 +1942,7 @@ impl CatalogExec<'_> {
         let inserted = self.engine_insert(input, positions, (&sql, typed.as_deref()), tables)?;
         let parts = self.catalog_partitions(inserted.partitions);
         let added = Added::all(&parts);
-        let written = self.if_still_there(target, |name| {
+        let write = |name: (&str, &str, &str)| {
             match how {
                 Rows::Replace => {
                     self.keep_numbers();
@@ -1931,7 +1970,8 @@ impl CatalogExec<'_> {
             }
             self.store.touch_table(name, self.now)?;
             Ok(true)
-        })?;
+        };
+        let written = self.write_consuming(target, write)?;
         let output = Output {
             columns: vec![rows_inserted_column()],
             rows: vec![vec![Value::Number {
@@ -1941,7 +1981,7 @@ impl CatalogExec<'_> {
             // INSERT ... VALUES reads no table.
             scan: (inserted.scan.partitions_total > 0).then_some(inserted.scan),
         };
-        Ok((written.unwrap_or(true), output))
+        Ok((written, output))
     }
 
     /// The values of `source` that an INSERT of it into `columns` of `table`

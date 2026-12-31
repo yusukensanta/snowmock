@@ -1309,6 +1309,8 @@ pub fn first_word(sql: &str) -> Option<String> {
 
 /// Whether `sql` begins as `UPDATE`, `DELETE`, `MERGE` or `INSERT OVERWRITE`: it
 /// rewrites rows, and takes turns with the others that do so to the same table.
+/// Or whether it is an `INSERT … SELECT` or a `CREATE TABLE … AS`, which take
+/// turns with the others that consume the same stream.
 #[must_use]
 pub fn changes_rows_of_a_table(sql: &str) -> bool {
     let mut scanner = Scanner::new(sql);
@@ -1321,9 +1323,43 @@ pub fn changes_rows_of_a_table(sql: &str) -> bool {
     };
     match word().as_deref() {
         Some("UPDATE" | "DELETE" | "MERGE") => true,
-        Some("INSERT") => word().as_deref() == Some("OVERWRITE"),
+        Some("INSERT") => match word().as_deref() {
+            Some("OVERWRITE") => true,
+            Some("INTO") => selects(&mut scanner),
+            _ => false,
+        },
+        Some("CREATE") => {
+            // The words before `TABLE`: `OR REPLACE`, and the kind.
+            for _ in 0..5 {
+                match word().as_deref() {
+                    Some("TABLE") => return selects(&mut scanner),
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+            false
+        }
         _ => false,
     }
+}
+
+/// Whether a query comes before a `VALUES`, whose rows can be long.
+fn selects(scanner: &mut Scanner<'_>) -> bool {
+    while let Ok(Some(token)) = scanner.next() {
+        if let Tok::Word {
+            text,
+            quoted: false,
+        } = token
+        {
+            if text.eq_ignore_ascii_case("SELECT") || text.eq_ignore_ascii_case("WITH") {
+                return true;
+            }
+            if text.eq_ignore_ascii_case("VALUES") {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// Compiles a statement about staged files, or returns `None` when `sql` is
@@ -1933,12 +1969,20 @@ mod first_words_tests {
             "  -- why\n /* and */ DELETE from t",
             "Merge into t using s on 1 when matched then delete",
             "insert overwrite into t select 1",
+            // These can wait for a stream.
+            "insert into t (a, \"values\") select 1, 2",
+            "insert into t with c as (select 1) select * from c",
+            "create or replace local temporary table if not exists t (a int) as (select 1)",
+            "create table t copy grants as select 1",
         ] {
             assert!(changes_rows_of_a_table(sql), "{sql}");
         }
         // These run on a shared thread, as before.
         for sql in [
             "insert into t values (1)",
+            "insert into t (a) values ('select')",
+            "create table t (a int default 1)",
+            "create view v as select 1",
             "select 'update'",
             "begin update t set a = 1; end",
             "execute immediate 'delete from t'",

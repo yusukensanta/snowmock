@@ -3990,6 +3990,27 @@ pub(crate) mod tests {
                 .0
         }
 
+        /// Keeps the stream `DB.PUBLIC.<name>` busy, as a statement that
+        /// consumes it does.
+        pub(crate) fn busy_stream(&self, name: &str) -> crate::stream_turns::StreamTurn {
+            let stream = self.stream(name);
+            let key = crate::stream_turns::Key::new(&self.svc.large, &stream);
+            crate::stream_turns::StreamTurn::try_take(&key).unwrap()
+        }
+
+        /// The stream `DB.PUBLIC.<name>`.
+        pub(crate) fn stream(&self, name: &str) -> snowmock_catalog::StreamId {
+            let key = snowmock_catalog::ObjectKey {
+                kind: "STREAM".into(),
+                database: Some("DB".into()),
+                schema: Some("PUBLIC".into()),
+                name: name.into(),
+                signature: String::new(),
+            };
+            let made = self.svc.catalog.object(&key).unwrap().unwrap().created_on;
+            snowmock_catalog::StreamId { key, made }
+        }
+
         /// Another session, in `DB.PUBLIC`.
         pub(crate) fn other_session(&self) -> Self {
             let other = Self {
