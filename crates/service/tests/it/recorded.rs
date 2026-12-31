@@ -363,6 +363,7 @@ recorded! {
     ntile_counts
     greatest_digits
     nullif_numbers
+    literal_columns
     try_cast_temporal
     conditional_lengths
     timestamp_tz_columns

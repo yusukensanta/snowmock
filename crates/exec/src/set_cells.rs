@@ -238,6 +238,73 @@ fn mixes(plan: &LogicalPlan) -> Result<Vec<usize>> {
     Ok(found)
 }
 
+/// Whether column `i` of the branches is an integer of the engine's own in one and
+/// a decimal in another.
+fn integers_meet_decimals(branches: &[&LogicalPlan], i: usize) -> bool {
+    let types = || branches.iter().map(|p| p.schema().field(i).data_type());
+    types().any(DataType::is_integer) && types().any(|t| matches!(t, DataType::Decimal128(..)))
+}
+
+/// Whether column `i` of the branches is a `VARIANT` in one and a decimal in another.
+/// What calculates with it is refused by the cast that the engine adds to an integer
+/// (`variant/rewrite.rs`), which a decimal needn't get.
+fn variants_meet_decimals(branches: &[&LogicalPlan], i: usize) -> bool {
+    let types = || branches.iter().map(|p| p.schema().field(i).data_type());
+    types().any(DataType::is_nested) && types().any(|t| matches!(t, DataType::Decimal128(..)))
+}
+
+/// Whether a branch that `UNION BY NAME` read is another number than the column that
+/// the engine made of it: it puts the type of the whole column on every branch.
+fn retyped_by_name(branches: &[&LogicalPlan]) -> Result<bool> {
+    for branch in branches {
+        let LogicalPlan::Projection(p) = branch else {
+            continue;
+        };
+        for (expr, field) in p.expr.iter().zip(p.schema.fields()) {
+            let own = expr.type_of(p.input.schema())?;
+            let numbers = own.is_numeric() && field.data_type().is_numeric();
+            let decimals = matches!(own, DataType::Decimal128(..))
+                && matches!(field.data_type(), DataType::Decimal128(..));
+            if numbers && !decimals && own != *field.data_type() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Forgets what the marks of the session `ctx` stand for: another text has marks of
+/// the same numbers.
+pub(crate) fn forget(ctx: &SessionContext) -> Result<()> {
+    let function = ctx.udf(SET_CELL)?;
+    let Some(cell) = function.inner().downcast_ref::<SetCell>() else {
+        return internal_err!("{SET_CELL} is another function");
+    };
+    cell.types()?.clear();
+    Ok(())
+}
+
+/// Whether a set operation of `plan` has a decimal in a column with a `FLOAT`, a
+/// `VARIANT` or an integer of the engine's own.
+pub(crate) fn mixes_decimals(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        let branches = branches(node);
+        let columns = branches.first().map_or(0, |p| p.schema().fields().len());
+        found |= retyped_by_name(&branches)?
+            || !mixed_columns(&branches).is_empty()
+            || (0..columns).any(|i| {
+                integers_meet_decimals(&branches, i) || variants_meet_decimals(&branches, i)
+            });
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
 fn mixed_columns(branches: &[&LogicalPlan]) -> Vec<usize> {
     let columns = branches.first().map_or(0, |p| p.schema().fields().len());
     (0..columns)

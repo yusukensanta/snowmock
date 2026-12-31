@@ -75,7 +75,7 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 ## Differences
 
 - A `DECODE` or `CASE x WHEN` with a string, a number and a boolean among its results fails with `SNOWMOCK-0001`, and so does a searched `CASE` of them with more than 32 `WHEN`s.
-- A number, as the value of `LAG`/`LEAD`, with a string default keeps its type: a literal that doesn't fit it, a string column and an expression fail with `SNOWMOCK-0001` (Snowflake widens, to `NUMBER(38,5)` for a column), since the type would depend on the string's digits.
+- A number, as the value of `LAG`/`LEAD`, with a string column or expression as its default fails with `SNOWMOCK-0001` (Snowflake widens, to `NUMBER(38,5)` for a column). A written string widens the column by its digits (#1550), as on Snowflake.
 - `UPPER`, `LIKE` and other string functions over a `LAG` of a string with a number default fail, as over any number.
 - A `LAG`/`LEAD` whose value or default is semi-structured and the other a string fails with `SNOWMOCK-0001` (Snowflake: a `VARCHAR` beside a `VARIANT`, `001038` beside an `OBJECT` or `ARRAY`).
 - A literal with an exponent whose value has more than 38 digits counts as `NUMBER(18,5)` (Snowflake: `NUMBER(38,0)`).

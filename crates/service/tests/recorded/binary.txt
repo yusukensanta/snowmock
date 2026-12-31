@@ -127,8 +127,6 @@ Expression type does not match column data type, expecting BINARY(8388608) but g
 > INSERT INTO ~n SELECT 12
 ERR 2023 22000 SQL compilation error:
 Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(2,0) for column X
-snowmock: ERR 2023 22000 SQL compilation error:
-Expression type does not match column data type, expecting BINARY(8388608) but got NUMBER(38,0) for column X
 
 > INSERT INTO ~n VALUES (x'41'), (NULL::VARCHAR)
 ERR 2013 22000 SQL compilation error:

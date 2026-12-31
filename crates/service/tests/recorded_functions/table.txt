@@ -215,7 +215,6 @@ create function tf_alias(a int) returns table (x int, x int) as 'select 1, 2'
 => ERR 90211 42601 Return signature contains a duplicate column name 'X'.
 create function th(a date) returns table (x float) as 'select 2'
 => ERR 90210 42601 Declared return type 'FLOAT' for column 'X' is incompatible with actual return type 'NUMBER(1,0)'
-snowmock: ERR 90210 42601 Declared return type 'FLOAT' for column 'X' is incompatible with actual return type 'NUMBER(38,0)'
 create function tf_js(a float) returns table (x float) language javascript as '{processRow: function(r, w, c) {w.writeRow({X: r.A})}}'
 => ok
 select * from table(tf_js(1::float))

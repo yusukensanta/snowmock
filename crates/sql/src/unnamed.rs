@@ -812,13 +812,13 @@ mod tests {
             ),
             (
                 "select 1 as c from b where exists (select 1 as c from (select id from a) where id = b.id)",
-                "SELECT 1 AS C FROM B WHERE EXISTS (SELECT 1 AS C FROM \
+                "SELECT snowmock_digits(1, 1) AS C FROM B WHERE EXISTS (SELECT snowmock_digits(1, 1) AS C FROM \
                  (SELECT ID AS ID FROM A) AS ~q1 WHERE ID = B.ID)",
             ),
             (
                 "with w as (select id from (select id from a)) select id from w, lateral (select 1 as c)",
                 "WITH W AS (SELECT ID AS ID FROM (SELECT ID AS ID FROM A) AS ~q1) \
-                 SELECT ID AS ID FROM W, LATERAL (SELECT 1 AS C) AS ~q2",
+                 SELECT ID AS ID FROM W, LATERAL (SELECT snowmock_digits(1, 1) AS C) AS ~q2",
             ),
         ] {
             assert_eq!(engine(sql), want, "{sql}");
@@ -838,7 +838,7 @@ mod tests {
             ),
             (
                 "select column1 from (values (1))",
-                "SELECT COLUMN1 AS COLUMN1 FROM (VALUES (1)) AS $VALUES1 (COLUMN1)",
+                "SELECT COLUMN1 AS COLUMN1 FROM (VALUES (snowmock_digits(1, 1))) AS $VALUES1 (COLUMN1)",
             ),
         ] {
             assert_eq!(engine(sql), want, "{sql}");
@@ -1147,7 +1147,7 @@ mod tests {
             (
                 "select * from (select * from (select * replace (0 as x) from a, b))",
                 "SELECT * FROM (SELECT ~q01.ID AS ID, ~q01.X AS X, ~q01.ID~2 AS ID~2, \
-                 ~q01.Y AS Y FROM (SELECT A.ID AS ID, 0 AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) \
+                 ~q01.Y AS Y FROM (SELECT A.ID AS ID, snowmock_digits(0, 1) AS X, B.ID AS ID~2, B.Y AS Y FROM A, B) \
                  AS ~q01) AS ~q1",
             ),
             (

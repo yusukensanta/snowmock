@@ -287,7 +287,7 @@ mod tests {
         );
         assert!(
             found("delete from t using (select 1 id) s, t other where t.id = s.id").contains(
-                r#"FROM "__SNOWMOCK_TARGET" AS "T", (SELECT 1 AS "ID") "S", "T" "OTHER""#
+                r#"FROM "__SNOWMOCK_TARGET" AS "T", (SELECT snowmock_digits(1, 1) AS "ID") "S", "T" "OTHER""#
             )
         );
         for (sql, name) in [

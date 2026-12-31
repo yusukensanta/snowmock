@@ -2270,7 +2270,7 @@ mod tests {
             (
                 "select x from a full join z using (id) where exists (select 1 from w where w = id)",
                 "SELECT X AS X FROM A FULL JOIN Z ON A.ID = Z.ID \
-                 WHERE EXISTS (SELECT 1 AS 1 FROM W WHERE W = coalesce(A.ID, Z.ID))",
+                 WHERE EXISTS (SELECT snowmock_digits(1, 1) AS 1 FROM W WHERE W = coalesce(A.ID, Z.ID))",
             ),
             // The subquery's own column comes first.
             (
