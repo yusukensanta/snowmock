@@ -28,6 +28,7 @@ mod comments;
 mod comparison_types;
 mod connect_by_binds;
 mod connect_by_counting;
+mod connect_by_functions;
 mod connect_by_no_view;
 mod connect_by_order;
 mod connect_by_refused;
