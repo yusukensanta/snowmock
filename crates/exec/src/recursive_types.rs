@@ -20,12 +20,14 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::Field;
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::internal_err;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
-    Expr, LogicalPlan, Projection, RecursiveQuery, ScalarUDF, TableScan,
+    ColumnarValue, Expr, LogicalPlan, Projection, RecursiveQuery, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableScan, Volatility,
 };
 use snowmock_core::types::MAX_BINARY_LENGTH;
 
@@ -38,10 +40,11 @@ pub(crate) fn typed(tag: &Arc<ScalarUDF>, query: RecursiveQuery) -> Result<Recur
     let columns = settle(&query)?;
     let widths: Vec<Option<Width>> = columns.iter().map(|c| c.width).collect();
     let schema = query.schema.clone();
+    let step = read_anew(&tagged(tag, query.recursive_term, &widths)?, &query.name)?;
     let mut typed = RecursiveQuery::try_new(
         query.name,
         tagged(tag, query.static_term, &widths)?,
-        tagged(tag, query.recursive_term, &widths)?,
+        step,
         query.is_distinct,
     )?;
     let fields = typed
@@ -60,6 +63,68 @@ pub(crate) fn typed(tag: &Arc<ScalarUDF>, query: RecursiveQuery) -> Result<Recur
         schema.metadata().clone(),
     )?);
     Ok(typed)
+}
+
+/// `step` with a projection over each read of the CTE `name`, so that what it
+/// reads has the schema it is planned with. The rows fed back carry the
+/// lengths and nullability of the result, and a join that collects them, such
+/// as one by `OR`, refuses rows of another schema (#1269).
+fn read_anew(step: &Arc<LogicalPlan>, name: &str) -> Result<Arc<LogicalPlan>> {
+    let udf = Arc::new(ScalarUDF::from(AsRead {
+        signature: Signature::any(1, Volatility::Immutable),
+    }));
+    let step = step.as_ref().clone().transform_up(|node| match node {
+        LogicalPlan::TableScan(scan) if scan.table_name.table().eq_ignore_ascii_case(name) => {
+            let exprs = scan
+                .projected_schema
+                .iter()
+                .map(|(qualifier, field)| {
+                    let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+                    udf.call(vec![column])
+                        .alias_qualified(qualifier.cloned(), field.name())
+                })
+                .collect();
+            let scan = Arc::new(LogicalPlan::TableScan(scan));
+            let projection = Projection::try_new(exprs, scan)?;
+            Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+        }
+        other => Ok(Transformed::no(other)),
+    })?;
+    Ok(Arc::new(step.data))
+}
+
+/// Gives its argument, under the schema of the plan that reads it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct AsRead {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for AsRead {
+    fn name(&self) -> &'static str {
+        "snowmock_as_read"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        match args.arg_fields.first() {
+            Some(field) => Ok(Arc::clone(field)),
+            None => internal_err!("snowmock_as_read takes one value"),
+        }
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        match args.args.into_iter().next() {
+            Some(value) => Ok(value),
+            None => internal_err!("snowmock_as_read takes one value"),
+        }
+    }
 }
 
 /// What a CTE column is, to its step.
