@@ -27,14 +27,15 @@ use snowmock_exec::{
     StatementTime, TableInput, Target, is_far_timestamp, stack_for,
 };
 use snowmock_sql::{
-    BindLiteral, Compiled, Constant, ContextFunction, ObjName, SessionCalls, SqlQuery, Stars,
-    VariableRef, is_large, view_comments,
+    BindLiteral, Compiled, Constant, ContextFunction, ObjName, RelationPlace, SessionCalls,
+    SqlQuery, Stars, VariableRef, is_large, view_comments,
 };
 use snowmock_storage::PartitionInfo;
 
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::info_schema::{missing, no_privileges};
 use crate::stage_exec::{RECORDS, Unseen, records_from};
+use crate::streams;
 use crate::table_writes::TableWrites;
 use crate::txn::Writes;
 use crate::view_memo;
@@ -339,7 +340,7 @@ pub(crate) type Answers = (Vec<(ContextFunction, BindLiteral)>, Vec<String>);
 
 /// The engine's view of a table's columns. A column's DEFAULT is also what
 /// partitions written before the column was added hold in it.
-fn spec(t: &Table) -> Vec<ColumnSpec> {
+pub(crate) fn spec(t: &Table) -> Vec<ColumnSpec> {
     t.columns
         .iter()
         .map(|c| ColumnSpec {
@@ -485,7 +486,8 @@ impl CatalogExec<'_> {
                             self.take_turn()?;
                         }
                     }
-                    None => gone = gone.or_else(|| Some((name.clone(), full.clone()))),
+                    None if streams::find(self.store, &full)?.is_some() => {}
+                    None => gone = gone.or_else(|| Some(name.clone())),
                 }
             }
             names.push((name, full));
@@ -493,8 +495,7 @@ impl CatalogExec<'_> {
         if !any {
             return Ok(None);
         }
-        if let Some((name, full)) = gone {
-            views::check_no_stream(self.store, &full)?;
+        if let Some(name) = gone {
             return Err(missing(&name));
         }
         let (store, variables) = (self.store, self.variables);
@@ -598,6 +599,7 @@ impl CatalogExec<'_> {
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
+        let statement = query;
         let answered = self.with_session(query, 0)?;
         let query = answered.as_ref().unwrap_or(query);
         let per_row = self.with_getnextval(query)?;
@@ -643,6 +645,7 @@ impl CatalogExec<'_> {
         let query = brought_calls.as_ref().unwrap_or(query);
         let mut names: Vec<(ObjName, [String; 3])> = Vec::new();
         let mut inputs: Vec<TableInput> = Vec::new();
+        let mut streams: Vec<Full> = Vec::new();
         for name in Self::catalog_tables(query) {
             // The records of staged files, for the INSERT of a COPY.
             let held = self
@@ -671,16 +674,28 @@ impl CatalogExec<'_> {
                 } else if let Some(target) = target.filter(|t| t.name == full) {
                     target.clone()
                 } else {
-                    let [d, s, t] = &full;
-                    if self.store.table(d, s, t)?.is_none() {
-                        views::check_no_stream(self.store, &full)?;
+                    match self.stream_input(statement, &full, action)? {
+                        Some(stream) => {
+                            streams.push(full);
+                            stream
+                        }
+                        None => self.table_input(&name, action)?.1,
                     }
-                    self.table_input(&name, action)?.1
                 }
             };
             names.push((name, input.name.clone()));
             if inputs.iter().all(|t| t.name != input.name) {
                 inputs.push(input);
+            }
+        }
+        if !streams.is_empty() {
+            let is = |name: &ObjName| {
+                let mut read = names.iter().filter(|(_, full)| streams.contains(full));
+                read.any(|(written, _)| written == name)
+            };
+            if let Some(what) = on_stack(depth, || query.sample_of(&is))? {
+                let place = self.place_in(statement, &streams, action, true);
+                return Err(streams::sampled(what, place));
             }
         }
         let staged = self.with_staged(query, depth, &mut names, &mut inputs)?;
@@ -689,6 +704,54 @@ impl CatalogExec<'_> {
         let query = pivoted.as_ref().unwrap_or(query);
         let sql = self.engine_sql(query, &names, &inputs, depth)?;
         Ok((sql, inputs))
+    }
+
+    /// Where `statement` names one of `streams`, if it is known: with a
+    /// `SAMPLE` behind it when `sampled`.
+    fn place_in(
+        &self,
+        statement: &SqlQuery,
+        streams: &[Full],
+        action: &str,
+        sampled: bool,
+    ) -> Option<RelationPlace> {
+        if self.reads_streams != streams::Reads::Yes {
+            return None;
+        }
+        let is = |name: &ObjName| {
+            let named = self.resolve_table(name, action);
+            named.is_ok_and(|(d, s, t)| streams.contains(&[d, s, t]))
+        };
+        statement.place_of(&is, sampled)
+    }
+
+    /// The stream `full` for the engine, if no table has the name and a stream
+    /// does. `statement` is the query as it was written.
+    ///
+    /// # Errors
+    /// Those of [`streams::input`]; `SNOWMOCK-0001` in a statement that writes.
+    fn stream_input(
+        &self,
+        statement: &SqlQuery,
+        full: &Full,
+        action: &str,
+    ) -> SfResult<Option<TableInput>> {
+        let [d, s, t] = full;
+        if self.store.table(d, s, t)?.is_some() {
+            return Ok(None);
+        }
+        let Some(stream) = streams::find(self.store, full)? else {
+            return Ok(None);
+        };
+        let place = self.place_in(statement, std::slice::from_ref(full), action, false);
+        let input = streams::input(self.store, full.clone(), &stream, place)?;
+        if self.reads_streams == streams::Reads::No {
+            return Err(SfError::not_supported(format!(
+                "reading stream {} in a statement that writes",
+                full.join(".")
+            )));
+        }
+        Ok(Some(input))
     }
 
     /// The engine's SQL of `query`, whose tables `names` resolves to `inputs`.

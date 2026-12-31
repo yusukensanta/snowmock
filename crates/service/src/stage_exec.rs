@@ -3462,6 +3462,7 @@ impl CatalogExec<'_> {
             staging: self.staging,
             copy_grants: self.copy_grants,
             table_options: self.table_options.clone(),
+            reads_streams: crate::streams::Reads::No,
         }
     }
 
@@ -3621,7 +3622,7 @@ pub(crate) fn transaction(
     let done = || Ok(Some(Output::status("Statement executed successfully.")));
     match compiled {
         Compiled::Begin => {
-            txn.begin(exec.now)?;
+            txn.begin(exec.now, exec.store)?;
             done()
         }
         Compiled::EndTransaction { commit: true } => {
@@ -3684,7 +3685,7 @@ pub(crate) fn transaction(
         Compiled::Use(_) | Compiled::ShowParameters { .. } => Ok(None),
         _ => {
             if !crate::autocommit(exec.session_parameters) {
-                txn.begin(exec.now)?;
+                txn.begin(exec.now, exec.store)?;
             }
             Ok(None)
         }

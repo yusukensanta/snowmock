@@ -778,7 +778,9 @@ fn columns_of(store: &dyn MetadataStore, full: &[String]) -> Option<Vec<String>>
     let [database, schema, table] = full else {
         return None;
     };
-    let table = store.table(database, schema, table).ok()??;
+    let Some(table) = store.table(database, schema, table).ok()? else {
+        return crate::streams::columns(store, &[database, schema, table].map(Clone::clone));
+    };
     Some(table.columns.into_iter().map(|c| c.name).collect())
 }
 

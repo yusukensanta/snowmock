@@ -585,8 +585,8 @@ mod conformance {
 
     /// The paths that a stream has to give, or why it can't.
     fn given(store: &dyn MetadataStore, key: &ObjectKey) -> String {
-        match store.stream_rows(key).unwrap() {
-            StreamRows::Since(parts) => {
+        match store.stream_rows(key, None).unwrap() {
+            StreamRows::Since { parts, .. } => {
                 let paths: Vec<String> = parts.into_iter().map(|p| p.path).collect();
                 paths.join(" ")
             }

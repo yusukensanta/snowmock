@@ -586,31 +586,61 @@ fn entries(
     read_partitions(conn, &from, args)
 }
 
-/// What the stream has to give.
-pub(super) fn rows(conn: &Connection, stream: [&str; 3]) -> SfResult<StreamRows> {
+/// The last position that was given, also when its entry is gone.
+pub(super) fn last_position(conn: &Connection) -> SfResult<u64> {
+    let last: Option<i64> = conn
+        .prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = 'stream_rows'")
+        .and_then(|mut stmt| stmt.query_row([], |r| r.get(0)).optional())
+        .map_err(|e| sql_err(&e))?;
+    Ok(last.and_then(|at| u64::try_from(at).ok()).unwrap_or(0))
+}
+
+/// What the stream has to give, up to the position `until`.
+pub(super) fn rows(conn: &Connection, stream: [&str; 3], until: i64) -> SfResult<StreamRows> {
+    struct Place {
+        source: i64,
+        position: i64,
+        logged: bool,
+        table: [Option<String>; 3],
+    }
     let Some(stream) = stream_id(conn, stream)? else {
         return Ok(StreamRows::NoOffset);
     };
-    let found: Option<(i64, i64, bool, bool)> = conn
+    let found = conn
         .query_row(
-            "SELECT o.source, o.position, o.unlogged = s.unlogged, \
-                    s.tbl IS NOT NULL AND substr(s.database, 1, 1) <> ?2 \
-                        AND substr(s.schema, 1, 1) <> ?2 \
+            "SELECT o.source, o.position, o.unlogged = s.unlogged, s.database, s.schema, s.tbl \
              FROM stream_offsets o JOIN stream_sources s ON s.id = o.source WHERE o.stream = ?1",
-            params![stream, HIDDEN.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            [stream],
+            |r| {
+                Ok(Place {
+                    source: r.get(0)?,
+                    position: r.get(1)?,
+                    logged: r.get(2)?,
+                    table: [r.get(3)?, r.get(4)?, r.get(5)?],
+                })
+            },
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
-    Ok(match found {
-        None => StreamRows::NoOffset,
-        Some((_, _, _, false)) => StreamRows::Gone,
-        Some((_, _, false, _)) => StreamRows::Unlogged,
-        Some((source, position, true, true)) => StreamRows::Since(entries(
+    let Some(place) = found else {
+        return Ok(StreamRows::NoOffset);
+    };
+    let [Some(database), Some(schema), Some(table)] = place.table else {
+        return Ok(StreamRows::Gone);
+    };
+    if database.starts_with(HIDDEN) || schema.starts_with(HIDDEN) {
+        return Ok(StreamRows::Gone);
+    }
+    if !place.logged {
+        return Ok(StreamRows::Unlogged);
+    }
+    Ok(StreamRows::Since {
+        table: [database, schema, table],
+        parts: entries(
             conn,
-            "source = ?1 AND position > ?2 AND open IS NULL",
-            [source, position],
-        )?),
+            "source = ?1 AND position > ?2 AND position <= ?3 AND open IS NULL",
+            [place.source, place.position, until],
+        )?,
     })
 }
 
@@ -771,8 +801,8 @@ mod tests {
     }
 
     fn given(store: &SqliteStore, name: &str) -> String {
-        match store.stream_rows(&key(name)).unwrap() {
-            StreamRows::Since(parts) => {
+        match store.stream_rows(&key(name), None).unwrap() {
+            StreamRows::Since { parts, .. } => {
                 let paths: Vec<String> = parts.into_iter().map(|p| p.path).collect();
                 paths.join(" ")
             }

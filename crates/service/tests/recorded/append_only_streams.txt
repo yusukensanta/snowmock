@@ -12,6 +12,8 @@ ok
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~t values (2,'b'),(3,'c')
 [{"#rows inserted":2}]
@@ -30,6 +32,8 @@ ok
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > select count(*) from ~s
 [{"COUNT(*)":3}]
@@ -63,6 +67,8 @@ ok
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~t values (6,'f')
 [{"#rows inserted":1}]
@@ -84,15 +90,20 @@ ok
 
 > insert into ~sink select id, v from ~s
 [{"#rows inserted":9}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S in a statement that writes is not supported by snowmock yet
 
 > select id, v from ~sink order by id
 [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"g"},{"ID":7,"V":"g"},{"ID":8,"V":"h"},{"ID":8,"V":"h"}]
+snowmock: []
 
 > select id, v from ~s order by id
 []
+snowmock: [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"g"},{"ID":7,"V":"g"},{"ID":8,"V":"h"},{"ID":8,"V":"h"}]
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > select id, v from ~t order by id
 [{"ID":7,"V":"g"},{"ID":8,"V":"h"}]
@@ -102,9 +113,12 @@ ok
 
 > select id, v from ~s order by id
 []
+snowmock: [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"g"},{"ID":7,"V":"g"},{"ID":8,"V":"h"},{"ID":8,"V":"h"}]
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > create or replace table ~t2 (id int, v varchar)
 ok
@@ -123,63 +137,78 @@ ok
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":2}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~a
 [{"COUNT(*)":0}]
+snowmock: [{"COUNT(*)":2}]
 
 > select count(*) from ~b
 [{"COUNT(*)":2}]
 
 > create or replace table ~ctas as select id, v from ~b
 ok
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~B in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~b
 [{"COUNT(*)":0}]
+snowmock: [{"COUNT(*)":2}]
 
 > insert into ~t2 values (3,'c')
 [{"#rows inserted":1}]
 
 > insert into ~sink2 select id, v from ~a where id = 99
 [{"#rows inserted":0}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~a
 [{"COUNT(*)":0}]
+snowmock: [{"COUNT(*)":3}]
 
 > insert into ~t2 values (4,'d')
 [{"#rows inserted":1}]
 
 > insert into ~sink2 select 1/0, v from ~a
 ERR 100051 22012 DML operation to table ~SINK2 failed on column ID with error: Division by zero
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~a
 [{"COUNT(*)":1}]
+snowmock: [{"COUNT(*)":4}]
 
 > begin
 [{"status":"Statement executed successfully."}]
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~a
 [{"COUNT(*)":1}]
+snowmock: [{"COUNT(*)":4}]
 
 > select system$stream_has_data('~a')
 [{"SYSTEM$STREAM_HAS_DATA('~A')":true}]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~t2 values (5,'e')
 [{"#rows inserted":1}]
 
 > select count(*) from ~a
 [{"COUNT(*)":1}]
+snowmock: [{"COUNT(*)":4}]
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > rollback
 [{"status":"Statement executed successfully."}]
 
 > select id from ~a order by id
 [{"ID":4}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > select id from ~t2 order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
@@ -189,57 +218,71 @@ ERR 100051 22012 DML operation to table ~SINK2 failed on column ID with error: D
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 [{"ID":4}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > insert into ~t2 values (6,'f')
 [{"#rows inserted":1}]
 
 > select id from ~a order by id
 [{"ID":4}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > commit
 [{"status":"Statement executed successfully."}]
 
 > select id from ~a order by id
 [{"ID":6}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6}]
 
 > select id from ~b order by id
 [{"ID":3},{"ID":4},{"ID":6}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6}]
 
 > select id from ~sink2 order by id
 [{"ID":1},{"ID":2},{"ID":4}]
+snowmock: []
 
 > update ~sink2 set v = 'x' where id in (select id from ~a)
 [{"#multi-joined rows updated":0,"#rows updated":0}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 []
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6}]
 
 > insert into ~t2 values (7,'g')
 [{"#rows inserted":1}]
 
 > delete from ~sink2 where id in (select id from ~a)
 [{"#rows deleted":0}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 []
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6},{"ID":7}]
 
 > insert into ~t2 values (8,'h')
 [{"#rows inserted":1}]
 
 > merge into ~sink2 k using ~a on k.id = ~a.id when not matched then insert values (a.id, a.v)
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > merge into ~sink2 k using ~a x on k.id = x.id when not matched then insert values (x.id, x.v)
 [{"#rows inserted":0}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 []
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":6},{"ID":7},{"ID":8}]
 
 > select id from ~sink2 order by id
 [{"ID":1},{"ID":2},{"ID":4},{"ID":8}]
+snowmock: []
 
 > create or replace table ~t3 (id int not null, v varchar(10) default 'z')
 ok
@@ -258,19 +301,26 @@ ok
 
 > show streams in schema REC_DB.REC_SCHEMA
 [{"base_tables":"~T2","comment":"","created_on":"2026-12-31 02:22:47.280","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"A","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:22:57.111","table_name":"~T2","type":"DELTA"},{"base_tables":"~T2","comment":"","created_on":"2026-12-31 02:22:47.593","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"B","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:22:48.041","table_name":"~T2","type":"DELTA"},{"base_tables":"~T","comment":"","created_on":"2026-12-31 02:22:38.803","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:22:45.434","table_name":"~T","type":"DELTA"},{"base_tables":"~T3","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3","type":"DELTA"},{"base_tables":"~T3","comment":"","created_on":"2026-12-31 02:23:01.150","database_name":"REC_DB","invalid_reason":"N/A","mode":"DEFAULT","name":"STD","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:01.150","table_name":"~T3","type":"DELTA"},{"base_tables":"~T3","comment":"","created_on":"2026-12-31 02:23:01.490","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"SV","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"View","stale":false,"stale_after":"2027-01-14 02:23:01.490","table_name":"~VW","type":"DELTA"}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > describe stream ~s3
 [{"base_tables":"~T3","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3","type":"DELTA"}]
+snowmock: [{"property":"name","value":"S3"},{"property":"database_name","value":"SNOWMOCK_CLAUDE_DB"},{"property":"schema_name","value":"VERIFY_MERGE"},{"property":"owner","value":"PUBLIC"},{"property":"comment","value":"c"},{"property":"definition","value":"on table SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.t3 append_only = true comment = 'c'"}]
 
 > describe table ~s3
 ERR 2030 42601 SQL compilation error:
 Invalid object type: 'TABLE'
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table '~S3' does not exist or not authorized.
 
 > insert into ~t3 values (1,'a')
 [{"#rows inserted":1}]
 
 > show streams like 'S3' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"~T3","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3","type":"DELTA"}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > alter table ~t3 add column w int default 5
 [{"status":"Statement executed successfully."}]
@@ -301,6 +351,8 @@ Invalid object type: 'TABLE'
 
 > show streams like 'S3' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"~T3B","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3B","type":"DELTA"}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > drop table ~t3b
 [{"status":"T3B successfully dropped."}]
@@ -310,9 +362,13 @@ ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line 1
 
 > select system$stream_has_data('~s3')
 ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line {3} position {4}.
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > show streams like 'S3' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"No privilege or table dropped","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":true,"stale_after":null,"table_name":"No privilege or table dropped","type":"DELTA"}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > undrop table ~t3b
 [{"status":"Table T3B successfully restored."}]
@@ -328,17 +384,25 @@ ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line 1
 
 > select system$stream_has_data('~s3')
 ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line {3} position {4}.
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > show streams like 'S3' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"No privilege or table dropped","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":true,"stale_after":null,"table_name":"No privilege or table dropped","type":"DELTA"}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > select system$stream_has_data('~nope')
 ERR 1046 22023 SQL compilation error:
 Invalid value ['~nope'] for function 'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > select system$stream_has_data('~t3b')
 ERR 1046 22023 SQL compilation error:
 Invalid value ['~t3b'] for function 'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > create or replace table ~t4 (id int, v varchar)
 ok
@@ -363,9 +427,12 @@ ok
 
 > select system$stream_has_data('~s4')
 [{"SYSTEM$STREAM_HAS_DATA('~S4')":false}]
+snowmock: ERR 2139 02000 SQL compilation error:
+Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~k4 select id, v from ~s4
 [{"#rows inserted":0}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
@@ -402,48 +469,59 @@ ok
 
 > insert into ~k4 select id, v from ~s4 limit 1
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
+snowmock: [{"ID":2},{"ID":3}]
 
 > insert into ~t4 values (4,'d')
 [{"#rows inserted":1}]
 
 > insert into ~t4 select id + 10, v from ~s4
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 [{"ID":14}]
+snowmock: [{"ID":2},{"ID":3},{"ID":4}]
 
 > create or replace view ~v4 as select id, v from ~s4
 ok
 
 > select id from ~v4 order by id
 [{"ID":14}]
+snowmock: [{"ID":2},{"ID":3},{"ID":4}]
 
 > insert into ~k4 select id, v from ~v4
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
+snowmock: [{"ID":2},{"ID":3},{"ID":4}]
 
 > insert into ~t4 values (5,'e')
 [{"#rows inserted":1}]
 
 > insert into ~k4 with c as (select * from ~s4) select c.id, c.v from c join ~s4 x on c.id = x.id
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
+snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5}]
 
 > insert into ~t4 values (6,'f')
 [{"#rows inserted":1}]
 
 > insert all when id = 0 then into ~k4 values (id, v) select id, v from ~s4
 [{"#rows inserted":0}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
+snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6}]
 
 > insert into ~t4 values (7,'g')
 [{"#rows inserted":1}]
@@ -453,31 +531,41 @@ ok
 
 > select id from ~s4 order by id
 [{"ID":7}]
+snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
 
 > create table ~k4 as select id, v from ~s4
 ERR 2002 42710 SQL compilation error:
 Object '~K4' already exists.
+snowmock: ERR 2002 42710 SQL compilation error:
+Object 'K4' already exists.
 
 > select id from ~s4 order by id
 [{"ID":7}]
+snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
 
 > create or replace table ~bad as select 1/0 x from ~s4
 ERR 100051 22012 DML operation to table <account>.~BAD failed on column X with error: Division by zero
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 [{"ID":7}]
+snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
 
 > create stream if not exists ~s4 on table ~t4 append_only = true
 ok
 
 > select id from ~s4 order by id
 [{"ID":7}]
+snowmock: [{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
 
 > create or replace stream ~s4c clone ~s4
 ok
+snowmock: ERR SNOWMOCK-0001 0A000 CREATE STREAM ... CLONE is not supported by snowmock yet
 
 > select id from ~s4c order by id
 [{"ID":7}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~S4C' does not exist or not authorized.
 
 > create or replace stream ~s4 on table ~t4 append_only = true
 ok
@@ -487,6 +575,8 @@ ok
 
 > select id from ~s4c order by id
 [{"ID":7}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~S4C' does not exist or not authorized.
 
 > create or replace table ~t5 (id int, v varchar)
 ok
@@ -514,36 +604,46 @@ ok
 
 > select a.id, a.metadata$row_id = d.metadata$row_id from ~s5 a join ~d5 d on a.id = d.id order by 1
 [{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":1},{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":2}]
+snowmock: ERR SNOWMOCK-0001 0A000 snowmock keeps the definition of stream ~D5 and can't read it: it reads append-only streams on tables, without SHOW_INITIAL_ROWS, AT or BEFORE
 
 > update ~t5 set v = 'z' where id = 1
 [{"#multi-joined rows updated":0,"#rows updated":1}]
 
 > select id, v, metadata$action, metadata$isupdate from ~d5 order by id
 [{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"z"},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"y"}]
+snowmock: ERR SNOWMOCK-0001 0A000 snowmock keeps the definition of stream ~D5 and can't read it: it reads append-only streams on tables, without SHOW_INITIAL_ROWS, AT or BEFORE
 
 > select a.id, a.v, d.v, a.metadata$row_id = d.metadata$row_id from ~s5 a join ~d5 d on a.id = d.id order by 1
 [{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":1,"V":"x","V":"z"},{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":2,"V":"y","V":"y"}]
+snowmock: ERR SNOWMOCK-0001 0A000 snowmock keeps the definition of stream ~D5 and can't read it: it reads append-only streams on tables, without SHOW_INITIAL_ROWS, AT or BEFORE
 
 > copy into @~g5/out from (select id, v from ~s5) file_format = (type = csv) single = true overwrite = true
 [{"input_bytes":8,"output_bytes":28,"rows_unloaded":2}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S5 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s5 order by id
 []
+snowmock: [{"ID":1},{"ID":2}]
 
 > insert into ~t5 values (3,'w')
 [{"#rows inserted":1}]
 
-> select * from ~s5
+> select * from ~s5 order by id
 [{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"w"}]
+snowmock: [{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"x"},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"y"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"w"}]
 
 > describe result last_query_id()
 [{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"ID","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"NUMBER(38,0)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"V","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(16777216)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ACTION","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(134217728)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ISUPDATE","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"BOOLEAN","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ROW_ID","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(134217728)","unique key":"N","write default":null}]
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error: sql parser error: Expected: end of statement, found: last_query_id at Line: 1, Column: 17
 
-> select s.* exclude (metadata$row_id) from ~s5 s
+> select s.* exclude (metadata$row_id) from ~s5 s order by id
 [{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"w"}]
+snowmock: [{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"x"},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"y"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"w"}]
 
-> select s5.id from ~s5
+> select s5.id from ~s5 order by id
 [{"ID":3}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > create or replace temporary table ~tt5 (id int)
 ok
@@ -556,6 +656,7 @@ ok
 
 > select id from ~st5
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 stream ~ST5 has no place in the changes of its table: v0.24.0 or an earlier version made or altered it, or it is on a temporary table or a clone. On a permanent table, create it again
 
 > create or replace transient table ~tr5 (id int)
 ok
@@ -577,46 +678,61 @@ ok
 
 > select id from ~s5 order by id
 [{"ID":3}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > insert into ~s5 values (1,'a')
 ERR 1759 42601 SQL compilation error:
 INSERT statement's target must be a table
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table '~S5' does not exist or not authorized.
 
 > delete from ~s5
 ERR 1759 42601 SQL compilation error:
 DELETE statement's target must be a table
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~S5' does not exist or not authorized.
 
 > insert into ~t5 select 1, 'q' where exists (select 1 from ~s5 where false)
 [{"#rows inserted":0}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S5 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s5 order by id
 []
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > create or replace stream ~i5 on table ~t5 append_only = true show_initial_rows = true
 ok
 
 > select id, metadata$action from ~i5 order by id
 [{"ID":1,"METADATA$ACTION":"INSERT"},{"ID":2,"METADATA$ACTION":"INSERT"},{"ID":3,"METADATA$ACTION":"INSERT"}]
+snowmock: ERR SNOWMOCK-0001 0A000 snowmock keeps the definition of stream ~I5 and can't read it: it reads append-only streams on tables, without SHOW_INITIAL_ROWS, AT or BEFORE
 
 > alter table ~t5 swap with ~c5
 [{"status":"Statement executed successfully."}]
+snowmock: ERR SNOWMOCK-0001 0A000 ALTER TABLE ... SWAP WITH ~c5 is not supported by snowmock yet
 
 > select id from ~s5 order by id
 []
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > show tables like 'T5' in schema REC_DB.REC_SCHEMA
 [{"automatic_clustering":"OFF","bytes":"1536","change_tracking":"ON","cluster_by":"","comment":"","created_on":"2026-12-31 02:24:52.358","database_name":"REC_DB","enable_schema_evolution":"N","error_logging":"OFF","is_cluster_by_auto":"N","is_dynamic":"N","is_event":"N","is_external":"N","is_hybrid":"N","is_iceberg":"N","is_immutable":"N","is_interactive":"N","kind":"TABLE","name":"T5","owner":"OWNER_ROLE","owner_role_type":"ROLE","retention_time":"1","row_timestamp":"OFF","rows":"4","schema_name":"REC_SCHEMA","search_optimization":"OFF","search_optimization_bytes":null,"search_optimization_progress":null}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > drop stream ~s5
 [{"status":"S5 successfully dropped."}]
 
 > undrop stream ~s5
 ERR 2 0A000 Unsupported feature 'UNDROP not supported for objects of type STREAM'.
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error: UNDROP is not a valid statement for STREAM
 
 > alter stream ~i5 rename to ~i5b
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 6 unexpected 'stream'.
 syntax error line 1 at position 13 unexpected 'REC_DB'.
+snowmock: [{"status":"Statement executed successfully."}]
 
 > create or replace table ~t6 (id int, v varchar)
 ok
@@ -677,6 +793,7 @@ ok
 
 > alter table ~t6 swap with ~u6
 [{"status":"Statement executed successfully."}]
+snowmock: ERR SNOWMOCK-0001 0A000 ALTER TABLE ... SWAP WITH ~u6 is not supported by snowmock yet
 
 > insert into ~t6 values (7,'in the new t6')
 [{"#rows inserted":1}]
@@ -686,6 +803,7 @@ ok
 
 > select id, v from ~s6 order by id
 [{"ID":1,"V":"a"},{"ID":2,"V":"b"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":8,"V":"in the new u6"}]
+snowmock: [{"ID":1,"V":"a"},{"ID":2,"V":"b"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"in the new t6"}]
 
 > create or replace table ~k6 (id int, v varchar)
 ok
@@ -695,6 +813,7 @@ ok
 
 > insert into ~k6 select id, v from ~s6
 [{"#rows inserted":5}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S6 in a statement that writes is not supported by snowmock yet
 
 > create or replace table ~x6 (id int)
 ok
@@ -704,6 +823,7 @@ ok
 
 > select count(*) from ~s6
 [{"COUNT(*)":0}]
+snowmock: [{"COUNT(*)":5}]
 
 > create or replace table ~t7 (id int, v varchar)
 ok
@@ -737,15 +857,20 @@ ok
 
 > insert into ~k6 select id, v from ~s7
 [{"#rows inserted":1}]
+snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S7 in a statement that writes is not supported by snowmock yet
 
 > show streams like 'S7' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"~T7","comment":"","created_on":"2026-12-31 02:26:02.359","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S7","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:26:04.405","table_name":"~T7","type":"DELTA"}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > create or replace stream ~s7 on table ~t7 append_only = false
 ok
 
 > show streams like 'S7' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"~T7","comment":"","created_on":"2026-12-31 02:26:05.425","database_name":"REC_DB","invalid_reason":"N/A","mode":"DEFAULT","name":"S7","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:26:04.405","table_name":"~T7","type":"DELTA"}]
+snowmock: ERR 2003 02000 SQL compilation error:
+Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > create or replace table ~t8 (id int, v varchar)
 ok

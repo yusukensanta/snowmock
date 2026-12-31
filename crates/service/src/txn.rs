@@ -159,6 +159,8 @@ struct Ids {
     /// What the log of the streams knows the open one by. Two sessions can
     /// have one id, but never one mark.
     mark: Option<u32>,
+    /// The end of that log when the open one began.
+    log_end: Option<u64>,
 }
 
 /// The last mark that was given to a transaction. The store tells the servers
@@ -218,8 +220,13 @@ impl Transaction {
         self.changes.lock().is_ok_and(|c| c.is_some())
     }
 
-    /// Opens a transaction. In an open one this changes nothing.
-    pub(crate) fn begin(&self, now: Timestamp) -> SfResult<()> {
+    /// Opens a transaction. In an open one this changes nothing. A stream that
+    /// is read in it ends where the log of `store` ends now (ADR 0020).
+    pub(crate) fn begin(&self, now: Timestamp, store: &dyn MetadataStore) -> SfResult<()> {
+        if self.is_open() {
+            return Ok(());
+        }
+        let log_end = store.log_end()?;
         self.changes
             .lock()
             .map_err(|_| poisoned())?
@@ -228,6 +235,7 @@ impl Transaction {
         if ids.open.is_none() {
             ids.open = Some(ids.next(now));
             ids.mark = Some(MARKS.fetch_add(1, Ordering::Relaxed) + 1);
+            ids.log_end = Some(log_end);
         }
         Ok(())
     }
@@ -235,6 +243,11 @@ impl Transaction {
     /// The mark of the open transaction.
     fn mark(&self) -> SfResult<Option<u32>> {
         Ok(self.ids.lock().map_err(|_| poisoned())?.mark)
+    }
+
+    /// Where the log of the streams ends for the open transaction.
+    fn log_end(&self) -> SfResult<Option<u64>> {
+        Ok(self.ids.lock().map_err(|_| poisoned())?.log_end)
     }
 
     /// The id of the open transaction.
@@ -260,6 +273,7 @@ impl Transaction {
         {
             ids.last = Some(open);
             ids.mark = None;
+            ids.log_end = None;
         }
     }
 
@@ -883,8 +897,12 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.start_stream(stream, table, at)
     }
-    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows> {
-        self.inner.stream_rows(stream)
+    fn stream_rows(&self, stream: &ObjectKey, until: Option<u64>) -> SfResult<StreamRows> {
+        let until = until.or(self.txn.log_end()?);
+        self.inner.stream_rows(stream, until)
+    }
+    fn log_end(&self) -> SfResult<u64> {
+        self.inner.log_end()
     }
     fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
         self.at(table)?.logged_partitions(table)

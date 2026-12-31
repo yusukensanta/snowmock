@@ -482,7 +482,9 @@ fn a_cancelled_rollback_leaves_the_transaction_open() {
                     name: "S".into(),
                     signature: String::new(),
                 };
-                let StreamRows::Since(rows) = catalog.stream_rows(&stream).unwrap() else {
+                let StreamRows::Since { parts: rows, .. } =
+                    catalog.stream_rows(&stream, None).unwrap()
+                else {
                     panic!("{case}: no offset");
                 };
                 assert_eq!(rows.len(), kept * written, "{case}");

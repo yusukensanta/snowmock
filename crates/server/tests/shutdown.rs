@@ -314,7 +314,7 @@ fn logged(directory: &Path, name: &str) -> String {
         name: name.to_uppercase(),
         signature: String::new(),
     };
-    let StreamRows::Since(parts) = store.stream_rows(&key).unwrap() else {
+    let StreamRows::Since { parts, .. } = store.stream_rows(&key, None).unwrap() else {
         panic!("{name} can't be read");
     };
     let ids = parts.iter().map(|p| {

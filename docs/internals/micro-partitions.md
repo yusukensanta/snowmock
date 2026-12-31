@@ -57,7 +57,7 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 
 ## The log of added rows
 
-An append-only stream gives each row as it was added, also when the row was changed or removed since. The partitions that a table has now can't tell that, so a table with such a stream has a log ([ADR 0020](../adr/0020-append-only-streams-from-a-log.md)). Nothing reads it yet: a query of a stream is refused (#1562).
+An append-only stream gives each row as it was added, also when the row was changed or removed since. The partitions that a table has now can't tell that, so a table with such a stream has a log ([ADR 0020](../adr/0020-append-only-streams-from-a-log.md)). A query reads it; a statement that would consume a stream is still refused (#1562).
 
 - **What is logged**: the partitions with new rows only. Each write names them to the catalog (`Added`), which enters them in the commit that changes the table's list. `INSERT`, `INSERT OVERWRITE`, `INSERT ALL` and `COPY` name what they wrote, `UPDATE`, `DELETE` and `TRUNCATE` nothing. A `MERGE` writes the rows it inserts into partitions of their own, behind the others, and names those.
 - **Where**: `stream_sources` has the tables, `stream_rows` the entries and `stream_offsets` the streams (`sqlite/streams.rs`; the memory store has the same). An entry refers to the table's own file. It goes when no stream needs it, and the files stay, as all do.
@@ -66,7 +66,20 @@ An append-only stream gives each row as it was added, also when the row was chan
 - **A transaction's entries** are marked, and no stream has them until `settle_added` ends it. A server that starts settles those that a stopped one left open, since their rows are in the tables. It leaves those of a server that runs on the same directory alone, which it knows by a locked file `metadata.sqlite3.open-<number>` (`sqlite/server.rs`). A server makes that file with its first entry and can leave it when it ends. The lock goes with the process, so the file holds nothing then, and the next start deletes it. An older version doesn't look at it. Where the file can't be made or locked, the statement works and the server's log has a warning. The entries for a table without a stream are held in memory. They are written only when a stream is made on it before the transaction ends, or when another table is made at the same microsecond, because a held entry knows its table by that time. So most transactions write nothing here.
 - **`ADD COLUMN`** takes an id that the log doesn't have either: else a dropped column's values would show through the new one.
 
+- **Reading** (`streams.rs` in the service, recorded 2026-12-31): a stream is the partitions behind its offset, read as a table is, with the columns that the table has now. Behind them stand `METADATA$ACTION` (`INSERT`), `METADATA$ISUPDATE` (false) and `METADATA$ROW_ID`, which the scan makes (`stream_columns.rs`): the SHA-1 of the partition's path and the row's place in it, so a row has one id in every stream and at every read. `WHERE` prunes the partitions as those of a table.
+- **What reads one**: a `SELECT`, also through a view, a SQL function, a cursor or a variable's value, and its `EXPLAIN`. None of them moves the offset. Any other statement that reads one is `SNOWMOCK-0001`, whatever it would do with the rows, because Snowflake moves the offset then and the rows would come twice here.
+- **Errors**: `091901` when the table was dropped or replaced, with the name it had when the stream was made (`002037` around it through a view); `002025` when the table has a column with the name of one of the three; `095212` for a `SAMPLE` of a stream. A `SAMPLE` of a subquery, a view or a named query that reads one is `SNOWMOCK-0001`, and so is one of any named query when another one in the statement reads a stream; Snowflake fails with an internal error (`000603`).
+
 Transactions: see [there](transactions.md#how-snowmock-does-it), step 7.
+
+**Differences** from Snowflake, beyond what [the ADR](../adr/0020-append-only-streams-from-a-log.md) refuses:
+
+- While a temporary table hides the stream's table, the stream gives the rows of the permanent one. On Snowflake reading fails with `000707`.
+- A row that was added before the table got a `NOT NULL` column has NULL there. On Snowflake a query with an `ORDER BY` fails with `000603`.
+- A column whose type was narrowed can't be read while the stream has an older value that doesn't fit (`100046`). Snowflake gives the value as it was, and `000603` with an `ORDER BY`.
+- `CREATE VIEW` over a stream isn't checked: one whose table is gone, with a `SAMPLE`, or with a column that the stream doesn't have, is made and fails when it is read.
+- `091901` and `095212` have the place of the stream only in a query, and not in an `EXPLAIN`, a `SET`, a statement that writes or a view.
+- `METADATA$ISUPDATE` is reported as nullable, as every `BOOLEAN` column is here.
 
 ## Statements that change one table at once
 

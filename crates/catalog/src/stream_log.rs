@@ -74,6 +74,11 @@ pub enum StreamRows {
     /// An older version, which has no log, wrote to the table since the stream
     /// was made.
     Unlogged,
-    /// The partitions that were added since its offset, in their order.
-    Since(Vec<PartitionMeta>),
+    /// What was added since its offset.
+    Since {
+        /// The table's name now: database, schema, table.
+        table: [String; 3],
+        /// The partitions that were added, in their order.
+        parts: Vec<PartitionMeta>,
+    },
 }
