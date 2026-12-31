@@ -2272,6 +2272,52 @@ mod tests {
         }
     }
 
+    /// The same for the statements of #1456 whose clauses aren't all `KEY = value`
+    /// (recorded 2026-12-31).
+    #[test]
+    fn more_words_that_mean_nothing_are_a_syntax_error() {
+        for sql in [
+            "create authentication policy p comment = 'c' garbage",
+            "create backup policy p schedule = '60 minute' garbage",
+            "create contact c url = 'x' garbage",
+            "create git repository g origin = 'https://x' api_integration = i garbage",
+            "create database role r garbage",
+            "create database role if not exists d.r comment = 'c' garbage",
+            "create packages policy p language python garbage",
+            "create packages policy p language python, allowlist = ('a')",
+            "create backup policy p with retention lock, schedule = '1440 minute'",
+            "create backup policy p with tag (a = 'b'), schedule = '1440 minute'",
+            "alter user if exists u reset password garbage",
+            "alter user u abort all queries garbage",
+            "alter alert a modify condition exists (select 1) garbage",
+            "alter external table t add files ('a') garbage",
+            "alter external table t remove files ('a') garbage",
+        ] {
+            assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
+        }
+        for sql in [
+            "create authentication policy p authentication_methods = ('PASSWORD'), \
+             client_types = ('ALL'), mfa_policy = (allowed_methods = ('PASSKEY')) comment = 'c'",
+            "create backup policy p with tag (a = 'b') with retention lock \
+             schedule = '1440 minute' expire_after_days = 1",
+            "create backup policy p schedule = '1440 minute', comment = 'c'",
+            "create contact c email_distribution_list = 'a@example.com', comment = 'c'",
+            "create contact c users = ('u')",
+            "create git repository g origin = 'https://x' api_integration = i \
+             comment = 'c' with tag (a = 'b')",
+            "create database role d.r comment = 'c';",
+            "create packages policy p language python allowlist = ('numpy') blocklist = () \
+             additional_creation_blocklist = () comment = 'c'",
+            "alter user u reset password",
+            "alter user u abort all queries;",
+            "alter alert a modify condition exists (select 1)",
+            "alter external table t add files ('a', 'b')",
+            "alter external table t remove files ('a')",
+        ] {
+            assert!(compile(sql).is_ok(), "{sql}: {:?}", compile(sql));
+        }
+    }
+
     /// A tag is no property, also one with the name of one.
     #[test]
     fn unset_tag_unsets_no_property() {
@@ -2336,6 +2382,14 @@ mod tests {
                 "c",
             ),
             ("create stage s with tag (a = 'b') comment = 'd'", "d"),
+            (
+                "create packages policy p language python allowlist = ('a') comment = 'e'",
+                "e",
+            ),
+            (
+                "create backup policy p with retention lock comment = 'f'",
+                "f",
+            ),
         ] {
             let compiled = compile(sql).unwrap();
             let Compiled::CreateObject { comment: got, .. } = compiled else {

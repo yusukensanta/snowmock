@@ -1146,7 +1146,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let (mut properties, tag) = properties_and_tag(c, ty)?;
         let behind = crate::stream::comment(ty.name, c.clone(), &properties)?;
         if PROPERTIES_ONLY.contains(&ty.name) {
-            let behind = tags_and_properties(c.clone());
+            let behind = tags_and_properties(c.clone(), ty.name);
             properties.extend(behind.map_err(|error| without_string(ty.name, error))?);
         }
         if !modifiers.is_empty() {
@@ -1285,11 +1285,18 @@ fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, Stri
     Ok(read)
 }
 
-/// The types whose `CREATE` is properties and tags and no text of their own.
-const PROPERTIES_ONLY: [&str; 7] = [
+/// The types whose `CREATE` is properties, tags and a few clauses of fixed words, and
+/// no text of their own.
+const PROPERTIES_ONLY: [&str; 13] = [
+    "AUTHENTICATION POLICY",
+    "BACKUP POLICY",
+    "CONTACT",
+    "DATABASE ROLE",
     "FILE FORMAT",
+    "GIT REPOSITORY",
     "IMAGE REPOSITORY",
     "NETWORK RULE",
+    "PACKAGES POLICY",
     "PASSWORD POLICY",
     "SECRET",
     "SESSION POLICY",
@@ -1313,11 +1320,15 @@ fn without_string(ty: &str, error: SfError) -> SfError {
 }
 
 /// What can stand behind the properties of a [`PROPERTIES_ONLY`] object: tags,
-/// `COPY GRANTS` and more properties, which are returned. `001003` for anything else.
-fn tags_and_properties(mut c: Cursor<'_>) -> SfResult<BTreeMap<String, String>> {
+/// `COPY GRANTS`, the clauses of `ty` that are no `KEY = value`, and more properties,
+/// which are returned. `001003` for anything else.
+fn tags_and_properties(mut c: Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, String>> {
     let mut more = BTreeMap::new();
     while !matches!(c.peek(), None | Some(Token::SemiColon)) {
-        if c.eat(&["COPY", "GRANTS"]) {
+        if c.eat(&["COPY", "GRANTS"])
+            || (ty == "PACKAGES POLICY" && c.eat(&["LANGUAGE", "PYTHON"]))
+            || (ty == "BACKUP POLICY" && c.eat(&["WITH", "RETENTION", "LOCK"]))
+        {
             continue;
         }
         let with = c.eat(&["WITH"]);
@@ -1382,7 +1393,16 @@ fn no_trailing_words(mut c: Cursor<'_>, ty: &str) -> SfResult<()> {
         return alter_text::tags(c, true);
     }
     let has_properties = match ty {
-        "WAREHOUSE" if c.eat(&["ABORT", "ALL", "QUERIES"]) => &[][..],
+        "WAREHOUSE" | "USER" if c.eat(&["ABORT", "ALL", "QUERIES"]) => &[][..],
+        "USER" if c.eat(&["RESET", "PASSWORD"]) => &[],
+        "ALERT" if c.eat(&["MODIFY", "CONDITION", "EXISTS"]) => {
+            c.group_text()?;
+            &[]
+        }
+        "EXTERNAL TABLE" if c.eat(&["ADD", "FILES"]) || c.eat(&["REMOVE", "FILES"]) => {
+            c.group_text()?;
+            &[]
+        }
         "WAREHOUSE" if c.eat(&["RESUME"]) => {
             c.eat(&["IF", "SUSPENDED"]);
             &[]
