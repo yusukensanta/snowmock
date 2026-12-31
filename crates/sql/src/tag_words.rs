@@ -84,7 +84,7 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
 
 /// One value: a string, a number, a name of one part or more, or a list in
 /// brackets, which fails on Snowflake, but not as syntax.
-fn value(c: &mut Cursor<'_>) -> SfResult<()> {
+pub(crate) fn value(c: &mut Cursor<'_>) -> SfResult<()> {
     if c.peek() == Some(&Token::LParen) {
         c.group_text()?;
         return Ok(());
@@ -106,7 +106,13 @@ fn value(c: &mut Cursor<'_>) -> SfResult<()> {
     ) {
         return Err(c.unexpected());
     }
+    let identifier = c.word_at(0).as_deref() == Some("IDENTIFIER");
     c.next();
+    // `IDENTIFIER('…')` for a name.
+    if identifier && c.peek() == Some(&Token::LParen) {
+        c.group_text()?;
+        return Ok(());
+    }
     while name && c.peek() == Some(&Token::Period) {
         c.next();
         if !matches!(c.peek(), Some(Token::Word(_))) {
@@ -117,14 +123,14 @@ fn value(c: &mut Cursor<'_>) -> SfResult<()> {
     Ok(())
 }
 
-fn at_end(c: &Cursor<'_>) -> bool {
+pub(crate) fn at_end(c: &Cursor<'_>) -> bool {
     matches!(c.peek(), None | Some(Token::SemiColon))
 }
 
-fn is_property(c: &Cursor<'_>) -> bool {
+pub(crate) fn is_property(c: &Cursor<'_>) -> bool {
     is_property_at(c, 0)
 }
 
-fn is_property_at(c: &Cursor<'_>, at: usize) -> bool {
+pub(crate) fn is_property_at(c: &Cursor<'_>, at: usize) -> bool {
     matches!(c.peek_at(at), Some(Token::Word(_))) && c.peek_at(at + 1) == Some(&Token::Eq)
 }
