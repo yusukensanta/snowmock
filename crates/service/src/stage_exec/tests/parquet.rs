@@ -606,6 +606,55 @@ fn a_uuid_in_a_file_is_no_timestamp() {
     }
 }
 
+/// With `BINARY_AS_TEXT = FALSE` bytes of any size are no number and no time, as those of
+/// a `UUID` aren't: their hexadecimal digits are not read as one (recorded 2026-12-31,
+/// #1571).
+#[test]
+fn bytes_in_a_file_are_no_number() {
+    let f = Fixture::new();
+    f.run("create stage p file_format = (type = parquet)");
+    let column = Arc::new(BinaryArray::from_iter([Some(&[0x12_u8, 0x34][..]), None])) as ArrayRef;
+    f.put_bytes(
+        "PUT file:///u @p/types",
+        "t.parquet",
+        file(vec![("u", column)]),
+    );
+    for (ty, to) in [
+        ("number", "FIXED"),
+        ("float", "REAL"),
+        ("boolean", "BOOLEAN"),
+        ("date", "DATE"),
+        ("time", "TIME"),
+        ("timestamp_ntz", "TIMESTAMP_NTZ"),
+        ("timestamp_ltz", "TIMESTAMP_LTZ"),
+        ("timestamp_tz", "TIMESTAMP_TZ"),
+    ] {
+        let want = format!("100071 Failed to cast variant value \"1234\" to {to}");
+        assert_eq!(loaded(&f, "u", ty, "binary_as_text = false"), want, "{ty}");
+    }
+    for ty in ["binary", "varchar"] {
+        assert_eq!(
+            loaded(&f, "u", ty, "binary_as_text = false"),
+            "1234",
+            "{ty}"
+        );
+    }
+    // As a transformation picks it, with and without a cast.
+    f.run("create table one_number (n number)");
+    for select in ["$1:u", "$1:u::number"] {
+        let copy = format!(
+            "copy into one_number from (select {select} from @p/types) \
+             file_format = (type = parquet binary_as_text = false) force = true"
+        );
+        let error = f.run_bound(&copy, &[]).map(|_| ()).unwrap_err();
+        assert_eq!(
+            format!("{} {}", error.code, error.message),
+            "100071 Failed to cast variant value \"1234\" to FIXED",
+            "{select}"
+        );
+    }
+}
+
 /// How Snowflake reads 16 bytes in a struct isn't recorded, so they are text as other bytes are.
 #[test]
 fn sixteen_bytes_in_a_struct_stay_text() {

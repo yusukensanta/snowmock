@@ -139,7 +139,7 @@ impl Columns {
         if to == SfType::Uuid {
             return self.uuids(at, values);
         }
-        if let Some(texts) = self.refused_uuids(at, to) {
+        if let Some(texts) = self.refused_bytes(at, to) {
             return Ok(texts);
         }
         let timestamp = matches!(
@@ -200,9 +200,10 @@ impl Columns {
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
     }
 
-    /// The texts that a column of type `to` refuses, if the column at `at` has the bytes that a
-    /// `UUID` is unloaded as: their hexadecimal digits are no number (recorded 2026-12-31).
-    fn refused_uuids(&self, at: usize, to: SfType) -> Option<Vec<Option<String>>> {
+    /// The texts that a column of type `to` refuses, if the column at `at` has bytes, read with
+    /// `BINARY_AS_TEXT = FALSE` or of the form a `UUID` is unloaded as: their hexadecimal
+    /// digits are no number and no time (recorded 2026-12-31).
+    fn refused_bytes(&self, at: usize, to: SfType) -> Option<Vec<Option<String>>> {
         let target = match to {
             SfType::Binary { .. } => return None,
             SfType::Number { .. } => "FIXED",
@@ -210,7 +211,7 @@ impl Columns {
             to => variant_target(to)?,
         };
         let text = |v: &Option<String>| v.as_deref().map(|v| refused_text(v, target));
-        self.plain_uuids[at].then(|| self.values[at].iter().map(text).collect())
+        (self.bytes[at] || self.plain_uuids[at]).then(|| self.values[at].iter().map(text).collect())
     }
 
     /// `values`, those of the column at `at`, for a `UUID` column (recorded 2026-12-31).
