@@ -394,6 +394,29 @@ impl FunctionCall {
     }
 
     /// Whether an argument has a name in it, which can be a column.
+    /// Whether an argument has a column by its place, `$1` or `t.$1`, which is one
+    /// of the statement around the function.
+    pub(crate) fn has_places(&self) -> bool {
+        self.args.iter().any(|(_, arg)| {
+            visit_expressions(arg, |e| {
+                let place = |id: &sqlparser::ast::Ident| crate::staged::number(&id.value).is_some();
+                let found = match e {
+                    Expr::Value(v) => matches!(&v.value, Value::Placeholder(p)
+                        if crate::staged::number(p).is_some()),
+                    Expr::Identifier(id) => place(id),
+                    Expr::CompoundIdentifier(ids) => ids.last().is_some_and(place),
+                    _ => false,
+                };
+                if found {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break()
+        })
+    }
+
     fn has_names(&self) -> bool {
         self.args.iter().any(|(_, arg)| {
             visit_expressions(arg, |e| match e {

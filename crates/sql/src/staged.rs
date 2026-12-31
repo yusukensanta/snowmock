@@ -24,6 +24,7 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::Span;
 
+use crate::calls::FunctionCall;
 use crate::ctes::Ctes;
 use crate::names::{ObjName, canon};
 use crate::query::{
@@ -1745,6 +1746,39 @@ impl SqlQuery {
     #[must_use]
     pub fn reads_staged(&self) -> bool {
         reads(&self.query) || self.places || self.quoted_places
+    }
+
+    /// The query with each `$n` of its own made the column that it names, before
+    /// the body of a function is put around an argument that has one, where it
+    /// would name a column of the body's tables (#1476). `None` where no call has
+    /// such an argument, for a query that reads staged files, and where not every
+    /// place can be told yet, as with a source whose columns come with the
+    /// bodies: the query is left as it is then.
+    ///
+    /// # Errors
+    /// Those of [`Self::with_staged`] for a place that names no column or several.
+    pub fn with_argument_places(
+        &self,
+        resolve: &dyn Fn(&ObjName) -> ObjName,
+        columns: &ColumnsOf<'_>,
+    ) -> SfResult<Option<Self>> {
+        if !(self.places || self.quoted_places)
+            || reads(&self.query)
+            || !self.function_calls().iter().any(FunctionCall::has_places)
+        {
+            return Ok(None);
+        }
+        let mut query = match self.with_staged(resolve, columns) {
+            Ok((query, _)) => query,
+            Err(e) if e.code.starts_with("SNOWMOCK") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if has_places(&query.query) || has_quoted_places(&query.query) {
+            return Ok(None);
+        }
+        query.places = false;
+        query.quoted_places = false;
+        Ok(Some(query))
     }
 
     /// The query with every column of staged files named and qualified, and
