@@ -154,8 +154,7 @@ fn a_values_list_takes_no_call_that_gives_new_values() {
     assert!(error("select * from v").starts_with("002037 "));
 }
 
-/// What Snowflake folds to something else runs, and more calls are refused (#1585, recorded
-/// 2026-12-31).
+/// What Snowflake folds away before it looks runs (#1585, recorded 2026-12-31).
 #[test]
 fn a_values_list_looks_at_what_folding_leaves() {
     let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
@@ -171,85 +170,200 @@ fn a_values_list_looks_at_what_folding_leaves() {
         Ok(_) => String::new(),
         Err(e) => e.error.code,
     };
-    for cell in [
-        "length(null)",
-        "length(cast(null as varchar))",
-        "length('a' || null)",
-        "sqrt(null)",
-        "round(null)",
-        "round(5)",
-        "round(1 + 1)",
-        "ceil(5)",
-        "ceil(-5)",
-        "ceil(5.0)",
-        "trunc(5)",
-        "floor(1.5)",
-        "ceil(null, 1)",
-        "power(null, 2)",
-        "datediff(day, null, current_date)",
-        "trunc(current_date, 'month')",
-        "iff(false, length('a'), 1)",
-        "coalesce(1, length('a'))",
-        "nvl(1, length('a'))",
-        "case when false then replace('a', 'a', 'b') else 'x' end",
-        "null + length('a')",
-        "false and length('a') > 0",
-        "null ilike 'a'",
-        "'abc' like 'a%'",
-        "bitor(6, 3)",
-        "pi()",
-        "to_char(current_date, 'YYYY')",
-        "round(null::float)",
-        "sin(abs(null))",
-        "length(upper(null))",
-        "sqrt(nullif(1, 1))",
-        "coalesce(current_date, dayname(current_date))",
-        "coalesce(1 + 1, length('a'))",
-        "1 = 0 and length('a') > 0",
-        "true or length('a') > 0",
-    ] {
+    for cell in FOLDED {
         assert_eq!(
             code(&format!("select * from values ({cell})")),
             "",
             "{cell}"
         );
     }
-    for cell in [
-        "coalesce(null, length('a'))",
-        "case when length('a') > 0 then 1 end",
-        "ceil(12.345)",
-        "ceil(5, 1)",
-        "floor(12.345, 1)",
-        "trunc(12.345)",
-        "trunc('5')",
-        "round(-1.25)",
-        "round(1.5::float)",
-        "power(2, 0)",
-        "sign(5)",
-        "length('')",
-        "replace(null, 'a', 'b')",
-        "rpad(null, 3)",
-        "hash(null)",
-        "booland(null, 1)",
-        "date_from_parts(null, 1, 1)",
-        "null rlike 'a'",
-        "'abc' regexp 'a.*'",
-        "'abc' ilike 'A%'",
-        "'abc' not ilike 'a%'",
-        "position('b' in 'abc')",
-        "charindex('b', null)",
-        "reverse(12)",
-        "bitand(6, 3)",
-        "bit_shiftleft(1, 3)",
-        "dayname('2026-03-15'::date)",
-        "hex_encode('abc')",
-        "zeroifnull(length('a'))",
-        "(select max(sign(b)) from (select 1 b))",
-    ] {
+    for cell in LEFT_OVER {
         let got = code(&format!("select * from values ({cell})"));
         assert_eq!(got, "002014", "{cell}");
     }
 }
+
+const FOLDED: &[&str] = &[
+    "length(null)",
+    "length(cast(null as varchar))",
+    "length('a' || null)",
+    "sqrt(null)",
+    "round(null)",
+    "round(5)",
+    "round(1 + 1)",
+    "round(1.0)",
+    "round(-5)",
+    "round(null::float)",
+    "round(null, 1)",
+    "datediff(day, null, current_date)",
+    "lpad(null, 3)",
+    "length(upper(null))",
+    "sqrt(abs(null))",
+    "(select length(null))",
+    "iff(false, length('a'), 1)",
+    "iff(true, 1, length('a'))",
+    "iff(null, length('a'), 2)",
+    "case when false then replace('a', 'a', 'b') else 'x' end",
+    "case when true then 1 when length('a') > 0 then 2 end",
+    "case when true then 1 else length('a') end",
+    "coalesce(1, length('a'))",
+    "coalesce(1 + 1, length('a'))",
+    "nvl(1, length('a'))",
+    "nvl2(null, length('a'), 2)",
+    "nvl2(1, 2, length('a'))",
+    "null + length('a')",
+    "length('a') || null",
+    "length('a') = null",
+    "length('a') in (null)",
+    "null in (length('a'))",
+    "greatest(null, length('a'))",
+    "least(length('a'), null)",
+    "concat(null, replace('a', 'a', 'b'))",
+    "nullif(null, length('a'))",
+    "substr(null, length('a'))",
+    "substr('abc', null, length('a'))",
+    "false and length('a') > 0",
+    "true or length('a') > 0",
+];
+
+const LEFT_OVER: &[&str] = &[
+    "length('')",
+    "coalesce(null, length('a'))",
+    "nvl(null, length('a'))",
+    "coalesce(length('a'), 1)",
+    "iff(true, length('a'), 2)",
+    "iff(false, 1, length('a'))",
+    "case when true then length('a') end",
+    "case when false then 1 else length('a') end",
+    "case when length('a') > 0 then 1 end",
+    "length('a') is null",
+    "not (length('a') > 0)",
+    "length('a') between null and 1",
+    "equal_null(null, length('a'))",
+    "upper(replace(null, 'a', 'b'))",
+    "round(-1.25)",
+    "round(1.5::float)",
+    "round(5, 0)",
+    "replace(null, 'a', 'b')",
+    "md5(null)",
+    "hash(null)",
+];
+
+/// The wider record of what is refused and what runs (#1585, recorded 2026-12-31).
+#[test]
+fn a_values_list_takes_no_more_calls_that_were_recorded() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_700_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("values".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let code = |sql: &str| match svc.execute(&token, sql) {
+        Ok(_) => String::new(),
+        Err(e) => e.error.code,
+    };
+    for cell in RUNS_AS_RECORDED {
+        assert_eq!(
+            code(&format!("select * from values ({cell})")),
+            "",
+            "{cell}"
+        );
+    }
+    for cell in REFUSED_AS_RECORDED {
+        let got = code(&format!("select * from values ({cell})"));
+        assert_eq!(got, "002014", "{cell}");
+    }
+}
+
+const RUNS_AS_RECORDED: &[&str] = &[
+    "length(null)",
+    "length(cast(null as varchar))",
+    "length('a' || null)",
+    "sqrt(null)",
+    "round(null)",
+    "round(5)",
+    "round(1 + 1)",
+    "ceil(5)",
+    "ceil(-5)",
+    "ceil(5.0)",
+    "trunc(5)",
+    "floor(1.5)",
+    "ceil(null, 1)",
+    "power(null, 2)",
+    "datediff(day, null, current_date)",
+    "trunc(current_date, 'month')",
+    "iff(false, length('a'), 1)",
+    "coalesce(1, length('a'))",
+    "nvl(1, length('a'))",
+    "case when false then replace('a', 'a', 'b') else 'x' end",
+    "null + length('a')",
+    "false and length('a') > 0",
+    "null ilike 'a'",
+    "'abc' like 'a%'",
+    "bitor(6, 3)",
+    "pi()",
+    "to_char(current_date, 'YYYY')",
+    "round(null::float)",
+    "sin(abs(null))",
+    "length(upper(null))",
+    "sqrt(nullif(1, 1))",
+    "coalesce(current_date, dayname(current_date))",
+    "coalesce(1 + 1, length('a'))",
+    "1 = 0 and length('a') > 0",
+    "true or length('a') > 0",
+    "null not ilike 'a'",
+    "'a' not ilike null",
+    "length(case when false then 'a' end)",
+    "sqrt(nullifzero(0))",
+    "sqrt(decode(1, 2, 3))",
+    "power(null, exp(1))",
+    "bitand(null, ascii('a'))",
+    "lpad(null, length('a'))",
+    "greatest(null::int, length('a'))",
+    "greatest(abs(null), length('a'))",
+    "concat(null::varchar, chr(65))",
+    "least(nullif(1, 1), ascii('a'))",
+];
+
+const REFUSED_AS_RECORDED: &[&str] = &[
+    "coalesce(null, length('a'))",
+    "case when length('a') > 0 then 1 end",
+    "ceil(12.345)",
+    "ceil(5, 1)",
+    "floor(12.345, 1)",
+    "trunc(12.345)",
+    "trunc('5')",
+    "round(-1.25)",
+    "round(1.5::float)",
+    "power(2, 0)",
+    "sign(5)",
+    "length('')",
+    "replace(null, 'a', 'b')",
+    "rpad(null, 3)",
+    "hash(null)",
+    "booland(null, 1)",
+    "date_from_parts(null, 1, 1)",
+    "null rlike 'a'",
+    "'abc' regexp 'a.*'",
+    "'abc' ilike 'A%'",
+    "'abc' not ilike 'a%'",
+    "position('b' in 'abc')",
+    "charindex('b', null)",
+    "reverse(12)",
+    "bitand(6, 3)",
+    "bit_shiftleft(1, 3)",
+    "dayname('2026-03-15'::date)",
+    "hex_encode('abc')",
+    "zeroifnull(length('a'))",
+    "(select max(sign(b)) from (select 1 b))",
+    "5 in (null, length('a'))",
+    "nvl2(1, length('a'), 1)",
+    "null not rlike 'a'",
+    "1 in (null::int, length('a'))",
+];
 
 /// Statements with the call that the message of `002014` shows; empty where it shows
 /// another text than Snowflake.

@@ -3,14 +3,15 @@
 //! Snowflake folds the constants of a cell first and then looks at what is left, so
 //! `LENGTH('a')` is refused and `LENGTH(NULL)`, `ROUND(5)` and `IFF(FALSE, LENGTH('a'), 1)`
 //! run. Only what was recorded is refused (2026-12-31, #1585): where it isn't clear what
-//! Snowflake folds, as in the branches of a condition, the statement runs.
+//! Snowflake folds, the statement runs.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use snowmock_core::SfError;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, ObjectName, ObjectNamePart, UnaryOperator, Value, Visitor,
+    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, UnaryOperator, Value, Visitor,
 };
 
 use crate::walk::Visit;
@@ -157,7 +158,7 @@ pub(crate) fn check(values: &impl Visit) -> ControlFlow<SfError> {
 #[derive(Default)]
 struct Refuse {
     /// Expressions that Snowflake may fold away: only a generator is refused in them.
-    folded: Vec<*const Expr>,
+    folded: HashSet<*const Expr>,
     /// How many of those the walk is in.
     inside: usize,
 }
@@ -219,7 +220,11 @@ fn may_be_null(expr: &Expr) -> bool {
     let found = crate::walk::visit_expressions(expr, |e| {
         let null = match e {
             Expr::Value(v) => v.value == Value::Null,
-            Expr::Function(f) => name_of(f).as_deref() == Some("NULLIF"),
+            Expr::Case { else_result, .. } => else_result.is_none(),
+            Expr::Function(f) => name_of(f).is_some_and(|name| {
+                matches!(name.as_str(), "DECODE" | "NULLIF" | "NULLIFZERO")
+                    || name.starts_with("TRY_")
+            }),
             _ => false,
         };
         if null {
@@ -231,16 +236,74 @@ fn may_be_null(expr: &Expr) -> bool {
     found.is_break()
 }
 
-/// The parts of `expr` that Snowflake may fold away.
+/// Whether a function with this argument may be folded to `NULL` with all it holds. Not for
+/// a call that is refused with a `NULL` of its own.
+fn folds_a_call(arg: &Expr) -> bool {
+    let refused = crate::walk::visit_expressions(arg, |e| match e {
+        Expr::Function(f)
+            if name_of(f).is_some_and(|name| WITH_NULL_TOO.contains(&name.as_str())) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    may_be_null(arg) && !refused.is_break()
+}
+
+fn is_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(v) if v.value != Value::Null)
+}
+
+fn is_written_null(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(v) if v.value == Value::Null)
+}
+
+/// The value of a condition that is written as `TRUE`, `FALSE` or `NULL`; a `NULL` takes
+/// the other branch.
+fn written(condition: &Expr) -> Option<bool> {
+    match condition {
+        Expr::Nested(e) => written(e),
+        Expr::Value(v) => match v.value {
+            Value::Boolean(b) => Some(b),
+            Value::Null => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The parts of `expr` that Snowflake folds away, or may.
 fn maybe_folded(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::Case {
+            operand,
             conditions,
             else_result,
             ..
         } => {
-            let results = conditions.iter().map(|when| &when.result);
-            results.chain(else_result.as_deref()).collect()
+            let mut folded = Vec::new();
+            // Whether an earlier `WHEN TRUE` has taken the rows.
+            let mut taken = false;
+            // Whether every earlier condition is written as not true.
+            let mut none = true;
+            for when in conditions {
+                let condition = operand
+                    .is_none()
+                    .then(|| written(&when.condition))
+                    .flatten();
+                if taken {
+                    folded.push(&when.condition);
+                }
+                if taken || condition != Some(true) || !none {
+                    folded.push(&when.result);
+                }
+                taken |= none && condition == Some(true);
+                none &= condition == Some(false);
+            }
+            if !none {
+                folded.extend(else_result.as_deref());
+            }
+            folded
         }
         Expr::BinaryOp {
             left,
@@ -250,17 +313,52 @@ fn maybe_folded(expr: &Expr) -> Vec<&Expr> {
         Expr::BinaryOp { left, right, .. } if may_be_null(left) || may_be_null(right) => {
             vec![left, right]
         }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            ..
+        } if may_be_null(expr) || list.iter().all(is_written_null) => {
+            std::iter::once(&**expr).chain(list).collect()
+        }
         Expr::Function(f) => {
             let args = arguments(f);
             match name_of(f).as_deref() {
-                Some("IFF" | "NVL2" | "DECODE") => args.into_iter().skip(1).collect(),
+                Some("IFF") => match args.first().and_then(|c| written(c)) {
+                    Some(true) => args.into_iter().skip(2).collect(),
+                    Some(false) => args.into_iter().skip(1).take(1).collect(),
+                    None => args.into_iter().skip(1).collect(),
+                },
+                Some("NVL2") => match args.first().copied() {
+                    Some(value) if is_written_null(value) => {
+                        args.into_iter().skip(1).take(1).collect()
+                    }
+                    Some(value) if is_literal(value) => args.into_iter().skip(2).collect(),
+                    _ => args.into_iter().skip(1).collect(),
+                },
+                Some("DECODE") => args.into_iter().skip(1).collect(),
                 // Only what follows a written `NULL` is sure to be looked at.
                 Some("COALESCE" | "NVL" | "IFNULL") => {
-                    let null = |a: &&Expr| matches!(a, Expr::Value(v) if v.value == Value::Null);
-                    let looked = args.iter().take_while(|a| null(a)).count() + 1;
+                    let looked = args.iter().take_while(|a| is_written_null(a)).count() + 1;
                     args.into_iter().skip(looked).collect()
                 }
+                // These look at a `NULL` themselves.
+                Some("EQUAL_NULL") => Vec::new(),
+                _ if args.iter().any(|a| folds_a_call(a)) => args,
                 _ => Vec::new(),
+            }
+        }
+        // The parser reads these as their own kind.
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let args = [Some(expr), substring_from.as_ref(), substring_for.as_ref()];
+            if args.iter().flatten().any(|a| folds_a_call(a)) {
+                args.into_iter().flatten().map(|a| &**a).collect()
+            } else {
+                Vec::new()
             }
         }
         _ => Vec::new(),
@@ -343,9 +441,8 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
             expr: value,
             pattern,
             any: false,
-            negated,
             ..
-        } => *negated || (!may_be_null(value) && !may_be_null(pattern)),
+        } => !may_be_null(value) && !may_be_null(pattern),
         _ => false,
     };
     no.then(|| expr.to_string())
