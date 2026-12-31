@@ -44,19 +44,26 @@ pub(crate) const KEEP: &str = "snowmock_resample_keep";
 const MONDAY: i128 = -3;
 
 pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
-    [Kind::Steps, Kind::Value, Kind::Keep, Kind::Bucket]
-        .into_iter()
-        .map(|kind| {
-            let arguments = match kind {
-                Kind::Steps => 7,
-                Kind::Bucket => 3,
-                Kind::Value | Kind::Keep => 2,
-            };
-            ScalarUDF::from(Resample {
-                kind,
-                signature: Signature::any(arguments, Volatility::Immutable),
-            })
+    [
+        Kind::Steps,
+        Kind::Value,
+        Kind::Keep,
+        Kind::Bucket,
+        Kind::Anchor,
+    ]
+    .into_iter()
+    .map(|kind| {
+        let arguments = match kind {
+            Kind::Steps => 7,
+            Kind::Bucket => 3,
+            Kind::Value | Kind::Keep => 2,
+            Kind::Anchor => 1,
+        };
+        ScalarUDF::from(Resample {
+            kind,
+            signature: Signature::any(arguments, Volatility::Immutable),
         })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,6 +76,9 @@ enum Kind {
     Keep,
     /// The step that the row belongs to.
     Bucket,
+    /// A `FLOAT`, of which the smallest is where the partitions step from, and
+    /// NULL for any other value, whose steps need none.
+    Anchor,
 }
 
 /// The points that an increment makes, at the places `k`.
@@ -181,6 +191,12 @@ struct Floats {
     within: Option<(f64, f64)>,
 }
 
+fn unsupported() -> DataFusionError {
+    sf(SfError::not_supported(
+        "RESAMPLE over a FLOAT that is NaN, infinite or past 2^53 steps",
+    ))
+}
+
 /// A multiple of the step, cut toward zero.
 fn float_step_of(step: f64, v: f64) -> f64 {
     (v / step).trunc() * step
@@ -191,11 +207,6 @@ impl Floats {
         // Beyond it not every whole number is a FLOAT.
         const EXACT: f64 = 9_007_199_254_740_992.0;
         let within = |v: f64| (v / step).abs() < EXACT;
-        let unsupported = || {
-            sf(SfError::not_supported(
-                "RESAMPLE over a FLOAT that is NaN, infinite or past 2^53 steps",
-            ))
-        };
         if !within(lowest) || !within(highest) || !anchor.is_none_or(within) {
             return Err(unsupported());
         }
@@ -226,8 +237,12 @@ impl Floats {
     ) -> Result<()> {
         // Where to look from: behind `v`, or for the first row where its
         // partition starts, one place early for what rounding does.
+        if !(v / self.step).is_finite() {
+            return Err(unsupported());
+        }
         let from = match (first, self.within) {
-            (false, _) => v,
+            (false, Some((low, _))) => v.max(low),
+            (false, None) => v,
             (true, Some((low, _))) => low,
             (true, None) => self.start,
         };
@@ -529,6 +544,7 @@ impl ScalarUDFImpl for Resample {
             Kind::Value => VALUE,
             Kind::Keep => KEEP,
             Kind::Bucket => "snowmock_resample_bucket",
+            Kind::Anchor => "snowmock_resample_anchor",
         }
     }
 
@@ -544,6 +560,9 @@ impl ScalarUDFImpl for Resample {
         let Some(column) = args.arg_fields.first() else {
             return internal_err!("{} without arguments", self.name());
         };
+        if self.kind == Kind::Anchor {
+            return Ok(Arc::new(Field::new(self.name(), DataType::Float64, true)));
+        }
         if self.kind != Kind::Steps {
             // The column as it is, which can be NULL now.
             let field = column.as_ref().clone().with_nullable(true);
@@ -574,6 +593,13 @@ impl ScalarUDFImpl for Resample {
         };
         let value = next_array()?;
         let out = match self.kind {
+            Kind::Anchor => {
+                if value.data_type().is_floating() {
+                    Arc::new(floats(&value)?)
+                } else {
+                    new_null_array(&DataType::Float64, rows)
+                }
+            }
             Kind::Value | Kind::Keep => {
                 let gap = next_array()?;
                 let added = arrow::compute::is_not_null(&gap)?;
@@ -676,7 +702,9 @@ fn steps(value: &ArrayRef, around: [&ArrayRef; 5], increment: &str) -> Result<Ar
                 let start = out.len();
                 out.push(None);
                 if let Some(v) = v {
-                    let anchor = anchor.as_ref().map(|a| a.value(row));
+                    let anchor = anchor
+                        .as_ref()
+                        .and_then(|a| a.is_valid(row).then(|| a.value(row)));
                     let points = Floats::new(step, lowest.value(row), highest.value(row), anchor)?;
                     let next = next.is_valid(row).then(|| next.value(row));
                     let most = MOST_ADDED + row + 1;

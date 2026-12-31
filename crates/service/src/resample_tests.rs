@@ -725,3 +725,66 @@ fn partitions_of_a_float_share_their_steps() {
         assert_eq!(got, rows, "{values}");
     }
 }
+
+/// Steps of whole numbers and of the calendar are the same from any anchor, as
+/// Snowflake's answers for these are.
+#[test]
+fn partitions_of_whole_steps_need_no_anchor() {
+    let s = session(&[]);
+    check(
+        &s,
+        "select k || ' ' || a::varchar || iff(g, '+', '') r from (select column1::number(10,2) a, \
+         column2 k from values (-5.00, 1), (-4.00, 1), (0.10, 2), (7.00, 3), (11.00, 3)) \
+         resample (using a increment by 3 partition by k metadata_columns is_generated() g) as x \
+         order by x.k, x.a",
+        "R",
+        &[
+            "1 -5.00", "1 -4.00", "1 -3.00+", "2 0.00+", "2 0.10", "3 6.00+", "3 7.00", "3 9.00+",
+            "3 11.00",
+        ],
+    );
+    check(
+        &s,
+        "select k || ' ' || d::varchar || iff(g, '+', '') r from (select column1::date d, \
+         column2 k from values ('2024-01-04', 1), ('2024-01-08', 1), ('2024-03-01', 2), \
+         ('2024-03-12', 2)) resample (using d increment by interval '5 day' partition by k \
+         metadata_columns is_generated() g) as x order by x.k, x.d",
+        "R",
+        &[
+            "1 2024-01-03+",
+            "1 2024-01-04",
+            "1 2024-01-08",
+            "2 2024-02-27+",
+            "2 2024-03-01",
+            "2 2024-03-03+",
+            "2 2024-03-08+",
+            "2 2024-03-12",
+        ],
+    );
+}
+
+#[test]
+fn a_direct_call_with_any_value_ends() {
+    let s = session(&[]);
+    // Far below its partition: it starts where that does, and is stopped there.
+    errors(
+        &s,
+        &[(
+            "select count(*) from (select 1 x) where snowmock_resample((-8e15)::float, \
+             0::float, null::float, 8.9e15::float, 9e15::float, 0::float, 'N1') is not null",
+            "SNOWMOCK-0002",
+            "54000",
+            "a RESAMPLE that adds more than 1000000 rows at once",
+        )],
+    );
+    errors(
+        &s,
+        &[(
+            "select snowmock_resample('nan'::float, 0::float, null::float, 0::float, 1::float, \
+             null, 'N1')",
+            "SNOWMOCK-0001",
+            "0A000",
+            "past 2^53 steps is not supported by snowmock yet",
+        )],
+    );
+}

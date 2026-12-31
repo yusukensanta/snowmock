@@ -656,16 +656,11 @@ fn stepped(
         items.push(window);
     }
     if !partitions.is_empty() {
-        let mut anchor = template(&format!(
-            "SELECT first_value(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{ANCHOR}\""
-        ))?;
-        let SetExpr::Select(select) = anchor.body.as_mut() else {
-            return Err(unnesting());
-        };
-        for mut item in select.projection.drain(..) {
-            over(&mut item, &value, &[]);
-            items.push(item);
-        }
+        let mut anchor = call_of("SELECT snowmock_resample_anchor(1)")?;
+        set_arguments(&mut anchor, vec![value.clone()]);
+        let mut lowest = call_of("SELECT min(1) OVER ()")?;
+        set_arguments(&mut lowest, vec![Expr::Function(anchor)]);
+        items.push(item(Expr::Function(lowest), ANCHOR));
     }
     neighbours.projection = items;
     Ok(query)
