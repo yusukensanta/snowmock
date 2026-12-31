@@ -739,6 +739,30 @@ fn a_parquet_file_has_the_bytes() {
             assert_eq!(s.shown(read), format!("2|{want}"), "{ty}{option}");
         }
     }
+    // Its digits are those of a number, and a file can have others.
+    s.shown("copy into @st/z/ from (select '00000000-0000-0000-0000-000000001e05'::uuid id) file_format = (type = parquet) header = true");
+    for (ty, name) in [
+        ("number", "FIXED"),
+        ("float", "REAL"),
+        ("boolean", "BOOLEAN"),
+        ("date", "DATE"),
+        ("time", "TIME"),
+        ("timestamp_ntz", "TIMESTAMP_NTZ"),
+        ("timestamp_ltz", "TIMESTAMP_LTZ"),
+        ("timestamp_tz", "TIMESTAMP_TZ"),
+        ("object", "OBJECT"),
+    ] {
+        s.shown(&format!("create or replace table back (id {ty})"));
+        let want = format!(
+            "100071 22000 Failed to cast variant value \"00000000000000000000000000001E05\" to {name}"
+        );
+        for copy in [
+            "copy into back from @st/z file_format = (type = parquet) match_by_column_name = case_insensitive",
+            "copy into back from (select $1:ID from @st/z) file_format = (type = parquet)",
+        ] {
+            assert_eq!(s.shown(copy), want, "{ty}: {copy}");
+        }
+    }
     for item in ["$1:ID", "$1:ID::uuid"] {
         s.shown(&format!("copy into u from (select {item}, $1:N from @st/a) file_format = (type = parquet) force = true"));
     }
@@ -747,7 +771,7 @@ fn a_parquet_file_has_the_bytes() {
         ("copy into u from @st/hex file_format = (type = parquet) match_by_column_name = case_insensitive", &bad(HEX)),
         ("copy into u from @st/empty file_format = (type = parquet) match_by_column_name = case_insensitive", &bad("")),
     ]);
-    s.shown("copy into @st/k/ from (select 5 i, 1.5 d, true b, '2020-01-01'::date a, '2020-01-01'::timestamp_ntz t, 'abcdefghijklmnop' s) file_format = (type = parquet) header = true");
+    s.shown("copy into @st/k/ from (select 5 i, 1.5 d, true b, '2020-01-01'::date a, '2020-01-01'::timestamp_ntz t, 'abcdefghijklmnop' s, 'x\"y' q) file_format = (type = parquet) header = true");
     for (column, shown) in [
         ("I", "5"),
         ("D", "1.5"),
@@ -755,6 +779,7 @@ fn a_parquet_file_has_the_bytes() {
         ("A", "\"2020-01-01\""),
         ("T", "\"2020-01-01 00:00:00.000\""),
         ("S", "\"abcdefghijklmnop\""),
+        ("Q", "\"x\\\"y\""),
     ] {
         let sql = format!(
             "copy into u (id) from (select $1:{column} from @st/k) file_format = (type = parquet use_logical_type = true)"

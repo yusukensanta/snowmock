@@ -982,6 +982,8 @@ pub struct Columns {
     moments: Vec<Vec<ArrayRef>>,
     /// For each name, whether its values are bytes, written as hexadecimal.
     bytes: Vec<bool>,
+    /// For each name, whether it is as a `UUID` is unloaded ([`is_plain_uuid`]).
+    plain_uuids: Vec<bool>,
     /// For each name, its type in the file.
     types: Vec<DataType>,
 }
@@ -1061,10 +1063,15 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
     })
 }
 
+/// Whether a file's column of the type `ty` is of the bytes that a `UUID` is unloaded as.
+fn is_plain_uuid(ty: &DataType) -> bool {
+    *ty == DataType::FixedSizeBinary(16)
+}
+
 /// Whether bytes of the type `ty` are text for a file format with this `BINARY_AS_TEXT`. Those
-/// that a `UUID` is unloaded as never are (recorded 2026-12-31).
+/// of a `UUID` never are (recorded 2026-12-31).
 fn reads_text(ty: &DataType, binary_as_text: bool) -> bool {
-    binary_as_text && *ty != DataType::FixedSizeBinary(16)
+    binary_as_text && !is_plain_uuid(ty)
 }
 
 /// One Arrow column as text values. `binary_as_text` reads bytes without a
@@ -1208,6 +1215,7 @@ pub fn parquet(
             rows: 0,
             moments: Vec::new(),
             bytes: Vec::new(),
+            plain_uuids: Vec::new(),
             types: Vec::new(),
         });
     };
@@ -1223,6 +1231,8 @@ pub fn parquet(
             (fixed || f.data_type().is_bytes()) && !reads_text(f.data_type(), binary_as_text)
         })
         .collect();
+    let fields = schema.fields().iter();
+    let plain_uuids = fields.map(|f| is_plain_uuid(f.data_type())).collect();
     let types = schema
         .fields()
         .iter()
@@ -1250,6 +1260,7 @@ pub fn parquet(
         rows,
         moments,
         bytes,
+        plain_uuids,
         types,
     })
 }

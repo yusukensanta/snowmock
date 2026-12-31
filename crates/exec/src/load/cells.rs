@@ -12,6 +12,7 @@ use crate::instants::{self, is_ntz_or_ltz, is_temporal, ntz_type};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::sized::Encoding;
 use crate::typing::IsBytes;
+use crate::variant::json::Json;
 use crate::{as_text, detect, format_funcs, ltz, uuid_type};
 
 /// How `COPY` converts the values of a Parquet file.
@@ -138,6 +139,9 @@ impl Columns {
         if to == SfType::Uuid {
             return self.uuids(at, values);
         }
+        if let Some(texts) = self.refused_uuids(at, to) {
+            return Ok(texts);
+        }
         let timestamp = matches!(
             to,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -196,6 +200,19 @@ impl Columns {
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
     }
 
+    /// The texts that a column of type `to` refuses, if the column at `at` has the bytes that a
+    /// `UUID` is unloaded as: their hexadecimal digits are no number (recorded 2026-12-31).
+    fn refused_uuids(&self, at: usize, to: SfType) -> Option<Vec<Option<String>>> {
+        let target = match to {
+            SfType::Binary { .. } => return None,
+            SfType::Number { .. } => "FIXED",
+            SfType::Float => "REAL",
+            to => variant_target(to)?,
+        };
+        let text = |v: &Option<String>| v.as_deref().map(|v| refused_text(v, target));
+        self.plain_uuids[at].then(|| self.values[at].iter().map(text).collect())
+    }
+
     /// `values`, those of the column at `at`, for a `UUID` column (recorded 2026-12-31).
     fn uuids(&self, at: usize, values: &[Option<String>]) -> SfResult<Vec<Option<String>>> {
         let from = &self.types[at];
@@ -217,7 +234,7 @@ impl Columns {
         }
         let checked = |text: &String| match uuid_type::parse(text) {
             Some(_) => text.clone(),
-            None => format!("{REFUSED}\"{text}\"\u{2}UUID\u{2}"),
+            None => refused_text(text, "UUID"),
         };
         Ok(values.iter().map(|v| v.as_ref().map(checked)).collect())
     }
@@ -425,6 +442,12 @@ fn refused(from: &DataType, values: &[Option<String>], target: &str) -> Vec<Opti
         format!("{REFUSED}{quote}{text}{quote}\u{2}{target}\u{2}")
     };
     values.iter().map(|v| v.as_ref().map(shown)).collect()
+}
+
+/// As [`refused`], for a string.
+fn refused_text(text: &str, target: &str) -> String {
+    let shown = Json::String(text.to_string()).compact();
+    format!("{REFUSED}{shown}\u{2}{target}\u{2}")
 }
 
 /// A decimal's text without the zeros at its end.
