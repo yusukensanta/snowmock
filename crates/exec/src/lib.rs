@@ -78,6 +78,7 @@ mod guarded_filter;
 mod hash;
 mod held;
 mod hidden_aliases;
+mod hidden_checks;
 mod higher_order;
 mod iff;
 mod in_names;
@@ -1632,6 +1633,7 @@ async fn plan_marking(
         *used = marked.is_some();
     }
     state.execution_props_mut().query_execution_start_time = start;
+    hidden_checks::check(&plan).map_err(|e| engine_error(&e))?;
     let plan = passes(plan, time, columns, &types).map_err(|e| engine_error(&e))?;
     // Rows take the values of a sequence in their order only one partition at
     // a time, and a `COPY` (which lists what it takes) reads its files in order:

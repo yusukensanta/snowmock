@@ -63,6 +63,7 @@ mod generated;
 mod getnextval;
 mod greatest_null;
 mod group_keys;
+mod hidden_argument_checks;
 mod higher_order;
 mod ignore_nulls;
 mod information_schema_stored;
