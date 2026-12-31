@@ -531,6 +531,18 @@ fn metadata_columns_are_written_as_snowflake_takes_them() {
             "unexpected 'bucket_start'.",
         ),
         (
+            "metadata_columns is_generated() as from",
+            "001003",
+            "42000",
+            "unexpected 'from'.",
+        ),
+        (
+            "metadata_columns is_generated() order",
+            "001003",
+            "42000",
+            "unexpected 'order'.",
+        ),
+        (
             "metadata_columns nope()",
             "001002",
             "42000",

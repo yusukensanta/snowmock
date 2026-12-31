@@ -13,6 +13,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
+use crate::generic::RESERVED_WORDS;
 use crate::pivot::{call_of, empty_table, item, number_outputs, rename, set_arguments, template};
 use crate::query::{canon_ident, column_name};
 use crate::using::quoted;
@@ -205,10 +206,14 @@ fn metadata_columns(reader: &mut Reader<'_>) -> SfResult<Vec<(&'static str, Toke
         reader.next();
         let named = reader.eat("as");
         let alias = match reader.peek() {
-            (place, Token::Word(_)) => {
+            (place, Token::Word(word))
+                if word.quote_style.is_some()
+                    || !RESERVED_WORDS.contains(&word.value.to_ascii_uppercase().as_str()) =>
+            {
                 reader.next();
                 reader.tokens[place].clone()
             }
+            (_, other @ Token::Word(_)) => return Err(syntax(other)),
             (_, other) if named => return Err(syntax(other)),
             _ => TokenWithSpan {
                 token: quoted_word(default),
