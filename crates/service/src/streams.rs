@@ -268,7 +268,7 @@ impl CatalogExec<'_> {
         let Some(stream) = stream else {
             return Err(no_stream_name(&format!("'{name}'")));
         };
-        let given = given(self.store, &stream, None, None).map_err(|e| {
+        let given = given(self.store, &stream, self.streams.end(), None).map_err(|e| {
             if e.code != "091901" {
                 return e;
             }

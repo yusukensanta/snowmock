@@ -144,3 +144,36 @@ ok
 
 > select id from s2 order by id
 [{"ID":8}]
+
+> create or replace table t (id int)
+ok
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace table k (id int)
+ok
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (1)
+[{"#rows inserted":1}]
+
+> create or replace table f as select system$stream_has_data('s') h
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select h from f
+[{"H":false}]
+
+> select system$stream_has_data('s') h
+[{"H":true}]
+
+> create or replace table f as select system$stream_has_data('s') h
+ok
+
+> select h from f
+[{"H":true}]

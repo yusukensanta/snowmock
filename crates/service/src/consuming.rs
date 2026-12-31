@@ -90,12 +90,17 @@ impl Use {
         SfError::internal("a stream is consumed by another statement")
     }
 
+    /// Where every stream ends for the statement, if not at the end of the log.
+    pub(crate) const fn end(&self) -> Option<u64> {
+        self.end.get()
+    }
+
     /// Up to where the statement reads the stream, if not to the end: as it has
     /// before when it plans or tries again.
     pub(crate) fn read_to(&self, stream: &StreamId) -> Option<u64> {
         let read = self.read.borrow();
         let before = read.iter().find(|r| r.stream == *stream).map(|r| r.to);
-        before.or(self.end.get())
+        before.or(self.end())
     }
 
     /// Notes what the statement reads of a stream. It consumes that once it
