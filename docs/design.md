@@ -156,7 +156,7 @@ Done when 60% of the core conformance cases pass.
 - 🟡 `CLONE` of tables, schemas and databases ([catalog](internals/catalog.md#create-table--clone)), without Time Travel and without pipes, dynamic tables and the other object types
 - ✅ `UNDROP TABLE`, `SCHEMA` and `DATABASE` ([catalog](internals/catalog.md#undrop-table)), without a retention period
 - ⬜ Time Travel and retention periods
-- ⬜ Reading streams
+- ⬜ Reading streams, the append-only stream on a table first ([ADR 0020](adr/0020-append-only-streams-from-a-log.md))
 - 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing
 - ✅ Client suites: Python, Node.js, Go, JDBC, dbt and Terraform run in CI
 - ⬜ Model tests for storage
