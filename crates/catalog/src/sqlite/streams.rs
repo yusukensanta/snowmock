@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS stream_offsets (
     moved_on INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS stream_offsets_of ON stream_offsets (source, position);
+CREATE INDEX IF NOT EXISTS tables_made ON tables (created_on);
 CREATE TRIGGER IF NOT EXISTS stream_unlogged_rows AFTER INSERT ON partitions BEGIN
     UPDATE stream_sources SET unlogged = unlogged + 1
         WHERE database = NEW.database AND schema = NEW.schema AND tbl = NEW.tbl;
@@ -122,48 +123,163 @@ impl Count {
     }
 }
 
+/// An entry of an open transaction for a table that has no stream. Nearly
+/// every one is, and nobody needs the entry unless a stream is made before the
+/// transaction commits. So it is held here, and a `COMMIT` has nothing to
+/// write. [`flush`] puts it in the file when one is made.
+///
+/// It knows its table by the time that was made, as a transaction does: another
+/// session or another server can rename the table, or put another one in its
+/// place.
+#[derive(Debug, Clone)]
+pub(super) struct Held {
+    mark: u32,
+    /// The table's name when it was written, for two that were made at once.
+    table: [String; 3],
+    made: i64,
+    part: PartitionMeta,
+}
+
+impl Held {
+    /// Whether the transaction with this mark wrote it.
+    pub(super) const fn of(&self, mark: u32) -> bool {
+        self.mark == mark
+    }
+
+    /// What `sql` selects for the table.
+    fn find<T>(
+        &self,
+        conn: &Connection,
+        sql: &str,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> SfResult<Option<T>> {
+        let [database, schema, name] = &self.table;
+        conn.prepare_cached(sql)
+            .and_then(|mut stmt| {
+                let args = params![self.made, database, schema, name];
+                stmt.query_row(args, read).optional()
+            })
+            .map_err(|e| sql_err(&e))
+    }
+
+    /// The name that the table has now. The time alone tells it only when no
+    /// other table was made at that moment.
+    fn name(&self, conn: &Connection) -> SfResult<Option<[String; 3]>> {
+        self.find(
+            conn,
+            "SELECT database, schema, name FROM tables WHERE created_on = ?1 \
+             AND (database = ?2 AND schema = ?3 AND name = ?4 \
+                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+        )
+    }
+
+    /// Whether the table is `table` now.
+    fn is_of(&self, conn: &Connection, (database, schema, name): Name<'_>) -> SfResult<bool> {
+        let now = self.name(conn)?;
+        Ok(now.is_some_and(|now| now == [database, schema, name]))
+    }
+
+    /// The source of the table, also of one that was dropped and can come back.
+    fn source(&self, conn: &Connection) -> SfResult<Option<i64>> {
+        if let Some([database, schema, name]) = self.name(conn)? {
+            return source_of(conn, (&database, &schema, &name));
+        }
+        self.find(
+            conn,
+            "SELECT s.id FROM stream_sources s JOIN dropped_tables d ON d.id = s.dropped \
+             WHERE d.created_on = ?1 \
+             AND (d.database = ?2 AND d.schema = ?3 AND d.name = ?4 \
+                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
+            |r| r.get(0),
+        )
+    }
+}
+
 /// Enters those of `parts` that `added` names. In a transaction each table is
-/// logged, because a stream on it can be made before the transaction commits.
+/// logged, because a stream on it can be made before the transaction commits;
+/// what is given back is for a table without one, to be held.
 pub(super) fn log(
     conn: &Connection,
     table: Name<'_>,
     parts: &[PartitionMeta],
     added: &Added,
     server: &Server,
-) -> SfResult<()> {
+) -> SfResult<Vec<Held>> {
     if added.paths().is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let source = match added.transaction() {
-        Some(_) => make_source(conn, table)?,
-        None => match source_of(conn, table)? {
-            Some(source) => source,
-            None => return Ok(()),
-        },
+    let Some(source) = source_of(conn, table)? else {
+        let Some(mark) = added.transaction() else {
+            return Ok(Vec::new());
+        };
+        let (database, schema, name) = table;
+        let made = conn
+            .prepare_cached(
+                "SELECT created_on FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+            )
+            .and_then(|mut stmt| stmt.query_row([database, schema, name], |r| r.get(0)))
+            .map_err(|e| sql_err(&e))?;
+        let table = [database, schema, name].map(String::from);
+        let held = added.among(parts).map(|part| Held {
+            mark,
+            table: table.clone(),
+            made,
+            part: part.clone(),
+        });
+        return Ok(held.collect());
     };
     let open = match added.transaction() {
         Some(mark) => Some(server.mark_to_write(conn, mark)?),
         None => None,
     };
-    for p in added.among(parts) {
-        let columns =
-            serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO stream_rows (source, path, row_count, bytes, created_on, columns, open) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                source,
-                p.path,
-                i64::try_from(p.row_count).unwrap_or(i64::MAX),
-                i64::try_from(p.bytes).unwrap_or(i64::MAX),
-                p.created_on.as_micros(),
-                columns,
-                open
-            ],
-        )
-        .map_err(|e| sql_err(&e))?;
+    for part in added.among(parts) {
+        enter(conn, source, part, open)?;
     }
+    Ok(Vec::new())
+}
+
+fn enter(conn: &Connection, source: i64, p: &PartitionMeta, open: Option<i64>) -> SfResult<()> {
+    let columns =
+        serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO stream_rows (source, path, row_count, bytes, created_on, columns, open) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            source,
+            p.path,
+            i64::try_from(p.row_count).unwrap_or(i64::MAX),
+            i64::try_from(p.bytes).unwrap_or(i64::MAX),
+            p.created_on.as_micros(),
+            columns,
+            open
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
     Ok(())
+}
+
+/// Writes the held entries of `table` to the file, because a stream is made on
+/// it. Gives back those of other tables.
+pub(super) fn flush(
+    conn: &Connection,
+    server: &Server,
+    table: Name<'_>,
+    held: &[Held],
+) -> SfResult<Vec<Held>> {
+    let mut rest = Vec::new();
+    for h in held {
+        if h.is_of(conn, table)? {
+            let open = server.mark_to_write(conn, h.mark)?;
+            let source = make_source(conn, table)?;
+            enter(conn, source, &h.part, Some(open))?;
+        } else {
+            rest.push(h.clone());
+        }
+    }
+    Ok(rest)
 }
 
 /// The id of a live stream.
@@ -266,10 +382,45 @@ fn numbers(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> SfResul
         .map_err(|e| sql_err(&e))
 }
 
+/// Whether [`settle`] has anything to do for this transaction.
+pub(super) fn to_settle(
+    conn: &Connection,
+    server: &Server,
+    mark: u32,
+    held: &[&Held],
+) -> SfResult<bool> {
+    if let Some(mark) = server.mark(mark)?
+        && exists(conn, "SELECT 1 FROM stream_rows WHERE open = ?1", &[&mark])?
+    {
+        return Ok(true);
+    }
+    for h in held {
+        if h.source(conn)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Ends a transaction in the log: the entries of `undone` go, and the others
 /// get a new position at the end, behind each offset that was set meanwhile.
-pub(super) fn settle(conn: &Connection, mark: i64, undone: &[String]) -> SfResult<()> {
+///
+/// `held` are the entries of the transaction that aren't in the file. They
+/// matter only when another server made a stream on their table meanwhile.
+pub(super) fn settle(
+    conn: &Connection,
+    server: &Server,
+    mark: u32,
+    undone: &[String],
+    held: &[&Held],
+) -> SfResult<()> {
     take_write_lock(conn)?;
+    let mark = server.mark_to_write(conn, mark)?;
+    for h in held.iter().filter(|h| !undone.contains(&h.part.path)) {
+        if let Some(source) = h.source(conn)? {
+            enter(conn, source, &h.part, Some(mark))?;
+        }
+    }
     let sources = numbers(
         conn,
         "SELECT DISTINCT source FROM stream_rows WHERE open = ?1",
@@ -409,11 +560,21 @@ pub(super) fn rows(conn: &Connection, stream: [&str; 3]) -> SfResult<StreamRows>
 }
 
 /// Every entry of a table, also those of open transactions.
-pub(super) fn logged(conn: &Connection, table: Name<'_>) -> SfResult<Vec<PartitionMeta>> {
-    match source_of(conn, table)? {
-        Some(source) => entries(conn, "source = ?1", [source]),
-        None => Ok(Vec::new()),
+pub(super) fn logged(
+    conn: &Connection,
+    table: Name<'_>,
+    held: &[Held],
+) -> SfResult<Vec<PartitionMeta>> {
+    let mut found = match source_of(conn, table)? {
+        Some(source) => entries(conn, "source = ?1", [source])?,
+        None => Vec::new(),
+    };
+    for h in held {
+        if h.is_of(conn, table)? {
+            found.push(h.part.clone());
+        }
     }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -519,6 +680,10 @@ mod tests {
     }
 
     fn stream(store: &SqliteStore, name: &str) {
+        stream_on(store, name, T);
+    }
+
+    fn stream_on(store: &SqliteStore, name: &str, table: (&str, &str, &str)) {
         let object = CatalogObject {
             key: key(name),
             subtype: None,
@@ -530,7 +695,7 @@ mod tests {
         };
         store.create_object(object, CreateMode::Replace).unwrap();
         store
-            .start_stream(&key(name), T, Timestamp::from_micros(1))
+            .start_stream(&key(name), table, Timestamp::from_micros(1))
             .unwrap();
     }
 
@@ -889,5 +1054,158 @@ mod tests {
         });
         running.settle_added(7, &[]).unwrap();
         assert_eq!(given(&running, "A"), "a b");
+    }
+
+    /// The number of entries in the file, whatever the store says.
+    fn in_file(file: &File) -> i64 {
+        let conn = Connection::open(&file.0).unwrap();
+        conn.query_row("SELECT count(*) FROM stream_rows", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Without a stream on the table, a transaction writes nothing to the log.
+    #[test]
+    fn a_transaction_on_a_table_without_a_stream_is_held() {
+        let file = File::new("held");
+        let store = filled(&file);
+        let at = Timestamp::from_micros(5);
+        store.drop_object(&key("A"), at).unwrap();
+        insert(&store, "a", Some(7));
+        insert(&store, "b", Some(8));
+        assert_eq!(in_file(&file), 0);
+        // `ADD COLUMN` has to know them.
+        assert_eq!(store.logged_partitions(T).unwrap().len(), 2);
+        store.settle_added(7, &[]).unwrap();
+        store.settle_added(8, &["b".to_string()]).unwrap();
+        assert_eq!(store.logged_partitions(T).unwrap(), []);
+        assert_eq!(in_file(&file), 0);
+
+        // A failed step takes back what was held in it, and nothing else.
+        insert(&store, "c", Some(9));
+        let failed = store.atomically(&mut || {
+            insert(&store, "never", Some(9));
+            store.create_table(table("T"), CreateMode::Fail).map(drop)
+        });
+        assert_eq!(failed.unwrap_err().code, "002002");
+        // A stream that is made now needs it, also when the server stops here,
+        // and also under another name of the table.
+        let mut renamed = store.table("D", "S", "T").unwrap().unwrap();
+        renamed.name = "T2".into();
+        store.update_table(T, renamed.clone()).unwrap();
+        renamed.name = "T".into();
+        store.update_table(("D", "S", "T2"), renamed).unwrap();
+        stream(&store, "B");
+        assert_eq!(given(&store, "B"), "");
+        assert_eq!(in_file(&file), 1);
+        drop(store);
+        assert_eq!(given(&file.open(), "B"), "c");
+    }
+
+    /// Whatever another server does to the table meanwhile.
+    #[test]
+    fn held_entries_follow_their_table_and_no_other() {
+        type Change = fn(&SqliteStore);
+        let renamed = |name: &str, to: &str, store: &SqliteStore| {
+            let mut table = store.table("D", "S", name).unwrap().unwrap();
+            table.name = to.into();
+            store.update_table(("D", "S", name), table).unwrap();
+        };
+        let away: Change = |store| {
+            let mut table = store.table("D", "S", "T").unwrap().unwrap();
+            table.name = "AWAY".into();
+            store.update_table(T, table).unwrap();
+        };
+        let replaced: Change = |store| {
+            let mut other = table("T");
+            other.created_on = Timestamp::from_micros(77);
+            store.create_table(other, CreateMode::Replace).unwrap();
+        };
+        let back: Change = |store| {
+            let at = Timestamp::from_micros(78);
+            store.drop_table("D", "S", "T", at).unwrap();
+            store.undrop_table("D", "S", "T").unwrap();
+        };
+        for (nth, change, gives) in [(0, away, "a"), (1, replaced, ""), (2, back, "a")] {
+            for of_other in [true, false] {
+                let file = File::new(&format!("follow-{nth}-{of_other}"));
+                let store = filled(&file);
+                let at = Timestamp::from_micros(5);
+                store.drop_object(&key("A"), at).unwrap();
+                insert(&store, "a", Some(7));
+                let second = file.open();
+                change(&second);
+                if nth == 0 {
+                    // Another table has the name now.
+                    let mut other = table("T");
+                    other.created_on = Timestamp::from_micros(79);
+                    second.create_table(other, CreateMode::Fail).unwrap();
+                    renamed("T", "OTHER", &second);
+                    renamed("AWAY", "T", &second);
+                }
+                stream(if of_other { &second } else { &store }, "B");
+                store.settle_added(7, &[]).unwrap();
+                assert_eq!(given(&second, "B"), gives, "{nth} {of_other}");
+            }
+        }
+    }
+
+    /// Two tables of one moment: a wrong row is worse than a missing one.
+    #[test]
+    fn held_entries_of_two_tables_made_at_once() {
+        for renamed in [true, false] {
+            let file = File::new(&format!("at-once-{renamed}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            insert(&store, "a", Some(7));
+            // As old as T.
+            store.create_table(table("U"), CreateMode::Fail).unwrap();
+            if renamed {
+                let mut away = store.table("D", "S", "T").unwrap().unwrap();
+                away.name = "AWAY".into();
+                store.update_table(T, away).unwrap();
+            } else {
+                store.drop_table("D", "S", "T", at).unwrap();
+            }
+            let mut other = store.table("D", "S", "U").unwrap().unwrap();
+            other.name = "V".into();
+            store.update_table(("D", "S", "U"), other).unwrap();
+            stream_on(&store, "A", ("D", "S", "V"));
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "A"), "", "{renamed}");
+        }
+    }
+
+    /// A stream of the other server whose table is dropped at the commit.
+    #[test]
+    fn held_entries_reach_a_dropped_table() {
+        let file = File::new("dropped-table");
+        let store = filled(&file);
+        let at = Timestamp::from_micros(5);
+        store.drop_object(&key("A"), at).unwrap();
+        insert(&store, "a", Some(7));
+        let second = file.open();
+        stream(&second, "B");
+        second.drop_table("D", "S", "T", at).unwrap();
+        store.settle_added(7, &[]).unwrap();
+        assert_eq!(given(&second, "B"), "Gone");
+        second.undrop_table("D", "S", "T").unwrap();
+        assert_eq!(given(&second, "B"), "a");
+    }
+
+    /// The stream of another server on the directory gets them at the commit.
+    #[test]
+    fn what_is_held_reaches_the_stream_of_another_server() {
+        let file = File::new("other");
+        let store = filled(&file);
+        store
+            .drop_object(&key("A"), Timestamp::from_micros(5))
+            .unwrap();
+        insert(&store, "a", Some(7));
+        insert(&store, "b", Some(7));
+        let second = file.open();
+        stream(&second, "B");
+        store.settle_added(7, &["b".to_string()]).unwrap();
+        assert_eq!(given(&second, "B"), "a");
     }
 }

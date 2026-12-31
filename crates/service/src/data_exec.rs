@@ -1622,8 +1622,9 @@ impl CatalogExec<'_> {
         Ok((now.unwrap_or(found), held))
     }
 
-    /// Writes `parts` in place of the partitions with the paths `read`, and
-    /// with `history` what that does to the load history, in one step; false
+    /// Writes `parts`, of which `added` hold new rows only, in place of the
+    /// partitions with the paths `read`, and with `history` what that does to
+    /// the load history, in one step; false
     /// when the table has others by now, and nothing is written. On the `last`
     /// attempt rows that were added meanwhile don't count: they stay, behind
     /// `parts`, as if the statement had run before they were added. Call it
@@ -1632,7 +1633,7 @@ impl CatalogExec<'_> {
         &self,
         name: (&str, &str, &str),
         read: Option<&[String]>,
-        mut parts: Vec<PartitionMeta>,
+        (mut parts, added): (Vec<PartitionMeta>, Added),
         last: bool,
         history: History,
     ) -> SfResult<bool> {
@@ -1640,7 +1641,7 @@ impl CatalogExec<'_> {
             let partitions = Partitions::Replace {
                 expected,
                 parts,
-                added: Added::none(),
+                added,
             };
             self.store.write_table(name, partitions, history)
         };
@@ -1830,6 +1831,7 @@ impl CatalogExec<'_> {
         }
         let inserted = self.engine_insert(input, positions, (&sql, typed.as_deref()), tables)?;
         let parts = self.catalog_partitions(inserted.partitions);
+        let added = Added::all(&parts);
         let written = self.if_still_there(target, |name| {
             match how {
                 Rows::Replace => {
@@ -1839,7 +1841,7 @@ impl CatalogExec<'_> {
                     // names its files is emptied below.
                     let last = last && self.store.loads(name)?.is_empty();
                     let empty = History::Replace(Vec::new());
-                    if !self.replace_read(name, read, parts, last, empty)? {
+                    if !self.replace_read(name, read, (parts, added), last, empty)? {
                         return Ok(false);
                     }
                 }
@@ -1852,7 +1854,6 @@ impl CatalogExec<'_> {
                     }
                     self.keep_numbers();
                     let history = History::Add(loads.clone());
-                    let added = Added::none();
                     let partitions = Partitions::Append { parts, added };
                     self.store.write_table(name, partitions, history)?;
                 }

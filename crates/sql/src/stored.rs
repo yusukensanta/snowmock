@@ -28,6 +28,8 @@ pub struct StreamSource {
     pub name: ObjName,
     /// `APPEND_ONLY = TRUE`.
     pub append_only: bool,
+    /// `SHOW_INITIAL_ROWS = TRUE`.
+    pub initial_rows: bool,
 }
 
 /// The clauses of a task after its parameters.
@@ -150,23 +152,25 @@ pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
             return Err(here(&c));
         };
         let name = name(&mut c, 3).map_err(|_| "ON".to_string())?;
-        let mut append_only = false;
+        let (mut append_only, mut initial_rows) = (false, false);
         while !c.done() {
             let key = here(&c);
             let value = match (c.peek_at(1), c.peek_at(2)) {
                 (Some(Token::Eq), Some(Token::Word(w))) => w.value.to_ascii_uppercase(),
                 (
                     Some(Token::Eq),
-                    Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_)),
+                    Some(
+                        Token::SingleQuotedString(_)
+                        | Token::DollarQuotedString(_)
+                        | Token::Placeholder(_),
+                    ),
                 ) if key == "COMMENT" => String::new(),
                 _ => return Err(key),
             };
             match (key.as_str(), value.as_str()) {
                 ("APPEND_ONLY", "TRUE" | "FALSE") => append_only = value == "TRUE",
-                // None of these is written.
-                ("SHOW_INITIAL_ROWS", "TRUE" | "FALSE")
-                | ("INSERT_ONLY", "FALSE")
-                | ("COMMENT", _) => {}
+                ("SHOW_INITIAL_ROWS", "TRUE" | "FALSE") => initial_rows = value == "TRUE",
+                ("INSERT_ONLY", "FALSE") | ("COMMENT", _) => {}
                 _ => return Err(key),
             }
             c.pos += 3;
@@ -178,6 +182,7 @@ pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
             kind,
             name,
             append_only,
+            initial_rows,
         })
     })
 }

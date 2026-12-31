@@ -1419,7 +1419,7 @@ impl Service {
         // A transaction that is still open ends without its changes. The session is gone
         // either way: changes that can't be undone exactly stay, and there is nobody left
         // to tell.
-        let _ = session.txn.rollback(self.catalog.as_ref());
+        let _ = session.txn.close(self.catalog.as_ref());
         session.temporary.end(&self.stages)
     }
 
@@ -2305,7 +2305,9 @@ impl Service {
                 .set_from_query(s, (names, query), binds, mode, turn)
                 .map_err(with_id)?,
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
-            Compiled::AlterSession(c) => alter_session(s, c, mode).map_err(with_id)?,
+            Compiled::AlterSession(c) => {
+                alter_session(s, self.catalog.as_ref(), c, mode).map_err(with_id)?
+            }
             Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
             other => {
                 let session = &mut *s;
@@ -2572,7 +2574,12 @@ fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOu
 /// `ALTER SESSION SET` and `UNSET`: every change is checked before any is
 /// made. Describing checks the names and is then refused, as on Snowflake
 /// (recorded, #255).
-fn alter_session(s: &mut Session, change: SessionChange, mode: Mode) -> SfResult<StatementOutput> {
+fn alter_session(
+    s: &mut Session,
+    store: &dyn MetadataStore,
+    change: SessionChange,
+    mode: Mode,
+) -> SfResult<StatementOutput> {
     let changes: Vec<(String, Option<SessionValue>)> = match change {
         SessionChange::Set(set) => set.into_iter().map(|(n, v)| (n, Some(v))).collect(),
         SessionChange::Unset(names) => names.into_iter().map(|n| (n, None)).collect(),
@@ -2603,7 +2610,7 @@ fn alter_session(s: &mut Session, change: SessionChange, mode: Mode) -> SfResult
         // Turning AUTOCOMMIT on commits the transaction that was opened
         // without it (ADR 0013).
         if name == "AUTOCOMMIT" && value.as_deref() != Some("false") {
-            s.txn.commit()?;
+            s.txn.commit(store)?;
         }
         // It stays, whatever the request set for this statement.
         s.overridden.remove(name);

@@ -526,7 +526,7 @@ impl<'a> Run<'a> {
         let end = self.walk(block).map_err(SfError::from);
         if self.opened && self.session.txn.is_open() {
             let store = std::sync::Arc::clone(&self.service.catalog);
-            self.session.txn.rollback(store.as_ref())?;
+            self.session.txn.close(store.as_ref())?;
             // Whatever else went wrong (recorded), but for what snowmock doesn't have.
             return match end {
                 Err(error) if error.code.starts_with("SNOWMOCK") => Err(error),

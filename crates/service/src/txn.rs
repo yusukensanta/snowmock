@@ -3,7 +3,8 @@
 //! A table version is a list of partitions, and a statement that changes a
 //! table swaps the list. A transaction's changes are applied as they are
 //! made, and remembered: for each table it changed, the partitions it added
-//! and the ones it removed. `COMMIT` forgets what was remembered. `ROLLBACK` takes the partitions the transaction added out of
+//! and the ones it removed. `COMMIT` forgets what was remembered, and gives the
+//! rows it added to the streams on their tables (ADR 0020). `ROLLBACK` takes the partitions the transaction added out of
 //! the table's current list and puts back the ones it removed, so that what
 //! other sessions did to the table meanwhile stays.
 //!
@@ -14,6 +15,7 @@
 //! store that statements of a session write through.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use snowmock_catalog::constraint::Renamed;
@@ -42,6 +44,11 @@ struct Change {
     loaded: Vec<LoadedFile>,
     /// The load history that the transaction emptied, as it was before.
     emptied: Option<Vec<LoadedFile>>,
+    /// The paths of the partitions with new rows that the transaction wrote,
+    /// also of those it removed again: the log of the streams has them.
+    logged: Vec<String>,
+    /// Whether the table is a temporary one, which is in memory.
+    temporary: bool,
 }
 
 impl Change {
@@ -149,7 +156,14 @@ pub(crate) struct Transaction {
 struct Ids {
     open: Option<i64>,
     last: Option<i64>,
+    /// What the log of the streams knows the open one by. Two sessions can
+    /// have one id, but never one mark.
+    mark: Option<u32>,
 }
+
+/// The last mark that was given to a transaction. The store tells the servers
+/// apart that have one directory.
+static MARKS: AtomicU32 = AtomicU32::new(0);
 
 impl Ids {
     fn next(&self, now: Timestamp) -> i64 {
@@ -213,8 +227,14 @@ impl Transaction {
         let mut ids = self.ids.lock().map_err(|_| poisoned())?;
         if ids.open.is_none() {
             ids.open = Some(ids.next(now));
+            ids.mark = Some(MARKS.fetch_add(1, Ordering::Relaxed) + 1);
         }
         Ok(())
+    }
+
+    /// The mark of the open transaction.
+    fn mark(&self) -> SfResult<Option<u32>> {
+        Ok(self.ids.lock().map_err(|_| poisoned())?.mark)
     }
 
     /// The id of the open transaction.
@@ -239,27 +259,101 @@ impl Transaction {
             && let Some(open) = ids.open.take()
         {
             ids.last = Some(open);
+            ids.mark = None;
         }
     }
 
-    /// Ends the transaction and keeps its changes.
-    pub(crate) fn commit(&self) -> SfResult<()> {
+    /// Whether the log of the streams has anything of it.
+    fn logged(&self) -> SfResult<bool> {
+        let changes = self.changes.lock().map_err(|_| poisoned())?;
+        let mut changes = changes.iter().flat_map(BTreeMap::values);
+        Ok(changes.any(|change| !change.logged.is_empty()))
+    }
+
+    /// Ends the transaction and keeps its changes. When `store` can't give
+    /// its rows to the streams, it stays open.
+    pub(crate) fn commit(&self, store: &dyn MetadataStore) -> SfResult<()> {
+        if let Some(mark) = self.mark()?
+            && self.logged()?
+        {
+            store.settle_added(mark, &[])?;
+        }
         *self.changes.lock().map_err(|_| poisoned())? = None;
         self.end();
         Ok(())
     }
 
     /// Ends the transaction and takes its changes back out of `store`. A
-    /// table that is gone by now is left alone.
+    /// table that is gone by now is left alone. When `store` can't be
+    /// written, it stays open.
     pub(crate) fn rollback(&self, store: &dyn MetadataStore) -> SfResult<()> {
+        let (mark, logged) = (self.mark()?, self.logged()?);
         let Some(changes) = self.changes.lock().map_err(|_| poisoned())?.take() else {
             return Ok(());
         };
-        self.end();
+        if changes.is_empty() {
+            self.end();
+            return Ok(());
+        }
         // No table changes while its list is worked out and put back.
         let _writes = Writes::hold()?;
         let mut kept = Vec::new();
+        // With the log in one step: a server that starts takes what is still
+        // marked there for rows that the tables have.
+        let done = store.atomically(&mut || {
+            kept.clear();
+            let undone = Self::undo(store, &changes, false, &mut kept)?;
+            match mark.filter(|_| logged) {
+                Some(mark) => store.settle_added(mark, &undone),
+                None => Ok(()),
+            }
+        });
+        if done.is_err() && store.keeps_all_or_nothing() {
+            // Nothing was undone: the transaction is still open.
+            *self.changes.lock().map_err(|_| poisoned())? = Some(changes);
+            return done;
+        }
+        self.end();
+        done?;
+        // Those in memory can't be put back, so they are undone last.
+        Self::undo(store, &changes, true, &mut kept)?;
+        if kept.is_empty() {
+            return Ok(());
+        }
+        Err(SfError::not_supported(format!(
+            "ROLLBACK of changes to {} after another session changed the same rows \
+             or hid the table behind a temporary one; the transaction has ended and \
+             these changes are kept",
+            kept.join(", ")
+        )))
+    }
+
+    /// Rolls the transaction back when nobody is there to try it again, and so
+    /// ends it in any case. When it can't be undone its rows stay in the
+    /// tables, and the streams get them now or at the next start.
+    pub(crate) fn close(&self, store: &dyn MetadataStore) -> SfResult<()> {
+        let done = self.rollback(store);
+        if self.is_open() && self.commit(store).is_err() {
+            *self.changes.lock().map_err(|_| poisoned())? = None;
+            self.end();
+        }
+        done
+    }
+
+    /// Takes `changes` of the permanent or of the temporary tables out of
+    /// `store`, but for those of the tables that it
+    /// adds to `kept`. Gives the partitions with new rows that no table has
+    /// any more.
+    fn undo(
+        store: &dyn MetadataStore,
+        changes: &BTreeMap<TableKey, Change>,
+        temporary: bool,
+        kept: &mut Vec<String>,
+    ) -> SfResult<Vec<String>> {
+        let mut undone = Vec::new();
+        let changes = changes.iter().filter(|(_, c)| c.temporary == temporary);
         for (([d, s, t], created_on), change) in changes {
+            let created_on = *created_on;
             // It can have been renamed. A table that is gone, or another one
             // of its name, is left alone.
             let written = (d.as_str(), s.as_str(), t.as_str());
@@ -279,6 +373,8 @@ impl Transaction {
                     })?;
                 if mixed || (!dropped && hidden(store, created_on)?) {
                     kept.push(format!("{d}.{s}.{t}"));
+                } else {
+                    undone.extend_from_slice(&change.logged);
                 }
                 continue;
             };
@@ -301,19 +397,13 @@ impl Transaction {
             } else {
                 History::Replace(left)
             };
-            if !store.write_table(table, partitions, history)? {
+            if store.write_table(table, partitions, history)? {
+                undone.extend_from_slice(&change.logged);
+            } else {
                 kept.push(format!("{d}.{s}.{t}"));
             }
         }
-        if kept.is_empty() {
-            return Ok(());
-        }
-        Err(SfError::not_supported(format!(
-            "ROLLBACK of changes to {} after another session changed the same rows \
-             or hid the table behind a temporary one; the transaction has ended and \
-             these changes are kept",
-            kept.join(", ")
-        )))
+        Ok(undone)
     }
 }
 
@@ -390,12 +480,27 @@ impl<'a> Recording<'a> {
         Ok(())
     }
 
+    /// `added` as the log of the streams takes it: with the mark of the open
+    /// transaction, and without anything for a temporary table, which can't
+    /// have a stream here.
+    fn marked(&self, table: (&str, &str, &str), added: Added) -> SfResult<Added> {
+        if self.temporary.tables.of(self.inner, table)?.is_some() {
+            return Ok(Added::none());
+        }
+        Ok(match self.txn.mark()? {
+            Some(mark) => added.in_transaction(mark),
+            None => added,
+        })
+    }
+
     /// Runs `change`, which changes the partitions of `table`, and remembers
-    /// the table's lists around it. `loaded` are files it records as loaded.
+    /// the table's lists around it. `loaded` are files it records as loaded,
+    /// and `logged` the partitions that it enters in the log of the streams.
     fn changing<T>(
         &self,
         table: (&str, &str, &str),
         loaded: &[LoadedFile],
+        logged: &[String],
         change: impl FnOnce(&dyn MetadataStore) -> SfResult<T>,
     ) -> SfResult<T> {
         // One change of a table's list at a time, over all sessions, so that
@@ -426,9 +531,12 @@ impl<'a> Recording<'a> {
                 removed: Vec::new(),
                 loaded: Vec::new(),
                 emptied: None,
+                logged: Vec::new(),
+                temporary: !std::ptr::addr_eq(store, self.inner),
             });
             entry.add(&before, &after);
             entry.loaded.extend_from_slice(loaded);
+            entry.logged.extend_from_slice(logged);
         }
         Ok(done)
     }
@@ -446,6 +554,9 @@ impl MetadataStore for Recording<'_> {
             *self.txn.changes.lock().map_err(|_| poisoned())? = before;
         }
         done
+    }
+    fn keeps_all_or_nothing(&self) -> bool {
+        self.inner.keeps_all_or_nothing()
     }
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
         commit()?;
@@ -731,7 +842,10 @@ impl MetadataStore for Recording<'_> {
         added: Added,
     ) -> SfResult<()> {
         commit()?;
-        self.changing(table, &[], |store| {
+        let _writes = Writes::hold()?;
+        let added = self.marked(table, added)?;
+        let logged = added.paths().to_vec();
+        self.changing(table, &[], &logged, |store| {
             store.add_partitions(table, parts, added)
         })
     }
@@ -743,7 +857,10 @@ impl MetadataStore for Recording<'_> {
         added: Added,
     ) -> SfResult<bool> {
         commit()?;
-        self.changing(table, &[], |store| {
+        let _writes = Writes::hold()?;
+        let added = self.marked(table, added)?;
+        let logged = added.paths().to_vec();
+        self.changing(table, &[], &logged, |store| {
             store.replace_partitions(table, expected, parts, added)
         })
     }
@@ -773,7 +890,9 @@ impl MetadataStore for Recording<'_> {
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
         commit()?;
         let loaded = files.clone();
-        self.changing(table, &loaded, |store| store.record_loads(table, files))
+        self.changing(table, &loaded, &[], |store| {
+            store.record_loads(table, files)
+        })
     }
     fn loads(&self, table: (&str, &str, &str)) -> SfResult<Vec<LoadedFile>> {
         self.at(table)?.loads(table)
@@ -795,18 +914,35 @@ impl MetadataStore for Recording<'_> {
     ) -> SfResult<bool> {
         commit()?;
         let _writes = Writes::hold()?;
-        let (added, emptied) = match &history {
+        let partitions = match partitions {
+            Partitions::Append { parts, added } => Partitions::Append {
+                parts,
+                added: self.marked(table, added)?,
+            },
+            Partitions::Replace {
+                expected,
+                parts,
+                added,
+            } => Partitions::Replace {
+                expected,
+                parts,
+                added: self.marked(table, added)?,
+            },
+        };
+        let (Partitions::Append { added, .. } | Partitions::Replace { added, .. }) = &partitions;
+        let logged = added.paths().to_vec();
+        let (loaded, emptied) = match &history {
             History::Add(files) => (files.clone(), None),
             History::Replace(files) => (Vec::new(), Some(files.clone())),
         };
         let write = |store: &dyn MetadataStore| store.write_table(table, partitions, history);
         let Some(files) = emptied else {
-            return self.changing(table, &added, write);
+            return self.changing(table, &loaded, &logged, write);
         };
         let store = self.at(table)?;
         let before = store.loads(table)?;
         let found = store.table(table.0, table.1, table.2)?;
-        let done = self.changing(table, &[], write)?;
+        let done = self.changing(table, &[], &logged, write)?;
         let Some(found) = found.filter(|_| done) else {
             return Ok(done);
         };

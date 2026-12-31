@@ -3625,7 +3625,7 @@ pub(crate) fn transaction(
             done()
         }
         Compiled::EndTransaction { commit: true } => {
-            txn.commit()?;
+            txn.commit(exec.store)?;
             done()
         }
         Compiled::EndTransaction { commit: false } => {
@@ -3676,7 +3676,7 @@ pub(crate) fn transaction(
                 if txn.is_open() {
                     snowmock_core::cancel::commit()?;
                 }
-                txn.commit()?;
+                txn.commit(exec.store)?;
             }
             Ok(None)
         }

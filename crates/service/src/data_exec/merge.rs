@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use snowmock_catalog::{History, Table};
+use snowmock_catalog::{Added, History, Table};
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{MergeAction, TableInput, stack_for};
 use snowmock_sql::{Merge, MergeClause, MergeStatement};
@@ -302,11 +302,12 @@ impl CatalogExec<'_> {
                 planning,
             )?;
             let parts = self.catalog_partitions(merged.partitions.clone());
+            let added = Added::all(&parts[parts.len() - merged.of_new_rows..]);
             let replaced = self.if_still_there(target, |name| {
                 let last = attempt == CHANGE_ATTEMPTS;
                 let replaced = merged.changed() == 0 || {
                     let history = History::Add(Vec::new());
-                    self.replace_read(name, Some(&read), parts, last, history)?
+                    self.replace_read(name, Some(&read), (parts, added), last, history)?
                 };
                 if replaced {
                     self.store.touch_table(name, self.now)?;
