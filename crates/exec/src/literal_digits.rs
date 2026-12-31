@@ -52,25 +52,43 @@ pub(crate) fn counted(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
-/// The literal under `arg`, if it is a cast that [`counted`] makes.
+/// Whether `args`, numbers and `NULL`s, aren't all the engine's integers with one
+/// among them whose digits aren't known: a cast to 38 digits would say no more than the integer does, and an
+/// `UNPIVOT` takes no such column beside an integer.
+pub(crate) fn has_known_digits(args: &[Expr], schema: &DFSchema) -> Result<bool> {
+    let mut unknown = false;
+    for arg in args {
+        if digits(arg).is_none() {
+            match arg.get_type(schema)? {
+                DataType::Null => {}
+                ty if ty.is_integer() => unknown = true,
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(!unknown)
+}
+
+/// The integer literal under `arg`, if it is a cast that [`counted`] makes, or
+/// `NULLIF`, which casts to the digits of the longer of two.
 fn literal(arg: &Expr) -> Option<&Expr> {
     let Expr::Cast(Cast { expr, field }) = arg else {
         return None;
     };
     match (field.data_type(), digits(expr)) {
-        (DataType::Decimal128(p, 0), Some(of_literal)) if *p == of_literal => Some(expr),
+        (DataType::Decimal128(p, 0), Some(of_literal)) if *p >= of_literal => Some(expr),
         _ => None,
     }
 }
 
-/// `expr` with the literals of its `GREATEST`s and `LEAST`s as they were.
+/// `expr` with the literals of its `GREATEST`s, `LEAST`s and `NULLIF`s as they were.
 pub(crate) fn uncounted(expr: &mut Expr) -> Result<()> {
     let taken = std::mem::take(expr);
     *expr = taken
         .transform_up(|mut e| {
             let mut changed = false;
             if let Expr::ScalarFunction(f) = &mut e
-                && matches!(f.func.name(), "greatest" | "least")
+                && matches!(f.func.name(), "greatest" | "least" | "nullif")
             {
                 for arg in &mut f.args {
                     if let Some(plain) = literal(arg).cloned() {

@@ -41,6 +41,7 @@ use crate::iff::{self, Branch};
 use crate::lazy;
 use crate::literal_digits;
 use crate::ltz;
+use crate::number_funcs::is_null_literal;
 use crate::widths::{self, Rule, Width};
 
 /// The name of the function the query rewrite wraps each `CASE` in.
@@ -266,7 +267,7 @@ impl Planner {
         // With a written `NULL`, `GREATEST` and `LEAST` read no text as
         // something else (recorded 2026-12-27).
         let unread = expr.func.name() != "nullif"
-            && expr.args.iter().any(crate::number_funcs::is_null_literal)
+            && expr.args.iter().any(is_null_literal)
             && mixed_texts::reads_texts(&expr.args, schema)?;
         // `NULLIF` returns its first argument, a text or a number too.
         if expr.func.name() == "nullif" {
@@ -286,8 +287,18 @@ impl Planner {
             for a in &mut expr.args {
                 *a = cast(a.clone(), ty.clone());
             }
-        } else if expr.func.name() != "nullif" && number_type(&expr.args, schema)?.is_some() {
-            literal_digits::counted(&mut expr.args, schema)?;
+        } else if let Some((p, s)) = number_type(&expr.args, schema)? {
+            if expr.func.name() != "nullif" {
+                literal_digits::counted(&mut expr.args, schema)?;
+            } else if literal_digits::has_known_digits(&expr.args, schema)?
+                && iff::branch(&expr.args[0], schema)? != Branch::Null
+            {
+                // `NULLIF` compares, and returns, the type of `IFF` (recorded 2026-12-31, #1550).
+                let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
+                for a in &mut expr.args {
+                    *a = cast(a.clone(), ty.clone());
+                }
+            }
         }
         // A time or timestamp has the scale of the widest argument,
         // `NULLIF` that of its first (recorded 2026-12-26, #840).
