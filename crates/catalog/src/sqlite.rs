@@ -373,6 +373,9 @@ pub struct SqliteStore {
     owner: Mutex<Option<ThreadId>>,
     /// Told when `owner` is `None` again.
     freed: Condvar,
+    /// Entries of open transactions that the file doesn't have. Locked after
+    /// `conn`.
+    held: Mutex<Vec<streams::Held>>,
     #[cfg(feature = "test-util")]
     hooks: Hooks,
 }
@@ -575,6 +578,7 @@ impl SqliteStore {
             conn: Mutex::new(conn),
             owner: Mutex::new(None),
             freed: Condvar::new(),
+            held: Mutex::new(Vec::new()),
             #[cfg(feature = "test-util")]
             hooks: Hooks::default(),
         })
@@ -631,6 +635,33 @@ impl SqliteStore {
         // Held until the connection is, so that no `atomically` starts between.
         let _owner = self.free()?;
         self.conn.lock().map_err(|_| poisoned())
+    }
+
+    fn held(&self) -> SfResult<std::sync::MutexGuard<'_, Vec<streams::Held>>> {
+        self.held.lock().map_err(|_| poisoned())
+    }
+
+    /// Keeps the entries of an open transaction that aren't in the file.
+    fn hold(&self, entries: Vec<streams::Held>) -> SfResult<()> {
+        if !entries.is_empty() {
+            self.held()?.extend(entries);
+        }
+        Ok(())
+    }
+
+    /// Starts one method's changes with what is held in the file: for a method
+    /// that makes a stream, or by which a table gets another name or goes. It
+    /// ends with [`Self::commit_flushed`].
+    fn begin_flushed<'c>(&self, conn: &'c Connection) -> SfResult<Transaction<'c>> {
+        let tx = self.begin(conn)?;
+        streams::flush(&tx, &self.held()?)?;
+        Ok(tx)
+    }
+
+    fn commit_flushed(&self, tx: Transaction<'_>) -> SfResult<()> {
+        tx.commit().map_err(|e| sql_err(&e))?;
+        self.held()?.clear();
+        Ok(())
     }
 
     /// Waits until no other thread is inside `atomically`.
@@ -1679,10 +1710,16 @@ impl MetadataStore for SqliteStore {
         *owner = Some(thread::current().id());
         drop(owner);
         let _alone = Alone(self);
-        work()?;
-        self.conn()?
-            .execute_batch("COMMIT")
-            .map_err(|e| sql_err(&e))
+        let held = self.held()?.clone();
+        let done = work().and_then(|()| {
+            self.conn()?
+                .execute_batch("COMMIT")
+                .map_err(|e| sql_err(&e))
+        });
+        if done.is_err() {
+            *self.held()? = held;
+        }
+        done
     }
 
     fn rewrite_object_texts(&self, change: &mut TextChange<'_>) -> SfResult<Option<SfError>> {
@@ -1730,7 +1767,7 @@ impl MetadataStore for SqliteStore {
 
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         let found = exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&db.name])?;
         let outcome = decide(found, mode, &db.name)?;
         match outcome {
@@ -1755,31 +1792,31 @@ impl MetadataStore for SqliteStore {
             ],
         )
         .map_err(|e| sql_err(&e))?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        self.commit_flushed(tx)?;
         Ok(outcome.unwrap_or(Created::New))
     }
 
     fn drop_database(&self, name: &str) -> SfResult<bool> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         let existed = hide(&tx, name, None)?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        self.commit_flushed(tx)?;
         Ok(existed)
     }
 
     fn undrop_database(&self, name: &str) -> SfResult<()> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         if exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&name])? {
             return Err(already_exists(name));
         }
         restore(&tx, name, None)?;
-        tx.commit().map_err(|e| sql_err(&e))
+        self.commit_flushed(tx)
     }
 
     fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         if !exists(&tx, "SELECT 1 FROM databases WHERE name = ?1", &[&database])? {
             return Err(does_not_exist("Database", database));
         }
@@ -1791,7 +1828,7 @@ impl MetadataStore for SqliteStore {
             return Err(already_exists(name));
         }
         restore(&tx, database, Some(name))?;
-        tx.commit().map_err(|e| sql_err(&e))
+        self.commit_flushed(tx)
     }
 
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
@@ -1820,7 +1857,7 @@ impl MetadataStore for SqliteStore {
 
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         if !exists(
             &tx,
             "SELECT 1 FROM databases WHERE name = ?1",
@@ -1860,7 +1897,7 @@ impl MetadataStore for SqliteStore {
             ],
         )
         .map_err(|e| sql_err(&e))?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        self.commit_flushed(tx)?;
         Ok(outcome.unwrap_or(Created::New))
     }
 
@@ -1901,9 +1938,9 @@ impl MetadataStore for SqliteStore {
 
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         let existed = hide(&tx, database, Some(name))?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        self.commit_flushed(tx)?;
         Ok(existed)
     }
 
@@ -1935,7 +1972,7 @@ impl MetadataStore for SqliteStore {
     fn create_table(&self, mut table: Table, mode: CreateMode) -> SfResult<Created> {
         table.assign_column_ids();
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         if !exists(
             &tx,
             "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
@@ -1966,7 +2003,7 @@ impl MetadataStore for SqliteStore {
         }
         insert_table(&tx, &table)?;
         change_grants(&tx, |g| grant::created(g, &key, table.created_on))?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        self.commit_flushed(tx)?;
         Ok(outcome.unwrap_or(Created::New))
     }
 
@@ -1978,9 +2015,9 @@ impl MetadataStore for SqliteStore {
         at: Timestamp,
     ) -> SfResult<bool> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         let existed = set_aside_table(&tx, [database, schema, name], at)?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        self.commit_flushed(tx)?;
         Ok(existed)
     }
 
@@ -2192,6 +2229,7 @@ impl MetadataStore for SqliteStore {
             table.name.as_str(),
         ) != old;
         if renamed {
+            streams::flush(&tx, &self.held()?)?;
             if !exists(
                 &tx,
                 "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
@@ -2243,6 +2281,9 @@ impl MetadataStore for SqliteStore {
                 let new = grant::table_key(&table.database, &table.schema, &table.name);
                 grant::renamed(g, &grant::table_key(db, sc, name), &new);
             })?;
+        }
+        if renamed {
+            return self.commit_flushed(tx);
         }
         tx.commit().map_err(|e| sql_err(&e))
     }
@@ -2374,8 +2415,9 @@ impl MetadataStore for SqliteStore {
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
         insert_partitions(&tx, table, &parts)?;
-        streams::log(&tx, table, &parts, &added)?;
-        tx.commit().map_err(|e| sql_err(&e))
+        let held = streams::log(&tx, table, &parts, &added)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        self.hold(held)
     }
 
     fn replace_partitions(
@@ -2391,8 +2433,9 @@ impl MetadataStore for SqliteStore {
         if !swap_partitions(&tx, table, expected, &parts)? {
             return Ok(false);
         }
-        streams::log(&tx, table, &parts, &added)?;
+        let held = streams::log(&tx, table, &parts, &added)?;
         tx.commit().map_err(|e| sql_err(&e))?;
+        self.hold(held)?;
         Ok(true)
     }
 
@@ -2406,10 +2449,10 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
-        match partitions {
+        let held = match partitions {
             Partitions::Append { parts, added } => {
                 insert_partitions(&tx, table, &parts)?;
-                streams::log(&tx, table, &parts, &added)?;
+                streams::log(&tx, table, &parts, &added)?
             }
             Partitions::Replace {
                 expected,
@@ -2419,9 +2462,9 @@ impl MetadataStore for SqliteStore {
                 if !swap_partitions(&tx, table, expected, &parts)? {
                     return Ok(false);
                 }
-                streams::log(&tx, table, &parts, &added)?;
+                streams::log(&tx, table, &parts, &added)?
             }
-        }
+        };
         let files = match history {
             History::Add(files) => files,
             History::Replace(files) => {
@@ -2431,6 +2474,7 @@ impl MetadataStore for SqliteStore {
         };
         insert_loads(&tx, table, files)?;
         tx.commit().map_err(|e| sql_err(&e))?;
+        self.hold(held)?;
         Ok(true)
     }
 
@@ -2450,10 +2494,10 @@ impl MetadataStore for SqliteStore {
         at: Timestamp,
     ) -> SfResult<()> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
+        let tx = self.begin_flushed(&conn)?;
         require_table(&tx, table)?;
         streams::start(&tx, stream_name(stream), table, at)?;
-        tx.commit().map_err(|e| sql_err(&e))
+        self.commit_flushed(tx)
     }
 
     fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows> {
@@ -2461,14 +2505,19 @@ impl MetadataStore for SqliteStore {
     }
 
     fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
-        streams::logged(&*self.conn()?, table)
+        let conn = self.conn()?;
+        streams::logged(&conn, table, &*self.held()?)
     }
 
     fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
-        streams::settle(&tx, mark, undone)?;
-        tx.commit().map_err(|e| sql_err(&e))
+        let mut held = self.held()?;
+        let own: Vec<_> = held.iter().filter(|h| h.of(mark)).collect();
+        streams::settle(&tx, mark, undone, &own)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        held.retain(|h| !h.of(mark));
+        Ok(())
     }
 
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
