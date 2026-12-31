@@ -1186,3 +1186,26 @@ fn timestamps_at_a_skipped_midnight_and_in_one_partition() {
         ],
     );
 }
+
+/// The hour that the clock repeats can put the step of the largest value before
+/// that of the smallest, and nothing is added then.
+#[test]
+fn timestamps_whose_last_step_is_before_the_first() {
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    for (first, last, by) in [
+        ("01:58", "01:10", "90 minute"),
+        ("01:58", "01:10", "45 minute"),
+        ("01:45", "01:05", "30 minute"),
+    ] {
+        check(
+            &s,
+            &format!(
+                "select count(*) c from (select column1::timestamp_tz::timestamp_ltz t from \
+                 values ('2024-11-03 {first}:00 -0700'), ('2024-11-03 {last}:00 -0800')) \
+                 resample (using t increment by interval '{by}')"
+            ),
+            "C",
+            &["2"],
+        );
+    }
+}

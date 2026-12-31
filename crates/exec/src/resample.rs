@@ -311,8 +311,9 @@ impl Series {
         };
         let start = shared.unwrap_or(low);
         let last = match elapsed {
-            // Rounded, halves up.
-            Some(step) => (high - start + step / 2) / step,
+            // Rounded, halves up. The last step can be before the first, where
+            // the clock repeats an hour, and there is none then.
+            Some(step) => (high - start + step / 2).div_euclid(step),
             None => place(highest).ok_or_else(far)? - first_place,
         };
         Ok(Self {
