@@ -326,8 +326,21 @@ impl ExprPlanner for Planner {
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let name = expr.func.name();
         let is_one = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_uuid(&ty));
-        if !takes(name) && expr.args.iter().any(is_one) {
+        let any = expr.args.iter().any(is_one);
+        if any && !takes(name) {
             return Err(refused(format!("{} of a UUID", name.to_ascii_uppercase())));
+        }
+        // One of these makes a `VARIANT` of both, but `EQUAL_NULL` compares.
+        let is_variant = |e: &Expr| {
+            e.type_of(schema)
+                .is_ok_and(|ty| Kind::of(&ty) == Some(Kind::Variant))
+        };
+        let joins = !HOLD.contains(&name) && !name.starts_with("snowmock_") && name != "equal_null";
+        if any && joins && expr.args.iter().any(is_variant) {
+            return Err(refused(format!(
+                "{} of a UUID and a VARIANT",
+                name.to_ascii_uppercase()
+            )));
         }
         Ok(PlannerResult::Original(expr))
     }
@@ -469,9 +482,12 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                     if tries(f) {
                         return Err(no_try_cast("UUID", &format!("VARCHAR({length})")));
                     }
-                    // Snowflake keeps all 36 characters in the shorter type.
-                    if length < 36 {
-                        return Err(refused("a cast of a UUID to a VARCHAR under 36 characters"));
+                    // Of a constant, Snowflake keeps all 36 characters in the
+                    // shorter type; of a column it is `100078`.
+                    if length < 36 && !f.args[0].any_column_refs() {
+                        return Err(refused(
+                            "a cast of a constant UUID to a VARCHAR under 36 characters",
+                        ));
                     }
                     f.args[0] = call(TEXT, std::mem::take(&mut f.args[0]));
                     true
@@ -683,6 +699,18 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
     .map(|_| ())
 }
 
+/// Refuses a column of a set operation or a join's keys of a `UUID` and another
+/// type. Snowflake makes a `VARIANT` or a `UUID` of both.
+fn one_type<'a>(types: impl Iterator<Item = &'a DataType>) -> Result<()> {
+    let types: Vec<&DataType> = types.filter(|ty| !ty.is_null()).collect();
+    if types.iter().any(|ty| is_uuid(ty)) && !types.iter().all(|ty| is_uuid(ty)) {
+        return Err(refused(
+            "a set operation or a join key of a UUID and another type",
+        ));
+    }
+    Ok(())
+}
+
 /// `010003`: an `ASOF` join can't match by a `UUID` (recorded 2026-12-31).
 fn no_match_condition() -> DataFusionError {
     sf(SfError::new(
@@ -744,6 +772,25 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         let mut node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema)))?;
         if let LogicalPlan::Values(values) = &mut node.data {
             node.transformed |= listed(&mut values.values);
+        }
+        match &node.data {
+            LogicalPlan::Union(union) => {
+                for at in 0..union.schema.fields().len() {
+                    let types = union
+                        .inputs
+                        .iter()
+                        .map(|i| i.schema().field(at).data_type());
+                    one_type(types)?;
+                }
+            }
+            // An `EXCEPT` and an `INTERSECT` are joins too.
+            LogicalPlan::Join(join) => {
+                for (left, right) in &join.on {
+                    let types = [left.type_of(&schema)?, right.type_of(&schema)?];
+                    one_type(types.iter())?;
+                }
+            }
+            _ => {}
         }
         if let LogicalPlan::AsOfJoin(join) = &node.data {
             let matched = &join.match_condition;

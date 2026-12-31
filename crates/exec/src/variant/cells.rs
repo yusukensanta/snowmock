@@ -75,6 +75,28 @@ fn type_of(x: &Expr, schema: &DFSchema) -> Result<Option<SfType>> {
     }))
 }
 
+/// `002013` for `types`, those of a column that has a `UUID` beside a value of
+/// another type (recorded 2026-12-31). Snowflake reads text there as a `UUID`.
+fn beside_uuid(mut types: impl Iterator<Item = SfType>) -> Result<()> {
+    let Some(first) = types.next() else {
+        return Ok(());
+    };
+    let is_text = |ty| matches!(ty, SfType::Varchar { .. });
+    let Some(other) = types.find(|ty| (*ty == SfType::Uuid) != (first == SfType::Uuid)) else {
+        return Ok(());
+    };
+    if is_text(first) || is_text(other) {
+        return Err(sf(SfError::not_supported(
+            "text beside a UUID in the VALUES of a VARIANT column",
+        )));
+    }
+    Err(sf(SfError::new(
+        "002013",
+        "22000",
+        format!("SQL compilation error:\nInvalid data type [{other}] in VALUES clause"),
+    )))
+}
+
 /// Replaces the `snowmock_cell`s of a `VALUES` list, column by column.
 pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
     let width = rows.first().map_or(0, Vec::len);
@@ -95,6 +117,9 @@ pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
             values.push((x, ty));
         }
         let types = || values.iter().filter_map(|(_, ty)| *ty);
+        if to == SfType::Variant {
+            beside_uuid(types())?;
+        }
         let is_number = |ty: SfType| matches!(ty, SfType::Number { .. } | SfType::Float);
         let refused = types()
             .filter(|ty| {

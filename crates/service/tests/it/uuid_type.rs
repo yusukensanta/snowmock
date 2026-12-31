@@ -233,6 +233,11 @@ fn what_is_not_checked_is_refused() {
         "select iff(true, id, id::variant) from t",
         "select coalesce(id::variant, id) from t",
         "select id = [1] from t",
+        "select id from t union all select to_variant(1)",
+        "select to_variant(1) union select id from t",
+        "select id from t except select to_variant(1)",
+        "select greatest(id, id::variant) from t",
+        "select nvl(id, id::variant) from t",
         "select hash_agg(id) from t",
         "select upper(id) from t",
         "select id || 'x' from t",
@@ -251,8 +256,8 @@ fn what_is_not_checked_is_refused() {
         "select any_value(id) from t",
         "select approx_count_distinct(id) from t",
         "copy into @~/x from (select id from t) file_format = (type = parquet)",
-        "select id::varchar(10) from t",
-        "select id::char(5) from t",
+        "select $U::varchar(10)",
+        "select $U::char(5)",
         "select object_agg(id, 1) from t",
         "select contains(id, 'a') from t",
         "select startswith(id, 'a') from t",
@@ -267,6 +272,10 @@ fn what_is_not_checked_is_refused() {
     for (sql, code) in [
         ("select to_binary(id) from t", "001007 22023"),
         ("select try_cast(id as binary) from t", "001007 22023"),
+        (
+            "select id::varchar(10) from t",
+            "100078 22000 String '0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f' is too long",
+        ),
         (
             "select a.s from t a asof join t b match_condition (a.id >= b.id)",
             "010003 42601",
@@ -502,6 +511,12 @@ fn a_variant_holds_one() {
         ("select v::date from x where n = 1", &cast(&quoted, "DATE")),
         ("select v::boolean from x where n = 1", &cast(&quoted, "BOOLEAN")),
         ("select object_construct(id, 1) from x", "002270 22000 SQL compilation error:\nFunction OBJECT_CONSTRUCT does not support UUID argument type for keys"),
+        ("select object_insert(object_construct(), id, 1) = object_construct(id::varchar, 1) from x where n = 1", "true"),
+        ("select object_construct('0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f', 1) p, array_size(object_keys(object_pick(p, a))), array_size(object_keys(object_pick(p, v))), array_size(object_keys(object_delete(p, v))) from x where n = 1", "{\n  \"0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f\": 1\n}|0|1|0"),
+        ("select [id] < array_construct(null) from x where n = 1", "false"),
+        ("insert into x (v) values ($U), (1)", "002013 22000 SQL compilation error:\nInvalid data type [NUMBER(1,0)] in VALUES clause"),
+        ("insert into x (v) values (true), ($U)", "002013 22000 SQL compilation error:\nInvalid data type [UUID] in VALUES clause"),
+        ("insert into x (v, n) values ($U, 20), (null, 20)", "2"),
         ("update x set v = id, o = object_insert(o, 'z', id) where n = 1", "1|0"),
         ("select typeof(v), typeof(o:z) from x where n = 1", "UUID|UUID"),
     ]);
@@ -512,4 +527,34 @@ fn a_variant_holds_one() {
             "{sql}: {got}"
         );
     }
+}
+
+/// A block, a procedure and `RESULT_SCAN` have a `VARIANT` as its JSON, so a
+/// `UUID` in it is a string there, on Snowflake too (recorded 2026-12-31).
+#[test]
+fn a_variant_loses_it_on_the_way() {
+    let s = Session::new();
+    s.shown("create table x (id uuid, v variant)");
+    s.shown("insert into x select u, u::variant from (select $U u)");
+    let block = |body: &str| {
+        format!(
+            "execute immediate 'declare w variant; q uuid; k int; begin select v, id into :w, :q from x; {body} end'"
+        )
+    };
+    s.all(&[
+        (&block("return (select typeof(:w));"), "VARCHAR"),
+        (&block("select count(*) into :k from x where v = :w; return k;"), "0"),
+        (&block("select count(*) into :k from x where id = :w; return k;"), "0"),
+        (&block("select count(*) into :k from x where v <> :w; return k;"), "1"),
+        (&block("select count(*) into :k from x where v = :q; return k;"), "1"),
+        (&block("w := q; return (select typeof(:w));"), "VARCHAR"),
+        ("create procedure pv(p variant) returns varchar language sql as 'begin return typeof(p); end'", "Procedure PV successfully created."),
+        ("call pv($U)", "VARCHAR"),
+        ("create function fb(p variant) returns varchar language sql as 'begin return typeof(p); end'", "Function FB successfully created."),
+        ("select fb(v) from x", "VARCHAR"),
+        ("create function fs(p variant) returns varchar as 'typeof(p)'", "Function FS successfully created."),
+        ("select fs(v), fs(id) from x", "UUID|UUID"),
+        ("select v, id from x", &format!("\"{LOWER}\"|{LOWER}")),
+        ("select typeof(v), system$typeof(id) from table(result_scan(last_query_id()))", "VARCHAR|UUID[SB16]"),
+    ]);
 }

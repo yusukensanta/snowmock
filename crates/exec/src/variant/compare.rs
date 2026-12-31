@@ -122,9 +122,9 @@ fn write(out: &mut Vec<u8>, value: &Json) {
                     out.push(9);
                     return string_key(out, bytes);
                 }
-                // After JSON `null` (recorded 2026-12-31).
+                // After JSON `null` and a missing element (recorded 2026-12-31).
                 Typed::Uuid(bytes) => {
-                    out.push(13);
+                    out.push(14);
                     return out.extend(bytes);
                 }
             };
@@ -154,7 +154,7 @@ fn write(out: &mut Vec<u8>, value: &Json) {
             out.push(END);
         }
         Json::Null => out.push(12),
-        Json::Undefined => out.push(14),
+        Json::Undefined => out.push(13),
     }
 }
 
