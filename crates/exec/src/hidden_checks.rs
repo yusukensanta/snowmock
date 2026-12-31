@@ -15,20 +15,30 @@ use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 
 /// Fails with the refusal of the first function of `plan` that has one.
 ///
+/// Typing an expression types what its type follows from, so only the whole
+/// expression is typed, and the parts of what holds them otherwise. Typing
+/// every call instead takes the square of a long chain's length.
+///
 /// Only snowmock's own refusals count: the engine can't type every
 /// expression away from where it planned it, such as a lambda's body.
 pub(crate) fn check(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|node| {
         let schema = read_by(node);
+        let typed = |e: &Expr| match e.get_type(schema.as_ref()) {
+            Err(error) if crate::now::sf_cause(&error).is_some() => Err(error),
+            _ => Ok(TreeNodeRecursion::Continue),
+        };
         node.apply_expressions(|expr| {
-            expr.apply(|e| {
-                if matches!(e, Expr::ScalarFunction(_))
-                    && let Err(error) = e.get_type(schema.as_ref())
-                    && crate::now::sf_cause(&error).is_some()
-                {
-                    return Err(error);
+            typed(expr)?;
+            expr.apply(|holder| {
+                if matches!(
+                    holder,
+                    Expr::ScalarFunction(_) | Expr::BinaryExpr(_) | Expr::Alias(_)
+                ) {
+                    Ok(TreeNodeRecursion::Continue)
+                } else {
+                    holder.apply_children(&typed)
                 }
-                Ok(TreeNodeRecursion::Continue)
             })
         })
     })?;
