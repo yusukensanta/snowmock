@@ -26,7 +26,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, InSubquery, ScalarFunction};
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
+use datafusion::logical_expr::planner::{
+    ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawScalarExpr, RawWindowExpr,
+};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ReturnFieldArgs,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFrameUnits,
@@ -415,6 +417,19 @@ impl ExprPlanner for Planner {
         Ok(PlannerResult::Original(expr))
     }
 
+    fn plan_aggregate(
+        &self,
+        mut expr: RawAggregateExpr,
+    ) -> Result<PlannerResult<RawAggregateExpr>> {
+        uuid_v7::apart(&mut expr.args)?;
+        Ok(PlannerResult::Original(expr))
+    }
+
+    fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
+        uuid_v7::apart(&mut expr.args)?;
+        Ok(PlannerResult::Original(expr))
+    }
+
     fn plan_binary_op(
         &self,
         mut expr: RawBinaryExpr,
@@ -456,7 +471,7 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
         node.apply_expressions(|expr| {
             found |= expr.exists(|e| {
                 Ok(matches!(e, Expr::ScalarFunction(f)
-                    if ALL.contains(&f.func.name()) || f.func.name() == uuid_v7::NAME))
+                    if ALL.contains(&f.func.name()) || uuid_v7::is_one(&f.func)))
             })?;
             Ok(TreeNodeRecursion::Continue)
         })?;
@@ -846,6 +861,7 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
     if !mentions(&plan)? {
         return Ok(plan);
     }
+    let plan = uuid_v7::subqueries_apart(plan)?;
     let plan = plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let mut node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema)))?;

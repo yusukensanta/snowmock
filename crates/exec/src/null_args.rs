@@ -36,6 +36,8 @@ const KEEP: &[&str] = &[
     "coalesce",
     "zeroifnull",
     "try_",
+    // Of an empty text.
+    "to_uuid",
     "arrow_try_cast",
     "regexp_match",
     "regexp_substr",

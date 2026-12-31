@@ -585,6 +585,10 @@ fn to_uuid_and_try_to_uuid_convert_as_the_casts() {
         ("select try_to_uuid(null)", &not_tried("NULL")),
         ("select try_to_uuid(v) from x", &not_tried("VARIANT")),
         ("select id from x where id = to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F')", LOWER),
+        // What can be NULL from a text that isn't.
+        ("create table e as select to_uuid('') id, 1 n", "Table E successfully created."),
+        ("insert into e select to_uuid(column1), 2 from values (''), ('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F')", "2"),
+        ("select count(*), count(id) from e", "3|1"),
         // A function of the user's own is another one.
         ("create function to_uuid(x varchar) returns varchar as '''own ''||x'", "Function TO_UUID successfully created."),
         ("select d.public.to_uuid('q')", "own q"),
@@ -653,4 +657,36 @@ fn uuidv7_counts_up() {
         let got = s.shown(sql);
         assert!(got.starts_with(code), "{sql}: {got}");
     }
+}
+
+/// Recorded 2026-12-31: each written call has its own values, and a `VALUES` list takes none.
+#[test]
+fn each_written_uuidv7_is_another() {
+    let s = Session::new();
+    let refused =
+        "002014 22000 SQL compilation error:\nInvalid expression [UUIDV7()] in VALUES clause";
+    s.shown(
+        "create table t (id uuid default uuidv7(), n int, s varchar default uuidv7()::varchar)",
+    );
+    s.shown("insert into t (n) values (1), (2)");
+    s.shown("create view v as select uuidv7() u");
+    s.all(&[
+        ("select array_agg(uuidv7())[0] = array_agg(uuidv7())[0]", "false"),
+        ("select listagg(uuidv7()::varchar) = listagg(uuidv7()::varchar)", "false"),
+        ("select any_value(uuidv7()::varchar) = any_value(uuidv7()::varchar)", "false"),
+        ("select (select uuidv7()) = (select uuidv7())", "false"),
+        ("select (select u from v) = (select u from v)", "false"),
+        ("select (select u from (select uuidv7() u, 1)) = (select u from (select uuidv7() u, 1))", "false"),
+        ("select distinct max(uuidv7()::varchar) over () = max(uuidv7()::varchar) over () from t", "false"),
+        ("select count(*) from (select uuidv7() a, count(*) c from t group by uuidv7())", "2"),
+        ("select count(*) from (select uuidv7()::varchar a, count(*) c from t group by 1)", "2"),
+        ("select u = u from (select (select uuidv7()) u)", "true"),
+        ("insert into t (id, n) values (uuidv7(), 3)", refused),
+        ("insert into t (id, n) values (default, 3)", refused),
+        ("select * from values (uuidv7())", refused),
+        ("update t set id = default where n = 1", "1|0"),
+        ("select count(distinct id) from t", "2"),
+    ]);
+    let got = s.shown("insert into t (s) values (default)");
+    assert!(got.starts_with("002014 22000"), "{got}");
 }

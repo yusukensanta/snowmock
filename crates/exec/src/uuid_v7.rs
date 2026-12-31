@@ -8,20 +8,29 @@
 //! (section 6.2, method 1). The count starts at a random number whose first bit is 0, which
 //! leaves 2^25 values at least; when it is full, the time goes on by a millisecond. The last
 //! 48 bits are random.
+//!
+//! Each written call in an aggregate, a window function or a scalar subquery has its own
+//! values there (recorded 2026-12-31), so [`apart`] and [`subqueries_apart`] number them: the
+//! engine computes two equal ones once.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::FixedSizeBinaryBuilder;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::internal_err;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use snowmock_core::Timestamp;
 use uuid::Uuid;
 
+use crate::ltz::map_named;
 use crate::{args, uuid_type};
 
 pub(crate) const NAME: &str = "uuidv7";
@@ -29,7 +38,7 @@ pub(crate) const NAME: &str = "uuidv7";
 const COUNT_BITS: u32 = 26;
 
 /// The time and the count of the value that was made last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Last {
     /// The statement's time, which `millis` can be ahead of.
     asked: u64,
@@ -72,8 +81,31 @@ impl Last {
     }
 }
 
-/// One count for all statements: those of one millisecond are in order too.
+/// The value that any statement made last.
 static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
+/// Appends `rows` values at `now`. They come after those of `own`, the statement's last one,
+/// whatever other statements make meanwhile, and after those of `all` if it has the same time.
+fn append(
+    values: &mut FixedSizeBinaryBuilder,
+    rows: usize,
+    now: u64,
+    own: &mut Option<Last>,
+    all: &mut Option<Last>,
+) -> Result<()> {
+    let mut last = (*own).max(all.filter(|all| all.asked == now));
+    for _ in 0..rows {
+        let random = Uuid::new_v4().into_bytes();
+        let start = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
+        let next = Last::next(last, now, start);
+        last = Some(next);
+        values.append_value(next.bytes(random))?;
+    }
+    if rows > 0 {
+        (*own, *all) = (last, last);
+    }
+    Ok(())
+}
 
 /// The milliseconds of a version 7 value; `None` for another one.
 pub(crate) fn millis(bytes: [u8; 16]) -> Option<i64> {
@@ -87,20 +119,111 @@ pub(crate) fn millis(bytes: [u8; 16]) -> Option<i64> {
 pub(crate) fn function(start: Timestamp) -> ScalarUDF {
     let millis = u64::try_from(start.as_micros().div_euclid(1000)).unwrap_or(0);
     ScalarUDF::from(UuidV7 {
+        name: NAME.into(),
+        call: 0,
         millis,
+        last: Arc::default(),
         signature: Signature::user_defined(Volatility::Volatile),
     })
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+/// Whether `function` is this one.
+pub(crate) fn is_one(function: &ScalarUDF) -> bool {
+    function.inner().downcast_ref::<UuidV7>().is_some()
+}
+
+#[derive(Debug, Clone)]
 struct UuidV7 {
+    name: String,
+    /// The number of the written call, 0 for one that needs none.
+    call: u64,
     millis: u64,
+    /// The value that the statement made last.
+    last: Arc<Mutex<Option<Last>>>,
     signature: Signature,
 }
 
+impl PartialEq for UuidV7 {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.name, self.call, self.millis) == (&other.name, other.call, other.millis)
+    }
+}
+
+impl Eq for UuidV7 {}
+
+impl Hash for UuidV7 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.name, self.call, self.millis).hash(state);
+    }
+}
+
+fn new_call() -> u64 {
+    static CALLS: AtomicU64 = AtomicU64::new(1);
+    CALLS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `expr` with the calls that `change` gives for its own.
+fn with_calls(expr: Expr, change: &mut dyn FnMut(&UuidV7) -> UuidV7) -> Result<Transformed<Expr>> {
+    expr.transform_up(|mut e| {
+        if let Expr::ScalarFunction(f) = &mut e
+            && let Some(one) = f.func.inner().downcast_ref::<UuidV7>()
+        {
+            f.func = Arc::new(ScalarUDF::from(change(one)));
+            return Ok(Transformed::yes(e));
+        }
+        Ok(Transformed::no(e))
+    })
+}
+
+/// Makes the calls in `exprs`, the arguments of an aggregate or a window function, others than
+/// those of any other one. They have names of their own too: the engine takes two columns of
+/// one name for one.
+pub(crate) fn apart(exprs: &mut [Expr]) -> Result<()> {
+    for expr in exprs {
+        *expr = with_calls(std::mem::take(expr), &mut |one| {
+            let call = new_call();
+            UuidV7 {
+                name: format!("{NAME}_{call}"),
+                call,
+                ..one.clone()
+            }
+        })?
+        .data;
+    }
+    Ok(())
+}
+
+/// `plan` with the calls in each scalar subquery others than those of any other one. A name
+/// stays, as the subquery can read the column by it.
+pub(crate) fn subqueries_apart(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let plan = plan.transform_up_with_subqueries(|node| {
+        map_named(node, |expr| {
+            expr.transform_up(|mut e| {
+                let Expr::ScalarSubquery(sub) = &mut e else {
+                    return Ok(Transformed::no(e));
+                };
+                // Two that were equal in it still are.
+                let mut calls = HashMap::new();
+                let inner = Arc::unwrap_or_clone(Arc::clone(&sub.subquery));
+                let inner = inner.transform_up_with_subqueries(|node| {
+                    map_named(node, |e| {
+                        with_calls(e, &mut |one| UuidV7 {
+                            call: *calls.entry(one.call).or_insert_with(new_call),
+                            ..one.clone()
+                        })
+                    })
+                })?;
+                sub.subquery = Arc::new(inner.data);
+                Ok(Transformed::new_transformed(e, inner.transformed))
+            })
+        })
+    })?;
+    Ok(plan.data)
+}
+
 impl ScalarUDFImpl for UuidV7 {
-    fn name(&self) -> &'static str {
-        NAME
+    fn name(&self) -> &str {
+        &self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -120,19 +243,24 @@ impl ScalarUDFImpl for UuidV7 {
             let error = args::arity("UUIDV7", 0, args.arg_fields.len());
             return Err(DataFusionError::External(Box::new(error)));
         }
-        Ok(Arc::new(Field::new(NAME, uuid_type::struct_type(), false)))
+        Ok(Arc::new(Field::new(
+            self.name(),
+            uuid_type::struct_type(),
+            false,
+        )))
     }
 
     fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let mut values = FixedSizeBinaryBuilder::with_capacity(call.number_rows, 16);
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..call.number_rows {
-            let random = Uuid::new_v4().into_bytes();
-            let start = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
-            let next = Last::next(*last, self.millis, start);
-            *last = Some(next);
-            values.append_value(next.bytes(random))?;
-        }
+        let mut own = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        append(
+            &mut values,
+            call.number_rows,
+            self.millis,
+            &mut own,
+            &mut all,
+        )?;
         Ok(ColumnarValue::Array(uuid_type::column(values.finish())?))
     }
 }
@@ -154,6 +282,23 @@ mod tests {
             assert!(value > before);
             assert_eq!(millis(value), Some(1_722_076_527_390));
             before = value;
+        }
+    }
+
+    #[test]
+    fn a_statement_is_in_order_beside_others() {
+        let mut values = FixedSizeBinaryBuilder::new(16);
+        let (mut a, mut b, mut all) = (None, None, None);
+        for _ in 0..50 {
+            append(&mut values, 2, 5, &mut a, &mut all).unwrap();
+            append(&mut values, 2, 6, &mut b, &mut all).unwrap();
+        }
+        let values = values.finish();
+        for own in [[0, 1], [2, 3]] {
+            let rows: Vec<&[u8]> = (own[0]..200).step_by(4).map(|i| values.value(i)).collect();
+            assert!(rows.is_sorted_by(|x, y| x < y));
+            let after = (own[1]..200).step_by(4).map(|i| values.value(i));
+            assert!(rows.iter().zip(after).all(|(x, y)| *x < y));
         }
     }
 

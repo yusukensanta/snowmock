@@ -1198,7 +1198,6 @@ fn context(
         .chain(text_funcs::functions())
         .chain(own_scalars())
         .chain(uuid_type::functions())
-        .chain([uuid_v7::function(time.start)])
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -1215,6 +1214,8 @@ fn context(
     null_args::wrap_all(&ctx);
     // After the wrapping, which would hide that it is async.
     ctx.register_udf(system_wait::function());
+    // It is looked for by its type.
+    ctx.register_udf(uuid_v7::function(time.start));
     register_aliased(&ctx)?;
     variant::register(&ctx);
     for table in tables {
