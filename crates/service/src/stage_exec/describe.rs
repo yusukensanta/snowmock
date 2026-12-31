@@ -238,9 +238,44 @@ fn show_row(stage: &CatalogObject) -> Vec<Value> {
     ]
 }
 
+/// The `DIRECTORY` option of a stage after an `ALTER` that sets `new`: the
+/// properties that it doesn't name stay, and a stage without the option has
+/// `ENABLE = FALSE` (recorded 2026-12-31, #1574). `None` where `new` is to be
+/// kept as it is: it names nothing, or one of the two can't be read.
+pub(crate) fn merged_directory(old: Option<&str>, new: &str) -> Option<String> {
+    let words = |text: &str| -> Option<Vec<(String, String)>> {
+        let options = format_options(text).ok()?;
+        options
+            .into_iter()
+            .map(|(key, value)| match value {
+                OptionValue::Word(word) => Some((key, word)),
+                // Stored text is read back as it is, so it needs no escapes.
+                OptionValue::Text(text) => Some((key, format!("'{text}'"))),
+                _ => None,
+            })
+            .collect()
+    };
+    let new = words(new).filter(|new| !new.is_empty())?;
+    let mut merged = match old {
+        Some(old) => words(old)?,
+        None => vec![("ENABLE".to_string(), "FALSE".to_string())],
+    };
+    for (key, value) in new {
+        match merged.iter_mut().find(|(kept, _)| *kept == key) {
+            Some(kept) => kept.1 = value,
+            None => merged.push((key, value)),
+        }
+    }
+    let written: Vec<String> = merged
+        .iter()
+        .map(|(key, value)| format!("{key} = {value}"))
+        .collect();
+    Some(format!("({})", written.join(" ")))
+}
+
 /// Whether the stage can have a directory table: not without the option, or with
-/// `ENABLE = FALSE`. An `ALTER` that sets another of its properties replaces the
-/// option here and keeps `ENABLE` on Snowflake (recorded 2026-12-31).
+/// `ENABLE = FALSE`. One without `ENABLE` is what an `ALTER` of v0.24.0 or earlier
+/// left, which replaced the option (#1574).
 pub(crate) fn may_have_directory(stage: &CatalogObject) -> bool {
     stage.properties.contains_key("DIRECTORY")
         && in_list(stage, "DIRECTORY", "ENABLE").is_none_or(|enabled| enabled != "FALSE")
