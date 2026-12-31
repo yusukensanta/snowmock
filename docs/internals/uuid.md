@@ -10,6 +10,7 @@ A [`UUID`](https://docs.snowflake.com/en/sql-reference/data-types-uuid) is a typ
 - **`VALUES` of an `INSERT`.** Text in the same column as a `UUID` is read as one, also for a column of text; there an empty text fails.
 - **Files.** A CSV file has the text, never in quotes; an empty field is NULL and `""` fails. Text in a Parquet file is read as a `UUID`.
 - **Where the type is lost.** `USING` of `EXECUTE IMMEDIATE` and `GETVARIABLE` give text.
+- **`VARIANT`, `OBJECT`, `ARRAY`.** A `UUID` keeps its type there: `TYPEOF` is `UUID`, it prints as a string, isn't equal to the same text in a `VARIANT`, and orders after everything else, JSON `null` too. Beside plain text the `VARIANT` counts as text, so there the case matters. `v::UUID` takes a `UUID` or a text that is one; the rest, an empty text too, is `100071`, and JSON `null` is NULL. Columns of the two types take each other's values the same way.
 - **Aggregates.** `MIN`, `MAX` and `MODE` are `002016`, `SUM` and `AVG` `001044`.
 - **Names.** `UUID[SB16]` in `SYSTEM$TYPEOF`, `UUID` in `DESCRIBE TABLE` and `INFORMATION_SCHEMA`, `{"type":"UUID","nullable":true}` in `SHOW COLUMNS`, `uuid` in `SHOW VARIABLES`. The SQL API gives a column of it the type `text` with the length 0.
 - **Functions.** A parameter takes text. An argument that is a `UUID` goes to a parameter that is one, else a `VARIANT`, else a `VARCHAR`; text goes to a `VARCHAR`, a `BOOLEAN`, then a `UUID`, before a `DATE` or a number.
@@ -23,11 +24,12 @@ A [`UUID`](https://docs.snowflake.com/en/sql-reference/data-types-uuid) is a typ
 3. **Comparison.** The engine compares, orders, groups and joins the structs. Text beside one becomes a `UUID` in an `ExprPlanner` for the operators, because the engine checks their types first, and in the pass for `IN` and `BETWEEN`.
 4. **Everything else is refused.** The pass knows the expressions that give Snowflake's answer; any other that has a `UUID` in it is `SNOWMOCK-0001`. Add one there only with a recorded answer.
 5. **Writing.** `assign.rs` gives a column text and `UUID`s (`stored`), with the errors of an `INSERT`.
-6. **Results.** `value_at` gives the text, and the server the type `text`.
+6. **In a `VARIANT`** a value is `Typed::Uuid`, stored as the word `@u` and the 32 digits. A comparison of a `UUID` and a `VARIANT` makes a `VARIANT` of the first. `v::UUID` reads the value as text (`snowmock_variant_scalar`), then as any text. `HASH` refuses it in `hash.rs`, so that no value gets fixed ([ADR 0018](../adr/0018-hash-values-are-snowmocks-own.md)). The list `HOLD` has the functions that take a bare `UUID` there.
+7. **Results.** `value_at` gives the text, and the server the type `text`.
 
 ## Differences
 
-- Refused with `SNOWMOCK-0001`, though Snowflake takes them: a `UUID` in a `VARIANT`, an `OBJECT` or an `ARRAY`, and a `VARIANT` as one; text functions, `||` and `LIKE` without a cast to `VARCHAR`; `IFF`, `COALESCE`, `CASE`, `GREATEST` and set operations of a `UUID` and text; `HASH`, `HASH_AGG`, `ANY_VALUE`, `APPROX_COUNT_DISTINCT` and other aggregates but `COUNT` and `LISTAGG`; a comparison with a `VARIANT`; a cast to a `VARCHAR` of less than 36 characters; a window ordered by one without a frame of rows; a `UUID` in a Parquet file that isn't text.
+- Refused with `SNOWMOCK-0001`, though Snowflake takes them: `HASH` of a `VARIANT`, an `OBJECT` or an `ARRAY` with a `UUID` in it; one as the key of `OBJECT_AGG`; `IFF`, `COALESCE` and set operations of a `UUID` and a `VARIANT`; text functions, `||` and `LIKE` without a cast to `VARCHAR`; `IFF`, `COALESCE`, `CASE`, `GREATEST` and set operations of a `UUID` and text; `HASH`, `HASH_AGG`, `ANY_VALUE`, `APPROX_COUNT_DISTINCT` and other aggregates but `COUNT` and `LISTAGG`; a cast to a `VARCHAR` of less than 36 characters; a window ordered by one without a frame of rows; a `UUID` in a Parquet file that isn't text.
 - `TO_UUID`, `TRY_TO_UUID`, `UUIDV7` and `EXTRACT(EPOCH_MILLISECOND FROM …)` are missing (#1447).
 - An `INSERT` of a number says `NUMBER(38,0)` where Snowflake says `NUMBER(1,0)`, as for other column types.
 - A number in the same column of an `INSERT`'s `VALUES` as a `UUID` is `260024`; Snowflake says `002013`. In a `VALUES` list of a query, a `UUID` beside text is refused.

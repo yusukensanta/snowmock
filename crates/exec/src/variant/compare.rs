@@ -7,7 +7,7 @@
 //! recorded 2026-12-25:
 //!
 //! - By kind first: booleans, numbers, timestamps (`LTZ`, `NTZ`, `TZ`),
-//!   times, dates, strings, binary, objects, arrays, JSON `null`. So values of
+//!   times, dates, strings, binary, objects, arrays, JSON `null`, `UUID`s. So values of
 //!   two kinds are never equal, also two timestamps of one moment.
 //! - Numbers by value, whether exact or double, NaN last. A double counts as
 //!   the shortest decimal number that reads back as it.
@@ -122,6 +122,11 @@ fn write(out: &mut Vec<u8>, value: &Json) {
                     out.push(9);
                     return string_key(out, bytes);
                 }
+                // After JSON `null` (recorded 2026-12-31).
+                Typed::Uuid(bytes) => {
+                    out.push(13);
+                    return out.extend(bytes);
+                }
             };
             out.push(kind);
             // The sign bit turned over orders the bytes like the numbers.
@@ -149,7 +154,7 @@ fn write(out: &mut Vec<u8>, value: &Json) {
             out.push(END);
         }
         Json::Null => out.push(12),
-        Json::Undefined => out.push(13),
+        Json::Undefined => out.push(14),
     }
 }
 

@@ -93,6 +93,7 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
                 | SfType::Number { .. }
                 | SfType::Float
                 | SfType::Boolean
+                | SfType::Uuid
         ),
         SfType::Object | SfType::Array => from == to || from == SfType::Variant,
         SfType::Uuid => is_text || from == SfType::Uuid,
@@ -430,7 +431,15 @@ impl Target {
                 variant::store(kind, from, constant).map_err(|e| self.failed(column, e))?;
             return stored.ok_or_else(|| mismatch(column, field));
         }
-        if column.ty == SfType::Uuid && variant::Kind::of(from.data_type()).is_none() {
+        if column.ty == SfType::Uuid {
+            let read;
+            let from = if variant::Kind::of(from.data_type()) == Some(variant::Kind::Variant) {
+                read = variant::read_as(from, to, column.ty, storing)
+                    .map_err(|e| self.failed(column, e))?;
+                &read
+            } else {
+                from
+            };
             let stored = uuid_type::stored(from).map_err(|e| self.failed(column, e))?;
             return stored.ok_or_else(|| mismatch(column, field));
         }

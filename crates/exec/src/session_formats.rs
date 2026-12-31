@@ -212,7 +212,7 @@ impl SessionFormats {
             Typed::Ntz(..) => &self.ntz_output,
             Typed::Ltz(..) => &self.ltz_output,
             Typed::Tz(..) => &self.tz_output,
-            Typed::Binary(_) => return None,
+            Typed::Binary(_) | Typed::Uuid(_) => return None,
         }
         .as_deref()
     }

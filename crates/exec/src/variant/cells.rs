@@ -4,7 +4,7 @@
 //! the table (recorded 2026-12-25): numbers beside strings make a number,
 //! which a string has to be, and booleans beside numbers a boolean. That is done
 //! before ([`crate::list_cells`]). A
-//! `VARIANT` column then takes numbers and booleans and refuses strings, dates
+//! `VARIANT` column then takes numbers, booleans and `UUID`s and refuses strings, dates
 //! and the like with `002023`; an `OBJECT` or `ARRAY` column refuses them all.
 //!
 //! The service writes each such value as `snowmock_cell(x, column, type,
@@ -97,7 +97,10 @@ pub(super) fn cells(rows: &mut [Vec<Expr>], schema: &DFSchema) -> Result<bool> {
         let types = || values.iter().filter_map(|(_, ty)| *ty);
         let is_number = |ty: SfType| matches!(ty, SfType::Number { .. } | SfType::Float);
         let refused = types()
-            .filter(|ty| to != SfType::Variant || !(is_number(*ty) || *ty == SfType::Boolean))
+            .filter(|ty| {
+                let taken = is_number(*ty) || matches!(ty, SfType::Boolean | SfType::Uuid);
+                to != SfType::Variant || !taken
+            })
             .max_by_key(|ty| match ty {
                 SfType::Varchar { length } => *length,
                 _ => u32::MAX,

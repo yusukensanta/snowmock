@@ -43,7 +43,9 @@ mod url;
 
 use crate::typing::TypeOf as _;
 pub(crate) use arrays::invalid_types;
-pub(crate) use functions::{CELL, SCALAR, convert, values, values_of_scale};
+pub(crate) use functions::{
+    CELL, SCALAR, convert, scalar_call, to_variant_call, values, values_of_scale,
+};
 pub(crate) use implicit::{VARIANT_TEXT, columns_for_stars};
 use std::sync::Arc;
 
@@ -339,7 +341,7 @@ pub(crate) fn mismatch(name: &str, column: SfType, got: &str) -> SfError {
 ///
 /// A `VARIANT` column takes any semi-structured value, a number and a boolean,
 /// an `OBJECT` or `ARRAY` column a value of its own type or a `VARIANT`, which
-/// is cast. A string is no `VARIANT` value here, though `TO_VARIANT` makes one
+/// is cast. A `VARIANT` column takes a `UUID` too (recorded 2026-12-31). A string is no `VARIANT` value here, though `TO_VARIANT` makes one
 /// of it; a constant one in an `UPDATE` or a `MERGE` (`constant`) is read as `PARSE_JSON` reads it.
 pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Option<ArrayRef>> {
     let ty = from.data_type();
@@ -347,7 +349,9 @@ pub(crate) fn store(kind: Kind, from: &ArrayRef, constant: bool) -> SfResult<Opt
         (Kind::Variant, Some(_)) | (_, Some(Kind::Variant)) => true,
         (kind, Some(own)) => own == kind,
         (Kind::Variant, None) => {
-            ty.is_numeric() || matches!(ty, DataType::Null | DataType::Boolean)
+            ty.is_numeric()
+                || matches!(ty, DataType::Null | DataType::Boolean)
+                || crate::uuid_type::is_uuid(ty)
         }
         (_, None) => *ty == DataType::Null,
     };
@@ -380,7 +384,8 @@ pub(crate) fn read_as(
 ) -> SfResult<ArrayRef> {
     // The column reads the text's offset.
     let zoned = crate::timestamp_tz::is_timestamp_tz(to).then_some("TIMESTAMP_TZ");
-    let Some(target) = zoned.or_else(|| rewrite::target(to)) else {
+    let uuid = (ty == SfType::Uuid).then_some("UUID");
+    let Some(target) = zoned.or(uuid).or_else(|| rewrite::target(to)) else {
         return Err(SfError::not_supported(format!(
             "writing a VARIANT to a {ty} column without a cast"
         )));

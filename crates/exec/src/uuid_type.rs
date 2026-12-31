@@ -35,6 +35,7 @@ use crate::ltz::{input_schema, is_text, map_named};
 use crate::mixed_bytes::written;
 use crate::sized;
 use crate::typing::TypeOf as _;
+use crate::variant::{self, Kind};
 
 /// The field of the struct.
 const FIELD: &str = "uuid";
@@ -63,7 +64,7 @@ pub(crate) fn is_uuid(ty: &DataType) -> bool {
 }
 
 /// `text` as a `UUID`; `None` for any form but Snowflake's.
-fn parse(text: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse(text: &str) -> Option<[u8; 16]> {
     if text.len() != TEXT_LENGTH {
         return None;
     }
@@ -122,15 +123,19 @@ pub(crate) fn texts(values: &ArrayRef) -> ArrayRef {
     Arc::new(texts.collect::<StringArray>())
 }
 
-/// The text of the value in `row` of a column of `UUID`s; `None` for NULL.
-pub(crate) fn text_at(values: &ArrayRef, row: usize) -> Option<String> {
+/// The bytes of the value in `row` of a column of `UUID`s; `None` for NULL.
+pub(crate) fn bytes_at(values: &ArrayRef, row: usize) -> Option<[u8; 16]> {
     let values = values.as_struct();
     let bytes = values.column(0).as_fixed_size_binary_opt()?;
     if values.is_null(row) || bytes.is_null(row) {
         return None;
     }
-    let value = Uuid::from_slice(bytes.value(row)).ok()?;
-    Some(value.hyphenated().to_string())
+    bytes.value(row).try_into().ok()
+}
+
+/// The text of that value.
+pub(crate) fn text_at(values: &ArrayRef, row: usize) -> Option<String> {
+    bytes_at(values, row).map(|bytes| Uuid::from_bytes(bytes).hyphenated().to_string())
 }
 
 fn sf(error: SfError) -> DataFusionError {
@@ -176,14 +181,14 @@ fn tries(f: &ScalarFunction) -> bool {
     )
 }
 
-/// `001065`: `TRY_CAST` of a `UUID` to text.
-fn no_try_cast(length: i64) -> DataFusionError {
+/// `001065`: `TRY_CAST` takes only text.
+fn no_try_cast(from: &str, to: &str) -> DataFusionError {
     sf(SfError::new(
         "001065",
         "22023",
         format!(
             "SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types \
-             UUID and VARCHAR({length})"
+             {from} and {to}"
         ),
     ))
 }
@@ -251,11 +256,24 @@ fn meet(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     if !types.iter().any(is_uuid) {
         return Ok(false);
     }
+    // Beside a `VARIANT` all are one (recorded 2026-12-31).
+    if types.iter().any(|ty| Kind::of(ty) == Some(Kind::Variant)) {
+        for (value, ty) in values.iter_mut().zip(&types) {
+            if is_uuid(ty) {
+                **value = variant::to_variant_call(std::mem::take(*value));
+            } else if Kind::of(ty) != Some(Kind::Variant) {
+                return Err(refused(
+                    "a comparison of a UUID, a VARIANT and another type",
+                ));
+            }
+        }
+        return Ok(true);
+    }
     for (value, ty) in values.iter_mut().zip(&types) {
         if is_text(ty) || ty.is_null() {
             **value = call(CAST, std::mem::take(*value));
-        } else if crate::variant::Kind::of(ty).is_some() {
-            return Err(refused("a comparison of a UUID and a VARIANT"));
+        } else if Kind::of(ty).is_some() {
+            return Err(refused("a comparison of a UUID and an OBJECT or ARRAY"));
         } else if !is_uuid(ty) {
             let name = crate::mixed_bytes::type_name(value, schema)?;
             return Err(sf(SfError::new(
@@ -292,6 +310,7 @@ fn takes(name: &str) -> bool {
         "zeroifnull",
     ];
     PASS.contains(&name)
+        || HOLD.contains(&name)
         || known.contains(&name)
         || ["snowmock_", "to_", "try_to_"]
             .iter()
@@ -420,13 +439,17 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let of = |e: &Expr| e.type_of(schema).map(|ty| is_uuid(&ty));
     let changed = match &mut expr {
         Expr::ScalarFunction(f) if [CAST, TRY_CAST].contains(&f.func.name()) => {
-            if let [value] = f.args.as_slice() {
+            if let [value] = f.args.as_mut_slice() {
                 let ty = value.type_of(schema)?;
+                if Kind::of(&ty) == Some(Kind::Variant) {
+                    if f.func.name() == TRY_CAST {
+                        return Err(no_try_cast("VARIANT", "UUID"));
+                    }
+                    *value = variant::scalar_call(std::mem::take(value), "UUID");
+                    return Ok(Transformed::yes(expr));
+                }
                 if !(is_text(&ty) || ty.is_null() || is_uuid(&ty)) {
                     return Err(match f.func.name() {
-                        _ if crate::variant::Kind::of(&ty).is_some() => {
-                            refused("a cast of this type to UUID")
-                        }
                         CAST => {
                             invalid_type(&format!("CAST({} AS UUID)", written(value)), "TO_UUID")
                         }
@@ -444,7 +467,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                         _ => 0,
                     };
                     if tries(f) {
-                        return Err(no_try_cast(length));
+                        return Err(no_try_cast("UUID", &format!("VARCHAR({length})")));
                     }
                     // Snowflake keeps all 36 characters in the shorter type.
                     if length < 36 {
@@ -509,8 +532,26 @@ const PASS: [&str; 11] = [
     "nullif",
     "snowmock_nullable",
     "snowmock_width",
-    crate::variant::CELL,
+    variant::CELL,
     crate::type_of::NAME,
+];
+
+/// The functions that put a value in a `VARIANT`, an `OBJECT` or an `ARRAY`, or
+/// look for one there, with a recorded answer for a `UUID`.
+const HOLD: [&str; 13] = [
+    "to_variant",
+    "to_json",
+    "typeof",
+    "array_construct",
+    "array_append",
+    "array_prepend",
+    "array_insert",
+    "array_remove",
+    "array_contains",
+    "array_position",
+    "object_construct",
+    "object_construct_keep_null",
+    "object_insert",
 ];
 
 /// `002016` and `001044`: the aggregates that Snowflake refuses for a `UUID`.
@@ -600,8 +641,11 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     return Err(refused("a conditional of a UUID and another type"));
                 }
             }
+            Expr::ScalarFunction(f) if HOLD.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f) => {
-                if f.func.name() != "count" && any(&f.params.args)? {
+                let name = f.func.name();
+                let takes = name == "count" || variant::ARRAY_AGG == name || name == "object_agg";
+                if !takes && any(&f.params.args)? {
                     return Err(no_aggregate(f.func.name()));
                 }
             }
