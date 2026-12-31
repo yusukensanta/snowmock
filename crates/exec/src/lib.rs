@@ -19,6 +19,7 @@
 mod aggregates;
 mod alias_columns;
 mod all_of_one;
+mod apart;
 mod args;
 mod arith;
 mod arith_chains;
@@ -193,6 +194,7 @@ use crate::typing::IsBytes as _;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1103,6 +1105,25 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
     ]
 }
 
+/// Whether the statement has an argument that was written twice ([`uuid_type::Planner`]).
+#[derive(Default)]
+struct Copies(Arc<AtomicBool>);
+
+/// The settings of a session, and its first planner of all, which shares [`Copies`] with them.
+fn configured<T: Send + Sync + 'static>(
+    planners: &mut Vec<Arc<dyn ExprPlanner>>,
+    arguments: Arc<T>,
+) -> SessionConfig {
+    let copies = Copies::default();
+    let planner = uuid_type::Planner {
+        copies: Arc::clone(&copies.0),
+    };
+    planners.insert(0, Arc::new(planner));
+    parser_config()
+        .with_extension(arguments)
+        .with_extension(Arc::new(copies))
+}
+
 /// A session that sees `tables` under their three-part names. Nothing is read
 /// here: each table reads (and prunes) its partitions when a query scans it.
 ///
@@ -1129,9 +1150,9 @@ fn context(
     planners.insert(0, Arc::new(interval::Planner::new(time)));
     planners.insert(0, Arc::new(tz_compare::Planner::new(&time.time_zone)));
     planners.insert(0, Arc::new(stamp_guard::Planner));
-    planners.insert(0, Arc::new(uuid_type::Planner));
+    let config = configured(&mut planners, arguments);
     let builder = SessionStateBuilder::new()
-        .with_config(parser_config().with_extension(arguments))
+        .with_config(config)
         .with_expr_planners(planners)
         .with_type_planner(Arc::new(typing::Refused))
         .with_default_features();
@@ -1265,6 +1286,14 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
 /// The functions under more names than one, which come last: `position` is also
 /// an alias of the engine's `strpos`, and `LEN` is `LENGTH`.
 fn register_aliased(ctx: &SessionContext) -> SfResult<()> {
+    // `SUM` under one more name, then again as it was, without that alias.
+    let sum = ctx.udaf("sum").map_err(|e| engine_error(&e))?;
+    let copied = sum
+        .as_ref()
+        .clone()
+        .with_aliases([snowmock_sql::COPIED_SUM]);
+    ctx.register_udaf(copied);
+    ctx.register_udaf(sum.as_ref().clone());
     ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
     let length = ctx.udf("character_length").map_err(|e| engine_error(&e))?;
     ctx.register_udf(length.as_ref().clone().with_aliases(["len"]));
@@ -1491,6 +1520,10 @@ async fn plan(
     time: &StatementTime,
     columns: &[ColumnSpec],
 ) -> SfResult<DataFrame> {
+    if let Some(copies) = ctx.state_ref().read().config().get_extension::<Copies>() {
+        let copied = sql.contains(snowmock_sql::COPIED_SUM);
+        copies.0.store(copied, Ordering::Relaxed);
+    }
     let mut used = false;
     let marked = plan_marking(ctx, sql, time, columns, Some(&mut used)).await;
     // What reads a marked column was planned for its number. Where that can't

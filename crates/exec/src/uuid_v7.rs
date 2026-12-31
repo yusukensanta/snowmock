@@ -8,29 +8,21 @@
 //! (section 6.2, method 1). The count starts at a random number whose first bit is 0, which
 //! leaves 2^25 values at least; when it is full, the time goes on by a millisecond. The last
 //! 48 bits are random.
-//!
-//! Each written call in an aggregate, a window function or a scalar subquery has its own
-//! values there (recorded 2026-12-31), so [`apart`] and [`subqueries_apart`] number them: the
-//! engine computes two equal ones once.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::FixedSizeBinaryBuilder;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::internal_err;
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use snowmock_core::Timestamp;
 use uuid::Uuid;
 
-use crate::ltz::map_named;
 use crate::{args, uuid_type};
 
 pub(crate) const NAME: &str = "uuidv7";
@@ -157,68 +149,22 @@ impl Hash for UuidV7 {
     }
 }
 
-fn new_call() -> u64 {
-    static CALLS: AtomicU64 = AtomicU64::new(1);
-    CALLS.fetch_add(1, Ordering::Relaxed)
+/// The number of the written call, if `function` is this one.
+pub(crate) fn call_of(function: &ScalarUDF) -> Option<u64> {
+    function
+        .inner()
+        .downcast_ref::<UuidV7>()
+        .map(|one| one.call)
 }
 
-/// `expr` with the calls that `change` gives for its own.
-fn with_calls(expr: Expr, change: &mut dyn FnMut(&UuidV7) -> UuidV7) -> Result<Transformed<Expr>> {
-    expr.transform_up(|mut e| {
-        if let Expr::ScalarFunction(f) = &mut e
-            && let Some(one) = f.func.inner().downcast_ref::<UuidV7>()
-        {
-            f.func = Arc::new(ScalarUDF::from(change(one)));
-            return Ok(Transformed::yes(e));
-        }
-        Ok(Transformed::no(e))
-    })
-}
-
-/// Makes the calls in `exprs`, the arguments of an aggregate or a window function, others than
-/// those of any other one. They have names of their own too: the engine takes two columns of
-/// one name for one.
-pub(crate) fn apart(exprs: &mut [Expr]) -> Result<()> {
-    for expr in exprs {
-        *expr = with_calls(std::mem::take(expr), &mut |one| {
-            let call = new_call();
-            UuidV7 {
-                name: format!("{NAME}_{call}"),
-                call,
-                ..one.clone()
-            }
-        })?
-        .data;
+/// `function` as call number `call`, if it is this one.
+pub(crate) fn numbered(function: &ScalarUDF, call: u64, named: bool) -> Option<ScalarUDF> {
+    let mut one = function.inner().downcast_ref::<UuidV7>()?.clone();
+    one.call = call;
+    if named {
+        one.name = format!("{NAME}_{call}");
     }
-    Ok(())
-}
-
-/// `plan` with the calls in each scalar subquery others than those of any other one. A name
-/// stays, as the subquery can read the column by it.
-pub(crate) fn subqueries_apart(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let plan = plan.transform_up_with_subqueries(|node| {
-        map_named(node, |expr| {
-            expr.transform_up(|mut e| {
-                let Expr::ScalarSubquery(sub) = &mut e else {
-                    return Ok(Transformed::no(e));
-                };
-                // Two that were equal in it still are.
-                let mut calls = HashMap::new();
-                let inner = Arc::unwrap_or_clone(Arc::clone(&sub.subquery));
-                let inner = inner.transform_up_with_subqueries(|node| {
-                    map_named(node, |e| {
-                        with_calls(e, &mut |one| UuidV7 {
-                            call: *calls.entry(one.call).or_insert_with(new_call),
-                            ..one.clone()
-                        })
-                    })
-                })?;
-                sub.subquery = Arc::new(inner.data);
-                Ok(Transformed::new_transformed(e, inner.transformed))
-            })
-        })
-    })?;
-    Ok(plan.data)
+    Some(ScalarUDF::from(one))
 }
 
 impl ScalarUDFImpl for UuidV7 {

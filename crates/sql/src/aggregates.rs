@@ -425,6 +425,10 @@ pub(crate) fn copies_in(sql: &str) -> bool {
         .any(|name| sql.contains(name))
 }
 
+/// The name of `SUM` in a `RATIO_TO_REPORT` of a value that is new each time it is computed. The
+/// rewrite writes the value twice, so the engine has to take the copies for one written call.
+pub const COPIED_SUM: &str = "snowmock_ratio_sum";
+
 /// The columns of `expr` that are written with a table, as the table's name and the
 /// column's.
 fn qualified(expr: &Expr) -> Vec<[String; 2]> {
@@ -551,7 +555,12 @@ pub(crate) fn rewrite(expr: &mut Expr) {
                 window.order_by.clear();
                 window.window_frame = None;
             }
-            f.name = ObjectName::from(vec![Ident::new("sum")]);
+            let sum = if crate::query::has_new_values(&value) {
+                COPIED_SUM
+            } else {
+                "sum"
+            };
+            f.name = ObjectName::from(vec![Ident::new(sum)]);
             let sum = std::mem::replace(expr, Expr::value(Value::Null));
             let sum = call(
                 "nullif",

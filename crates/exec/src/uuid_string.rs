@@ -13,7 +13,7 @@ use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
 };
 use sha1::{Digest, Sha1};
@@ -26,13 +26,35 @@ const NAME: &str = "uuid_string";
 
 pub(crate) fn function() -> ScalarUDF {
     ScalarUDF::from(UuidString {
+        call: 0,
+        label: None,
         signature: Signature::user_defined(Volatility::Volatile),
     })
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct UuidString {
+    /// The number of the written call, 0 for one that needs none.
+    call: u64,
+    /// The number in the call's column name, which tells two aggregates apart.
+    label: Option<u64>,
     signature: Signature,
+}
+
+/// The number of the written call, if `function` is this one.
+pub(crate) fn call_of(function: &ScalarUDF) -> Option<u64> {
+    let one = function.inner().downcast_ref::<UuidString>()?;
+    Some(one.call)
+}
+
+/// `function` as call number `call`, if it is this one.
+pub(crate) fn numbered(function: &ScalarUDF, call: u64, named: bool) -> Option<ScalarUDF> {
+    let mut one = function.inner().downcast_ref::<UuidString>()?.clone();
+    one.call = call;
+    if named {
+        one.label = Some(call);
+    }
+    Some(ScalarUDF::from(one))
 }
 
 /// The version 5 UUID of `name` in `namespace`.
@@ -49,6 +71,15 @@ fn named(namespace: Uuid, name: &str) -> Uuid {
 impl ScalarUDFImpl for UuidString {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        let args = args.iter().map(|arg| arg.schema_name().to_string());
+        let args = args.collect::<Vec<_>>().join(",");
+        Ok(match self.label {
+            Some(label) => format!("{NAME}_{label}({args})"),
+            None => format!("{NAME}({args})"),
+        })
     }
 
     fn signature(&self) -> &Signature {

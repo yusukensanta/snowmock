@@ -795,3 +795,63 @@ fn a_parquet_file_has_the_bytes() {
         assert!(got.starts_with("SNOWMOCK-0001"), "{sql}: {got}");
     }
 }
+
+/// Recorded 2026-12-31 (#1566).
+#[test]
+fn each_written_call_that_gives_new_values_has_its_own() {
+    let s = Session::new();
+    s.shown("create table t (g int)");
+    s.shown("insert into t values (1), (1), (2)");
+    s.all(&[
+        (
+            "select any_value(uuid_string()) = any_value(uuid_string()), \
+             (select uuid_string()) = (select uuid_string()), \
+             any_value(random()) = any_value(random()), (select random()) = (select random())",
+            "false|false|false|false",
+        ),
+        (
+            "select g, array_agg(uuid_string()) = array_agg(uuid_string()), \
+             listagg(uuid_string(), ',') = listagg(uuid_string(), ','), \
+             min(uuid_string()) over (partition by g) = min(uuid_string()) over (partition by g) \
+             from t group by g having max(uuid_string()) <> max(uuid_string()) order by g",
+            "1|false|false|false/2|false|false|false",
+        ),
+        (
+            "select (select max(uuid_string()) from t) = (select max(uuid_string()) from t), \
+             (select uuid_string() || 'x') = (select uuid_string() || 'x'), \
+             coalesce((select uuid_string()), '') = coalesce((select uuid_string()), '')",
+            "false|false|false",
+        ),
+        // One written call keeps its value.
+        (
+            "select u = u from (select (select uuid_string()) u)",
+            "true",
+        ),
+        (
+            "with w as (select max(uuid_string()) u from t) select a.u = b.u from w a, w b",
+            "true",
+        ),
+        (
+            "select count_if(c) from (select (select mod(abs(random()), 10)) between 0 and 9 c \
+             from table(generator(rowcount => 50)))",
+            "50",
+        ),
+        // Its argument is written twice for the engine, which is still one call (snowmock's
+        // own: the account gives 1.000000 too).
+        (
+            "select ratio_to_report(sum(abs(random()))) over () from t",
+            "1000000",
+        ),
+        // Written by hand, such a division changes nothing.
+        (
+            "select any_value(uuid_string()) = any_value(uuid_string()), \
+             max(uuidv7()::varchar) = max(uuidv7()::varchar), 1 / nullif(sum(g), 0) from t",
+            "false|false|250000",
+        ),
+        (
+            "select any_value(uuid_string('fe971b24-9572-4005-b22f-351e9c09274d', 'x')) \
+             = any_value(uuid_string('fe971b24-9572-4005-b22f-351e9c09274d', 'x'))",
+            "true",
+        ),
+    ]);
+}

@@ -14,6 +14,7 @@
 //! - [`rewrite`] makes text of one for a cast to `VARCHAR`, and refuses every use of one that
 //!   isn't known to give Snowflake's answer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
@@ -40,8 +41,8 @@ use crate::ltz::{input_schema, is_text, map_named};
 use crate::mixed_bytes::written;
 use crate::sized;
 use crate::typing::TypeOf as _;
-use crate::uuid_v7;
 use crate::variant::{self, Kind};
+use crate::{apart, uuid_v7};
 
 /// The field of the struct.
 const FIELD: &str = "uuid";
@@ -339,7 +340,11 @@ fn meet(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
 /// Reads text beside a `UUID` as one in a comparison. The engine types a
 /// comparison of a select list before any pass over the plan runs.
 #[derive(Debug)]
-pub(crate) struct Planner;
+pub(crate) struct Planner {
+    /// Set for a statement with an argument that was written twice, whose two copies are one
+    /// written call ([`apart`]).
+    pub(crate) copies: Arc<AtomicBool>,
+}
 
 /// The part of a `DATE_PART`, a word or a string, as it is written.
 fn part_name(part: &Expr) -> Option<String> {
@@ -388,6 +393,12 @@ fn takes(name: &str) -> bool {
             .any(|start| name.starts_with(start))
 }
 
+impl Planner {
+    fn apart(&self, args: &mut [Expr]) -> Result<()> {
+        apart::apart(args, self.copies.load(Ordering::Relaxed))
+    }
+}
+
 impl ExprPlanner for Planner {
     /// Other functions have errors of their own for the engine's type.
     /// `EXTRACT` is a call of `DATE_PART` here.
@@ -427,12 +438,12 @@ impl ExprPlanner for Planner {
         &self,
         mut expr: RawAggregateExpr,
     ) -> Result<PlannerResult<RawAggregateExpr>> {
-        uuid_v7::apart(&mut expr.args)?;
+        self.apart(&mut expr.args)?;
         Ok(PlannerResult::Original(expr))
     }
 
     fn plan_window(&self, mut expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
-        uuid_v7::apart(&mut expr.args)?;
+        self.apart(&mut expr.args)?;
         Ok(PlannerResult::Original(expr))
     }
 
@@ -864,10 +875,10 @@ fn listed(rows: &mut [Vec<Expr>]) -> bool {
 /// `plan` with its casts and comparisons of `UUID`s, and Snowflake's error or
 /// `SNOWMOCK-0001` for what else it does with one.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let plan = apart::subqueries_apart(plan)?;
     if !mentions(&plan)? {
         return Ok(plan);
     }
-    let plan = uuid_v7::subqueries_apart(plan)?;
     let plan = plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
         let mut node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema)))?;
