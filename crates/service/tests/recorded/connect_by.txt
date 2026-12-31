@@ -123,7 +123,7 @@ invalid identifier 'H.ID'
   \"PARENT\": 2
 }"}]
 
-> select object_construct(h.*) as o from ~h as h start with id = 1 connect by parent = prior id
+> select object_construct(h.*) as o from ~h as h start with id = 1 connect by parent = prior id order by o:ID::int
 [{"O":"{
   \"ID\": 1,
   \"NAME\": \"root\"
