@@ -180,7 +180,8 @@ ok
 [{"#rows inserted":1}]
 
 > select id from ~z start with id = 1 connect by prior parent is null
-ERR SNOWMOCK-0001
+ERR 1108 42601 SQL compilation error:
+invalid Connect By statement.
 
 > select id from ~z start with id = 1 connect by id = prior id and prior parent is null
 ERR SNOWMOCK-0001

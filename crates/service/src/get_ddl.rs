@@ -453,7 +453,13 @@ impl CatalogExec<'_> {
             Some(kept) => kept.into_iter().map(|c| (c.comment, c.name)).unzip(),
             None => (snowmock_sql::view_comments(definition)?, Vec::new()),
         };
-        let mut columns = snowmock_sql::view_definition(definition)?.columns;
+        // A query that is refused now, in a view that was made before, leaves
+        // the columns it was made with (#1269).
+        let mut columns = match snowmock_sql::view_definition(definition) {
+            Ok(parsed) => parsed.columns,
+            Err(_) if !kept.is_empty() => Vec::new(),
+            Err(e) => return Err(e),
+        };
         // As on Snowflake, the columns the view was made with, also when its
         // query no longer plans (#1537).
         if columns.is_empty() {

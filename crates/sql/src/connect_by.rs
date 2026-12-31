@@ -34,8 +34,8 @@ use sqlparser::ast::{
     BinaryOperator, ConnectByKind, Cte, ExcludeSelectItem, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName, ObjectNamePart,
     OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
-    SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins, Value, VisitorMut,
-    WildcardAdditionalOptions, With,
+    SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value,
+    VisitorMut, WildcardAdditionalOptions, With,
 };
 
 use crate::aliases::{Kind, is_aggregate};
@@ -276,6 +276,38 @@ fn no_prior() -> SfError {
         "42601",
         "SQL compilation error:\nPRIOR keyword is missing in Connect By statement.",
     )
+}
+
+/// `001108` for a condition that is no comparison with the row before as a
+/// whole.
+fn invalid_statement() -> SfError {
+    SfError::new(
+        "001108",
+        "42601",
+        "SQL compilation error:\ninvalid Connect By statement.",
+    )
+}
+
+/// Whether the whole of a condition that has `PRIOR` is a `NOT`, a `BETWEEN`, a
+/// test for `NULL`, a `CASE` or one of some functions, which Snowflake refuses
+/// (recorded 2026-12-31). Beside another condition, by `AND` or `OR`, or as a
+/// side of a comparison, each of them runs there.
+fn is_no_connection(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_no_connection(inner),
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        }
+        | Expr::Between { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Case { .. } => true,
+        Expr::Function(function) => ["IFF", "EQUAL_NULL", "NVL", "BOOLOR"]
+            .iter()
+            .any(|name| function.name.to_string().eq_ignore_ascii_case(name)),
+        _ => false,
+    }
 }
 
 fn canonical(id: &Ident) -> String {
@@ -739,6 +771,11 @@ fn condition(
 ) -> SfResult<Condition> {
     if !exprs.iter().any(has_prior) {
         return Err(no_prior());
+    }
+    if let [whole] = exprs
+        && is_no_connection(whole)
+    {
+        return Err(invalid_statement());
     }
     let child = exprs.iter().find_map(|expr| child_column(expr, table));
     let mut qualify = Qualify::new(table, source);

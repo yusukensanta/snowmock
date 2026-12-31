@@ -26,6 +26,10 @@ pub(super) fn exists_as(name: &str, kind: &str) -> SfError {
 /// can have the name of one, and the other way round (recorded 2026-12-28).
 pub(super) const LIKE_TABLES: [&str; 3] = ["DYNAMIC TABLE", "EVENT TABLE", "MATERIALIZED VIEW"];
 
+/// The codes of a query with `CONNECT BY` that `CREATE VIEW` fails with
+/// (recorded 2026-12-28, `001108` 2026-12-31).
+const NO_HIERARCHY: [&str; 4] = ["000979", "001108", "001109", "001123"];
+
 impl CatalogExec<'_> {
     /// The one of [`LIKE_TABLES`] that has the name `name`, as `001998` names
     /// it, `but` aside.
@@ -213,9 +217,7 @@ impl CatalogExec<'_> {
                 return Err(error);
             }
             // What a query with `CONNECT BY` can't have (recorded 2026-12-28).
-            Err(error) if ["000979", "001109", "001123"].contains(&error.code.as_str()) => {
-                return Err(error);
-            }
+            Err(error) if NO_HIERARCHY.contains(&error.code.as_str()) => return Err(error),
             // A type that there isn't (#1303).
             Err(error) if ["001811", "001812", "000922"].contains(&error.code.as_str()) => {
                 return Err(error);
