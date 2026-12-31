@@ -17,6 +17,7 @@ use snowmock_sql::{ObjName, task_clauses};
 use crate::as_resource_task::{Graph, root_named};
 use crate::catalog_exec::CatalogExec;
 use crate::get_ddl_objects::referred;
+use crate::task_schedule;
 
 const fn column(name: &'static str, ty: SfType) -> ShowColumn {
     ShowColumn { name, ty }
@@ -105,6 +106,32 @@ pub(crate) fn finalizer_with_predecessors(task: &ObjectKey) -> SfError {
         "42601",
         format!(
             "Task {} cannot have predecessors as a finalizer task.",
+            full_name(task)
+        ),
+    )
+}
+
+/// `NULL` is no schedule.
+fn check_schedule(properties: &BTreeMap<String, String>) -> SfResult<()> {
+    match properties.get("SCHEDULE") {
+        Some(text) if text != "NULL" => task_schedule::check(text),
+        _ => Ok(()),
+    }
+}
+
+fn overlaps(properties: &BTreeMap<String, String>) -> bool {
+    properties
+        .get("ALLOW_OVERLAPPING_EXECUTION")
+        .is_some_and(|v| v.eq_ignore_ascii_case("TRUE"))
+}
+
+/// `091434`: only the root of a graph has the property (recorded 2026-12-31).
+fn overlapping_non_root(task: &ObjectKey) -> SfError {
+    SfError::new(
+        "091434",
+        "22000",
+        format!(
+            "Cannot set allow_overlapping_execution on non-root task {}.",
             full_name(task)
         ),
     )
@@ -284,6 +311,12 @@ impl CatalogExec<'_> {
         if mode == CreateMode::IfNotExists && self.store.object(key)?.is_some() {
             return Ok(());
         }
+        // A name that is taken is that error, which comes later (recorded).
+        let taken = mode == CreateMode::Fail && self.store.object(key)?.is_some();
+        // Before the predecessors are looked for (recorded 2026-12-31).
+        if !taken {
+            check_schedule(properties)?;
+        }
         let clauses = definition.map(task_clauses).and_then(Result::ok);
         // A predecessor that isn't there is looked for before the root that is
         // finalized (recorded 2026-12-30).
@@ -307,8 +340,6 @@ impl CatalogExec<'_> {
             }
             found.push((predecessor, written));
         }
-        // A name that is taken is that error, which comes later (recorded).
-        let taken = mode == CreateMode::Fail && self.store.object(key)?.is_some();
         if !taken {
             let scheduled = properties.contains_key("SCHEDULE");
             self.check_root(key, properties, scheduled, !found.is_empty(), false)?;
@@ -359,6 +390,9 @@ impl CatalogExec<'_> {
                     full_name(key)
                 ),
             ));
+        }
+        if non_root && overlaps(properties) {
+            return Err(overlapping_non_root(key));
         }
         Ok(())
     }
@@ -577,6 +611,8 @@ impl CatalogExec<'_> {
         if task.key.kind != "TASK" {
             return Ok(());
         }
+        // Before `091470` (recorded 2026-12-30).
+        check_schedule(properties)?;
         let sets = properties.contains_key("SCHEDULE");
         if properties.contains_key("FINALIZE") {
             let scheduled = sets || task.properties.contains_key("SCHEDULE");
@@ -588,6 +624,13 @@ impl CatalogExec<'_> {
         }
         if sets && !self.predecessor_names(task)?.is_empty() {
             return Err(scheduled_and_after(&task.key.name));
+        }
+        if overlaps(properties)
+            && (properties.contains_key("FINALIZE")
+                || self.is_finalizer(&task.key)?
+                || !self.predecessor_names(task)?.is_empty())
+        {
+            return Err(overlapping_non_root(&task.key));
         }
         Ok(())
     }

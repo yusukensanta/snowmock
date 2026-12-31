@@ -1216,6 +1216,9 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 /// The properties of a `CREATE` of `ty`. A warehouse and a resource monitor can have
 /// `WITH` before them.
 fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, String>> {
+    if ty == "TASK" {
+        task::check_schedule_type(c.clone())?;
+    }
     let mut after = c.clone();
     // What can't be read as properties is kept as text, as it was before `WITH` was
     // read (`EXTERNAL TABLE` has its own clauses there).
@@ -1954,6 +1957,9 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             ObjectAlter::Secure(false)
         } else if c.word_at(0).as_deref() == Some("SET") && matches!(c.peek_at(2), Some(Token::Eq))
         {
+            if ty.name == "TASK" {
+                task::check_schedule_type(c.clone())?;
+            }
             c.pos += 1;
             let props = properties(c)?;
             end(c)?;

@@ -102,6 +102,7 @@ mod task_clause_tests;
 #[cfg(test)]
 mod task_finalize_tests;
 mod task_rows;
+mod task_schedule;
 mod tasks;
 mod temporary;
 mod txn;
