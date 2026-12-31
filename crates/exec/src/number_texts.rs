@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use crate::uuid_type::is_uuid;
+
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::ScalarValue;
 use datafusion::error::Result;
@@ -58,7 +60,8 @@ pub(crate) fn coerced(
         .iter()
         .enumerate()
         .map(|(at, ty)| {
-            let read = if ty.is_numeric() && texts.contains(&at) {
+            // A `UUID` is read as its text too: see `uuid_as_text`.
+            let read = if (ty.is_numeric() || is_uuid(ty)) && texts.contains(&at) {
                 DataType::Utf8
             } else {
                 ty.clone()
@@ -68,8 +71,31 @@ pub(crate) fn coerced(
         .collect();
     Ok(fields_with_udf(&fields, inner)?
         .iter()
-        .map(|f| f.data_type().clone())
+        .zip(types)
+        .enumerate()
+        .map(|(at, (read, ty))| {
+            // It stays as it is here, and `uuid_type` makes a text of it once the plan
+            // is built: the engine can't cast one.
+            let kept = is_uuid(ty) && texts.contains(&at);
+            if kept {
+                ty.clone()
+            } else {
+                read.data_type().clone()
+            }
+        })
         .collect())
+}
+
+/// The type a function has its result by: a text where `uuid_type` will put one.
+pub(crate) fn uuid_as_text(types: &[DataType]) -> Vec<DataType> {
+    let read = |ty: &DataType| {
+        if is_uuid(ty) {
+            DataType::Utf8
+        } else {
+            ty.clone()
+        }
+    };
+    types.iter().map(read).collect()
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -98,11 +124,28 @@ impl ScalarUDFImpl for NumberTexts {
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        self.inner.return_type(types)
+        self.inner.return_type(&uuid_as_text(types))
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+        if !args.arg_fields.iter().any(|f| is_uuid(f.data_type())) {
+            return self.inner.return_field_from_args(args);
+        }
+        let fields: Vec<FieldRef> = args
+            .arg_fields
+            .iter()
+            .map(|f| {
+                if is_uuid(f.data_type()) {
+                    Arc::new(Field::new(f.name(), DataType::Utf8, f.is_nullable()))
+                } else {
+                    Arc::clone(f)
+                }
+            })
+            .collect();
+        self.inner.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &fields,
+            scalar_arguments: args.scalar_arguments,
+        })
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

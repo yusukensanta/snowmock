@@ -155,7 +155,8 @@ impl ScalarUDFImpl for ByteFunction {
         if self.bytes_at(types).is_some() {
             return Ok(DataType::Binary);
         }
-        self.inner.return_type(types)
+        self.inner
+            .return_type(&crate::number_texts::uuid_as_text(types))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
