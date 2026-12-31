@@ -407,6 +407,8 @@ impl VisitorMut for Normalize<'_> {
         functions::regexp_operator(expr);
         extract(expr);
         tuples_of_in(expr);
+        // After what reads the operands as they are written.
+        condition_marker(expr);
         // After its arguments, whose numbers are in their shortest form.
         if let Expr::Function(function) = expr {
             functions::digits_of_default(function);
@@ -2217,6 +2219,72 @@ fn grouped(expr: Expr) -> Expr {
         Expr::Nested(Box::new(expr))
     } else {
         expr
+    }
+}
+
+/// The operands of `NOT`, `AND` and `OR` that may not be a `BOOLEAN`, each
+/// inside `snowmock_condition(…)`: the engine refuses a number or a string
+/// there, which snowmock's planner reads as Snowflake does (`snowmock-exec`,
+/// `boolean_operands.rs`).
+fn condition_marker(expr: &mut Expr) {
+    use sqlparser::ast::{BinaryOperator as Binary, UnaryOperator as Unary};
+    match expr {
+        Expr::UnaryOp {
+            op: Unary::Not,
+            expr,
+        } => mark_condition(expr),
+        Expr::BinaryOp {
+            left,
+            op: Binary::And | Binary::Or,
+            right,
+        } => {
+            mark_condition(left);
+            mark_condition(right);
+        }
+        _ => {}
+    }
+}
+
+/// Marks `expr` unless the way it is written makes it a `BOOLEAN`.
+fn mark_condition(expr: &mut Expr) {
+    use sqlparser::ast::{BinaryOperator as Binary, UnaryOperator as Unary, Value};
+    match expr {
+        Expr::Nested(inner) => mark_condition(inner),
+        Expr::BinaryOp {
+            op:
+                Binary::And
+                | Binary::Or
+                | Binary::Eq
+                | Binary::NotEq
+                | Binary::Lt
+                | Binary::LtEq
+                | Binary::Gt
+                | Binary::GtEq
+                | Binary::Spaceship,
+            ..
+        }
+        | Expr::UnaryOp { op: Unary::Not, .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::In { .. }
+        | Expr::Exists { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::RLike { .. }
+        | Expr::AnyOp { .. }
+        | Expr::AllOp { .. } => {}
+        Expr::Value(v) if matches!(v.value, Value::Boolean(_)) => {}
+        _ => {
+            let operand = std::mem::replace(expr, Expr::value(Value::Null));
+            *expr = call("snowmock_condition", vec![operand]);
+        }
     }
 }
 
