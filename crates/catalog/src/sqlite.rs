@@ -523,17 +523,6 @@ impl SqliteStore {
         self.conn()?.execute_batch(sql).map_err(|e| sql_err(&e))
     }
 
-    /// Whether the log of the streams (ADR 0020) has neither an entry nor a
-    /// source.
-    ///
-    /// # Errors
-    /// When SQLite refuses.
-    #[cfg(feature = "test-util")]
-    pub fn log_is_empty(&self) -> SfResult<bool> {
-        let any = "SELECT 1 FROM stream_rows UNION ALL SELECT 1 FROM stream_sources";
-        exists(&*self.conn()?, any, &[]).map(|found| !found)
-    }
-
     /// Leaves no object with properties that can be read.
     ///
     /// # Errors
@@ -579,9 +568,8 @@ impl SqliteStore {
             }
         }
         warn_of_unknown_grantees(&conn)?;
-        // What a server that was stopped left open.
         let tx = Transaction::begin(&conn).map_err(|e| sql_err(&e))?;
-        streams::settle(&tx, None, &[])?;
+        streams::open(&tx)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -2479,7 +2467,7 @@ impl MetadataStore for SqliteStore {
     fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
-        streams::settle(&tx, Some(mark), undone)?;
+        streams::settle(&tx, mark, undone)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS stream_rows (
 );
 CREATE INDEX IF NOT EXISTS stream_rows_of ON stream_rows (source, position);
 CREATE INDEX IF NOT EXISTS stream_rows_open ON stream_rows (open) WHERE open IS NOT NULL;
+CREATE INDEX IF NOT EXISTS stream_rows_path ON stream_rows (path);
 CREATE TABLE IF NOT EXISTS stream_offsets (
     stream   INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
     source   INTEGER NOT NULL REFERENCES stream_sources(id),
@@ -245,44 +246,68 @@ fn purge(conn: &Connection, source: i64) -> SfResult<()> {
     Ok(())
 }
 
-/// Ends a transaction in the log: the entries of `undone` go, and the others
-/// get a new position at the end, behind each offset that was set meanwhile.
-/// Without a mark, those of every transaction that an earlier server left open:
-/// their rows are in the tables.
-pub(super) fn settle(conn: &Connection, mark: Option<i64>, undone: &[String]) -> SfResult<()> {
-    const MARKED: &str = "open IS NOT NULL AND (?1 IS NULL OR open = ?1)";
-    let sources: Vec<i64> = conn
-        .prepare_cached(&format!(
-            "SELECT DISTINCT source FROM stream_rows WHERE {MARKED}"
-        ))
+/// The numbers that `sql` selects.
+fn numbers(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> SfResult<Vec<i64>> {
+    conn.prepare_cached(sql)
         .and_then(|mut stmt| {
-            stmt.query_map([mark], |r| r.get(0))
+            stmt.query_map(args, |r| r.get(0))
                 .and_then(Iterator::collect)
         })
-        .map_err(|e| sql_err(&e))?;
-    if sources.is_empty() {
-        return Ok(());
-    }
+        .map_err(|e| sql_err(&e))
+}
+
+/// Ends a transaction in the log: the entries of `undone` go, and the others
+/// get a new position at the end, behind each offset that was set meanwhile.
+///
+/// Those of `undone` go without a look at their mark: a second server that
+/// was started on the same directory has settled them ([`open`]).
+pub(super) fn settle(conn: &Connection, mark: i64, undone: &[String]) -> SfResult<()> {
+    let mut sources = numbers(
+        conn,
+        "SELECT DISTINCT source FROM stream_rows WHERE open = ?1",
+        [mark],
+    )?;
     for path in undone {
-        conn.execute(
-            &format!("DELETE FROM stream_rows WHERE {MARKED} AND path = ?2"),
-            params![mark, path],
-        )
+        let of = "SELECT source FROM stream_rows WHERE path = ?1";
+        sources.extend(numbers(conn, of, [path])?);
+        conn.execute("DELETE FROM stream_rows WHERE path = ?1", [path])
+            .map_err(|e| sql_err(&e))?;
+    }
+    add_at_the_end(conn, mark)?;
+    sources.sort_unstable();
+    sources.dedup();
+    sources.into_iter().try_for_each(|id| purge(conn, id))
+}
+
+/// Gives the entries with this mark new positions, without it.
+fn add_at_the_end(conn: &Connection, mark: i64) -> SfResult<()> {
+    let sql = format!(
+        "INSERT INTO stream_rows (source, {PARTITION_COLUMNS}) \
+         SELECT source, {PARTITION_COLUMNS} FROM stream_rows WHERE open = ?1 ORDER BY position"
+    );
+    conn.execute(&sql, [mark])
+        .and_then(|_| conn.execute("DELETE FROM stream_rows WHERE open = ?1", [mark]))
         .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+/// Puts the log in order when a server starts. What an earlier one left open
+/// is in the tables, so it is added now. An older version that dropped or
+/// replaced a stream left its offset, which would hold the log for ever.
+pub(super) fn open(conn: &Connection) -> SfResult<()> {
+    let marks = "SELECT open FROM stream_rows WHERE open IS NOT NULL \
+                 GROUP BY open ORDER BY min(position)";
+    for mark in numbers(conn, marks, [])? {
+        add_at_the_end(conn, mark)?;
     }
     conn.execute(
-        &format!(
-            "INSERT INTO stream_rows (source, {PARTITION_COLUMNS}) \
-             SELECT source, {PARTITION_COLUMNS} FROM stream_rows WHERE {MARKED} ORDER BY position"
-        ),
-        [mark],
+        "DELETE FROM stream_offsets WHERE stream IN \
+             (SELECT id FROM objects WHERE dropped_on IS NOT NULL)",
+        [],
     )
-    .and_then(|_| conn.execute(&format!("DELETE FROM stream_rows WHERE {MARKED}"), [mark]))
     .map_err(|e| sql_err(&e))?;
-    for source in sources {
-        purge(conn, source)?;
-    }
-    Ok(())
+    let sources = numbers(conn, "SELECT id FROM stream_sources", [])?;
+    sources.into_iter().try_for_each(|id| purge(conn, id))
 }
 
 /// Remembers with the source of a table which kept version it is. The name goes
@@ -587,5 +612,81 @@ mod tests {
         assert_eq!(given(&store, "NEW"), "");
         insert(&store, "c", None);
         assert_eq!(given(&store, "NEW"), "c");
+    }
+
+    /// v0.24.0 only marks the row of a stream that it drops or replaces.
+    #[test]
+    fn a_stream_that_an_older_version_dropped_holds_nothing() {
+        let file = File::new("dropped");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        stream(&store, "B");
+        insert(&store, "b", None);
+        drop(store);
+        let drop_old = |name: &str| {
+            file.older(&format!(
+                "UPDATE objects SET dropped_on = 9 WHERE name = '{name}'"
+            ));
+        };
+        drop_old("A");
+        let store = file.open();
+        assert_eq!(given(&store, "B"), "b");
+        assert_eq!(store.logged_partitions(T).unwrap().len(), 1);
+        drop(store);
+        drop_old("B");
+        let store = file.open();
+        // Nothing is logged for a table without a stream.
+        insert(&store, "c", None);
+        assert_eq!(store.logged_partitions(T).unwrap(), []);
+    }
+
+    /// Two servers can have one directory, and a start settles what the other
+    /// one has open. Its `ROLLBACK` takes the rows out all the same.
+    #[test]
+    fn a_rollback_after_another_server_has_started() {
+        let file = File::new("two");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        insert(&store, "b", None);
+        let second = file.open();
+        assert_eq!(given(&second, "A"), "b a");
+        store.settle_added(7, &["a".to_string()]).unwrap();
+        assert_eq!(given(&second, "A"), "b");
+    }
+
+    /// Each change of the partitions or the columns that is no added row
+    /// raises the counter, as one of an older version does, and has to put it
+    /// back.
+    #[test]
+    fn no_change_of_this_version_looks_like_an_older_one() {
+        let file = File::new("own");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        let mut changed = store.table("D", "S", "T").unwrap().unwrap();
+        changed.columns[0].default = Some("D.S.Q.NEXTVAL".into());
+        changed.name = "T2".into();
+        store.update_table(T, changed).unwrap();
+        assert_eq!(given(&store, "A"), "a");
+        let defaults = |old, new| store.replace_defaults(old, new).unwrap();
+        defaults("D.S.Q.NEXTVAL", "D.S.R.NEXTVAL");
+        assert_eq!(given(&store, "A"), "a");
+        let t2 = ("D", "S", "T2");
+        let parts = store.partitions(t2).unwrap();
+        let none = Added::none();
+        assert!(store.replace_partitions(t2, None, parts, none).unwrap());
+        assert_eq!(given(&store, "A"), "a");
+        // A rollback of a table that is out of sight with its schema.
+        store.drop_schema("D", "S").unwrap();
+        let mut amend = |version: &mut crate::DroppedVersion| {
+            version.table.columns[0].default = None;
+            version.partitions.truncate(1);
+        };
+        let made = Timestamp::from_micros(1);
+        assert!(store.amend_dropped(t2, made, &mut amend).unwrap());
+        store.undrop_schema("D", "S").unwrap();
+        assert_eq!(given(&store, "A"), "a");
+        store.drop_table("D", "S", "T2", made).unwrap();
+        store.undrop_table("D", "S", "T2").unwrap();
+        assert_eq!(given(&store, "A"), "a");
     }
 }

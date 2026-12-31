@@ -1246,7 +1246,7 @@ impl MetadataStore for MemoryStore {
         let mut log = self.lock_log()?;
         let (own, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut log.entries)
             .into_iter()
-            .partition(|e| e.open == Some(mark));
+            .partition(|e| e.open == Some(mark) || undone.contains(&e.part.path));
         log.entries = rest;
         if own.is_empty() {
             return Ok(());

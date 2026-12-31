@@ -15,8 +15,9 @@
 //! store that statements of a session write through.
 
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
@@ -159,8 +160,13 @@ struct Ids {
     mark: Option<i64>,
 }
 
-/// The last mark that was given to a transaction.
-static MARKS: AtomicI64 = AtomicI64::new(0);
+/// The last mark that was given to a transaction. It begins at a random one:
+/// two servers can have one directory, and so one log.
+static MARKS: LazyLock<AtomicI64> = LazyLock::new(|| {
+    let random = RandomState::new().build_hasher().finish();
+    // Far from the end, so that adding to it doesn't overflow.
+    AtomicI64::new(i64::from_ne_bytes((random >> 2).to_ne_bytes()))
+});
 
 impl Ids {
     fn next(&self, now: Timestamp) -> i64 {
