@@ -636,7 +636,9 @@ fn parquet_column<'a>(
                 })
                 .collect::<SfResult<StringArray>>()?,
         ),
-        SfType::Unknown(ty) => return Err(SfError::not_supported(format!("the type {ty}"))),
+        SfType::Uuid | SfType::Unknown(_) => {
+            return Err(SfError::not_supported(format!("the type {ty} in a Parquet file")));
+        }
         SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
             let name = if matches!(ty, SfType::TimestampLtz { .. }) {
                 "TIMESTAMP_LTZ"

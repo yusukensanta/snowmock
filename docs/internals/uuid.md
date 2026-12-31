@@ -1,0 +1,40 @@
+# The `UUID` type
+
+## How Snowflake does it
+
+A [`UUID`](https://docs.snowflake.com/en/sql-reference/data-types-uuid) is a type of its own of 16 bytes, neither text nor binary. Recorded on Snowflake 10.44, 2026-12-30 and 2026-12-31:
+
+- **Text to `UUID`.** Only the form 8-4-4-4-12, in either case; it prints in lower case. Other text is `260024`, and NULL under `TRY_CAST`. An empty text is NULL in a cast and a comparison, and fails in an `INSERT`. Another type is `001007`.
+- **`UUID` to text.** 36 characters, also for `VARCHAR(10)`. A cast to `BINARY`, a number, `BOOLEAN` or a date is `001007`.
+- **Comparison.** By the bytes, unsigned, NULL last. Text beside a `UUID` is read as one; a number is `001038`.
+- **Aggregates.** `MIN`, `MAX` and `MODE` are `002016`, `SUM` and `AVG` `001044`.
+- **Names.** `UUID[SB16]` in `SYSTEM$TYPEOF`, `UUID` in `DESCRIBE TABLE` and `INFORMATION_SCHEMA`, `{"type":"UUID","nullable":true}` in `SHOW COLUMNS`, `uuid` in `SHOW VARIABLES`. The SQL API gives a column of it the type `text` with the length 0.
+- **Functions.** A parameter takes text. An argument that is a `UUID` goes to a parameter that is one, else a `VARIANT`, else a `VARCHAR`; text goes to a `VARCHAR`, a `BOOLEAN`, then a `UUID`, before a `DATE` or a number.
+
+## How snowmock does it
+
+[ADR 0019](../adr/0019-uuid-as-a-type-of-its-own.md) has the decision. `SfType::Uuid` is the type in the catalog; `uuid_type.rs` in `snowmock-exec` has the rest.
+
+1. **A value** is a struct with one field, `uuid`, of 16 bytes, in the engine and in a partition. No smallest and largest value is kept, so a filter on it skips no partition.
+2. **Casts.** `snowmock-sql` writes `x::UUID` and `UUID '…'` as `snowmock_uuid(x)`, and `TRY_CAST` as `snowmock_try_uuid(x)`. A pass over the plan (`rewrite`) makes `snowmock_uuid_text(x)` of a cast to `VARCHAR`.
+3. **Comparison.** The engine compares, orders, groups and joins the structs. Text beside one becomes a `UUID` in an `ExprPlanner` for the operators, because the engine checks their types first, and in the pass for `IN` and `BETWEEN`.
+4. **Everything else is refused.** The pass knows the expressions that give Snowflake's answer; any other that has a `UUID` in it is `SNOWMOCK-0001`. Add one there only with a recorded answer.
+5. **Writing.** `assign.rs` gives a column text and `UUID`s (`stored`), with the errors of an `INSERT`.
+6. **Results.** `value_at` gives the text, and the server the type `text`.
+
+## Differences
+
+- Refused with `SNOWMOCK-0001`, though Snowflake takes them: a `UUID` in a `VARIANT`, an `OBJECT` or an `ARRAY`, and a `VARIANT` as one; text functions, `||` and `LIKE` without a cast to `VARCHAR`; `IFF`, `COALESCE`, `CASE`, `GREATEST` and set operations of a `UUID` and text; `HASH`, `HASH_AGG`, `ANY_VALUE`, `APPROX_COUNT_DISTINCT` and other aggregates but `COUNT` and `LISTAGG`; a window ordered by one without a frame of rows; unloading to Parquet.
+- `TO_UUID`, `TRY_TO_UUID`, `UUIDV7` and `EXTRACT(EPOCH_MILLISECOND FROM …)` are missing (#1447).
+- An `INSERT` of a number says `NUMBER(38,0)` where Snowflake says `NUMBER(1,0)`, as for other column types.
+- A number in the same column of an `INSERT`'s `VALUES` as a `UUID` is `260024`; Snowflake says `002013`. In a `VALUES` list of a query, a `UUID` beside text is refused.
+- A function that v0.23.0 stored with `RETURNS UUID` and a body of another type still gives what the body gives. `CREATE FUNCTION` refuses a new one with `090207`, as Snowflake does (recorded 2026-12-31).
+- What length a driver gets for the column isn't recorded; snowmock says 0, as the SQL API does.
+
+## Try it
+
+```sql
+create table t (id uuid, n int);
+insert into t values ('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F', 1), (null, 2);
+select id, system$typeof(id) from t where id = '0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f';
+```

@@ -1,0 +1,365 @@
+//! The `UUID` type (#1447, ADR 0019). What isn't marked as snowmock's own was
+//! recorded on Snowflake 10.44, 2026-12-30 and 2026-12-31.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{SfType, Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+const U: &str = "'0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'::uuid";
+const LOWER: &str = "0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f";
+
+struct Session(Service, String);
+
+impl Session {
+    fn new() -> Self {
+        let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+        let svc = Service::new(Arc::new(clock));
+        let credentials = Credentials {
+            account: None,
+            user: Some("tester".into()),
+        };
+        let login = svc.login(&credentials, &RequestedContext::default());
+        let this = Self(svc, login.unwrap().session_token);
+        this.shown("create database d");
+        this.shown("use schema d.public");
+        this
+    }
+
+    /// The rows, `|` between the cells and `/` between rows, or the error.
+    fn shown(&self, sql: &str) -> String {
+        let out = match self.0.execute(&self.1, &sql.replace("$U", U)) {
+            Ok(out) => out,
+            Err(e) => return format!("{} {} {}", e.error.code, e.error.sqlstate, e.error.message),
+        };
+        let cell = |v: &Value| match v {
+            Value::Null => "NULL".to_string(),
+            Value::Text(t) => t.clone(),
+            Value::Boolean(b) => b.to_string(),
+            Value::Number { unscaled, .. } => unscaled.to_string(),
+            other => format!("{other:?}"),
+        };
+        let row = |r: &Vec<Value>| r.iter().map(cell).collect::<Vec<_>>().join("|");
+        out.rows.iter().map(row).collect::<Vec<_>>().join("/")
+    }
+
+    fn all(&self, cases: &[(&str, &str)]) {
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(sql, expected)| {
+                let got = self.shown(sql);
+                (got != *expected)
+                    .then(|| format!("{sql}\n  got      {got}\n  expected {expected}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+fn invalid(text: &str) -> String {
+    format!(
+        "260024 22018 UUID '{text}' is invalid, expected format is \
+         xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx (8-4-4-4-12 hexadecimal digits with hyphens)"
+    )
+}
+
+#[test]
+fn casts_from_and_to_text() {
+    let s = Session::new();
+    let bad = invalid("abc");
+    s.all(&[
+        ("select $U", LOWER),
+        ("select uuid '0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'", LOWER),
+        ("select cast('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F' as uuid)", LOWER),
+        ("select 'abc'::uuid", &bad),
+        ("select uuid 'abc'", &bad),
+        ("select c::uuid from (select column1 c from values ('abc'))", &bad),
+        ("select ''::uuid", "NULL"),
+        ("select c::uuid from (select column1 c from values (''))", "NULL"),
+        ("select null::uuid", "NULL"),
+        ("select null::varchar::uuid", "NULL"),
+        ("select try_cast('abc' as uuid)", "NULL"),
+        ("select try_cast('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F' as uuid)", LOWER),
+        ("select try_cast('{0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f}' as uuid)", "NULL"),
+        ("select try_cast('0190f3c27b1e7a3c8f2d1a2b3c4d5e6f' as uuid)", "NULL"),
+        ("select try_cast(' 0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f' as uuid)", "NULL"),
+        ("select $U::uuid", LOWER),
+        // All 36 characters, whatever the length.
+        ("select $U::varchar", LOWER),
+        ("select $U::varchar(10)", LOWER),
+        ("select $U::char(5)", LOWER),
+        ("select listagg($U)", LOWER),
+        ("select to_char($U)", LOWER),
+        ("select system$typeof($U)", "UUID[SB16]"),
+        ("select system$typeof(''::uuid)", "UUID[SB16]"),
+        ("select system$typeof(uuid_string())", "VARCHAR(36)[LOB]"),
+        (
+            "select 1::uuid",
+            "001007 22023 SQL compilation error:\ninvalid type [CAST(1 AS UUID)] for parameter 'TO_UUID'",
+        ),
+        (
+            "select try_cast(1 as uuid)",
+            "001007 22023 SQL compilation error:\ninvalid type [TRY_CAST(1)] for parameter 'TO_UUID'",
+        ),
+    ]);
+    for (ty, function) in [
+        ("int", "TO_NUMBER"),
+        ("boolean", "TO_BOOLEAN"),
+        ("date", "TO_DATE"),
+        ("binary", "TO_BINARY"),
+    ] {
+        let got = s.shown(&format!("select $U::{ty}"));
+        assert!(got.starts_with("001007 22023"), "{ty}: {got}");
+        assert!(
+            got.ends_with(&format!("for parameter '{function}'")),
+            "{ty}: {got}"
+        );
+    }
+}
+
+#[test]
+fn a_column_keeps_its_values() {
+    let s = Session::new();
+    let bad = |text| {
+        let error = invalid(text);
+        error.replacen(
+            "UUID '",
+            "DML operation to table D.PUBLIC.T failed on column ID with error: UUID '",
+            1,
+        )
+    };
+    s.shown("create table t (id uuid, n int, nn uuid not null default '00000000-0000-0000-0000-000000000001')");
+    s.all(&[
+        ("insert into t (id, n) values ('F0000000-0000-0000-0000-000000000000', 1), (null, 2)", "2"),
+        ("insert into t (id, n) select $U, 3", "1"),
+        ("insert into t (id, n) select 'A0000000-0000-0000-0000-000000000000', 4", "1"),
+        ("insert into t (id) values ('abc')", &bad("abc")),
+        ("insert into t (id) values ('')", &bad("")),
+        ("insert into t (id) select 'abc'", &bad("abc")),
+        // Snowflake says NUMBER(1,0), as for a column of any type.
+        (
+            "insert into t (id) values (1)",
+            "002023 22000 SQL compilation error:\nExpression type does not match column data type, expecting UUID but got NUMBER(38,0) for column ID",
+        ),
+        (
+            "insert into t (n) select $U",
+            "002023 22000 SQL compilation error:\nExpression type does not match column data type, expecting NUMBER(38,0) but got UUID for column N",
+        ),
+        (
+            "select id, n from t order by id",
+            &format!("{LOWER}|3/a0000000-0000-0000-0000-000000000000|4/f0000000-0000-0000-0000-000000000000|1/NULL|2"),
+        ),
+        ("select distinct nn from t", "00000000-0000-0000-0000-000000000001"),
+        ("select n from t where id = '0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'", "3"),
+        ("select n from t where id is null", "2"),
+        ("update t set id = '0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F' where n = 4", "1|0"),
+        ("select count(*), count(id), count(distinct id) from t", "4|3|2"),
+        ("select id, count(*) from t group by id order by id", &format!("{LOWER}|2/f0000000-0000-0000-0000-000000000000|1/NULL|1")),
+        ("select count(*) from t a join t b on a.id = b.id", "5"),
+        ("delete from t where id > $U", "1"),
+        ("create table c as select id from t where n = 3", "Table C successfully created."),
+        ("select system$typeof(id), id from c", &format!("UUID[SB16]|{LOWER}")),
+        ("create table l like t", "Table L successfully created."),
+        ("create table k clone t", "Table K successfully created."),
+        ("select count(id) from k", "2"),
+        ("select get_ddl('table', 'd.public.l')", "create or replace TABLE L (\n\tID UUID,\n\tN NUMBER(38,0),\n\tNN UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'\n);"),
+        ("select data_type, character_maximum_length, numeric_precision from information_schema.columns where table_name = 'C'", "UUID|NULL|NULL"),
+    ]);
+    let out = s.0.execute(&s.1, "select id, nn from t").unwrap();
+    assert!(out.columns.iter().all(|c| c.ty == SfType::Uuid));
+    assert!(s.shown("describe table t").starts_with("ID|UUID|COLUMN|Y|"));
+    assert!(
+        s.shown("show columns in table t")
+            .contains(r#"{"type":"UUID","nullable":true}"#)
+    );
+}
+
+#[test]
+fn text_beside_a_uuid_is_read_as_one() {
+    let s = Session::new();
+    let bad = invalid("abc");
+    let number = "001038 22023 SQL compilation error:\nCan not convert parameter '1' of type [NUMBER(1,0)] into expected type [UUID]";
+    s.all(&[
+        ("select $U = '0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'", "true"),
+        ("select '0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f' = $U", "true"),
+        ("select $U < 'F190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'", "true"),
+        ("select $U in ('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F')", "true"),
+        ("select $U between '00000000-0000-0000-0000-000000000000' and 'F0000000-0000-0000-0000-000000000000'", "true"),
+        ("select c = d from (select $U c, column1 d from values ('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))", "true"),
+        ("select $U = uuid_string()", "false"),
+        ("select $U = null", "NULL"),
+        ("select $U = ''", "NULL"),
+        ("select $U = 'abc'", &bad),
+        ("select $U in ('abc')", &bad),
+        ("select $U between 'abc' and 'b'", &bad),
+        ("select $U = 1", number),
+        ("select nullif($U, $U)", "NULL"),
+        ("select coalesce(null, $U)", LOWER),
+        ("select case when true then null else $U end", "NULL"),
+    ]);
+}
+
+#[test]
+fn what_is_not_checked_is_refused() {
+    let s = Session::new();
+    s.shown("create table t (id uuid, s varchar)");
+    s.shown("insert into t select $U, 'a'");
+    s.all(&[
+        (
+            "select min(id) from t",
+            "002016 22000 SQL compilation error:\nFunction MIN does not support UUID argument type",
+        ),
+        (
+            "select max(id) from t",
+            "002016 22000 SQL compilation error:\nFunction MAX does not support UUID argument type",
+        ),
+    ]);
+    for sql in [
+        "select hash(id) from t",
+        "select hash_agg(id) from t",
+        "select id::variant from t",
+        "select to_variant(id) from t",
+        "select array_construct(id) from t",
+        "select [id] from t",
+        "select object_construct('a', id) from t",
+        "select array_agg(id) from t",
+        "select upper(id) from t",
+        "select id || 'x' from t",
+        "select concat(id, 'x') from t",
+        "select length(id) from t",
+        "select md5(id) from t",
+        "select id like '0%' from t",
+        "select to_json(id::variant) from t",
+        "select iff(true, id, s) from t",
+        "select coalesce(id, s) from t",
+        "select greatest(id, id) from t",
+        "select rank() over (order by id) from t",
+        "select id from t union all select s from t",
+        "select parse_json('\"a\"')::uuid",
+        "insert into t (id) select parse_json('\"0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f\"')",
+        "select id + 1 from t",
+        "select -id from t",
+        "select to_binary(id) from t",
+        "select extract(year from id) from t",
+        "select any_value(id) from t",
+        "select approx_count_distinct(id) from t",
+        "copy into @~/x from (select id from t) file_format = (type = parquet)",
+    ] {
+        let got = s.shown(sql);
+        let refused = ["SNOWMOCK-0001", "002", "001"]
+            .iter()
+            .any(|c| got.starts_with(c));
+        assert!(refused, "{sql}: {got}");
+    }
+}
+
+#[test]
+fn functions_views_and_blocks_take_one() {
+    let s = Session::new();
+    let bad = invalid("abc");
+    for sql in [
+        "create function h(x uuid) returns uuid as 'x'",
+        "create function o(x uuid) returns varchar as '''uuid'''",
+        "create function o(x varchar) returns varchar as '''varchar'''",
+        "create function v1(x varchar) returns varchar as 'x'",
+        "create function v3(x binary) returns varchar as '''b'''",
+        "create function v6(x uuid) returns varchar as '''u'''",
+        "create function v6(x date) returns varchar as '''d'''",
+        "create view vv as select $U c",
+        "create procedure p(x uuid) returns uuid language sql as 'begin return x; end'",
+    ] {
+        let got = s.shown(sql);
+        assert!(got.ends_with("successfully created."), "{sql}: {got}");
+    }
+    s.all(&[
+        ("select h('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F')", LOWER),
+        ("select h($U), system$typeof(h($U))", &format!("{LOWER}|UUID[SB16]")),
+        ("select h(null)", "NULL"),
+        ("select h('abc')", &bad),
+        ("select o($U), o('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F')", "uuid|varchar"),
+        ("select v1($U)", LOWER),
+        ("select v6('2020-01-01')", "u"),
+        ("select c, system$typeof(c) from vv", &format!("{LOWER}|UUID[SB16]")),
+        ("call p('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F')", LOWER),
+        (
+            "execute immediate 'declare u uuid := ''0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F''; begin return u; end'",
+            LOWER,
+        ),
+        ("set v = $U", "Statement executed successfully."),
+        ("select $v, system$typeof($v)", &format!("{LOWER}|UUID[SB16]")),
+        ("select $v = '0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'", "true"),
+    ]);
+    // Beside a parameter of another type, which text and NULL go to.
+    for (ty, text, null) in [
+        ("boolean", "other", "other"),
+        ("float", "uuid", "other"),
+        ("int", "uuid", "other"),
+        ("timestamp_ntz", "uuid", "other"),
+        ("time", "uuid", "other"),
+        ("varchar", "other", "other"),
+        ("variant", "uuid", "uuid"),
+    ] {
+        s.shown("create or replace function w(x uuid) returns varchar as '''uuid'''");
+        s.shown(&format!(
+            "create function w(x {ty}) returns varchar as '''other'''"
+        ));
+        assert_eq!(s.shown("select w('1')"), text, "{ty}");
+        assert_eq!(s.shown("select w(null)"), null, "{ty}");
+        s.shown(&format!("drop function w({ty})"));
+    }
+    for call in ["v3($U)", "h(1)"] {
+        let got = s.shown(&format!("select {call}"));
+        assert!(got.starts_with("001044 42P13"), "{call}: {got}");
+    }
+}
+
+/// A value that leaves the engine and comes back keeps its type.
+#[test]
+fn a_value_that_comes_back_is_still_one() {
+    let s = Session::new();
+    s.shown("create table t (id uuid, n int)");
+    s.shown("insert into t select $U, 1 union all select null, 2");
+    s.all(&[
+        ("select id from t order by n", &format!("{LOWER}/NULL")),
+        (
+            "select id, system$typeof(id), id = $U from table(result_scan(last_query_id())) order by id",
+            &format!("{LOWER}|UUID[SB16]|true/NULL|UUID[SB16]|NULL"),
+        ),
+        (
+            "execute immediate 'declare r boolean; c cursor for select id from t where n = 1; \
+             begin for x in c do let u uuid := x.id; \
+             r := (select :u = upper(id::varchar) from t where n = 1); end for; return r; end'",
+            "true",
+        ),
+        (
+            "execute immediate 'begin let u uuid := ''0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F''; \
+             insert into t values (:u, 3); return (select system$typeof(:u)); end'",
+            "UUID[SB16]",
+        ),
+        ("select count(*) from t where id = '0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'", "2"),
+        ("set v = (select id from t where n = 1)", "Statement executed successfully."),
+        ("select n from t where id = $v order by n", "1/3"),
+        ("with c as (select id from t) select count(*) from c a join c b using (id)", "4"),
+        ("select count(*) from t where id in (select id from t)", "2"),
+        ("select count(*) from t where id in (select upper(id::varchar) from t where id is not null)", "2"),
+        ("select count(*) from t where upper(id::varchar) in (select id from t)", "2"),
+        ("select count(*) from t where id in (select 'abc')", &invalid("abc")),
+        ("merge into t using (select $U id) s on t.id = s.id when matched then update set n = 9", "2"),
+        ("select n from t where id = (select max(id::varchar) from t where n = 9)", "9/9"),
+        ("insert into t values ($U, 5), ('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F', 6), (null, 7)", "3"),
+        ("select id from t where n in (5, 6, 7) order by n", &format!("{LOWER}/{LOWER}/NULL")),
+    ]);
+    assert!(s.shown("show variables").contains("uuid"));
+    for sql in [
+        "select count(*) from t where id in (select 1)",
+        "select count(*) from t where id = any (select id from t)",
+        "insert into t values ($U, 1), (1, 2)",
+        "select * from values ($U), ('a')",
+    ] {
+        let got = s.shown(sql);
+        let refused = ["SNOWMOCK-0001", "0", "260024 22018"].iter().any(|c| got.starts_with(c));
+        assert!(refused && got.contains(' '), "{sql}: {got}");
+    }
+}

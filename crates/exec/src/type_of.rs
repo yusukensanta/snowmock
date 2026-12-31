@@ -111,6 +111,7 @@ fn named(field: &Field) -> Result<String> {
             format!("{ty}[SB{}]", if scale < 8 { 8 } else { 16 })
         }
         SfType::TimestampTz { scale } => format!("{ty}[SB{}]", if scale < 4 { 8 } else { 16 }),
+        SfType::Uuid => format!("{ty}[SB16]"),
         _ => ty.to_string(),
     })
 }

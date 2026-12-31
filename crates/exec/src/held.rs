@@ -83,6 +83,15 @@ pub(crate) fn array<'a>(
             .collect::<SfResult<StringArray>>()?;
         return Ok(kind.column(texts));
     }
+    if column.ty == SfType::Uuid {
+        let texts: StringArray = each(column, values, |v| match v {
+            Value::Text(t) => Some(t.as_str()),
+            _ => None,
+        })?;
+        let texts: ArrayRef = Arc::new(texts);
+        return crate::uuid_type::stored(&texts)?
+            .ok_or_else(|| SfError::internal("held table: a UUID that is no text"));
+    }
     Ok(match arrow_type(column.ty)? {
         DataType::Utf8 => Arc::new(each::<_, StringArray>(column, values, |v| match v {
             Value::Text(t) => Some(t.as_str()),

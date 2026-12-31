@@ -222,6 +222,7 @@ pub fn sf_type(text: &str) -> SfResult<SfType> {
         ("VARIANT", None) => SfType::Variant,
         ("OBJECT", None) => SfType::Object,
         ("ARRAY", None) => SfType::Array,
+        ("UUID", None) if nums.is_empty() => SfType::Uuid,
         _ => return Err(invalid(text)),
     };
     if matches!(ty, SfType::Time { scale } | SfType::TimestampNtz { scale } | SfType::TimestampLtz { scale } | SfType::TimestampTz { scale } if scale > 9)

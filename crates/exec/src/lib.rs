@@ -174,6 +174,7 @@ mod unique_keys;
 pub mod unload;
 mod unpivot;
 mod uuid_string;
+mod uuid_type;
 mod value_windows;
 mod variance;
 pub mod variant;
@@ -992,6 +993,7 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
         SfType::Object => variant::Kind::Object.data_type(),
         SfType::Array => variant::Kind::Array.data_type(),
         SfType::TimestampTz { .. } => timestamp_tz::struct_type(),
+        SfType::Uuid => uuid_type::struct_type(),
         SfType::Unknown(ty) => return Err(SfError::not_supported(format!("the type {ty}"))),
     })
 }
@@ -1126,6 +1128,7 @@ fn context(
     planners.insert(0, Arc::new(interval::Planner::new(time)));
     planners.insert(0, Arc::new(tz_compare::Planner::new(&time.time_zone)));
     planners.insert(0, Arc::new(stamp_guard::Planner));
+    planners.insert(0, Arc::new(uuid_type::Planner));
     let builder = SessionStateBuilder::new()
         .with_config(parser_config().with_extension(arguments))
         .with_expr_planners(planners)
@@ -1193,6 +1196,7 @@ fn context(
         .chain(encodings::functions())
         .chain(text_funcs::functions())
         .chain(own_scalars())
+        .chain(uuid_type::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
@@ -1604,6 +1608,7 @@ fn passes(
         .and_then(bitwise::int_casts)
         .and_then(ltz::typed_unions)
         .and_then(stamp_guard::check_try_casts)
+        .and_then(uuid_type::rewrite)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
         .and_then(|p| typed_texts::rewrite(p, &time.time_zone))
@@ -1949,6 +1954,7 @@ fn sf_type_of(t: &DataType) -> SfResult<SfType> {
         ty if instants::is_ntz(ty) => SfType::TimestampNtz { scale: 9 },
         ty if instants::is_ltz(ty) => SfType::TimestampLtz { scale: 9 },
         t if timestamp_tz::is_timestamp_tz(t) => SfType::TimestampTz { scale: 9 },
+        t if uuid_type::is_uuid(t) => SfType::Uuid,
         t if variant::Kind::of(t).is_some() => {
             variant::Kind::of(t).map_or(SfType::Variant, variant::Kind::sf_type)
         }
@@ -2038,6 +2044,7 @@ fn value_at(col: &ArrayRef, i: usize, zone: Tz) -> SfResult<Value> {
             }
         }
         DataType::Null => Value::Null,
+        t if uuid_type::is_uuid(t) => uuid_type::text_at(col, i).map_or(Value::Null, Value::Text),
         t if variant::Kind::of(t).is_some() => {
             variant::display_at(col, i, Some(zone))?.map_or(Value::Null, Value::Text)
         }

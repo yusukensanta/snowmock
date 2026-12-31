@@ -17,7 +17,8 @@ use snowmock_core::{SfError, SfResult, SfType};
 use crate::instants::{self, Stamp};
 use crate::session_formats::{OWN_TEXT, Storing};
 use crate::{
-    ColumnSpec, StatementTime, cast, detect, engine_error, now, sf_type_of, sized, variant,
+    ColumnSpec, StatementTime, cast, detect, engine_error, now, sf_type_of, sized, uuid_type,
+    variant,
 };
 
 /// The table that a statement writes to.
@@ -94,6 +95,7 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
                 | SfType::Boolean
         ),
         SfType::Object | SfType::Array => from == to || from == SfType::Variant,
+        SfType::Uuid => is_text || from == SfType::Uuid,
         SfType::Unknown(_) => false,
     }
 }
@@ -426,6 +428,10 @@ impl Target {
             }
             let stored =
                 variant::store(kind, from, constant).map_err(|e| self.failed(column, e))?;
+            return stored.ok_or_else(|| mismatch(column, field));
+        }
+        if column.ty == SfType::Uuid && variant::Kind::of(from.data_type()).is_none() {
+            let stored = uuid_type::stored(from).map_err(|e| self.failed(column, e))?;
             return stored.ok_or_else(|| mismatch(column, field));
         }
         let read;

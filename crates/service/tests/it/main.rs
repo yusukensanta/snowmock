@@ -131,6 +131,7 @@ mod union_by_name;
 mod unknown_types;
 mod unload_variant;
 mod unquoted_blocks;
+mod uuid_type;
 mod values_bulk;
 mod values_cells;
 mod variant;
