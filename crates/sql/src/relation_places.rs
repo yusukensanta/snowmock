@@ -115,11 +115,7 @@ impl Visitor for Samples<'_> {
                 subquery,
                 sample: Some(_),
                 ..
-            } => {
-                if self.reads(subquery) {
-                    return ControlFlow::Break(Sampled::Query);
-                }
-            }
+            } if self.reads(subquery) => return ControlFlow::Break(Sampled::Query),
             _ => {}
         }
         ControlFlow::Continue(())
