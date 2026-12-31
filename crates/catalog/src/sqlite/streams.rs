@@ -134,7 +134,9 @@ impl Count {
 /// place. The time tells nothing once another table was made at the same
 /// moment, so the entry is written before that ([`flush_made`]) or at once,
 /// and its source follows the table. If another server makes that table, the
-/// entry reaches no stream: a missing row is better than a wrong one.
+/// entry reaches no stream while both are there: a missing row is better than
+/// a wrong one. (Only if this one is then dropped without being kept, the other
+/// one is taken for it.)
 #[derive(Debug, Clone)]
 pub(super) struct Held {
     mark: u32,
@@ -290,22 +292,49 @@ pub(super) fn flush(
 }
 
 /// Writes the held entries of the table that was made at `made` to the file,
-/// because another one is about to be made with that time. Gives back the rest.
+/// because another one is about to be made with that time. Gives back the
+/// others, or nothing when there is no such entry.
 pub(super) fn flush_made(
     conn: &Connection,
     server: &Server,
     made: Timestamp,
     held: &[Held],
-) -> SfResult<Vec<Held>> {
-    let same = held.iter().find(|h| h.made == made.as_micros());
-    let name = match same {
-        Some(h) => h.name(conn)?,
-        None => None,
+) -> SfResult<Option<Vec<Held>>> {
+    let made = made.as_micros();
+    let (same, rest): (Vec<_>, Vec<_>) = held.iter().partition(|h| h.made == made);
+    let Some(first) = same.first() else {
+        return Ok(None);
     };
-    match name {
-        Some([database, schema, name]) => flush(conn, server, (&database, &schema, &name), held),
-        None => Ok(held.to_vec()),
+    let source = match (first.source(conn)?, first.name(conn)?) {
+        (Some(source), _) => Some(source),
+        (None, Some([database, schema, name])) => {
+            Some(make_source(conn, (&database, &schema, &name))?)
+        }
+        (None, None) => make_source_of_dropped(conn, made)?,
+    };
+    // Without one the table is gone for good, or another server has made one
+    // with that time already: its rows are for no stream.
+    if let Some(source) = source {
+        for h in same {
+            let open = server.mark_to_write(conn, h.mark)?;
+            enter(conn, source, &h.part, Some(open))?;
+        }
     }
+    Ok(Some(rest.into_iter().cloned().collect()))
+}
+
+/// A source for the kept version of the only table that was made at `made`.
+fn make_source_of_dropped(conn: &Connection, made: i64) -> SfResult<Option<i64>> {
+    let inserted = conn
+        .execute(
+            "INSERT INTO stream_sources (dropped) SELECT id FROM dropped_tables \
+             WHERE created_on = ?1 \
+             AND (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                 + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1",
+            [made],
+        )
+        .map_err(|e| sql_err(&e))?;
+    Ok((inserted == 1).then(|| conn.last_insert_rowid()))
 }
 
 /// The id of a live stream.
@@ -1280,6 +1309,33 @@ mod tests {
             // This server can't know of the other one's table in time.
             let own = if how == "server" { "" } else { "a" };
             assert_eq!(given(&store, "OWN"), own, "{how}");
+        }
+    }
+
+    /// The table of the rows is dropped when the other one is made.
+    #[test]
+    fn held_entries_of_a_dropped_table_and_a_later_one_of_the_same_moment() {
+        for kept in [true, false] {
+            let file = File::new(&format!("dropped-first-{kept}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            let mut settings = store.table("D", "S", "T").unwrap().unwrap();
+            settings.settings.retention_days = Some(u64::from(kept));
+            store.update_table(T, settings).unwrap();
+            insert(&store, "a", Some(7));
+            store.drop_table("D", "S", "T", at).unwrap();
+            store.create_table(table("U"), CreateMode::Fail).unwrap();
+            stream_on(&store, "TWIN", ("D", "S", "U"));
+            if kept {
+                store.undrop_table("D", "S", "T").unwrap();
+                stream(&store, "OWN");
+            }
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "TWIN"), "", "{kept}");
+            if kept {
+                assert_eq!(given(&store, "OWN"), "a");
+            }
         }
     }
 
