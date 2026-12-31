@@ -2162,7 +2162,8 @@ impl Service {
             staging: None,
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
-            streams: crate::streams::Reads::No.into(),
+            // `GET_DDL` of a view can ask for its columns.
+            streams: streams::Reads::Within.into(),
         };
         for item in items {
             if let ConstExpr::GetDdl {

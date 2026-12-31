@@ -370,7 +370,10 @@ fn streams_that_cannot_be_read() {
 fn a_sample_of_a_stream() {
     let f = Fixture::new();
     f.run("insert into t values (2, 'b'), (3, 'c')");
-    f.run("create view sampled as select * from s sample (0)");
+    // A view that was made when its stream couldn't be read, as v0.24.0 made it.
+    f.run("create stream later on table t");
+    f.run("create view sampled as select * from later sample (0)");
+    f.run("create or replace stream later on table t append_only = true");
     for sql in [
         "select id from s where id = (select max(id) from s sample (0))",
         "select id from s a where id in (select id from s tablesample bernoulli (0))",
@@ -409,6 +412,9 @@ fn describing_a_view_whose_columns_are_not_known() {
     f.run("create or replace stream x on table t append_only = true");
     assert_eq!(f.run("describe view vx").len(), 1);
     assert_eq!(f.run("describe table vx").len(), 1);
+    f.run("select get_ddl('view', 'vx')");
+    f.run("create table like_vx like vx");
+    assert_eq!(f.run("describe table like_vx").len(), 1);
 }
 
 /// snowmock's own: Snowflake fails with `000707` while a temporary table hides
@@ -735,5 +741,115 @@ fn a_check_behind_functions_binds_and_defaults() {
     assert_eq!(
         f.run("select * from public.kd order by id"),
         ["1|true", "2|false", "3|false", "4|false"]
+    );
+}
+
+/// A view that nobody could read isn't made. v0.24.0 made it.
+#[test]
+fn a_view_over_a_stream_is_checked() {
+    let f = Fixture::new();
+    f.run("create stream std on table t");
+    f.run("create view old as select id from s");
+    for (sql, code) in [
+        ("create view x as select nope from s", "000904"),
+        ("create view x as select nope from old", "000904"),
+        ("create view x (a) as select * from s", "002026"),
+        ("create view x as select id from s where nope = 1", "000904"),
+        ("create temporary view x as select nope from s", "000904"),
+        ("create view x as select id, id from s", "002025"),
+        ("create view x as select max(id) from s", "002022"),
+        ("create view x as select * from s sample (10)", "095212"),
+        ("create or replace view old as select nope from s", "000904"),
+    ] {
+        assert_eq!(f.fails(sql).0, code, "{sql}");
+    }
+    f.run("create view if not exists old as select nope from s");
+    // Snowflake makes this one, which it can't read either.
+    f.run("create view sampled as select count(*) c from (select * from s) sample (10)");
+    // What only snowmock can't read is made, as before.
+    f.run("create view of_std as select nope from std");
+    f.run("create view of_both as select s.id from s, std");
+    f.run("create view asks as select system$stream_has_data('s') h");
+    f.run("drop table t");
+    for (sql, code) in [
+        ("create view x as select * from s", "091901"),
+        (
+            "create view x as select 1 y where exists (select 1 from s)",
+            "091901",
+        ),
+        ("create view x as select 1 y from old", "002037"),
+        ("create or replace view old as select id from s", "091901"),
+    ] {
+        assert_eq!(f.fails(sql).0, code, "{sql}");
+    }
+    f.run("create view if not exists old as select id from s");
+    // One that only asks about the stream is made (recorded).
+    f.run("create table u (id int)");
+    for sql in [
+        "create view y1 as select 1 q where system$stream_has_data('s')",
+        "create view y2 as select id from u where system$stream_has_data('s')",
+        "create view y3 as select h from asks",
+    ] {
+        f.run(sql);
+    }
+    assert_eq!(f.fails("select * from y1").0, "091901");
+    f.run("undrop table t");
+    assert_eq!(f.run("select * from old"), Vec::<String>::new());
+}
+
+/// The rows from before a column follow its default, as it is now (recorded).
+#[test]
+fn a_default_that_changes_after_the_rows() {
+    let f = Fixture::new();
+    f.run("insert into t values (2, 'b')");
+    f.run("truncate table t");
+    f.run("alter table t add column z int default 5");
+    assert_eq!(f.run("select id, z from s"), ["2|5"]);
+    f.run("insert into t (id) values (3)");
+    f.run("alter table t alter column z drop default");
+    f.run("insert into t (id) values (4)");
+    let read = f.run("select id, z from s order by id");
+    assert_eq!(read, ["2|null", "3|5", "4|null"]);
+}
+
+/// Inserts, which change a table's identity column and its times, don't keep a
+/// stream from being read.
+#[test]
+fn a_stream_is_read_while_others_write() {
+    let f = Fixture::new();
+    f.run("create table n (id int autoincrement, v int)");
+    f.run("create stream sn on table n append_only = true");
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let token = login(&f.svc);
+                for _ in 0..30 {
+                    f.run_as(&token, "insert into n (v) values (1)");
+                }
+            });
+        }
+        let mut last = 0;
+        for _ in 0..30 {
+            let now: u32 = f.run("select count(*) from sn")[0].parse().unwrap();
+            assert!(now >= last, "{now} after {last}");
+            last = now;
+        }
+    });
+    assert_eq!(
+        f.run("select count(*), count(distinct id) from sn"),
+        ["90|90"]
+    );
+}
+
+#[test]
+fn a_stream_on_another_kind_of_table_says_so() {
+    let f = Fixture::new();
+    f.run("create event table ev");
+    f.run("create stream se on table ev append_only = true");
+    let (code, message) = f.fails("select * from se");
+    assert_eq!(code, "SNOWMOCK-0001");
+    assert!(
+        message.contains("on anything but a permanent or transient table"),
+        "{message}"
     );
 }
