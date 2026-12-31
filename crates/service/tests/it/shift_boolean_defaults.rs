@@ -44,6 +44,7 @@ fn a_predicate_is_refused() {
             "startswith(s, 'a')",
             "endswith(s, 'a')",
             "s rlike 'a.*'",
+            "rlike(s, 'a.*')",
             "equal_null(i, 1)",
             "i in (1, 2)",
             "i between 1 and 2",

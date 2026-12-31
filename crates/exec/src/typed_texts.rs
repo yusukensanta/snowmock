@@ -138,6 +138,8 @@ fn is_predicate(expr: &Expr) -> bool {
             }
             op => is_comparison(op),
         },
+        // The engine names a call that was written by another of its names, as `RLIKE`.
+        Expr::Alias(alias) => is_predicate(&alias.expr),
         Expr::Not(inner) => is_predicate(inner),
         Expr::IsNull(_)
         | Expr::IsNotNull(_)
