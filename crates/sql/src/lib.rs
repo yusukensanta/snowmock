@@ -127,6 +127,7 @@ use snowmock_catalog::{ColumnDef, CreateMode, TableKind};
 use snowmock_core::{SfError, SfResult, SfType, Value};
 use sqlparser::ast::{SetExpr, Statement};
 
+pub use aggregates::COPIED_SUM;
 pub use binary_literals::check_binary_literals;
 pub use calls::{
     BLOCK_FUNCTION, CHANGING_BLOCK_FUNCTION, CallValue, Filling, FunctionBody, FunctionCall, PROBE,

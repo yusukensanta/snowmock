@@ -43,6 +43,10 @@ pub(crate) fn function() -> ScalarUDF {
 struct Random {
     name: String,
     seed: Option<i64>,
+    /// The number of the written call, 0 for one that needs none.
+    call: u64,
+    /// The number in the call's column name, which tells two aggregates apart.
+    label: Option<u64>,
     /// How many rows this call has given a value, if it has a seed.
     rows: Arc<AtomicU64>,
     signature: Signature,
@@ -58,6 +62,8 @@ impl Random {
         Self {
             name,
             seed,
+            call: 0,
+            label: None,
             rows: Arc::default(),
             signature: Signature::nullary(Volatility::Volatile),
         }
@@ -67,7 +73,7 @@ impl Random {
 /// Two calls differ even with one seed, as each counts its own rows.
 impl PartialEq for Random {
     fn eq(&self, other: &Self) -> bool {
-        self.seed == other.seed && Arc::ptr_eq(&self.rows, &other.rows)
+        (self.seed, self.call) == (other.seed, other.call) && Arc::ptr_eq(&self.rows, &other.rows)
     }
 }
 
@@ -75,8 +81,27 @@ impl Eq for Random {}
 
 impl Hash for Random {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.seed.hash(state);
+        (self.seed, self.call).hash(state);
     }
+}
+
+/// The number of the written call, if `function` is this one without a seed. Those with one
+/// have names of their own.
+pub(crate) fn call_of(function: &ScalarUDF) -> Option<u64> {
+    let one = function.inner().downcast_ref::<Random>()?;
+    one.seed.is_none().then_some(one.call)
+}
+
+/// `function` as call number `call`, if it is this one without a seed.
+pub(crate) fn numbered(function: &ScalarUDF, call: u64, named: bool) -> Option<ScalarUDF> {
+    let one = function.inner().downcast_ref::<Random>()?;
+    one.seed.is_none().then(|| {
+        ScalarUDF::from(Random {
+            call,
+            label: named.then_some(call),
+            ..Random::new(None)
+        })
+    })
 }
 
 /// The finalizer of `SplitMix64`, which spreads consecutive numbers.
@@ -95,6 +120,13 @@ fn value(start: u64, at: u64) -> i64 {
 impl ScalarUDFImpl for Random {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn schema_name(&self, _: &[Expr]) -> Result<String> {
+        Ok(match self.label {
+            Some(label) => format!("{NAME}_{label}()"),
+            None => format!("{}()", self.name),
+        })
     }
 
     fn signature(&self) -> &Signature {
