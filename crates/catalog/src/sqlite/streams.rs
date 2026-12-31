@@ -672,8 +672,12 @@ impl Move {
     /// That of the stream with this id, by the transaction with this mark if it
     /// has moved it, and else by another one.
     fn of(conn: &Connection, mark: Option<u32>, stream: i64) -> SfResult<Option<Self>> {
-        let place = "stream = ?1 ORDER BY mark IS NOT ?2, id LIMIT 1";
-        Ok(Self::all(conn, place, params![stream, mark])?.pop())
+        for moved in Self::all(conn, "true ORDER BY mark IS NOT ?1, id", [mark])? {
+            if moved.stream_now(conn)?.is_some_and(|(id, _)| id == stream) {
+                return Ok(Some(moved));
+            }
+        }
+        Ok(None)
     }
 
     /// The id and the name that its stream has now, if it is still there.
@@ -763,9 +767,9 @@ pub(super) fn consume(
     let Kept(Some((source, position, _, moved_on))) = Kept::of(conn, stream)? else {
         return Ok(true);
     };
-    let own = |moved: Move| Some(moved.mark) == mark;
-    if Move::of(conn, mark, stream)?.is_some_and(own) {
-        return Ok(true);
+    // Moved once by a transaction, it is that one's until it ends.
+    if let Some(moved) = Move::of(conn, mark, stream)? {
+        return Ok(Some(moved.mark) == mark);
     }
     if u64::try_from(position) != Ok(read.from) {
         return Ok(false);
@@ -1801,5 +1805,24 @@ mod tests {
         let own = [read.stream];
         assert_eq!(store.settle_streams(3, &own).unwrap(), own);
         assert_eq!(given(&store, "A"), "");
+    }
+
+    /// Its `ALTER STREAM` gives the stream another id.
+    #[test]
+    fn another_server_alters_a_consumed_stream() {
+        let file = File::new("consume-altered");
+        let store = filled(&file);
+        stream(&store, "A");
+        stream(&store, "X");
+        insert(&store, "p1", None);
+        let read = consume(&store, "A", Some(3));
+        let other = file.open();
+        let mut altered = other.object(&key("A")).unwrap().unwrap();
+        altered.comment = Some("changed".into());
+        other.update_object(&key("A"), altered).unwrap();
+        assert_eq!(given(&store, "A"), "p1");
+        consume(&store, "A", Some(3));
+        assert_eq!(store.settle_streams(3, &[read.stream]).unwrap(), []);
+        assert_eq!(given(&store, "A"), "p1");
     }
 }

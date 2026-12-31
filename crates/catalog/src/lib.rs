@@ -880,8 +880,7 @@ mod conformance {
         assert_eq!(store.settle_streams(7, &[]).unwrap(), []);
         assert_eq!((given(store, &a), logged(store)), (String::new(), 0));
 
-        // It goes back under another name too, and not when somebody else has
-        // moved it since.
+        // It goes back under another name too.
         add(store, CONSUMED, &["d3"], None);
         let (read_3, _) = read(store, &a, None);
         assert!(store.consume_stream(&read_3, now, Some(7)).unwrap());
@@ -893,14 +892,20 @@ mod conformance {
         assert_eq!(store.settle_streams(7, &own).unwrap(), []);
         assert_eq!(given(store, &a), "d3");
         let (read_3, _) = read(store, &a, None);
-        assert!(store.consume_stream(&read_3, now, Some(7)).unwrap());
+        assert!(store.consume_stream(&read_3, now, None).unwrap());
+
+        // One that gave nothing is the transaction's too: another one can't
+        // consume what comes later, and nothing has to go back.
+        let (none, _) = read(store, &a, Some(7));
+        assert!(store.consume_stream(&none, now, Some(7)).unwrap());
         add(store, CONSUMED, &["d4"], None);
-        // As another server does, which knows nothing of the transaction.
-        let (mut read_4, _) = read(store, &a, None);
-        read_4.from = read_3.to;
+        let (read_4, paths) = read(store, &a, None);
+        assert_eq!(paths, "d4");
+        for other in [None, Some(8)] {
+            assert!(!store.consume_stream(&read_4, now, other).unwrap());
+        }
+        assert_eq!(store.settle_streams(7, &[none.stream]).unwrap(), []);
         assert!(store.consume_stream(&read_4, now, None).unwrap());
-        let own = [read_3.stream.clone()];
-        assert_eq!(store.settle_streams(7, &own).unwrap(), own);
         assert_eq!((given(store, &a), logged(store)), (String::new(), 0));
 
         // A stream that is gone by then has nothing to go back to, and the

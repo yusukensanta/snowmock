@@ -298,7 +298,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     ) -> SfResult<StreamRows>;
     /// Moves the offset of a stream to the end of what was read of it. False,
     /// and nothing changes, when the offset is no longer where that began:
-    /// somebody else has consumed the rows. A stream that is gone or replaced
+    /// somebody else has consumed the rows. So it is while another open
+    /// transaction of this server has moved it. A stream that is gone or replaced
     /// has nothing to move.
     ///
     /// The open transaction with the mark `transaction` can take it back

@@ -1298,9 +1298,9 @@ impl MetadataStore for MemoryStore {
         let Some(old) = entry.offset else {
             return Ok(true);
         };
-        let own = |moved: &Move| Some(moved.mark) == transaction;
-        if log.moved(transaction, old).is_some_and(own) {
-            return Ok(true);
+        // Moved once by a transaction, it is that one's until it ends.
+        if let Some(moved) = log.moved(transaction, old) {
+            return Ok(Some(moved.mark) == transaction);
         }
         if old.position != read.from {
             return Ok(false);
