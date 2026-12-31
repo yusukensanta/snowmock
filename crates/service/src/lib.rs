@@ -8858,7 +8858,7 @@ mod tests {
         assert_eq!(err.code, "002023");
         // Text cannot pass for an instant.
         let err = svc
-            .execute(&token, "insert into w (l) values (chr(1) || 'ltz:123')")
+            .execute(&token, "insert into w (l) values ('\u{1}' || 'ltz:123')")
             .unwrap_err()
             .error;
         assert_eq!(err.code, "100035", "{}", err.message);

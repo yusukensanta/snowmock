@@ -154,6 +154,103 @@ fn a_values_list_takes_no_call_that_gives_new_values() {
     assert!(error("select * from v").starts_with("002037 "));
 }
 
+/// What Snowflake folds to something else runs, and more calls are refused (#1585, recorded
+/// 2026-12-31).
+#[test]
+fn a_values_list_looks_at_what_folding_leaves() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_700_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("values".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let code = |sql: &str| match svc.execute(&token, sql) {
+        Ok(_) => String::new(),
+        Err(e) => e.error.code,
+    };
+    for cell in [
+        "length(null)",
+        "length(cast(null as varchar))",
+        "length('a' || null)",
+        "sqrt(null)",
+        "round(null)",
+        "round(5)",
+        "round(1 + 1)",
+        "ceil(5)",
+        "ceil(-5)",
+        "ceil(5.0)",
+        "trunc(5)",
+        "floor(1.5)",
+        "ceil(null, 1)",
+        "power(null, 2)",
+        "datediff(day, null, current_date)",
+        "trunc(current_date, 'month')",
+        "iff(false, length('a'), 1)",
+        "coalesce(1, length('a'))",
+        "nvl(1, length('a'))",
+        "case when false then replace('a', 'a', 'b') else 'x' end",
+        "null + length('a')",
+        "false and length('a') > 0",
+        "null ilike 'a'",
+        "'abc' like 'a%'",
+        "bitor(6, 3)",
+        "pi()",
+        "to_char(current_date, 'YYYY')",
+        "round(null::float)",
+        "sin(abs(null))",
+        "length(upper(null))",
+        "sqrt(nullif(1, 1))",
+        "coalesce(current_date, dayname(current_date))",
+        "coalesce(1 + 1, length('a'))",
+        "1 = 0 and length('a') > 0",
+        "true or length('a') > 0",
+    ] {
+        assert_eq!(
+            code(&format!("select * from values ({cell})")),
+            "",
+            "{cell}"
+        );
+    }
+    for cell in [
+        "coalesce(null, length('a'))",
+        "case when length('a') > 0 then 1 end",
+        "ceil(12.345)",
+        "ceil(5, 1)",
+        "floor(12.345, 1)",
+        "trunc(12.345)",
+        "trunc('5')",
+        "round(-1.25)",
+        "round(1.5::float)",
+        "power(2, 0)",
+        "sign(5)",
+        "length('')",
+        "replace(null, 'a', 'b')",
+        "rpad(null, 3)",
+        "hash(null)",
+        "booland(null, 1)",
+        "date_from_parts(null, 1, 1)",
+        "null rlike 'a'",
+        "'abc' regexp 'a.*'",
+        "'abc' ilike 'A%'",
+        "'abc' not ilike 'a%'",
+        "position('b' in 'abc')",
+        "charindex('b', null)",
+        "reverse(12)",
+        "bitand(6, 3)",
+        "bit_shiftleft(1, 3)",
+        "dayname('2026-03-15'::date)",
+        "hex_encode('abc')",
+        "zeroifnull(length('a'))",
+        "(select max(sign(b)) from (select 1 b))",
+    ] {
+        let got = code(&format!("select * from values ({cell})"));
+        assert_eq!(got, "002014", "{cell}");
+    }
+}
+
 /// Statements with the call that the message of `002014` shows; empty where it shows
 /// another text than Snowflake.
 const REFUSED: &[(&str, &str)] = &[
