@@ -1,0 +1,42 @@
+> CREATE TABLE ~R1 AS WITH RECURSIVE r (a,b,c,d,e,f,g,h,j,k) AS (SELECT 100,7,1.25,2.5,7,12345,1.5::NUMBER(5,1),7,-5,1 UNION ALL SELECT 8,100,2.5,1.25,NULL,f,NULL,1.5,-(1e3),k+1 FROM r WHERE k<2) SELECT * FROM r
+ok
+
+> DESCRIBE TABLE ~R1
+A NUMBER(3,0) null
+B NUMBER(3,0) null
+C NUMBER(3,2) null
+D NUMBER(3,2) null
+E NUMBER(1,0) null
+F NUMBER(5,0) null
+G NUMBER(5,1) null
+H NUMBER(2,1) null
+J NUMBER(4,0) null
+K NUMBER(38,0) null
+
+> SELECT * FROM ~R1 ORDER BY k
+[{"A":100,"B":7,"C":1.25,"D":2.5,"E":7,"F":12345,"G":1.5,"H":7,"J":-5,"K":1},{"A":8,"B":100,"C":2.5,"D":1.25,"E":null,"F":12345,"G":null,"H":1.5,"J":-1000,"K":2}]
+
+> CREATE TABLE ~R2 AS WITH RECURSIVE r (a,b,c,d,k) AS (SELECT 7,1000,7,8,1 UNION ALL SELECT 100,a,d,c,k+1 FROM r WHERE k<4) SELECT * FROM r
+ok
+
+> DESCRIBE TABLE ~R2
+A NUMBER(3,0) null
+B NUMBER(4,0) null
+C NUMBER(38,0) null
+D NUMBER(38,0) null
+K NUMBER(38,0) null
+snowmock: A NUMBER(3,0) null
+B NUMBER(38,0) null
+C NUMBER(38,0) null
+D NUMBER(38,0) null
+K NUMBER(38,0) null
+
+> SELECT * FROM ~R2 ORDER BY k
+[{"A":7,"B":1000,"C":7,"D":8,"K":1},{"A":100,"B":7,"C":8,"D":7,"K":2},{"A":100,"B":100,"C":7,"D":8,"K":3},{"A":100,"B":100,"C":8,"D":7,"K":4}]
+
+> WITH RECURSIVE r AS (SELECT 7 x, x::VARCHAR s, x/3 y, 1 k UNION ALL SELECT 1.25, s, y, k+1 FROM r WHERE k<3) SELECT x, s, y, k FROM r ORDER BY k
+[{"K":1,"S":"7.00","X":7,"Y":2.333333},{"K":2,"S":"7.00","X":1.25,"Y":2.333333},{"K":3,"S":"7.00","X":1.25,"Y":2.333333}]
+snowmock: [{"K":1,"S":"7","X":7,"Y":2.333333},{"K":2,"S":"7","X":1.25,"Y":2.333333},{"K":3,"S":"7","X":1.25,"Y":2.333333}]
+
+> WITH RECURSIVE r AS (SELECT 1000000 x, x*x*x*x*x*x y, 1 k UNION ALL SELECT .5, y, k+1 FROM r WHERE k<3) SELECT * FROM r ORDER BY k
+[{"K":1,"X":1000000,"Y":1000000000000000000000000000000000000},{"K":2,"X":0.5,"Y":1000000000000000000000000000000000000},{"K":3,"X":0.5,"Y":1000000000000000000000000000000000000}]
