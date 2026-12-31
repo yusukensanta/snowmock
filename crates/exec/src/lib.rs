@@ -130,6 +130,7 @@ mod recursive_retry;
 mod recursive_types;
 mod regexp;
 mod regexp_syntax;
+mod resample;
 mod round_types;
 mod scalar_subqueries;
 mod seeded;
@@ -1244,6 +1245,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([bitmap::count(), hash::function()])
         .chain(compress::functions())
         .chain([width_bucket::function(), unpivot::function()])
+        .chain(resample::functions())
         .chain([set_cells::function()])
         .chain(measures::functions())
 }

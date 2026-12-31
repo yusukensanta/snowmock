@@ -1,0 +1,530 @@
+//! The functions of `FROM … RESAMPLE` (#1463), which `snowmock_sql` writes. All
+//! rules were recorded on Snowflake (2026-12-30 and 2026-12-31).
+//!
+//! `snowmock_resample(value, previous, next, increment)` gets each row's value
+//! of the `USING` column, and those of the rows before and behind it in its
+//! partition, in order. It gives a list: NULL, which stands for the row itself,
+//! and then each step of the increment that is to be added behind this row.
+//! `snowmock_resample_value` and `snowmock_resample_keep` make the columns of a
+//! row from one item of that list.
+
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, AsArray, Date32Array, Decimal128Array, ListArray, new_null_array,
+};
+use arrow::buffer::OffsetBuffer;
+use arrow::compute::kernels::zip::zip;
+use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef};
+use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
+};
+use snowmock_core::SfError;
+
+use crate::date_trunc::{Part, civil_from_days, days_from_civil};
+use crate::instants::{self, Stamp};
+use crate::interval;
+use crate::week::sf;
+
+/// The most rows that are added for one batch of rows.
+const MOST_ADDED: usize = 1_000_000;
+
+const DAY: i128 = 86_400_000_000_000;
+
+/// The functions that hand a column on.
+pub(crate) const VALUE: &str = "snowmock_resample_value";
+pub(crate) const KEEP: &str = "snowmock_resample_keep";
+
+/// 1969-12-29, a Monday, which weeks are counted from.
+const MONDAY: i128 = -3;
+
+pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
+    [Kind::Steps, Kind::Value, Kind::Keep]
+        .into_iter()
+        .map(|kind| {
+            let arguments = if kind == Kind::Steps { 4 } else { 2 };
+            ScalarUDF::from(Resample {
+                kind,
+                signature: Signature::any(arguments, Volatility::Immutable),
+            })
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    /// The list of values to add.
+    Steps,
+    /// The `USING` column: the added value, else the row's.
+    Value,
+    /// Any other column: NULL in an added row.
+    Keep,
+}
+
+/// The points that an increment makes, at the places `k`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Grid {
+    /// The multiples of the increment of a number, whose steps are cut toward zero.
+    Number(i128),
+    /// Every `step` from `origin`, which steps are cut toward the past.
+    Time { step: i128, origin: i128 },
+    /// Every `n` months from January 1970; a day has `day` of the value.
+    Months { n: i128, day: i128 },
+}
+
+impl Grid {
+    /// The place of the last point that is not behind `v`.
+    fn floor(self, v: i128) -> i128 {
+        match self {
+            Self::Number(step) => v.div_euclid(step),
+            Self::Time { step, origin } => v.saturating_sub(origin).div_euclid(step),
+            Self::Months { n, day } => {
+                let days = i64::try_from(v.div_euclid(day)).unwrap_or(0);
+                let (y, m, _) = civil_from_days(days);
+                i128::from((y - 1970) * 12 + m - 1).div_euclid(n)
+            }
+        }
+    }
+
+    fn at(self, k: i128) -> i128 {
+        match self {
+            Self::Number(step) => k.saturating_mul(step),
+            Self::Time { step, origin } => k.saturating_mul(step).saturating_add(origin),
+            Self::Months { n, day } => {
+                // Past any date that a column holds, for more months than there are.
+                let months = k.saturating_mul(n).clamp(-1 << 40, 1 << 40);
+                let months = i64::try_from(months).unwrap_or(0);
+                let days =
+                    days_from_civil(1970 + months.div_euclid(12), months.rem_euclid(12) + 1, 1);
+                i128::from(days) * day
+            }
+        }
+    }
+
+    /// The point that the value `v` belongs to.
+    fn step_of(self, v: i128) -> i128 {
+        match self {
+            Self::Number(step) => (v / step).saturating_mul(step),
+            _ => self.at(self.floor(v)),
+        }
+    }
+}
+
+fn too_many() -> DataFusionError {
+    sf(SfError::new(
+        "SNOWMOCK-0002",
+        "54000",
+        format!("a RESAMPLE that adds more than {MOST_ADDED} rows at once"),
+    ))
+}
+
+/// Adds `point` to the list in `out`, which holds no more than `most` items:
+/// [`MOST_ADDED`] and one for each row so far.
+fn push<T>(out: &mut Vec<Option<T>>, most: usize, point: T) -> Result<()> {
+    if out.len() >= most {
+        return Err(too_many());
+    }
+    out.push(Some(point));
+    Ok(())
+}
+
+/// The points to add behind a row with the value `v`: those between it and the
+/// value behind it, or up to its own step if it is the last one; for the first
+/// row also its own step if that is below it.
+fn added(
+    grid: Grid,
+    v: i128,
+    first: bool,
+    next: Option<i128>,
+    most: usize,
+    out: &mut Vec<Option<i128>>,
+) -> Result<()> {
+    if first && grid.step_of(v) < v {
+        push(out, most, grid.step_of(v))?;
+    }
+    let mut k = grid.floor(v).saturating_add(1);
+    loop {
+        let point = grid.at(k);
+        let within = match next {
+            Some(next) => point < next,
+            None => point <= grid.step_of(v),
+        };
+        if !within || point <= v {
+            return Ok(());
+        }
+        push(out, most, point)?;
+        k += 1;
+    }
+}
+
+fn wrong(code: &str, message: impl std::fmt::Display) -> DataFusionError {
+    sf(SfError::new(
+        code,
+        "42601",
+        format!("SQL compilation error:\n{message}"),
+    ))
+}
+
+fn not_positive() -> DataFusionError {
+    wrong("009959", "RESAMPLE INCREMENT BY has to be positive.")
+}
+
+/// A number literal in units of `10^-scale`, rounded half away from zero.
+/// `None` if it is past 38 digits.
+fn scaled(number: &str, scale: u32) -> Option<i128> {
+    let (negative, number) = match number.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, number),
+    };
+    let (mantissa, exponent) = match number.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (number, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits: Vec<u8> = whole.bytes().chain(fraction.bytes()).collect();
+    // The digits before this one are kept.
+    let end = i64::try_from(whole.len())
+        .ok()?
+        .checked_add(exponent)?
+        .checked_add(i64::from(scale))?;
+    let digit = |at: i64| {
+        let found = usize::try_from(at).ok().and_then(|at| digits.get(at));
+        i128::from(found.map_or(0, |d| d.saturating_sub(b'0')))
+    };
+    let mut value = 0_i128;
+    if digits.iter().any(|d| *d != b'0') {
+        if end > 80 {
+            return None;
+        }
+        for at in 0..end {
+            value = value.checked_mul(10)?.checked_add(digit(at))?;
+        }
+    }
+    if digit(end) >= 5 && end >= 0 {
+        value = value.checked_add(1)?;
+    }
+    Some(if negative { -value } else { value })
+}
+
+/// The grid for the text of an `INTERVAL` over dates (`day` is 1) or
+/// timestamps (`day` is a day of nanoseconds).
+fn time_grid(text: &str, date: bool) -> Result<Grid> {
+    // The groups of parts that don't go with each other.
+    const GROUPS: [&str; 3] = [
+        "Year to Month or Day to Second",
+        "Week or Day to Second",
+        "Week or Year to Month",
+    ];
+    let group = |part: Part| match part {
+        Part::Week => 0,
+        Part::Year | Part::Quarter | Part::Month => 1,
+        _ => 2,
+    };
+    let mut first = None;
+    let (mut months, mut length) = (0_i128, 0_i128);
+    for (amount, part) in interval::parts(text)? {
+        let name = part.canonical().to_ascii_uppercase();
+        if matches!(
+            part,
+            Part::Millisecond | Part::Microsecond | Part::Nanosecond
+        ) {
+            return Err(wrong(
+                "009956",
+                format_args!("RESAMPLE INCREMENT BY interval value cannot support {name}."),
+            ));
+        }
+        if date && matches!(part, Part::Hour | Part::Minute | Part::Second) {
+            return Err(wrong(
+                "009957",
+                format_args!(
+                    "RESAMPLE INCREMENT BY interval cannot contain {name} when USING parameter \
+                     is date."
+                ),
+            ));
+        }
+        let first = *first.get_or_insert(group(part));
+        if group(part) != first {
+            return Err(wrong(
+                "009955",
+                format_args!(
+                    "RESAMPLE INCREMENT BY interval value cannot have {name} mixed with {}.",
+                    GROUPS[group(part)]
+                ),
+            ));
+        }
+        // Snowflake refuses one of ten digits.
+        if amount.abs() >= 1e9 {
+            return Err(sf(SfError::not_supported(
+                "an INTERVAL part of a billion or more in RESAMPLE",
+            )));
+        }
+        // The fraction of an amount is cut off.
+        #[allow(clippy::cast_possible_truncation)]
+        let amount = amount as i128;
+        let day = if date { 1 } else { DAY };
+        let (into, unit) = match part {
+            Part::Year => (&mut months, 12),
+            Part::Quarter => (&mut months, 3),
+            Part::Month => (&mut months, 1),
+            Part::Week => (&mut length, 7 * day),
+            Part::Day => (&mut length, day),
+            _ => (&mut length, part.step().map_or(1, i128::from)),
+        };
+        *into = into.saturating_add(amount.saturating_mul(unit));
+    }
+    let day = if date { 1 } else { DAY };
+    let grid = match (first, months, length) {
+        (Some(1), n, _) if n > 0 => Grid::Months { n, day },
+        (Some(group), _, step) if group != 1 && step > 0 => Grid::Time {
+            step,
+            origin: if group == 0 { MONDAY * day } else { 0 },
+        },
+        _ => {
+            return Err(wrong(
+                "009958",
+                "RESAMPLE INCREMENT BY input out of representable range.",
+            ));
+        }
+    };
+    Ok(grid)
+}
+
+/// What the `USING` column is.
+#[derive(Debug, Clone, Copy)]
+enum Column {
+    Whole,
+    Decimal(u8, i8),
+    Float,
+    Date,
+    Ntz,
+}
+
+fn column_of(ty: &DataType) -> Result<Column> {
+    Ok(match ty {
+        ty if ty.is_integer() => Column::Whole,
+        DataType::Decimal128(precision, scale) => Column::Decimal(*precision, *scale),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => Column::Float,
+        DataType::Date32 => Column::Date,
+        ty if matches!(Stamp::of(ty), Some(Stamp::Ntz)) => Column::Ntz,
+        ty if Stamp::of(ty).is_some() || matches!(ty, DataType::Timestamp(..)) => {
+            return Err(sf(SfError::not_supported(
+                "RESAMPLE over a TIMESTAMP_LTZ or TIMESTAMP_TZ column",
+            )));
+        }
+        _ => {
+            return Err(wrong(
+                "009952",
+                "RESAMPLE USING parameter only supports numeric, date, timestamp type.",
+            ));
+        }
+    })
+}
+
+/// The grid that `increment` (`N` and a number, or `I` and the text of an
+/// `INTERVAL`) makes for a column.
+fn grid(column: Column, increment: &str) -> Result<Grid> {
+    let time = matches!(column, Column::Date | Column::Ntz);
+    // Anyone can call the function, with any text.
+    let (kind, text) = increment.split_at_checked(1).unwrap_or_default();
+    match (kind, time) {
+        ("I", true) => time_grid(text, matches!(column, Column::Date)),
+        ("N", true) => Err(wrong(
+            "009953",
+            "RESAMPLE INCREMENT BY has to be interval type when USING parameter is date or \
+             timestamp.",
+        )),
+        ("I", false) => Err(wrong(
+            "009954",
+            "RESAMPLE INCREMENT BY has to be numeric type when USING parameter is numeric.",
+        )),
+        ("N", false) => {
+            if let Column::Float = column {
+                let step: f64 = text.parse().map_err(|_| not_positive())?;
+                if step <= 0.0 {
+                    return Err(not_positive());
+                }
+                // Snowflake counts its steps from the smallest value of the
+                // partition, which a row isn't given here.
+                return Err(sf(SfError::not_supported("RESAMPLE over a FLOAT column")));
+            }
+            let scale = match column {
+                Column::Decimal(_, scale) => u32::try_from(scale).unwrap_or(0),
+                _ => 0,
+            };
+            // Past 38 digits no two values are a step apart.
+            let step = scaled(text, scale)
+                .unwrap_or_else(|| if text.starts_with('-') { -1 } else { i128::MAX });
+            if step > 0 {
+                Ok(Grid::Number(step))
+            } else {
+                Err(not_positive())
+            }
+        }
+        _ => internal_err!("an increment {increment:?}"),
+    }
+}
+
+/// The values of a column as whole numbers: units of its scale, days, or
+/// nanoseconds.
+fn whole(array: &ArrayRef) -> Result<Vec<Option<i128>>> {
+    Ok(match column_of(array.data_type())? {
+        Column::Whole => {
+            let array = arrow::compute::cast(array, &DataType::Decimal128(38, 0))?;
+            array.as_primitive::<Decimal128Type>().iter().collect()
+        }
+        Column::Decimal(..) => array.as_primitive::<Decimal128Type>().iter().collect(),
+        Column::Date => array
+            .as_primitive::<Date32Type>()
+            .iter()
+            .map(|v| v.map(i128::from))
+            .collect(),
+        Column::Ntz => instants::values(array)?.collect(),
+        Column::Float => return internal_err!("a FLOAT has no whole values"),
+    })
+}
+
+fn far() -> DataFusionError {
+    sf(SfError::not_supported(
+        "a RESAMPLE step outside the range of its type",
+    ))
+}
+
+/// [`whole`] the other way round.
+fn array_of(ty: &DataType, values: Vec<Option<i128>>) -> Result<ArrayRef> {
+    Ok(match column_of(ty)? {
+        Column::Whole => {
+            let wide: ArrayRef =
+                Arc::new(Decimal128Array::from(values).with_precision_and_scale(38, 0)?);
+            arrow::compute::cast(&wide, ty)?
+        }
+        Column::Decimal(precision, scale) => {
+            Arc::new(Decimal128Array::from(values).with_precision_and_scale(precision, scale)?)
+        }
+        Column::Date => {
+            let days = values
+                .into_iter()
+                .map(|v| v.map(|v| i32::try_from(v).map_err(|_| far())).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(Date32Array::from(days))
+        }
+        Column::Ntz => instants::column(false, values.into_iter().map(Ok), far)?,
+        Column::Float => return internal_err!("a FLOAT has no whole values"),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Resample {
+    kind: Kind,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Resample {
+    fn name(&self) -> &'static str {
+        match self.kind {
+            Kind::Steps => "snowmock_resample",
+            Kind::Value => VALUE,
+            Kind::Keep => KEEP,
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(column) = args.arg_fields.first() else {
+            return internal_err!("{} without arguments", self.name());
+        };
+        if self.kind != Kind::Steps {
+            // The column as it is, which can be NULL now.
+            let field = column.as_ref().clone().with_nullable(true);
+            return Ok(Arc::new(field.with_name(self.name())));
+        }
+        let increment = args.scalar_arguments.get(3).copied().flatten();
+        let Some(increment) = increment.and_then(|v| v.try_as_str().flatten()) else {
+            return internal_err!("a RESAMPLE without an increment");
+        };
+        // The errors are of the statement, so they come without any row too.
+        grid(column_of(column.data_type())?, increment)?;
+        let item = Field::new_list_field(column.data_type().clone(), true);
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::List(Arc::new(item)),
+            false,
+        )))
+    }
+
+    fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = call.number_rows;
+        let mut args = call.args.into_iter();
+        let mut next_array = || {
+            let Some(arg) = args.next() else {
+                return internal_err!("a RESAMPLE function with too few arguments");
+            };
+            arg.into_array(rows)
+        };
+        let value = next_array()?;
+        let out = match self.kind {
+            Kind::Value | Kind::Keep => {
+                let gap = next_array()?;
+                let added = arrow::compute::is_not_null(&gap)?;
+                let other = if self.kind == Kind::Value {
+                    gap
+                } else {
+                    new_null_array(value.data_type(), rows)
+                };
+                zip(&added, &other, &value)?
+            }
+            Kind::Steps => {
+                let previous = next_array()?;
+                let next = next_array()?;
+                let Some(ColumnarValue::Scalar(
+                    ScalarValue::Utf8(Some(increment))
+                    | ScalarValue::Utf8View(Some(increment))
+                    | ScalarValue::LargeUtf8(Some(increment)),
+                )) = args.next()
+                else {
+                    return internal_err!("a RESAMPLE without an increment");
+                };
+                steps(&value, &previous, &next, &increment)?
+            }
+        };
+        Ok(ColumnarValue::Array(out))
+    }
+}
+
+/// The list of each row, see the module.
+fn steps(
+    value: &ArrayRef,
+    previous: &ArrayRef,
+    next: &ArrayRef,
+    increment: &str,
+) -> Result<ArrayRef> {
+    let ty = value.data_type().clone();
+    let grid = grid(column_of(&ty)?, increment)?;
+    let mut lengths = Vec::with_capacity(value.len());
+    let (value, next) = (whole(value)?, whole(next)?);
+    let mut out = Vec::new();
+    for (row, (v, next)) in value.into_iter().zip(next).enumerate() {
+        let start = out.len();
+        out.push(None);
+        if let Some(v) = v {
+            let most = MOST_ADDED + row + 1;
+            added(grid, v, previous.is_null(row), next, most, &mut out)?;
+        }
+        lengths.push(out.len() - start);
+    }
+    let items = array_of(&ty, out)?;
+    let field = Arc::new(Field::new_list_field(ty, true));
+    Ok(Arc::new(ListArray::try_new(
+        field,
+        OffsetBuffer::from_lengths(lengths),
+        items,
+        None,
+    )?))
+}

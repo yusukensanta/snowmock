@@ -304,6 +304,9 @@ fn source_qualifier(source: &TableFactor) -> SfResult<Ident> {
         TableFactor::Derived { alias: None, .. } => Ok(Ident::with_quote('"', USING)),
         factor if let Some(name) = crate::results::default_name(factor) => Ok(name),
         TableFactor::NestedJoin { .. } => Err(dml_errors::merged_join()),
+        other if crate::resample::is_resample(other) => Err(SfError::not_supported(
+            "MERGE with RESAMPLE in its source outside a subquery",
+        )),
         other => Err(SfError::not_supported(format!(
             "MERGE with a source that is neither a table, a subquery nor a function with an alias ('{other}')"
         ))),

@@ -585,6 +585,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`PIVOT`](https://docs.snowflake.com/en/sql-reference/constructs/pivot) | Emulated |
 | [`PUT`](https://docs.snowflake.com/en/sql-reference/sql/put) | Emulated |
 | [`REMOVE`](https://docs.snowflake.com/en/sql-reference/sql/remove) | Emulated |
+| [`RESAMPLE`](https://docs.snowflake.com/en/sql-reference/constructs/resample) | Emulated |
 | [`REVOKE <privilege> ... FROM SHARE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-share) | Not supported |
 | [`REVOKE <privileges> ... FROM APPLICATION`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application) | Not supported |
 | [`REVOKE <privileges> ... FROM APPLICATION ROLE`](https://docs.snowflake.com/en/sql-reference/sql/revoke-privilege-application-role) | Not supported |

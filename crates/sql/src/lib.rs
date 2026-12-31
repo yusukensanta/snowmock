@@ -85,6 +85,7 @@ pub use qualify::name_window_in_qualify;
 mod query;
 mod recursion_types;
 mod redact;
+mod resample;
 mod results;
 mod row_counts;
 mod sample;

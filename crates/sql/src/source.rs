@@ -103,9 +103,11 @@ impl<'a> Source<'a> {
         {
             return None;
         }
-        let rest = select_tokens(&self.tokens[keyword + 1..]);
+        let mut rest = select_tokens(&self.tokens[keyword + 1..]).to_vec();
+        // As the statement was parsed, with the places of the text as written.
+        crate::resample::take(&mut rest).ok()?;
         let dialect = SnowflakeDialect {};
-        let mut parser = Parser::new(&dialect).with_tokens_with_locations(rest.to_vec());
+        let mut parser = Parser::new(&dialect).with_tokens_with_locations(rest.clone());
         // What may stand between SELECT and the first item in Snowflake.
         if parser.parse_keyword(Keyword::TOP) {
             parser.parse_top().ok()?;
