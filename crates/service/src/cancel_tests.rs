@@ -492,3 +492,61 @@ fn a_cancelled_rollback_leaves_the_transaction_open() {
         }
     }
 }
+
+/// A block that is cancelled in its transaction rolls that back wholly: permanent and
+/// temporary tables, and what a stream would have got of it.
+#[test]
+fn a_cancelled_block_rolls_its_transaction_back() {
+    let stores: [fn() -> Arc<dyn MetadataStore>; 2] = [
+        || Arc::new(MemoryStore::new()),
+        || Arc::new(SqliteStore::in_memory().unwrap()),
+    ];
+    for store in stores {
+        for streamed in [false, true] {
+            let service = Service::with_catalog(Arc::new(clock()), store());
+            let token = login(&service);
+            for sql in [
+                "create database d",
+                "create temporary table a (id int)",
+                "create table p (id int)",
+            ] {
+                run(&service, &token, sql);
+            }
+            if streamed {
+                run(
+                    &service,
+                    &token,
+                    "create stream s on table p append_only = true",
+                );
+            }
+            let admitted = service.admit(&token, None).unwrap();
+            let cancel = admitted.cancel.clone();
+            let sql = "execute immediate $$ begin begin transaction; insert into a values (1); \
+                       insert into p values (1); select system$wait(20); end $$";
+            let failed = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    cancel.cancel();
+                });
+                service.execute_admitted(&admitted, &token, sql, &BTreeMap::new(), None, false, &[])
+            });
+            drop(admitted);
+            let Err(error) = failed else {
+                panic!("the block was not cancelled");
+            };
+            assert_eq!(error.error.code, "000604");
+            let count = |table: &str| {
+                let sql = format!("select * from {table}");
+                run(&service, &token, &sql).rows.len()
+            };
+            assert_eq!((count("a"), count("p")), (0, 0), "streamed: {streamed}");
+            // Nothing is open any more, and nothing is left for the stream.
+            run(&service, &token, "insert into p values (2)");
+            run(&service, &token, "rollback");
+            assert_eq!(count("p"), 1);
+            if streamed {
+                assert_eq!(count("s"), 1);
+            }
+        }
+    }
+}

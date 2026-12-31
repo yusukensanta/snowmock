@@ -525,8 +525,11 @@ impl<'a> Run<'a> {
     fn run_all(&mut self, block: &'a Block) -> SfResult<Option<Returned>> {
         let end = self.walk(block).map_err(SfError::from);
         if self.opened && self.session.txn.is_open() {
-            let store = std::sync::Arc::clone(&self.service.catalog);
-            self.session.txn.close(store.as_ref())?;
+            // The session's store, which has its temporary tables too (#1614).
+            let session = &*self.session;
+            let store =
+                crate::txn::Recording::new(&self.service.catalog, &session.txn, &session.temporary);
+            session.txn.close(&store)?;
             // Whatever else went wrong (recorded), but for what snowmock doesn't have.
             return match end {
                 Err(error) if error.code.starts_with("SNOWMOCK") => Err(error),

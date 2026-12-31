@@ -162,6 +162,39 @@ fn a_transaction_belongs_to_one_block() {
     count(0);
 }
 
+/// As recorded on 2026-12-31 (#1614).
+#[test]
+fn a_block_that_ends_in_its_transaction_undoes_a_temporary_table() {
+    let (svc, token) = session();
+    run(&svc, &token, "create temporary table tt (a int)");
+    run(&svc, &token, "create table pp (a int)");
+    run(&svc, &token, "insert into tt values (0)");
+    for sql in [
+        "begin begin transaction; insert into tt values (1); insert into pp values (1); end",
+        "begin begin transaction; update tt set a = 5; delete from tt where a = 9; end",
+        "begin begin transaction; insert into tt values (1); select 1 / 0; end",
+        "begin begin transaction; insert overwrite into tt values (7); end",
+    ] {
+        assert_eq!(fails(&svc, &token, sql).code, "090232", "{sql}");
+        assert_eq!(
+            run(&svc, &token, "select a from tt"),
+            [[number(0)]],
+            "{sql}"
+        );
+        assert_eq!(
+            run(&svc, &token, "select count(*) from pp"),
+            [[number(0)]],
+            "{sql}"
+        );
+    }
+    run(
+        &svc,
+        &token,
+        "begin begin transaction; insert overwrite into tt values (7); commit; end",
+    );
+    assert_eq!(run(&svc, &token, "select a from tt"), [[number(7)]]);
+}
+
 #[test]
 fn nothing_runs_when_a_block_has_an_error_that_can_be_told() {
     let (svc, token) = session();
