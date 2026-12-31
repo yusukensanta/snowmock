@@ -85,6 +85,38 @@ pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
     rewrite.error.map_or(Ok(()), Err)
 }
 
+/// Without `CONNECT BY`, an item that is `CONNECT_BY_ROOT` of a column is that
+/// column, named as the column (recorded 2026-12-31). Snowflake refuses it
+/// anywhere else, which the parts that read the query do.
+fn without_root(item: &mut SelectItem) {
+    let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+        return;
+    };
+    let Expr::Prefixed { prefix, value } = expr else {
+        return;
+    };
+    if !prefix.value.eq_ignore_ascii_case("CONNECT_BY_ROOT") {
+        return;
+    }
+    let mut column = value.as_ref();
+    while let Expr::Nested(inner) = column {
+        column = inner;
+    }
+    // `CURRENT_USER` and its like parse as names, and are no columns.
+    let called = |id: &Ident| {
+        id.quote_style.is_none()
+            && matches!(
+                canonical(id).as_str(),
+                "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER"
+            )
+    };
+    match column {
+        Expr::Identifier(id) if !called(id) => *expr = column.clone(),
+        Expr::CompoundIdentifier(_) => *expr = column.clone(),
+        _ => {}
+    }
+}
+
 /// Finds a SELECT with `CONNECT BY`.
 struct Hierarchies;
 
@@ -108,6 +140,13 @@ struct Rewrite<'a> {
 
 impl VisitorMut for Rewrite<'_> {
     type Break = ();
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if select.connect_by.is_empty() {
+            select.projection.iter_mut().for_each(without_root);
+        }
+        ControlFlow::Continue(())
+    }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         let done = match &*query.body {
