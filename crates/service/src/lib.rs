@@ -1009,6 +1009,20 @@ pub struct Service {
     kept_secrets: Option<SfError>,
 }
 
+/// `000904`, or `None`: a `$n` of a chain stands further back than the statement
+/// before the first, which is `000709` (recorded 2026-12-30, #1439).
+fn past_the_chain(links: &[snowmock_sql::script::Link]) -> Option<SfError> {
+    let mut found = links.iter().enumerate();
+    let back = found.find_map(|(at, link)| link.past_the_chain(at))?;
+    Some(SfError::new(
+        "000904",
+        "42000",
+        format!(
+            "SQL compilation error: error line 0 at position -1\ninvalid identifier 'SQL_PIPE_{back}'"
+        ),
+    ))
+}
+
 impl Service {
     /// Creates a service that reads time from `clock` and keeps metadata in memory.
     #[must_use]
@@ -1735,7 +1749,10 @@ impl Service {
             ))
         } else {
             // Nothing runs for a chain with wrong syntax.
-            links.iter().find_map(|link| self.check_link(link).err())
+            links
+                .iter()
+                .find_map(|link| self.check_link(link).err())
+                .or_else(|| past_the_chain(&links))
         };
         if let Some(error) = refused {
             return Err(self.failed_early(session, error, mode));
@@ -1797,7 +1814,7 @@ impl Service {
             snowmock_sql::compile(&outline).map(|_| ())
         })?;
         match read {
-            Err(error) if error.code == "001003" => Err(error),
+            Err(error) if snowmock_sql::refused_when_read(&error) => Err(error),
             _ => Ok(()),
         }
     }

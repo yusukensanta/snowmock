@@ -1154,6 +1154,8 @@ fn begins_create_or_alter(sql: &str) -> bool {
 /// Compiles one SQL statement.
 ///
 /// # Errors
+///
+/// `001013` for a `$n` that stands for a result which the statement doesn't have.
 /// - `001003` / `42000` when the text does not parse.
 /// - `000900` / `42601` for a text without a statement.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
@@ -1162,13 +1164,26 @@ fn begins_create_or_alter(sql: &str) -> bool {
 /// - `001003` / `42000` for an unclosed `/*`, or `#`.
 /// - `SNOWMOCK-0001` / `0A000` for valid SQL that snowmock cannot run yet.
 pub fn compile(sql: &str) -> SfResult<Compiled> {
-    let mut compiled = compile_read(sql, true)?;
+    let read = compile_read(sql, true).map_err(|error| {
+        let reads =
+            |named: &str| !matches!(compile_read(named, true), Err(e) if e.code == "001003");
+        let pipe = (error.code == "001003").then(|| script::pipe_reference(sql, reads));
+        pipe.flatten().unwrap_or(error)
+    });
+    let mut compiled = read?;
     column_names::check(&compiled)?;
     // The parser drops the words for a table.
     if let Compiled::CreateTable { or_alter, .. } = &mut compiled {
         *or_alter = begins_create_or_alter(sql);
     }
     Ok(compiled)
+}
+
+/// Whether `error`, one of [`compile`], refuses the text as it is read: then
+/// nothing of a block, a script or a chain that holds it runs.
+#[must_use]
+pub fn refused_when_read(error: &SfError) -> bool {
+    matches!(error.code.as_str(), "001003" | "001013")
 }
 
 /// [`compile`], with the options of a `CREATE SCHEMA` still to be taken off the text

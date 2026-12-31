@@ -710,6 +710,14 @@ pub struct Link {
 }
 
 impl Link {
+    /// The first `$n` of the link, at `at` in its chain, that stands for a table
+    /// further back than the statement before the first.
+    #[must_use]
+    pub fn past_the_chain(&self, at: usize) -> Option<usize> {
+        let back = self.results.iter().map(|(_, back)| *back);
+        back.into_iter().find(|back| *back > at + 1)
+    }
+
     /// The link as far as its syntax goes, at its place in the chain.
     #[must_use]
     pub fn outline(&self) -> String {
@@ -742,7 +750,9 @@ pub fn pipe(sql: &str) -> Option<Vec<Link>> {
     if !sql.contains("->>") {
         return None;
     }
-    let reader = Reader::new(sql).ok()?;
+    // A `//` or `/*` in the path of a stage begins no comment.
+    let read = without_stage_paths(sql);
+    let reader = Reader::new(&read).ok()?;
     // `BEGIN ->>` begins a transaction, not a block.
     let transaction = matches!(reader.tokens.get(1), Some(p) if p.token == Token::LongArrow);
     if !transaction && is_block(sql) {
@@ -767,6 +777,93 @@ pub fn pipe(sql: &str) -> Option<Vec<Link>> {
     }
     links.push(link(sql, &reader.tokens[from..])?);
     Some(links)
+}
+
+/// `sql` with `_` for what the path of a stage holds behind its `@`, byte for
+/// byte, so that a reader sees no comment there. A path ends at a blank, a `;`, a
+/// bracket, a `,` or a `->>`.
+fn without_stage_paths(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = bytes.to_vec();
+    let find = |from: usize, end: &str| {
+        sql.get(from..)
+            .and_then(|rest| rest.find(end))
+            .map_or(sql.len(), |found| from + found + end.len())
+    };
+    let (mut at, mut in_path) = (0, false);
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        match bytes[at] {
+            b'\'' => {
+                // A `\` escapes what follows it.
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'\'' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'"' => at = find(at + 1, "\""),
+            _ if rest.starts_with(b"$$") => at = find(at + 2, "$$"),
+            b'@' => {
+                in_path = true;
+                at += 1;
+            }
+            byte if byte.is_ascii_whitespace() || matches!(byte, b';' | b'(' | b')' | b',') => {
+                in_path = false;
+                at += 1;
+            }
+            _ if rest.starts_with(b"->>") => {
+                in_path = false;
+                at += 3;
+            }
+            b'/' | b'*' | b'-' if in_path => {
+                out[at] = b'_';
+                at += 1;
+            }
+            _ if rest.starts_with(b"--") || rest.starts_with(b"//") => at = find(at + 2, "\n"),
+            _ if rest.starts_with(b"/*") => at = find(at + 2, "*/"),
+            _ => at += 1,
+        }
+    }
+    // Only ASCII bytes were written, each over an ASCII byte.
+    String::from_utf8(out).unwrap_or_else(|_| sql.to_string())
+}
+
+/// `001013`, or `None`: a `$n` stands where a table's name does in a statement
+/// that has no result for it, and `sql` is otherwise one that can be read
+/// (recorded 2026-12-30, #1439). Snowflake's text has no place or name for `$0`.
+pub(crate) fn pipe_reference(sql: &str, reads: impl Fn(&str) -> bool) -> Option<SfError> {
+    if !sql.contains('$') {
+        return None;
+    }
+    let reader = Reader::new(sql).ok()?;
+    let found = result_names(&reader.tokens, 0);
+    let (first, number) = found.first()?;
+    let mut named = sql.to_string();
+    for (at, _) in &found {
+        named.replace_range(at.start..=at.start, "_");
+    }
+    if !reads(&named) {
+        return None;
+    }
+    let message = if *number == 0 {
+        "SQL compilation error: error line 0 at position {1}\ninvalid pipe reference '{2}'"
+            .to_string()
+    } else {
+        let before = sql.get(..first.start)?;
+        let line = before.matches('\n').count() + 1;
+        let position = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count();
+        format!(
+            "SQL compilation error: error line {line} at position {position}\ninvalid pipe \
+             reference 'SqlNamedExpression{{ aliasName=<null>, expression={number}}}'"
+        )
+    };
+    Some(SfError::new("001013", "42601", message))
 }
 
 /// The word that `piece` is, unless it is quoted.
@@ -813,7 +910,10 @@ fn link(sql: &str, tokens: &[Piece]) -> Option<Link> {
         text: text.to_string(),
         line: first.place.line,
         position: first.place.position,
-        results: result_names(tokens, first.start),
+        results: result_names(tokens, first.start)
+            .into_iter()
+            .filter(|(_, back)| *back > 0)
+            .collect(),
         before: before
             .chars()
             .map(|c| if c == '\n' { '\n' } else { ' ' })
@@ -876,7 +976,6 @@ fn result_names(tokens: &[Piece], offset: usize) -> Vec<(std::ops::Range<usize>,
             && (matches!(before.as_str(), "JOIN" | "USING" | ",")
                 || before == "FROM" && two_before != "DISTINCT")
             && let Some(back) = name.strip_prefix('$').and_then(|n| n.parse().ok())
-            && back > 0
         {
             found.push((piece.start - offset..piece.end - offset, back));
         }
@@ -1824,7 +1923,7 @@ impl<'a> Reader<'a> {
             text = reader.replaced(0, end)?.text;
         }
         match crate::compile(&text) {
-            Err(e) if e.code == "001003" || e.code.starts_with("SNOWMOCK") => Err(e),
+            Err(e) if crate::refused_when_read(&e) || e.code.starts_with("SNOWMOCK") => Err(e),
             _ => Ok(()),
         }
     }
@@ -2873,7 +2972,9 @@ impl<'a> Reader<'a> {
         );
         for text in texts {
             match crate::compile(&text) {
-                Err(e) if e.code == "001003" || e.code.starts_with("SNOWMOCK") => return Err(e),
+                Err(e) if crate::refused_when_read(&e) || e.code.starts_with("SNOWMOCK") => {
+                    return Err(e);
+                }
                 _ => {}
             }
         }
