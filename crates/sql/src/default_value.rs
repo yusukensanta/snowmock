@@ -16,7 +16,6 @@ use snowmock_core::SfResult;
 use sqlparser::ast::{Expr, Ident, Query, SetExpr};
 
 use crate::SqlQuery;
-use crate::aggregates::check_values;
 use crate::query::{cell_value, set_cell_value};
 
 /// What a marker is: this and the place (from 0) of the value in its row.
@@ -102,7 +101,7 @@ impl SqlQuery {
             for cell in values.rows.iter_mut().flat_map(|row| &mut row.content) {
                 if let Some(at) = marked(cell_value(cell)) {
                     let value = default(at)?.0;
-                    if let ControlFlow::Break(e) = check_values(&value) {
+                    if let ControlFlow::Break(e) = crate::values_calls::check(&value) {
                         return Err(e);
                     }
                     set_cell_value(cell, value);

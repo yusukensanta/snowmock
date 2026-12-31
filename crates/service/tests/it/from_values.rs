@@ -154,6 +154,101 @@ fn a_values_list_takes_no_call_that_gives_new_values() {
     assert!(error("select * from v").starts_with("002037 "));
 }
 
+/// What Snowflake folds away before it looks runs (#1585, recorded 2026-12-31).
+#[test]
+fn a_values_list_looks_at_what_folding_leaves() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_700_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("values".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let code = |sql: &str| match svc.execute(&token, sql) {
+        Ok(_) => String::new(),
+        Err(e) => e.error.code,
+    };
+    for cell in FOLDED {
+        assert_eq!(
+            code(&format!("select * from values ({cell})")),
+            "",
+            "{cell}"
+        );
+    }
+    for cell in LEFT_OVER {
+        let got = code(&format!("select * from values ({cell})"));
+        assert_eq!(got, "002014", "{cell}");
+    }
+}
+
+const FOLDED: &[&str] = &[
+    "length(null)",
+    "length(cast(null as varchar))",
+    "length('a' || null)",
+    "sqrt(null)",
+    "round(null)",
+    "round(5)",
+    "round(1 + 1)",
+    "round(1.0)",
+    "round(-5)",
+    "round(null::float)",
+    "round(null, 1)",
+    "datediff(day, null, current_date)",
+    "lpad(null, 3)",
+    "length(upper(null))",
+    "sqrt(abs(null))",
+    "(select length(null))",
+    "iff(false, length('a'), 1)",
+    "iff(true, 1, length('a'))",
+    "iff(null, length('a'), 2)",
+    "case when false then replace('a', 'a', 'b') else 'x' end",
+    "case when true then 1 when length('a') > 0 then 2 end",
+    "case when true then 1 else length('a') end",
+    "coalesce(1, length('a'))",
+    "coalesce(1 + 1, length('a'))",
+    "nvl(1, length('a'))",
+    "nvl2(null, length('a'), 2)",
+    "nvl2(1, 2, length('a'))",
+    "null + length('a')",
+    "length('a') || null",
+    "length('a') = null",
+    "length('a') in (null)",
+    "null in (length('a'))",
+    "greatest(null, length('a'))",
+    "least(length('a'), null)",
+    "concat(null, replace('a', 'a', 'b'))",
+    "nullif(null, length('a'))",
+    "substr(null, length('a'))",
+    "substr('abc', null, length('a'))",
+    "false and length('a') > 0",
+    "true or length('a') > 0",
+];
+
+const LEFT_OVER: &[&str] = &[
+    "length('')",
+    "coalesce(null, length('a'))",
+    "nvl(null, length('a'))",
+    "coalesce(length('a'), 1)",
+    "iff(true, length('a'), 2)",
+    "iff(false, 1, length('a'))",
+    "case when true then length('a') end",
+    "case when false then 1 else length('a') end",
+    "case when length('a') > 0 then 1 end",
+    "length('a') is null",
+    "not (length('a') > 0)",
+    "length('a') between null and 1",
+    "equal_null(null, length('a'))",
+    "upper(replace(null, 'a', 'b'))",
+    "round(-1.25)",
+    "round(1.5::float)",
+    "round(5, 0)",
+    "replace(null, 'a', 'b')",
+    "md5(null)",
+    "hash(null)",
+];
+
 /// Statements with the call that the message of `002014` shows; empty where it shows
 /// another text than Snowflake.
 const REFUSED: &[(&str, &str)] = &[
