@@ -42,14 +42,22 @@ pub(crate) async fn statement(
 ) -> Result<QueryOutcome, QueryError> {
     let large =
         service.is_large_request(&request.sql, &request.binds, request.staged_at.as_deref());
-    let writes = !request.describe_only && service.is_write_request(&request.sql);
+    let places = service
+        .places_for(&request.sql)
+        .filter(|_| !request.describe_only);
     let token = request.token.clone();
     let bytes = request.bytes;
-    let parameters = writes.then(|| request.parameters.clone());
+    let parameters = places.map(|kind| (kind, request.parameters.clone()));
     let queueing = Arc::clone(&service);
     let queue = async move {
         queueing
-            .queue(admitted, token, bytes, large, parameters.as_deref())
+            .queue(
+                admitted,
+                token,
+                bytes,
+                large,
+                parameters.as_ref().map(|(kind, sent)| (*kind, &sent[..])),
+            )
             .await
     };
     let mut queue = Box::pin(tokio::task::unconstrained(queue));
@@ -70,8 +78,8 @@ fn failed(error: impl std::fmt::Display) -> SfError {
     SfError::internal(format!("statement task failed: {error}"))
 }
 
-/// Runs a statement that has waited: a large one and one that changes rows on a thread of
-/// their own, so that they neither wait for one of the threads that the others share,
+/// Runs a statement that has waited: a large one and one that may wait for a table on a thread
+/// of their own, so that they neither wait for one of the threads that the others share,
 /// which can be waiting for them, nor take one while they wait for a table.
 async fn on_thread(
     service: Arc<Service>,
