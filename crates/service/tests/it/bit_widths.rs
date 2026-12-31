@@ -46,3 +46,51 @@ fn a_table_of_computed_constants() {
          bitand(iff(true, '1', v), 3) b, getbit(case when 1 = 0 then v else '1' end, 0) c from s");
     run("update c set a = bitand(nvl('1', 'x'), 3)");
 }
+
+/// A cast to an integer name has 38 digits, also behind a subquery (#1473,
+/// recorded 2026-12-30).
+#[test]
+fn the_digits_of_a_cast_to_an_integer() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    };
+    run("create database d");
+    run(
+        "create table t as select bitxor(a, b) direct, bitxor(b, a) other, bitxor(a, a) own, \
+         bitand(a, b) c, bitor(a, b) e, bitnot(a) f, bitshiftright(a, 1) g, \
+         bitxor('7'::int, b) written, bitxor(-a, b) negated, bitxor(a + a, b) added, \
+         bitxor(try_cast('7' as int), b) tried, bitxor(length('ab'), b) counted, \
+         bitxor(b, b) narrow from (select '7'::int a, 1::number(5,0) b)",
+    );
+    run(
+        "create table u as select bitxor(max(a), 1::number(5,0)) m, \
+         bitxor(sum(a), 1::number(5,0)) s from (select '7'::int a)",
+    );
+    let types = |table: &str| -> Vec<Value> {
+        (run(&format!("describe table {table}")).rows.iter())
+            .map(|row| row[1].clone())
+            .collect()
+    };
+    let expected = [38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 18, 5];
+    let number = |p: &u8| Value::text(format!("NUMBER({p},0)"));
+    assert_eq!(types("t"), expected.iter().map(number).collect::<Vec<_>>());
+    assert_eq!(types("u"), [38, 38].iter().map(number).collect::<Vec<_>>());
+    run(
+        "create table v as select bitxor(k, 1) a, bitxor(x, 1) b from \
+         (select k, sum(k) over () x from (select '7'::int k) group by rollup(k))",
+    );
+    assert_eq!(types("v"), [38, 38].iter().map(number).collect::<Vec<_>>());
+    // A recursive CTE runs, with the narrower types (#1473).
+    run("with recursive r(i, b) as (select 1, bitxor('7'::int, 0) \
+         union all select i + 1, b from r where i < 3) select * from r");
+}

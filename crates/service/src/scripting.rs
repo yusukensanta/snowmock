@@ -2293,6 +2293,12 @@ impl<'a> Run<'a> {
         self.no_elements_bound(&statement.names).map_err(&failed)?;
         self.no_variable_for_a_table(statement).map_err(&failed)?;
         self.variables_name_tables(statement).map_err(&failed)?;
+        // Snowflake takes no variable of the block in a chain (recorded 2026-12-30).
+        if let Some(name) = statement.names.first()
+            && script::pipe(&statement.text).is_some()
+        {
+            return Err(failed(no_bind_in_a_chain(name.name.as_str())));
+        }
         if script::takes_binds(&statement.text) {
             let binds = self.binds(&statement.names).map_err(&failed)?;
             self.run(&statement.text, &binds).map_err(&failed)
@@ -2391,6 +2397,15 @@ impl<'a> Run<'a> {
                 "a transaction's statement with the pipe operator in a block",
             ));
         }
+        // Nor a bind of `USING` (recorded 2026-12-30).
+        if !binds.is_empty()
+            && chain
+                .iter()
+                .flatten()
+                .any(|part| snowmock_sql::bind_count(part) > 0)
+        {
+            return Err(no_bind_in_a_chain("1"));
+        }
         if begins && self.inside {
             return Err(SfError::not_supported(
                 "a transaction in a block that runs in another transaction",
@@ -2412,6 +2427,15 @@ impl<'a> Run<'a> {
         self.affected = affected(last.map_or(inner, |part| part.trim_start()), &out);
         Ok(out)
     }
+}
+
+/// Snowflake's error for a variable or a bind in a chain of the pipe operator.
+fn no_bind_in_a_chain(name: &str) -> SfError {
+    SfError::new(
+        "000904",
+        "42000",
+        format!("SQL compilation error:\ninvalid identifier '{name}'"),
+    )
 }
 
 /// What `out`, the answer of `sql`, says about changed rows.
