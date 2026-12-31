@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 
 use snowmock_catalog::show;
 use snowmock_catalog::{
-    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, History, LoadedFile, PartitionMeta,
-    Partitions, Table, already_exists, model::does_not_exist, sequence, typed,
+    Added, CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, History, LoadedFile,
+    PartitionMeta, Partitions, Table, already_exists, model::does_not_exist, sequence, typed,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -1637,7 +1637,11 @@ impl CatalogExec<'_> {
         history: History,
     ) -> SfResult<bool> {
         let write = |expected, parts| {
-            let partitions = Partitions::Replace { expected, parts };
+            let partitions = Partitions::Replace {
+                expected,
+                parts,
+                added: Added::none(),
+            };
             self.store.write_table(name, partitions, history)
         };
         let Some(read) = read.filter(|_| last) else {
@@ -1848,8 +1852,9 @@ impl CatalogExec<'_> {
                     }
                     self.keep_numbers();
                     let history = History::Add(loads.clone());
-                    self.store
-                        .write_table(name, Partitions::Append(parts), history)?;
+                    let added = Added::none();
+                    let partitions = Partitions::Append { parts, added };
+                    self.store.write_table(name, partitions, history)?;
                 }
             }
             self.store.touch_table(name, self.now)?;
@@ -1996,6 +2001,7 @@ impl CatalogExec<'_> {
             let none = Partitions::Replace {
                 expected: None,
                 parts: Vec::new(),
+                added: Added::none(),
             };
             self.store
                 .write_table(name, none, History::Replace(Vec::new()))?;

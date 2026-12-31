@@ -1,0 +1,79 @@
+//! The log that an append-only stream reads (ADR 0020).
+//!
+//! A table that has such a stream is a *source*. Each partition of new rows
+//! that is added to a source gets an entry in the log, at a position that only
+//! grows. A stream has an offset: the position up to which it is consumed. An
+//! entry of an open transaction is marked with it, and no reader sees it until
+//! [`crate::MetadataStore::settle_added`] ends the transaction.
+
+use crate::PartitionMeta;
+
+/// Which partitions of a write hold only new rows. A write that changes or
+/// removes rows writes the ones that stay again, and those are not new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct Added {
+    paths: Vec<String>,
+    transaction: Option<i64>,
+}
+
+impl Added {
+    /// Every row was there before.
+    pub const fn none() -> Self {
+        Self {
+            paths: Vec::new(),
+            transaction: None,
+        }
+    }
+
+    /// `parts` hold new rows only.
+    pub fn all(parts: &[PartitionMeta]) -> Self {
+        Self {
+            paths: parts.iter().map(|p| p.path.clone()).collect(),
+            transaction: None,
+        }
+    }
+
+    /// The same, written by the open transaction with this mark.
+    pub fn in_transaction(self, mark: i64) -> Self {
+        Self {
+            transaction: Some(mark),
+            ..self
+        }
+    }
+
+    /// The paths of the partitions with new rows.
+    #[must_use]
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    /// The mark of the open transaction that writes them.
+    #[must_use]
+    pub const fn transaction(&self) -> Option<i64> {
+        self.transaction
+    }
+
+    /// Those of `parts` that hold new rows, in their order.
+    pub(crate) fn among<'a>(
+        &'a self,
+        parts: &'a [PartitionMeta],
+    ) -> impl Iterator<Item = &'a PartitionMeta> {
+        parts.iter().filter(|p| self.paths.contains(&p.path))
+    }
+}
+
+/// What a stream has to give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamRows {
+    /// It has no offset: it isn't an append-only stream on a table, or an
+    /// older version made it.
+    NoOffset,
+    /// Its table was dropped or replaced.
+    Gone,
+    /// An older version, which has no log, wrote to the table since the stream
+    /// was made.
+    Unlogged,
+    /// The partitions that were added since its offset, in their order.
+    Since(Vec<PartitionMeta>),
+}

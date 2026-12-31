@@ -19,6 +19,7 @@ use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
+use crate::stream_log::{Added, StreamRows};
 
 /// What [`MetadataStore::rewrite_object_texts`] does with the kind, the
 /// properties and the definition of an object.
@@ -127,7 +128,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         let key = [&table.database, &table.schema, &table.name].map(Clone::clone);
         let created = self.create_table(table, mode)?;
         if created != Created::AlreadyExisted {
-            self.add_partitions((&key[0], &key[1], &key[2]), parts)?;
+            // No stream can be on a table that has just been made.
+            self.add_partitions((&key[0], &key[1], &key[2]), parts, Added::none())?;
         }
         Ok(created)
     }
@@ -248,7 +250,16 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Appends partitions to a table (a new table version). Errors with 002003
     /// if the table does not exist. Dropping, replacing or renaming the table
     /// drops or carries its partitions with it.
-    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()>;
+    ///
+    /// `added` names those that hold new rows only, here and in
+    /// [`Self::replace_partitions`] and [`Self::write_table`]: they go into the
+    /// log of the table's streams in the same step (ADR 0020).
+    fn add_partitions(
+        &self,
+        table: (&str, &str, &str),
+        parts: Vec<PartitionMeta>,
+        added: Added,
+    ) -> SfResult<()>;
     /// Replaces a table's partitions with `parts`: the new table version that
     /// `DELETE`, `UPDATE` and `TRUNCATE` write. The files of the old version
     /// are left alone. With `expected`, only when the current version is
@@ -260,10 +271,30 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         table: (&str, &str, &str),
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
+        added: Added,
     ) -> SfResult<bool>;
     /// A table's partitions in the order they were added (empty for a table
     /// without data or one that does not exist).
     fn partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>>;
+
+    /// Gives a stream that was just made its offset: the end of the log of
+    /// `table`. Only an append-only stream on a table has one. It goes with a
+    /// dropped or replaced stream, and stays through an `ALTER`.
+    fn start_stream(
+        &self,
+        stream: &ObjectKey,
+        table: (&str, &str, &str),
+        at: Timestamp,
+    ) -> SfResult<()>;
+    /// What a stream has to give.
+    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows>;
+    /// Every partition that the log has of a table. It can be one that the
+    /// table doesn't have any more.
+    fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>>;
+    /// Ends the transaction with this mark ([`Added::in_transaction`]) in the
+    /// log: the partitions `undone` were never added, and the others are added
+    /// now.
+    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()>;
 
     /// Adds staged files to a table's load history. Errors with 002003 if the
     /// table does not exist. Dropping, replacing or renaming the table drops

@@ -1,6 +1,6 @@
 # ADR 0020: An append-only stream reads a log of the rows that were added
 
-Status: proposed (2026-12-31)
+Status: accepted (2026-12-31)
 
 ## Context
 
@@ -67,7 +67,7 @@ Two statements that consume one stream take turns, and the second starts where t
 [ADR 0013](0013-transactions-undo-without-isolation.md) applies changes at once and remembers how to undo them. The offset follows that, and three rules give what was recorded:
 
 - `BEGIN` notes the last position. A stream read in the transaction ends there, and begins at the offset from before the transaction consumed it. A consuming statement moves the offset to the position of `BEGIN`, or leaves it where it is when another session has moved it further.
-- An entry of an open transaction is marked, and no reader sees it. `COMMIT` gives it a new position at the end, so that it is behind every offset that was set meanwhile. `ROLLBACK` removes it. A server that starts does with the marked entries of an earlier one what `COMMIT` does, new position included, since the rows are in the table. Taking off the mark alone would leave an entry behind an offset that has passed it.
+- An entry of an open transaction is marked, and no reader sees it. `COMMIT` gives it a new position at the end, so that it is behind every offset that was set meanwhile. `ROLLBACK` removes it. A server that starts does with the marked entries of an earlier one what `COMMIT` does, new position included, since the rows are in the table. (With two servers on one directory, the start of the second does this to the open transactions of the first. Their rows are in the stream then before the `COMMIT`; a `ROLLBACK` still takes them out.) Taking off the mark alone would leave an entry behind an offset that has passed it.
 - `ROLLBACK` puts the offset back, if the stream is still the same one. The transaction remembers for each offset which tables the statement wrote.
 
 What this gives beyond ADR 0013, and what it doesn't:
@@ -93,7 +93,7 @@ v0.24.0 and earlier kept no offset, and what was added since the stream was made
 
 ## What an older version does
 
-An older version writes rows without the log. To notice that, `stream_sources` has a counter, `unlogged`. Two triggers in the database raise it: one when a partition is added to the table, one when the table's columns change. They run in the older version too, as SQLite keeps them in the file. Every method of this version's store that adds partitions or changes columns puts the counter back to what it was before the call, in the same commit, whether or not it logs: an `UPDATE`, a `ROLLBACK`, an `ALTER TABLE`, an `UNDROP` and the next value of an identity column raise it too. A test runs each of them and reads the stream afterwards. Back to what it was, not to the stream's value: that would hide what an older version wrote. A stream keeps the counter's value from when it was made, and is refused with `SNOWMOCK-0001` when the two differ.
+An older version writes rows without the log. To notice that, `stream_sources` has a counter, `unlogged`. Two triggers in the database raise it: one when a partition is added to the table, one when the table's columns change. They run in the older version too, as SQLite keeps them in the file. Every method of this version's store that adds partitions or changes columns puts the counter back to what it was before the call, in the same commit, whether or not it logs: an `UPDATE`, a `ROLLBACK`, an `ALTER TABLE` and the next value of an identity column raise it too. A test runs each of them and reads the stream afterwards. Back to what it was, not to the stream's value: that would hide what an older version wrote. A stream keeps the counter's value from when it was made, and is refused with `SNOWMOCK-0001` when the two differ.
 
 Tried with the released v0.24.0 on a data directory to which the three tables, the triggers and an entry for each table were added by hand. Each pull request that writes such data tries it again with what it writes.
 
@@ -109,6 +109,7 @@ Tried with the released v0.24.0 on a data directory to which the three tables, t
 | `DROP TABLE` and `UNDROP TABLE` | Work, and the link is gone | `091901`, although the table is there; to be made again |
 | `CREATE OR REPLACE TABLE` | Works, and the link is gone | `091901`, as on Snowflake |
 | `CREATE OR REPLACE STREAM` | Works, without an offset | Refused, as one without an offset |
+| `DROP STREAM` | Works, and leaves the offset of the stream | Gone. The start of the new version deletes the offset, also that of a replaced stream |
 
 No statement of v0.24.0 fails because of the new tables, and no table's rows are touched. The price is that some streams have to be made again although they could be read, as after a rolled back `INSERT`. None gives wrong rows without a word.
 

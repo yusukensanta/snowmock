@@ -14,6 +14,7 @@ use crate::model::{
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
 use crate::store::{DroppedVersion, MetadataStore};
+use crate::stream_log::{Added, StreamRows};
 
 #[derive(Debug, Default)]
 struct SchemaEntry {
@@ -23,6 +24,8 @@ struct SchemaEntry {
     partitions: BTreeMap<String, Vec<PartitionMeta>>,
     /// Load history per table name; goes where the table's partitions go.
     loads: BTreeMap<String, Vec<LoadedFile>>,
+    /// The table's number in the log of the streams, for one that is in it.
+    sources: BTreeMap<String, u64>,
     /// The tables that `UNDROP` can restore, in the order they were dropped.
     dropped: Vec<DroppedTable>,
 }
@@ -32,6 +35,7 @@ struct DroppedTable {
     table: Table,
     partitions: Vec<PartitionMeta>,
     loads: Vec<LoadedFile>,
+    source: Option<u64>,
     grants: Vec<Grant>,
     at: Timestamp,
 }
@@ -54,6 +58,7 @@ impl SchemaEntry {
             .or(of_database);
         let partitions = self.partitions.remove(name).unwrap_or_default();
         let loads = self.loads.remove(name).unwrap_or_default();
+        let source = self.sources.remove(name);
         let Some(table) = self.tables.remove(name) else {
             return false;
         };
@@ -62,6 +67,7 @@ impl SchemaEntry {
                 table,
                 partitions,
                 loads,
+                source,
                 grants,
                 at,
             });
@@ -151,14 +157,128 @@ struct DatabaseEntry {
 struct ObjectEntry {
     object: CatalogObject,
     dropped_on: Option<Timestamp>,
+    /// The offset of an append-only stream.
+    offset: Option<Offset>,
     /// The grants on it when it was dropped, for `UNDROP`.
     grants: Vec<Grant>,
+}
+
+/// Where a stream is in the log (ADR 0020).
+#[derive(Debug, Clone, Copy)]
+struct Offset {
+    source: u64,
+    position: u64,
+}
+
+/// The log of the rows that were added to tables with streams.
+#[derive(Debug, Default)]
+struct Log {
+    /// In the order of their positions.
+    entries: Vec<LogEntry>,
+    /// The last position and the last source that were given.
+    position: u64,
+    source: u64,
+}
+
+#[derive(Debug)]
+struct LogEntry {
+    position: u64,
+    source: u64,
+    part: PartitionMeta,
+    /// The mark of the open transaction that wrote it.
+    open: Option<i64>,
+}
+
+impl Log {
+    fn enter(&mut self, source: u64, part: PartitionMeta, open: Option<i64>) {
+        self.position += 1;
+        self.entries.push(LogEntry {
+            position: self.position,
+            source,
+            part,
+            open,
+        });
+    }
+
+    /// The number of a table, given to it if it has none.
+    fn source(&mut self, schema: &mut SchemaEntry, table: &str) -> u64 {
+        *schema.sources.entry(table.to_string()).or_insert_with(|| {
+            self.source += 1;
+            self.source
+        })
+    }
+
+    /// Enters those of `parts` that `added` names. In a transaction each
+    /// table is logged: a stream on it can be made before that commits.
+    fn add(
+        &mut self,
+        schema: &mut SchemaEntry,
+        table: &str,
+        parts: &[PartitionMeta],
+        added: &Added,
+    ) {
+        if added.paths().is_empty()
+            || (added.transaction().is_none() && !schema.sources.contains_key(table))
+        {
+            return;
+        }
+        let source = self.source(schema, table);
+        for part in added.among(parts) {
+            self.enter(source, part.clone(), added.transaction());
+        }
+    }
+
+    /// Deletes the entries that no stream needs any more, and forgets the
+    /// tables that nothing is left of.
+    fn purge(
+        &mut self,
+        dbs: &mut Databases,
+        dropped: &mut DroppedDatabases,
+        objects: &[ObjectEntry],
+    ) {
+        let mut first: BTreeMap<u64, u64> = BTreeMap::new();
+        for offset in offsets(dbs, dropped, objects) {
+            let least = first.entry(offset.source).or_insert(offset.position);
+            *least = offset.position.min(*least);
+        }
+        self.entries.retain(|e| {
+            e.open.is_some()
+                || first
+                    .get(&e.source)
+                    .is_some_and(|least| e.position > *least)
+        });
+        let used = |source: &u64| {
+            first.contains_key(source) || self.entries.iter().any(|e| e.source == *source)
+        };
+        for (_, schema) in all_schemas(dbs, dropped) {
+            schema.sources.retain(|_, source| used(source));
+            for table in &mut schema.dropped {
+                table.source = table.source.filter(|source| used(source));
+            }
+        }
+    }
+}
+
+/// The offset of every stream, also of those that went with their schema or
+/// database and can come back.
+fn offsets(dbs: &Databases, dropped: &DroppedDatabases, objects: &[ObjectEntry]) -> Vec<Offset> {
+    let schemas = dbs
+        .values()
+        .chain(dropped.iter().map(|kept| &kept.entry))
+        .flat_map(|db| &db.dropped_schemas)
+        .flat_map(|kept| &kept.objects);
+    objects
+        .iter()
+        .chain(dropped.iter().flat_map(|kept| &kept.objects))
+        .chain(schemas)
+        .filter_map(|e| e.offset)
+        .collect()
 }
 
 /// A [`MetadataStore`] that keeps everything in memory.
 ///
 /// Lock order: `dbs` before `dropped_databases` before `objects` before
-/// `grants`.
+/// `grants` before `log`.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     /// The databases that `UNDROP` can restore.
@@ -166,6 +286,7 @@ pub struct MemoryStore {
     dbs: Mutex<BTreeMap<String, DatabaseEntry>>,
     objects: Mutex<Vec<ObjectEntry>>,
     grants: Mutex<Vec<Grant>>,
+    log: Mutex<Log>,
 }
 
 impl MemoryStore {
@@ -210,6 +331,12 @@ impl MemoryStore {
 
     fn lock_grants(&self) -> SfResult<std::sync::MutexGuard<'_, Vec<Grant>>> {
         self.grants
+            .lock()
+            .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+
+    fn lock_log(&self) -> SfResult<std::sync::MutexGuard<'_, Log>> {
+        self.log
             .lock()
             .map_err(|_| SfError::internal("metadata store poisoned"))
     }
@@ -692,6 +819,9 @@ impl MetadataStore for MemoryStore {
             .partitions
             .insert(name.to_string(), dropped.partitions);
         entry.loads.insert(name.to_string(), dropped.loads);
+        if let Some(source) = dropped.source {
+            entry.sources.insert(name.to_string(), source);
+        }
         entry.tables.insert(name.to_string(), dropped.table);
         Ok(())
     }
@@ -802,6 +932,7 @@ impl MetadataStore for MemoryStore {
         }
         let mut parts = Vec::new();
         let mut loads = Vec::new();
+        let mut source = None;
         if let Some(s) = dbs.get_mut(db).and_then(|d| d.schemas.get_mut(sc)) {
             let old = s.tables.remove(name).and_then(|old| old.changed);
             if let (Some(old), Some(new)) = (old, table.changed.as_mut()) {
@@ -809,6 +940,7 @@ impl MetadataStore for MemoryStore {
             }
             parts = s.partitions.remove(name).unwrap_or_default();
             loads = s.loads.remove(name).unwrap_or_default();
+            source = s.sources.remove(name);
         }
         if let Some(s) = dbs
             .get_mut(&table.database)
@@ -820,6 +952,9 @@ impl MetadataStore for MemoryStore {
             }
             if !loads.is_empty() {
                 s.loads.insert(table.name.clone(), loads);
+            }
+            if let Some(source) = source {
+                s.sources.insert(table.name.clone(), source);
             }
             s.tables.insert(table.name.clone(), table);
         }
@@ -838,12 +973,16 @@ impl MetadataStore for MemoryStore {
             (Some(Created::AlreadyExisted), _) => return Ok(Created::AlreadyExisted),
             (Some(Created::Replaced), Some(old)) => {
                 old.dropped_on = Some(now);
+                let ended = old.offset.take().is_some();
                 old.grants = grant::set_aside(&mut *self.lock_grants()?, &object.key);
                 grantee_changed(
                     kept_grants(&mut dbs, &mut dropped, &mut objects).into_iter(),
                     &object.key,
                     None,
                 );
+                if ended {
+                    self.lock_log()?.purge(&mut dbs, &mut dropped, &objects);
+                }
             }
             _ => {}
         }
@@ -851,6 +990,7 @@ impl MetadataStore for MemoryStore {
         objects.push(ObjectEntry {
             object,
             dropped_on: None,
+            offset: None,
             grants: Vec::new(),
         });
         Ok(outcome.unwrap_or(Created::New))
@@ -890,12 +1030,16 @@ impl MetadataStore for MemoryStore {
             return Ok(false);
         };
         entry.dropped_on = Some(at);
+        let ended = entry.offset.take().is_some();
         entry.grants = grant::set_aside(&mut *self.lock_grants()?, key);
         grantee_changed(
             kept_grants(&mut dbs, &mut dropped, &mut objects).into_iter(),
             key,
             None,
         );
+        if ended {
+            self.lock_log()?.purge(&mut dbs, &mut dropped, &objects);
+        }
         Ok(true)
     }
 
@@ -940,7 +1084,12 @@ impl MetadataStore for MemoryStore {
         Ok(())
     }
 
-    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+    fn add_partitions(
+        &self,
+        table: (&str, &str, &str),
+        parts: Vec<PartitionMeta>,
+        added: Added,
+    ) -> SfResult<()> {
         let (db, sc, name) = table;
         let mut dbs = self.lock()?;
         let schema = dbs
@@ -948,6 +1097,7 @@ impl MetadataStore for MemoryStore {
             .and_then(|d| d.schemas.get_mut(sc))
             .filter(|s| s.tables.contains_key(name))
             .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        self.lock_log()?.add(schema, name, &parts, &added);
         schema
             .partitions
             .entry(name.to_string())
@@ -961,6 +1111,7 @@ impl MetadataStore for MemoryStore {
         table: (&str, &str, &str),
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
+        added: Added,
     ) -> SfResult<bool> {
         let (db, sc, name) = table;
         let mut dbs = self.lock()?;
@@ -973,7 +1124,8 @@ impl MetadataStore for MemoryStore {
         if expected.is_some_and(|paths| !current.iter().map(|p| &p.path).eq(paths)) {
             return Ok(false);
         }
-        *current = parts;
+        self.lock_log()?.add(schema, name, &parts, &added);
+        schema.partitions.insert(name.to_string(), parts);
         Ok(true)
     }
 
@@ -990,14 +1142,23 @@ impl MetadataStore for MemoryStore {
             .and_then(|d| d.schemas.get_mut(sc))
             .filter(|s| s.tables.contains_key(name))
             .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
-        let current = schema.partitions.entry(name.to_string()).or_default();
         match partitions {
-            Partitions::Append(parts) => current.extend(parts),
-            Partitions::Replace { expected, parts } => {
+            Partitions::Append { parts, added } => {
+                self.lock_log()?.add(schema, name, &parts, &added);
+                let current = schema.partitions.entry(name.to_string()).or_default();
+                current.extend(parts);
+            }
+            Partitions::Replace {
+                expected,
+                parts,
+                added,
+            } => {
+                let current = schema.partitions.entry(name.to_string()).or_default();
                 if expected.is_some_and(|paths| !current.iter().map(|p| &p.path).eq(paths)) {
                     return Ok(false);
                 }
-                *current = parts;
+                self.lock_log()?.add(schema, name, &parts, &added);
+                schema.partitions.insert(name.to_string(), parts);
             }
         }
         let loads = schema.loads.entry(name.to_string()).or_default();
@@ -1017,6 +1178,86 @@ impl MetadataStore for MemoryStore {
             .and_then(|s| s.partitions.get(name))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn start_stream(
+        &self,
+        stream: &ObjectKey,
+        table: (&str, &str, &str),
+        _at: Timestamp,
+    ) -> SfResult<()> {
+        let (db, sc, name) = table;
+        let mut dbs = self.lock()?;
+        let schema = dbs
+            .get_mut(db)
+            .and_then(|d| d.schemas.get_mut(sc))
+            .filter(|s| s.tables.contains_key(name))
+            .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
+        let mut objects = self.lock_objects()?;
+        let Some(entry) = live(&mut objects, stream) else {
+            return Err(SfError::internal("a stream that isn't there has no offset"));
+        };
+        let mut log = self.lock_log()?;
+        entry.offset = Some(Offset {
+            source: log.source(schema, name),
+            position: log.position,
+        });
+        Ok(())
+    }
+
+    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows> {
+        let dbs = self.lock()?;
+        let offset = live(&mut self.lock_objects()?, stream).and_then(|e| e.offset);
+        let Some(offset) = offset else {
+            return Ok(StreamRows::NoOffset);
+        };
+        let there = dbs
+            .values()
+            .flat_map(|db| db.schemas.values())
+            .any(|s| s.sources.values().any(|source| *source == offset.source));
+        if !there {
+            return Ok(StreamRows::Gone);
+        }
+        let log = self.lock_log()?;
+        let since = log.entries.iter().filter(|e| {
+            e.source == offset.source && e.position > offset.position && e.open.is_none()
+        });
+        Ok(StreamRows::Since(since.map(|e| e.part.clone()).collect()))
+    }
+
+    fn logged_partitions(
+        &self,
+        (db, sc, name): (&str, &str, &str),
+    ) -> SfResult<Vec<PartitionMeta>> {
+        let dbs = self.lock()?;
+        let source = dbs
+            .get(db)
+            .and_then(|d| d.schemas.get(sc))
+            .and_then(|s| s.sources.get(name));
+        let log = self.lock_log()?;
+        let of = log.entries.iter().filter(|e| Some(&e.source) == source);
+        Ok(of.map(|e| e.part.clone()).collect())
+    }
+
+    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        let mut dropped = self.lock_dropped()?;
+        let objects = self.lock_objects()?;
+        let mut log = self.lock_log()?;
+        let (own, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut log.entries)
+            .into_iter()
+            .partition(|e| e.open == Some(mark) || undone.contains(&e.part.path));
+        log.entries = rest;
+        if own.is_empty() {
+            return Ok(());
+        }
+        for e in own {
+            if !undone.contains(&e.part.path) {
+                log.enter(e.source, e.part, None);
+            }
+        }
+        log.purge(&mut dbs, &mut dropped, &objects);
+        Ok(())
     }
 
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
