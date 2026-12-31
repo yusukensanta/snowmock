@@ -199,7 +199,8 @@ pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use stored::{
     PolicyClauses, StreamSource, TagClause, TagClauses, TagColumns, TaskClauses, TextAlter,
-    altered_text, pipe_body, policy_clauses, stream_source, tag_clauses, tag_columns, task_clauses,
+    altered_text, pipe_body, policy_clauses, stream_source, stream_target, tag_clauses,
+    tag_columns, task_clauses,
 };
 pub use task::TaskAlter;
 pub use types::sf_type as type_of;

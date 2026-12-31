@@ -39,6 +39,7 @@ use crate::stage_exec::check_stage_change;
 use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
 
+mod stream_source;
 mod unchanged;
 mod view_rules;
 
@@ -1407,6 +1408,8 @@ impl CatalogExec<'_> {
         typed::normalize(&key.kind, &key.name, &mut properties)?;
         if key.kind == "TASK" {
             self.check_task(&key, mode, &properties, definition.as_deref())?;
+        } else if key.kind == "STREAM" {
+            self.check_stream_source(&key, mode, definition.as_deref())?;
         }
         if let Some(refers) = self.refers(&key.kind, definition.as_deref()) {
             properties.insert(typed::REFERS.into(), refers);

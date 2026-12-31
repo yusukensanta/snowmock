@@ -487,3 +487,105 @@ fn a_streams_comment_behind_its_source_is_kept() {
         assert_eq!(error.code, code, "{sql}: {error}");
     }
 }
+
+/// The source of a stream has to exist (#1560, recorded 2026-12-31).
+#[test]
+fn a_streams_source_has_to_exist() {
+    let (svc, token) = session();
+    for sql in [
+        "create table src (a int)",
+        "create temporary table tmp (a int)",
+        "create view v as select a from src",
+        "create materialized view mv as select a from src",
+        "create dynamic table dt target_lag = '1 minute' warehouse = w as select a from src",
+        "create event table ev",
+        "create stage st directory = (enable = true)",
+        "create stream kept on table src",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let missing = |kind: &str, name: &str| {
+        format!("SQL compilation error:\n{kind} '{name}' does not exist or not authorized.")
+    };
+    let of_type = |found: &str, named: &str| {
+        format!(
+            "SQL compilation error: Object found is of type '{found}', not specified type '{named}'."
+        )
+    };
+    let refused = |sql: &str, code: &str, state: &str, message: String| {
+        let error = svc.execute(&token, sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str(), &error.message),
+            (code, state, &message),
+            "{sql}"
+        );
+    };
+    for (on, state, kind) in [
+        ("table", "42S02", "Table"),
+        ("view", "02000", "View"),
+        ("stage", "02000", "Stage"),
+        ("external table", "02000", "External table"),
+        ("dynamic table", "02000", "Dynamic table"),
+        ("event table", "02000", "Event table"),
+        ("directory table", "02000", "Directory table"),
+    ] {
+        let sql = format!("create stream x on {on} nosuch");
+        refused(&sql, "002003", state, missing(kind, "D.PUBLIC.NOSUCH"));
+    }
+    for (sql, found, named) in [
+        ("create stream x on table v", "VIEW", "TABLE"),
+        ("create stream x on view src", "TABLE", "VIEW"),
+        ("create stream x on table mv", "MATERIALIZED_VIEW", "TABLE"),
+        ("create stream x on view mv", "MATERIALIZED_VIEW", "VIEW"),
+    ] {
+        refused(sql, "002203", "02000", of_type(found, named));
+    }
+    for (sql, kind, name) in [
+        ("create stream x on table nosuch.src", "Schema", "D.NOSUCH"),
+        ("create stream x on table nodb.s.src", "Database", "NODB"),
+        // The stream's own schema comes first.
+        ("create stream nosuch.x on table nope", "Schema", "D.NOSUCH"),
+    ] {
+        refused(sql, "002003", "02000", missing(kind, name));
+    }
+    // Where the name is taken, only a plain `CREATE` fails for that.
+    refused(
+        "create stream kept on table nosuch",
+        "002002",
+        "42710",
+        "SQL compilation error:\nObject 'D.PUBLIC.KEPT' already exists.".into(),
+    );
+    for sql in [
+        "create stream if not exists kept on table nosuch",
+        "create or replace stream kept on table nosuch",
+    ] {
+        refused(sql, "002003", "42S02", missing("Table", "D.PUBLIC.NOSUCH"));
+    }
+    for (i, on) in [
+        "table src",
+        "table tmp",
+        "table d.public.src",
+        "view v",
+        "dynamic table dt",
+        "table dt",
+        "event table ev",
+        "stage st",
+        "directory table st",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(&svc, &token, &format!("create stream ok{i} on {on}"));
+    }
+    // A stream that has lost its source, as v0.23.0 could make one, stays.
+    run(&svc, &token, "drop table src");
+    assert_eq!(run(&svc, &token, "show streams like 'kept'").len(), 1);
+    for sql in [
+        "describe stream kept",
+        "select get_ddl('stream', 'kept')",
+        "create schema d.copy clone d.other",
+        "drop stream d.public.kept",
+    ] {
+        run(&svc, &token, sql);
+    }
+}
