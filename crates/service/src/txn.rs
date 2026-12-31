@@ -4,7 +4,8 @@
 //! table swaps the list. A transaction's changes are applied as they are
 //! made, and remembered: for each table it changed, the partitions it added
 //! and the ones it removed. `COMMIT` forgets what was remembered, and gives the
-//! rows it added to the streams on their tables (ADR 0020). `ROLLBACK` takes the partitions the transaction added out of
+//! rows it added to the streams on their tables (ADR 0020). A stream that it has
+//! consumed is its own until it ends, and `ROLLBACK` puts the offset back. `ROLLBACK` takes the partitions the transaction added out of
 //! the table's current list and puts back the ones it removed, so that what
 //! other sessions did to the table meanwhile stays.
 //!
@@ -14,7 +15,7 @@
 //! The changes are seen where they all pass: [`Recording`] is the metadata
 //! store that statements of a session write through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +31,7 @@ use snowmock_catalog::{
 use snowmock_core::cancel::commit;
 use snowmock_core::{Cancel, SfError, SfResult, Timestamp};
 
+use crate::stream_turns::{Key, StreamTurn};
 use crate::temporary::Temporary;
 
 /// What a transaction did to one table.
@@ -147,7 +149,26 @@ fn table_key((database, schema, name): (&str, &str, &str), created_on: Timestamp
 pub(crate) struct Transaction {
     /// `None` when no transaction is open.
     changes: Mutex<Option<BTreeMap<TableKey, Change>>>,
+    /// The streams whose offsets it has moved.
+    consumed: Mutex<Vec<Consumed>>,
     ids: Mutex<Ids>,
+}
+
+/// A stream that an open transaction has consumed.
+#[derive(Debug)]
+struct Consumed {
+    stream: StreamId,
+    /// When the tables were made that got its rows.
+    tables: BTreeSet<Timestamp>,
+    /// Nobody else consumes it until the transaction ends. Of streams that were
+    /// made at once the first has the turn of all.
+    turn: Option<StreamTurn>,
+}
+
+/// A table that a `ROLLBACK` can't undo.
+struct Kept {
+    name: String,
+    made: Timestamp,
 }
 
 /// The ids of the open transaction and of the last one that ended. An id is
@@ -276,6 +297,56 @@ impl Transaction {
             ids.mark = None;
             ids.log_end = None;
         }
+        if let Ok(mut consumed) = self.consumed.lock() {
+            consumed.clear();
+        }
+    }
+
+    /// Whether it has consumed the stream, which is its own then.
+    pub(crate) fn has_consumed(&self, stream: &Key) -> bool {
+        let consumed = self.consumed.lock();
+        consumed.is_ok_and(|consumed| {
+            consumed
+                .iter()
+                .filter_map(|c| c.turn.as_ref())
+                .any(|turn| turn.key() == stream)
+        })
+    }
+
+    /// The streams that it has consumed, and whether they give it rows.
+    pub(crate) fn streams(&self, store: &dyn MetadataStore) -> SfResult<Vec<(StreamId, bool)>> {
+        let consumed = self.consumed.lock().map_err(|_| poisoned())?;
+        let with_rows = |c: &Consumed| {
+            let given = store.stream_rows(&c.stream.key, None, self.mark()?)?;
+            let has_rows = matches!(given, StreamRows::Since { parts, .. }
+                if parts.iter().any(|p| p.row_count > 0));
+            Ok((c.stream.clone(), has_rows))
+        };
+        consumed.iter().map(with_rows).collect()
+    }
+
+    /// Remembers that a statement has consumed `stream` for a table, if that is
+    /// still there. `turn` is given the first time.
+    pub(crate) fn consumed(
+        &self,
+        stream: &StreamId,
+        turn: Option<StreamTurn>,
+        table: Option<Timestamp>,
+    ) -> SfResult<()> {
+        let mut consumed = self.consumed.lock().map_err(|_| poisoned())?;
+        if let Some(known) = consumed.iter_mut().find(|c| c.stream == *stream) {
+            known.tables.extend(table);
+        } else {
+            if let Some(turn) = &turn {
+                turn.keep();
+            }
+            consumed.push(Consumed {
+                stream: stream.clone(),
+                tables: table.into_iter().collect(),
+                turn,
+            });
+        }
+        Ok(())
     }
 
     /// Whether the log of the streams has anything of it.
@@ -288,10 +359,21 @@ impl Transaction {
     /// Ends the transaction and keeps its changes. When `store` can't give
     /// its rows to the streams, it stays open.
     pub(crate) fn commit(&self, store: &dyn MetadataStore) -> SfResult<()> {
-        if let Some(mark) = self.mark()?
-            && self.logged()?
-        {
-            store.settle_added(mark, &[])?;
+        if let Some(mark) = self.mark()? {
+            let logged = self.logged()?;
+            if self.consumed.lock().map_err(|_| poisoned())?.is_empty() {
+                if logged {
+                    store.settle_added(mark, &[])?;
+                }
+            } else {
+                // Both or neither, or a `ROLLBACK` after a failure finds half.
+                store.atomically(&mut || {
+                    if logged {
+                        store.settle_added(mark, &[])?;
+                    }
+                    store.settle_streams(mark, &[]).map(drop)
+                })?;
+            }
         }
         *self.changes.lock().map_err(|_| poisoned())? = None;
         self.end();
@@ -306,16 +388,26 @@ impl Transaction {
         let Some(changes) = self.changes.lock().map_err(|_| poisoned())?.take() else {
             return Ok(());
         };
-        if changes.is_empty() {
+        let consumed = self.consumed.lock().map_err(|_| poisoned())?;
+        if changes.is_empty() && consumed.is_empty() {
+            drop(consumed);
             self.end();
             return Ok(());
         }
         // No table changes while its list is worked out and put back.
         let _writes = Writes::hold()?;
-        let mut kept = Vec::new();
+        let (mut kept, mut left) = (Vec::new(), Vec::new());
+        // Its rows are still in a table that got them. A stream that was renamed
+        // in between is there under each name, and stays or goes back as one.
+        let stays = |c: &&Consumed, kept: &[Kept]| {
+            let same = consumed.iter().filter(|o| o.stream.made == c.stream.made);
+            let mut tables = same.flat_map(|o| &o.tables);
+            tables.any(|made| kept.iter().any(|k| k.made == *made))
+        };
         // Without a change in the store it isn't written: it would have to wait
         // for another server that writes.
-        let done = if changes.values().all(|change| change.temporary) {
+        let in_memory = changes.values().all(|change| change.temporary);
+        let done = if in_memory && consumed.is_empty() {
             Ok(())
         } else {
             // With the log in one step: a server that starts takes what is
@@ -323,30 +415,57 @@ impl Transaction {
             store.atomically(&mut || {
                 kept.clear();
                 let undone = Self::undo(store, &changes, false, &mut kept)?;
-                match mark.filter(|_| logged) {
-                    Some(mark) => store.settle_added(mark, &undone),
-                    None => Ok(()),
+                let Some(mark) = mark else { return Ok(()) };
+                if logged {
+                    store.settle_added(mark, &undone)?;
                 }
+                let back = consumed.iter().filter(|c| !stays(c, &kept));
+                let back: Vec<StreamId> = back.map(|c| c.stream.clone()).collect();
+                left = store.settle_streams(mark, &back)?;
+                Ok(())
             })
         };
         if done.is_err() && store.keeps_all_or_nothing() {
             // Nothing was undone: the transaction is still open.
+            drop(consumed);
             *self.changes.lock().map_err(|_| poisoned())? = Some(changes);
             return done;
         }
+        let stay = consumed.iter().filter(|c| stays(c, &kept));
+        let stay: Vec<String> = stay.map(|c| c.stream.key.qualified()).collect();
+        drop(consumed);
         self.end();
         done?;
         // Those in memory can't be put back, so they are undone last.
         Self::undo(store, &changes, true, &mut kept)?;
-        if kept.is_empty() {
+        let left: Vec<String> = left.iter().map(|s| s.key.qualified()).collect();
+        let mut why = Vec::new();
+        if !kept.is_empty() {
+            let kept: Vec<&str> = kept.iter().map(|k| k.name.as_str()).collect();
+            let stay = if stay.is_empty() {
+                String::new()
+            } else {
+                let stay = stay.join(", ");
+                format!(", so what they have of stream {stay} stays consumed")
+            };
+            why.push(format!(
+                "ROLLBACK of changes to {} after another session changed the same rows \
+                 or hid the table behind a temporary one; the transaction has ended and \
+                 these changes are kept{stay}",
+                kept.join(", ")
+            ));
+        }
+        if !left.is_empty() {
+            why.push(format!(
+                "ROLLBACK of what was consumed of stream {} after another server consumed more \
+                 of it; the transaction has ended, and the stream doesn't give these rows again",
+                left.join(", ")
+            ));
+        }
+        if why.is_empty() {
             return Ok(());
         }
-        Err(SfError::not_supported(format!(
-            "ROLLBACK of changes to {} after another session changed the same rows \
-             or hid the table behind a temporary one; the transaction has ended and \
-             these changes are kept",
-            kept.join(", ")
-        )))
+        Err(SfError::not_supported(why.join(". ")))
     }
 
     /// Rolls the transaction back when nobody is there to try it again, and so
@@ -358,10 +477,19 @@ impl Transaction {
         let _never_cancelled = Cancel::default().enter();
         let done = self.rollback(store);
         if self.is_open() && self.commit(store).is_err() {
+            self.abandon();
             *self.changes.lock().map_err(|_| poisoned())? = None;
             self.end();
         }
         done
+    }
+
+    /// For a transaction that nobody ends any more: the store still has the
+    /// streams for it, so they are refused to the others until the next start.
+    pub(crate) fn abandon(&self) {
+        if let Ok(mut consumed) = self.consumed.lock() {
+            consumed.drain(..).for_each(std::mem::forget);
+        }
     }
 
     /// Takes `changes` of the permanent or of the temporary tables out of
@@ -372,12 +500,18 @@ impl Transaction {
         store: &dyn MetadataStore,
         changes: &BTreeMap<TableKey, Change>,
         temporary: bool,
-        kept: &mut Vec<String>,
+        kept: &mut Vec<Kept>,
     ) -> SfResult<Vec<String>> {
         let mut undone = Vec::new();
         let changes = changes.iter().filter(|(_, c)| c.temporary == temporary);
         for (([d, s, t], created_on), change) in changes {
             let created_on = *created_on;
+            let mut keep = |name: [&String; 3]| {
+                kept.push(Kept {
+                    name: name.map(String::as_str).join("."),
+                    made: created_on,
+                });
+            };
             // It can have been renamed. A table that is gone, or another one
             // of its name, is left alone.
             let written = (d.as_str(), s.as_str(), t.as_str());
@@ -396,7 +530,7 @@ impl Transaction {
                         None => mixed = true,
                     })?;
                 if mixed || (!dropped && hidden(store, created_on)?) {
-                    kept.push(format!("{d}.{s}.{t}"));
+                    keep([d, s, t]);
                 } else {
                     undone.extend_from_slice(&change.logged);
                 }
@@ -407,7 +541,7 @@ impl Transaction {
             let current = store.partitions(table)?;
             let loads = store.loads(table)?;
             let Some((partitions, left)) = change.reverted(&current, &loads) else {
-                kept.push(format!("{d}.{s}.{t}"));
+                keep([&d, &s, &t]);
                 continue;
             };
             let paths: Vec<String> = current.iter().map(|p| p.path.clone()).collect();
@@ -424,7 +558,7 @@ impl Transaction {
             if store.write_table(table, partitions, history)? {
                 undone.extend_from_slice(&change.logged);
             } else {
-                kept.push(format!("{d}.{s}.{t}"));
+                keep([&d, &s, &t]);
             }
         }
         Ok(undone)

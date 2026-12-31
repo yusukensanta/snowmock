@@ -5,7 +5,9 @@
 //! A statement that writes moves the offset too ([`crate::consuming`]). Those that
 //! can't do that yet are refused: they would give the rows twice.
 
-use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey, PartitionMeta, StreamRows, Table};
+use snowmock_catalog::{
+    CatalogObject, MetadataStore, ObjectKey, PartitionMeta, StreamId, StreamRows, Table,
+};
 use snowmock_core::Value;
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
@@ -276,7 +278,12 @@ impl CatalogExec<'_> {
             let message = format!("{message}{ONLY_ASKED}");
             SfError::new(e.code, e.sqlstate, message)
         })?;
-        Ok(given.parts.iter().any(|p| p.row_count > 0))
+        let id = StreamId {
+            key: stream.key,
+            made: stream.created_on,
+        };
+        let has_rows = given.parts.iter().any(|p| p.row_count > 0);
+        Ok(self.streams.gave_rows(&id).unwrap_or(has_rows))
     }
 }
 

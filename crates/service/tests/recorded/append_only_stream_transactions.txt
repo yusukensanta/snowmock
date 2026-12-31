@@ -1,0 +1,591 @@
+> create or replace table t (id int, v varchar(5))
+ok
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace stream s2 on table t append_only = true
+ok
+
+> create or replace table k (id int)
+ok
+
+> insert into t values (1,'a')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select 1/0 from s
+ERR 100051 22012 DML operation to table K failed on column ID with error: Division by zero
+snowmock: ERR 100051 22012 Division by zero
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> insert into k select 1/0 from s
+ERR 100051 22012 DML operation to table K failed on column ID with error: Division by zero
+snowmock: ERR 100051 22012 Division by zero
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> select id from k
+[{"ID":1}]
+
+> insert into t values (2,'b')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (3,'c')
+[{"#rows inserted":1}]
+
+> insert into t select id + 10, v from s
+[{"#rows inserted":1}]
+
+> select id from s order by id
+[{"ID":2}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select id from s order by id
+[{"ID":3},{"ID":12}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":2}]
+
+> create or replace table k2 as select id from s
+ERR 91900 22000 Stream 'S' was modified during the course of compilation of this statement. Please retry the statement.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (4,'d')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create or replace stream s on table t append_only = true
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (5,'e')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> delete from k
+[{"#rows deleted":4}]
+snowmock: [{"#rows deleted":5}]
+
+> select id from s
+[{"ID":5}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[{"ID":5}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> alter table t rename to t9
+[{"status":"Statement executed successfully."}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[{"ID":5}]
+snowmock: []
+
+> insert into t9 values (6,'f')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":2}]
+snowmock: [{"#rows inserted":1}]
+
+> drop table t9
+[{"status":"T9 successfully dropped."}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+ERR 91901 01000 Base table '~T' dropped, cannot read from stream 'S' in line 1 position 15.
+
+> undrop table t9
+[{"status":"Table T9 successfully restored."}]
+
+> select id from s
+[]
+
+> insert into t9 values (7,'g')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[{"ID":7}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert overwrite into k select id from s
+[{"#rows inserted":1}]
+
+> insert overwrite into k select id from s
+[{"#rows inserted":1}]
+
+> select id from k
+[{"ID":7}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[]
+
+> create or replace temporary table tt (id int)
+ok
+
+> insert into t9 values (8,'h')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into tt select id from s
+[{"#rows inserted":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from tt
+[{"COUNT(*)":0}]
+
+> select id from s
+[{"ID":8}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into tt select id from s
+[{"#rows inserted":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from tt
+[{"COUNT(*)":1}]
+
+> select id from s
+[]
+
+> insert into t9 values (9,'i')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[{"ID":9}]
+
+> insert into k select id from s where false
+[{"#rows inserted":0}]
+
+> alter table t9 add column z int default 3
+[{"status":"Statement executed successfully."}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[]
+
+> insert into t9 values (10,'j',4)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create temporary stage g
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[{"ID":10}]
+
+> create or replace table t (id int)
+ok
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace stream s2 on table t append_only = true
+ok
+
+> create or replace table k (id int)
+ok
+
+> create or replace view w as select id from s
+ok
+
+> create or replace function f() returns number as 'select count(*) from s'
+ok
+
+> insert into t values (1)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create or replace table c1 as select id from w
+ERR 91900 22000 Stream 'S' was modified during the course of compilation of this statement. Please retry the statement.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from k
+[{"COUNT(*)":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> create or replace table c1 as select id from w
+ok
+
+> select count(*) from c1
+[{"COUNT(*)":0}]
+
+> insert into t values (2)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create or replace table c2 as select f() n
+ERR 91900 22000 Stream 'S' was modified during the course of compilation of this statement. Please retry the statement.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (3)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s where false
+[{"#rows inserted":0}]
+
+> create or replace table c3 as select id from s2
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from c3
+[{"COUNT(*)":3}]
+
+> select count(*) from s2
+[{"COUNT(*)":0}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":0}]
+
+> create or replace view w2 as select id from s
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from w2
+[{"COUNT(*)":0}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":0}]
+
+> create or replace table c4 as select id from s
+ERR 91900 22000 Stream 'S' was modified during the course of compilation of this statement. Please retry the statement.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (4)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> select id from s
+[{"ID":4}]
+
+> create or replace table c5 as select id from s
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from c5
+[{"ID":4}]
+
+> insert into t values (5)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create table if not exists c5 as select id from s
+ok
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create table c5 as select id from s
+ERR 2002 42710 SQL compilation error:
+Object 'C5' already exists.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into t values (6)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":2}]
+
+> create or replace temporary table c6 as select id from s
+ERR 91900 22000 Stream 'S' was modified during the course of compilation of this statement. Please retry the statement.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (7)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> create or replace table c7 as select id from s
+ok
+
+> select id from c7
+[{"ID":7}]
+
+> insert into t values (8)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create or replace table c8 as select nope from s
+ERR 904 42000 SQL compilation error: error line 1 at position 37
+invalid identifier 'NOPE'
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into t values (9)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":2}]
+
+> create or replace table c9 (a int, b int) as select id from s
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+snowmock: ERR 91900 22000 Stream 'S' was modified during the course of compilation of this statement. Please retry the statement.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":2}]
+snowmock: [{"COUNT(*)":0}]
+
+> create or replace table t (id int)
+ok
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace table k (id int)
+ok
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (1)
+[{"#rows inserted":1}]
+
+> create or replace table f as select system$stream_has_data('s') h
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select h from f
+[{"H":false}]
+
+> select system$stream_has_data('s') h
+[{"H":true}]
+
+> create or replace table f as select system$stream_has_data('s') h
+ok
+
+> select h from f
+[{"H":true}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s
+[{"#rows inserted":1}]
+
+> create or replace table f as select system$stream_has_data('s') h
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select h from f
+[{"H":true}]
+
+> select system$stream_has_data('s') h
+[{"H":false}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (2)
+[{"#rows inserted":1}]
+
+> create or replace table f as select iff(system$stream_has_data('s'), 1, 0) h, (select count(*) from s) n
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select h, n from f
+[{"H":0,"N":0}]
+
+> select id from s
+[{"ID":2}]
