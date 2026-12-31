@@ -34,6 +34,7 @@ mod connect_by_root;
 mod connect_by_star;
 mod convert_timezone;
 mod copy_order;
+mod create_event_table_words;
 mod create_options;
 mod create_or_alter;
 mod create_tag_words;

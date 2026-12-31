@@ -1101,6 +1101,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if ty.name == "TAG" {
         crate::tag_words::check(c.clone(), ty)?;
     }
+    if ty.name == "EVENT TABLE" {
+        crate::event_table_words::check(c.clone())?;
+    }
     check_properties(ty, &c.written_text())
 }
 
