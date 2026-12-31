@@ -211,12 +211,10 @@ snowmock: ERR SNOWMOCK-0001
 snowmock: ERR SNOWMOCK-0001
 
 > select id from (select id, parent, seq4() as n from ~h) start with id = 1 connect by parent = prior id
-[]
-snowmock: ERR SNOWMOCK-0001
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > with s as (select id, parent, random(1) as n from ~h) select id from s start with id = 1 connect by parent = prior id
-[]
-snowmock: ERR SNOWMOCK-0001
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > select * from (select id, parent, 1+1 from ~h where id = 1) start with id = 1 connect by parent = prior id
 [{"1+1":2,"ID":1,"PARENT":null}]

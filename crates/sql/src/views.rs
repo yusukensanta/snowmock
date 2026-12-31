@@ -727,9 +727,12 @@ impl VisitorMut for Expand<'_, '_> {
                 .iter()
                 .map(|old| {
                     let new = self.fresh_name();
-                    // The recursion of a hierarchy is still told by its name,
-                    // which `unnamed.rs` reads the hidden names of `WHERE` by.
-                    let new = if crate::connect_by::is_any_recursion(old) {
+                    // The recursion of a hierarchy and its rows are still told
+                    // by their names: `unnamed.rs` reads the hidden names of
+                    // `WHERE` by the one, `computed_once.rs` the other (#1553).
+                    let new = if crate::connect_by::is_any_recursion(old)
+                        || old.starts_with(crate::connect_by::SOURCE)
+                    {
                         format!("{old}_{new}")
                     } else {
                         new

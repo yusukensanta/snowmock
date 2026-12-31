@@ -5,6 +5,9 @@
 //! `UUID_STRING()` or a sequence in it, those places would have other values, so
 //! such a query is marked with [`ONCE`], and `snowmock-exec` has the engine
 //! compute it once (#895). A recursion that reads it at each step is refused.
+//!
+//! The rows of a `CONNECT BY` with `SEQn` or a seeded `RANDOM` are computed
+//! once too: each step would count them anew (#1553).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -29,15 +32,17 @@ use crate::sequence::NEXTVAL_FUNCTION;
 pub const ONCE: &str = "snowmock_once";
 
 /// Marks the `WITH` queries of `query`, whose sequences are calls already, that
-/// have such a value and are read more than once.
+/// have such a value and are read more than once, and the rows of a hierarchy
+/// that count.
 ///
 /// # Errors
 /// Not supported: a recursion that would compute one at each step.
 pub(crate) fn mark(query: &mut Query) -> SfResult<()> {
     if counts_in_hierarchy(query) {
-        return Err(SfError::not_supported(
-            "CONNECT BY over rows with SEQn or a seeded RANDOM",
-        ));
+        // The engine drops a `WITH` query that nothing reads, and then misses
+        // the mark it was to find.
+        let mut sources = Sources(read_names(query));
+        let _ = VisitMut::visit(query, &mut sources);
     }
     if !has_new_values(query) {
         return Ok(());
@@ -66,6 +71,61 @@ pub(crate) fn mark(query: &mut Query) -> SfResult<()> {
         let _ = VisitMut::visit(query, &mut marks);
     }
     Ok(())
+}
+
+/// Marks the rows of each hierarchy, and those of the subqueries of its
+/// condition, which the recursion reads at each step.
+struct Sources(HashSet<String>);
+
+impl VisitorMut for Sources {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        for cte in query.with.iter_mut().flat_map(|with| &mut with.cte_tables) {
+            let name = canonical(&cte.alias.name);
+            if name.starts_with(SOURCE) && self.0.contains(&name) {
+                wrap(&mut cte.query);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The names that `query` reads, and those that the `WITH` queries of these
+/// names read, and so on.
+fn read_names(query: &Query) -> HashSet<String> {
+    /// The names that `query` reads outside the `WITH` queries in it.
+    fn direct(query: &Query) -> Vec<String> {
+        struct Without;
+        impl VisitorMut for Without {
+            type Break = ();
+            fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+                query.with = None;
+                ControlFlow::Continue(())
+            }
+        }
+        let mut query = query.clone();
+        let _ = VisitMut::visit(&mut query, &mut Without);
+        let mut names = Vec::new();
+        let _ = visit_relations(&query, |relation| {
+            if let [ObjectNamePart::Identifier(id)] = relation.0.as_slice() {
+                names.push(canonical(id));
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        names
+    }
+    let mut queries = Queries::default();
+    let _ = Visit::visit(query, &mut queries);
+    let mut read = HashSet::new();
+    let mut next = direct(query);
+    while let Some(name) = next.pop() {
+        if read.insert(name.clone()) {
+            let named = queries.0.iter().filter(|(of, _)| *of == name);
+            next.extend(named.flat_map(|(_, query)| direct(query)));
+        }
+    }
+    read
 }
 
 /// Marks the queries at these places.
@@ -101,10 +161,10 @@ fn wrap(query: &mut Query) {
 }
 
 /// Whether the rows that a `CONNECT BY` reads have a value that counts the rows
-/// computed so far: `SEQn` or a seeded `RANDOM`. They go on counting at each
-/// step of the recursion, which reads the rows again, so the values would
-/// differ from level to level, and the hierarchy might not end. A plain `WITH`
-/// query that is read twice has them the same.
+/// computed so far: `SEQn` or a seeded `RANDOM`. They would go on counting at
+/// each step of the recursion, which reads the rows again, so the values would
+/// differ from level to level. A plain `WITH` query that is read twice has them
+/// the same.
 fn counts_in_hierarchy(query: &Query) -> bool {
     let mut queries = Queries::default();
     let _ = Visit::visit(query, &mut queries);
