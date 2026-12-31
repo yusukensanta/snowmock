@@ -55,6 +55,7 @@ A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/c
 - A column list after an alias in `FROM` renames the first columns, as anywhere else.
 - `t.*` and `EXCLUDE` work as in any SELECT list.
 - A condition without `PRIOR`, such as `CONNECT BY LEVEL <= n`, is `001109`.
+- A condition that is, as a whole, a `NOT`, a `BETWEEN`, `IS [NOT] NULL`, a `CASE`, `IFF`, `NVL`, `EQUAL_NULL` or `BOOLOR` is `001108`, also at `CREATE VIEW`; beside another condition by `AND` or `OR`, or as a side of a comparison, each runs (recorded 2026-12-31, #1269). Other functions weren't recorded and run. A view that an earlier version stored with one opens, and fails when read; `GET_DDL` writes it with the columns it was made with.
 - `CONNECT_BY_ROOT c` is the root's value of the column, named `C`. `SYS_CONNECT_BY_PATH(value, separator)` puts the separator before each value from the root on; a `NULL` value or separator makes the path `NULL` for that row and those below. The separator needn't be a constant: each row puts its own before its value.
 - A condition can read the child's columns beside the parent's (`PRIOR`), and needn't be an equality. It can call functions and use `IN (SELECT …)`; a correlated subquery is `002031`. A subquery there that reads a column which the hierarchy's table hasn't fails with `000904`, also the subquery's own column (seen 2026-12-28, not replayed), and so does `WHERE … IN (SELECT id …)` with `002025`.
 - A cycle does not end by itself (a two-row one still ran after a minute and was cancelled).
