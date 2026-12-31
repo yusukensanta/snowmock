@@ -7,13 +7,20 @@
 //! twice.
 
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey, PartitionMeta, StreamRows, Table};
+use snowmock_core::Value;
+use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult};
 use snowmock_exec::{ColumnSpec, TableInput};
-use snowmock_sql::{Compiled, RelationPlace, Sampled};
+use snowmock_sql::{
+    Compiled, ObjName, RelationPlace, Sampled, SqlQuery, StreamArgument, StreamCheck,
+    no_stream_name, stream_name_not_constant,
+};
+
+use crate::catalog_exec::CatalogExec;
 
 use crate::data_exec::spec;
 use crate::get_ddl_objects::referred;
-use crate::views::Full;
+use crate::views::{Full, within};
 
 /// Whether a statement can read a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +132,99 @@ pub(crate) fn columns(store: &dyn MetadataStore, name: &Full) -> Option<Vec<Stri
     let stream = find(store, name).ok()??;
     let read = input(store, name.clone(), &stream, None).ok()?;
     Some(read.columns.into_iter().map(|c| c.name).collect())
+}
+
+/// Whether `name` has nothing but the parts of a name and the points between
+/// them: no space, comment or `;` (recorded).
+fn is_plain_name(name: &str) -> bool {
+    let mut quoted = false;
+    let plain = name.chars().all(|c| {
+        quoted ^= c == '"';
+        quoted || c == '"' || c == '.' || c == '_' || c == '$' || c.is_alphanumeric()
+    });
+    plain && !quoted
+}
+
+impl CatalogExec<'_> {
+    /// `query` with each `SYSTEM$STREAM_HAS_DATA` answered; `None` when it has
+    /// none. It only asks, so a statement that writes can call it too, and
+    /// consumes nothing. `depth`: the stack that the query's trees need. The
+    /// binds have to be in it.
+    ///
+    /// # Errors
+    /// `001046` for another name than a stream's, `001015` for what isn't a
+    /// constant, and those of [`given`].
+    pub(crate) fn with_stream_checks(
+        &self,
+        query: &SqlQuery,
+        depth: usize,
+    ) -> SfResult<Option<SqlQuery>> {
+        let asked = on_stack(depth, || query.stream_checks())??;
+        if asked.is_empty() {
+            return Ok(None);
+        }
+        let answers = self.answer_stream_checks(asked)?;
+        on_stack(depth, || query.with_stream_checks(&answers)).map(Some)
+    }
+
+    pub(crate) fn answer_stream_checks(
+        &self,
+        asked: Vec<StreamCheck>,
+    ) -> SfResult<Vec<(StreamCheck, bool)>> {
+        let mut answers = Vec::with_capacity(asked.len());
+        for check in asked {
+            let name = match &check.argument {
+                StreamArgument::Name(name) => name.clone(),
+                StreamArgument::Expression(sql) => {
+                    let not_constant = || stream_name_not_constant(sql);
+                    let time = self.statement_time();
+                    let result = self
+                        .engine
+                        .query(&format!("SELECT {sql}"), Vec::new(), time)
+                        .map_err(|_| not_constant())?;
+                    match result.rows.first().and_then(|row| row.first()) {
+                        Some(Value::Text(name)) => name.clone(),
+                        _ => return Err(not_constant()),
+                    }
+                }
+            };
+            let answer = self.stream_has_data(&name, check.home.as_ref())?;
+            answers.push((check, answer));
+        }
+        Ok(answers)
+    }
+
+    /// `home`: the database and the schema of the view that asks.
+    fn stream_has_data(&self, name: &str, home: Option<&[String; 2]>) -> SfResult<bool> {
+        let full = |written: &ObjName| {
+            if let Some([d, s]) = home {
+                return Some(within([d, s], written));
+            }
+            let (d, s, t) = self.resolve_table(written, "SELECT").ok()?;
+            Some([d, s, t])
+        };
+        let full = is_plain_name(name)
+            .then(|| snowmock_sql::stage::object_name(name).ok())
+            .flatten()
+            .and_then(|written| full(&written));
+        let stream = match full {
+            Some(full) => find(self.store, &full)?,
+            None => None,
+        };
+        let Some(stream) = stream else {
+            return Err(no_stream_name(&format!("'{name}'")));
+        };
+        let (_, parts) = given(self.store, &stream, None).map_err(|e| {
+            if e.code != "091901" {
+                return e;
+            }
+            // Snowflake leaves the places in its message empty (recorded).
+            let message = e.message.trim_end_matches('.');
+            let message = format!("{message} in line {{3}} position {{4}}.");
+            SfError::new(e.code, e.sqlstate, message)
+        })?;
+        Ok(parts.iter().any(|p| p.row_count > 0))
+    }
 }
 
 /// Whether the definition is that of an append-only stream on a table, which

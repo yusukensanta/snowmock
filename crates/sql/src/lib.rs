@@ -84,6 +84,7 @@ mod prior_brackets;
 mod qualify;
 mod recursive_literals;
 mod relation_places;
+mod stream_checks;
 pub use qualify::name_window_in_qualify;
 mod query;
 mod recursion_types;
@@ -190,6 +191,10 @@ pub use session::{SessionChange, SessionValue};
 pub use session_functions::{SessionCalls, default_session_calls, default_with_session};
 pub use set_cells::{SET_CELL, mark_set_branches};
 pub use stage::{changes_rows_of_a_table, first_word};
+pub use stream_checks::{
+    StreamArgument, StreamCheck, default_stream_checks, default_with_stream_checks, no_stream_name,
+    stream_name_not_constant,
+};
 
 /// Whether `text` has a `$n`: not one in a string, a quoted name or a comment.
 /// A text that can't be read into words has none.

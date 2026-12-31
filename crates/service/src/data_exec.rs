@@ -600,7 +600,7 @@ impl CatalogExec<'_> {
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
         let statement = query;
-        let answered = self.with_session(query, 0)?;
+        let answered = self.with_answers(query, 0)?;
         let query = answered.as_ref().unwrap_or(query);
         let per_row = self.with_getnextval(query)?;
         let query = per_row.as_ref().unwrap_or(query);
@@ -625,7 +625,7 @@ impl CatalogExec<'_> {
         let query = called.as_ref().and_then(Expanded::query).unwrap_or(query);
         // Those that views and functions brought; the statement's own are answered.
         let brought = if expanded.is_some() || called.is_some() {
-            self.with_session(query, depth)?
+            self.with_answers(query, depth)?
         } else {
             None
         };
@@ -890,6 +890,13 @@ impl CatalogExec<'_> {
         on_stack(depth, || query.with_session(&values, Some(&roles)))?.map(Some)
     }
 
+    /// [`Self::with_session`] and [`Self::with_stream_checks`].
+    fn with_answers(&self, query: &SqlQuery, depth: usize) -> SfResult<Option<SqlQuery>> {
+        let answered = self.with_session(query, depth)?;
+        let checked = self.with_stream_checks(answered.as_ref().unwrap_or(query), depth)?;
+        Ok(checked.or(answered))
+    }
+
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the
     /// session's variables.
     fn with_variables(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
@@ -1152,7 +1159,7 @@ impl CatalogExec<'_> {
             Some(bind) => cell_literal(bind, bind.array.as_ref().map(|_| 0), in_values),
             None => Ok(BindLiteral::Null),
         })?;
-        self.with_results(bound)
+        self.with_results(bound.without_null_stream_checks())
     }
 
     /// When and where the statement runs, for the engine's current-time
@@ -1835,7 +1842,10 @@ impl CatalogExec<'_> {
         } else {
             None
         };
+        let depth = called.as_ref().map_or(0, |_| stack::STATEMENT);
         let bound = called.as_ref().and_then(Expanded::query).unwrap_or(&source);
+        let checked = self.with_stream_checks(bound, depth)?;
+        let bound = checked.as_ref().unwrap_or(bound);
         let (mut sql, tables) = self.prepare(bound, "INSERT", Some(input))?;
         // The version that the source reads, if it reads the table.
         let read = (how.replace() && tables.iter().any(|t| t.name == input.name))
@@ -1850,11 +1860,6 @@ impl CatalogExec<'_> {
             .collect();
         // Snowflake converts each value of a VALUES list on its own.
         let name = written_table(input).table;
-        let depth = if called.is_some() {
-            stack::STATEMENT
-        } else {
-            0
-        };
         let rows = |as_text| {
             on_stack(depth, || {
                 bound.values_for_columns(&semi_structured, &name, as_text)

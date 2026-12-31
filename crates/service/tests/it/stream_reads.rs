@@ -433,3 +433,293 @@ fn a_not_null_column_that_the_rows_do_not_have() {
     assert_eq!(f.run("select id from s where z is null"), ["2"]);
     assert_eq!(f.run("select z from s"), ["null"]);
 }
+
+/// `SYSTEM$STREAM_HAS_DATA` is a constant: it is answered when the statement is
+/// compiled, and consumes nothing.
+#[test]
+fn whether_a_stream_has_data() {
+    let f = Fixture::new();
+    assert_eq!(f.run("select system$stream_has_data('s')"), ["false"]);
+    f.run("insert into t values (2, 'b')");
+    f.run("create stream \"Lower\" on table t append_only = true");
+    f.run("create table k (id int, b boolean)");
+    f.run("set n = 's'");
+    for (sql, rows) in [
+        ("select system$stream_has_data('S')", &["true"][..]),
+        ("select system$stream_has_data('\"S\"')", &["true"]),
+        ("select system$stream_has_data('public.s')", &["true"]),
+        ("select system$stream_has_data('d.public.s')", &["true"]),
+        ("select system$stream_has_data('\"Lower\"')", &["false"]),
+        ("select system$stream_has_data('s' || '')", &["true"]),
+        ("select system$stream_has_data(lower('S'))", &["true"]),
+        ("select system$stream_has_data($n)", &["true"]),
+        ("select \"SYSTEM$STREAM_HAS_DATA\"('s')", &["true"]),
+        ("select not system$stream_has_data('s')", &["false"]),
+        ("select iff(system$stream_has_data('s'), 'y', 'n')", &["y"]),
+        (
+            "select system$stream_has_data('s') a, count(*) from t",
+            &["true|2"],
+        ),
+        (
+            "select id from t where system$stream_has_data('s') order by 1",
+            &["1", "2"],
+        ),
+        (
+            "select id from t where not system$stream_has_data('s')",
+            &[],
+        ),
+        (
+            "execute immediate 'begin if (system$stream_has_data(''s'')) then return 1; end if; \
+             return 0; end'",
+            &["1"],
+        ),
+        (
+            "execute immediate 'begin let b boolean := system$stream_has_data(''s''); return b; \
+             end'",
+            &["true"],
+        ),
+        (
+            "insert into k select 1, system$stream_has_data('s')",
+            &["1"],
+        ),
+        (
+            "insert into k select 2, true where system$stream_has_data('s')",
+            &["1"],
+        ),
+        (
+            "insert into k values (3, system$stream_has_data('s'))",
+            &["1"],
+        ),
+        (
+            "update k set b = system$stream_has_data('s') where id = 3",
+            &["1|0"],
+        ),
+        (
+            "select * from k order by id",
+            &["1|true", "2|true", "3|true"],
+        ),
+        ("select count(*) from s", &["1"]),
+    ] {
+        assert_eq!(f.run(sql), rows, "{sql}");
+    }
+    f.run("create table c as select system$stream_has_data('s') x");
+    assert_eq!(f.run("select x from c"), ["true"]);
+    f.run("explain using text select system$stream_has_data('s')");
+    let out = f
+        .svc
+        .execute(&f.token, "select system$stream_has_data('s'), 1 from t");
+    let name = out.unwrap().columns[0].name.clone();
+    assert_eq!(name, "SYSTEM$STREAM_HAS_DATA('S')");
+    // The rows of an open transaction are in no stream.
+    f.run("create or replace stream s on table t append_only = true");
+    f.run("begin");
+    f.run("insert into t values (3, 'c')");
+    assert_eq!(f.run("select system$stream_has_data('s')"), ["false"]);
+    f.run("commit");
+    assert_eq!(f.run("select system$stream_has_data('s')"), ["true"]);
+}
+
+#[test]
+fn what_is_no_streams_name() {
+    let f = Fixture::new();
+    let invalid = |value: &str| {
+        format!(
+            "SQL compilation error:\nInvalid value [{value}] for function \
+             'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name"
+        )
+    };
+    for name in [
+        "nope", "t", "w", "\"s\"", " s ", "s x", "", "a.b.c.d", "nodb.x.s",
+    ] {
+        for sql in [
+            "select system$stream_has_data('~')",
+            "select case when 1 = 0 then system$stream_has_data('~') end",
+            "select 1 from t where false and system$stream_has_data('~')",
+        ] {
+            let expected = ("001046".to_string(), invalid(&format!("'{name}'")));
+            assert_eq!(f.fails(&sql.replace('~', name)), expected, "{sql} {name}");
+        }
+    }
+    let number = f.fails("select system$stream_has_data(1)");
+    assert_eq!(number, ("001046".into(), invalid("1")));
+    for (argument, found) in [
+        ("null", "null"),
+        ("true", "CAST(TRUE AS VARCHAR(134217728))"),
+        ("1 + 1", "1 + 1"),
+    ] {
+        let expected = format!(
+            "SQL compilation error:\nargument 1 to function SYSTEM$STREAM_HAS_DATA needs to be \
+             constant, found '{found}'"
+        );
+        let failed = f.fails(&format!("select system$stream_has_data({argument})"));
+        assert_eq!(failed, ("001015".into(), expected));
+    }
+    assert_eq!(
+        f.fails("select system$stream_has_data(v) from t").0,
+        "001015"
+    );
+    let few = f.fails("select system$stream_has_data()");
+    assert_eq!(few.0, "000938");
+    assert_eq!(
+        few.1,
+        "SQL compilation error: error line 1 at position 7\nnot enough arguments for function \
+         [SYSTEM$STREAM_HAS_DATA()], expected 1, got 0"
+    );
+    let many = f.fails("select system$stream_has_data('s', 1)");
+    assert_eq!(many.0, "000939");
+    assert_eq!(
+        many.1,
+        "SQL compilation error: error line 1 at position 7\ntoo many arguments for function \
+         [SYSTEM$STREAM_HAS_DATA('s', 1)] expected 1, got 2"
+    );
+    let over = f.fails("select system$stream_has_data('s') over ()");
+    assert_eq!(over.0, "002060");
+    let distinct = f.fails("select system$stream_has_data(distinct 's')");
+    assert_eq!(distinct.0, "001014");
+    // snowmock's own: a stream that it can't read.
+    f.run("create stream std on table t");
+    assert_eq!(
+        f.fails("select system$stream_has_data('std')").0,
+        "SNOWMOCK-0001"
+    );
+}
+
+/// The name is of the view's schema in a view, and of the session's in a SQL
+/// function.
+#[test]
+fn where_the_name_in_a_view_or_function_is_looked_up() {
+    let f = Fixture::new();
+    f.run("insert into t values (2, 'b')");
+    f.run("create view vh as select system$stream_has_data('s') h");
+    f.run("create view vn as select system$stream_has_data('nope') h");
+    f.run("create function fh() returns boolean as 'system$stream_has_data(''s'')'");
+    assert_eq!(f.run("select h from vh"), ["true"]);
+    assert_eq!(f.run("select fh()"), ["true"]);
+    assert_eq!(f.fails("select h from vn").0, "001046");
+    f.run("create schema other");
+    assert_eq!(f.fails("select system$stream_has_data('s')").0, "001046");
+    assert_eq!(f.run("select h from public.vh"), ["true"]);
+    let failed = f.fails("select public.fh()");
+    assert_eq!(failed.0, "001046");
+    assert!(failed.1.contains("Invalid value ['s']"), "{}", failed.1);
+    f.run("use schema public");
+    f.run("drop table t");
+    let gone = "Base table 'D.PUBLIC.T' dropped, cannot read from stream 'S' in line {3} \
+                position {4}.";
+    for sql in [
+        "select system$stream_has_data('s')",
+        "select h from vh",
+        "create table c as select system$stream_has_data('s') x",
+    ] {
+        assert_eq!(f.fails(sql), ("091901".into(), gone.into()), "{sql}");
+    }
+}
+
+/// A view looks a name up in its own schema, whatever form the argument has and
+/// wherever the view is read.
+#[test]
+fn a_name_in_a_view_is_never_the_readers() {
+    let f = Fixture::new();
+    f.run("insert into t values (2, 'b')");
+    f.run("create stream only_a on table t append_only = true");
+    f.run("insert into t values (3, 'c')");
+    for (view, argument) in [
+        ("missing", "'only_b'"),
+        ("lowered", "lower('S')"),
+        ("in_brackets", "('s')"),
+        ("joined", "'only_' || 'a'"),
+        ("in_dollars", "$$only_a$$"),
+    ] {
+        f.run(&format!(
+            "create view {view} as select system$stream_has_data({argument}) h"
+        ));
+    }
+    // Streams of the same names, without rows.
+    f.run("create schema other");
+    f.run("create table o (id int)");
+    f.run("create stream only_b on table o append_only = true");
+    f.run("create stream s on table o append_only = true");
+    f.run("create view over_missing as select * from public.missing");
+    for view in ["lowered", "in_brackets", "joined", "in_dollars"] {
+        let read = f.run(&format!("select h from public.{view}"));
+        assert_eq!(read, ["true"], "{view}");
+    }
+    for view in ["public.missing", "other.over_missing"] {
+        for schema in ["other", "public"] {
+            f.run(&format!("use schema {schema}"));
+            let (code, message) = f.fails(&format!("select h from {view}"));
+            assert_eq!(code, "001046", "{view} {schema}");
+            assert!(message.contains("Invalid value ['only_b']"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_check_behind_functions_binds_and_defaults() {
+    let f = Fixture::new();
+    f.run("insert into t values (2, 'b')");
+    f.run("create function f2() returns boolean as 'system$stream_has_data(''s'')'");
+    f.run("create function g(b boolean) returns varchar as $$ iff(b, 'T', 'F') $$");
+    f.run("create function gf() returns varchar as $$ g(f2()) $$");
+    f.run("create table k (id int, b boolean)");
+    f.run("create view vg as select g(system$stream_has_data('s')) x");
+    f.run("create view vh as select system$stream_has_data('s') h");
+    f.run(
+        "create procedure ps(p varchar) returns boolean language sql as \
+         'begin return system$stream_has_data(:p); end'",
+    );
+    for (sql, rows) in [
+        ("select g(f2())", &["T"][..]),
+        ("select gf()", &["T"]),
+        ("select g(h) from vh", &["T"]),
+        ("select x from vg", &["T"]),
+        ("select system$stream_has_data((select 's'))", &["true"]),
+        ("insert into k values (1, f2())", &["1"]),
+        ("select * from k", &["1|true"]),
+        ("call ps('s')", &["true"]),
+        (
+            "execute immediate 'declare n varchar default ''s''; r boolean; begin \
+             r := system$stream_has_data(:n); return r; end'",
+            &["true"],
+        ),
+        (
+            "execute immediate 'declare n varchar default ''s''; r boolean; begin \
+             select system$stream_has_data(:n) into :r; return r; end'",
+            &["true"],
+        ),
+        (
+            "execute immediate 'declare n varchar default ''s''; begin \
+             if (system$stream_has_data(n)) then return 1; end if; return 0; end'",
+            &["1"],
+        ),
+    ] {
+        assert_eq!(f.run(sql), rows, "{sql}");
+    }
+    let asked = "select system$stream_has_data(?)";
+    let mut binds = std::collections::BTreeMap::new();
+    // A driver describes a statement before it has the values.
+    let described = f.svc.describe(&f.token, asked, &binds).unwrap();
+    assert_eq!(described.columns[0].ty, SfType::Boolean);
+    binds.insert(1, snowmock_service::Bind::new("TEXT", Some("s")));
+    let answer = f.svc.execute_with_binds(&f.token, asked, &binds).unwrap();
+    assert_eq!(answer.rows, [[Value::Boolean(true)]]);
+
+    // The default asks when it is used, in the schema of who writes.
+    f.run("create table kd (id int, b boolean default system$stream_has_data('s'))");
+    f.run("create table kn (id int, b boolean default system$stream_has_data('nope'))");
+    f.run("insert into kd (id) values (1)");
+    assert_eq!(f.fails("insert into kn (id) values (1)").0, "001046");
+    f.run("insert into kn values (2, true)");
+    f.run("create schema other");
+    let short = "insert into public.kd (id) values (2)";
+    assert_eq!(f.fails(short).0, "001046");
+    f.run("create table o (id int)");
+    f.run("create stream s on table o append_only = true");
+    f.run(short);
+    f.run("insert into public.kd values (3, default)");
+    f.run("insert into public.kd (id) select 4");
+    assert_eq!(
+        f.run("select * from public.kd order by id"),
+        ["1|true", "2|false", "3|false", "4|false"]
+    );
+}

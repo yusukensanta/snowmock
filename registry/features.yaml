@@ -1475,7 +1475,7 @@
 - { id: 'fn.system_start_user_email_verification', kind: function, name: 'SYSTEM$START_USER_EMAIL_VERIFICATION', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_start_user_email_verification', level: L0, crate: null }
 - { id: 'fn.system_stream_backlog', kind: function, name: 'SYSTEM$STREAM_BACKLOG', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_stream_backlog', level: L0, crate: null }
 - { id: 'fn.system_stream_get_table_timestamp', kind: function, name: 'SYSTEM$STREAM_GET_TABLE_TIMESTAMP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_stream_get_table_timestamp', level: L0, crate: null }
-- { id: 'fn.system_stream_has_data', kind: function, name: 'SYSTEM$STREAM_HAS_DATA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_stream_has_data', level: L0, crate: null }
+- { id: 'fn.system_stream_has_data', kind: function, name: 'SYSTEM$STREAM_HAS_DATA', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_stream_has_data', level: L2, crate: snowmock-service, internals_note: docs/internals/micro-partitions.md }
 - { id: 'fn.system_supported_dbt_versions', kind: function, name: 'SYSTEM$SUPPORTED_DBT_VERSIONS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_supported_dbt_versions', level: L0, crate: null }
 - { id: 'fn.system_sync_zerocopy_objects', kind: function, name: 'SYSTEM$SYNC_ZEROCOPY_OBJECTS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_sync_zerocopy_objects', level: L0, crate: null }
 - { id: 'fn.system_tag_value_contains', kind: function, name: 'SYSTEM$TAG_VALUE_CONTAINS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/system_tag_value_contains', level: L0, crate: null }
