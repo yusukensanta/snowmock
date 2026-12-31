@@ -278,7 +278,7 @@ fn a_finalizer_of_a_root_in_another_schema_is_refused() {
     let error = s.0.execute(&s.1, sql).map(|_| ()).unwrap_err().error;
     assert_eq!(error.code, "002002");
     // A task whose clauses aren't read may have predecessors.
-    s.run("create task d.other.u execute as user tester after d.other.o as select 2");
+    s.run("create task d.other.u after d.other.o execute as user tester as select 2");
     s.run("create task f0 finalize = d.other.u as select 2");
     // A finalizer in a database that is not there stays that error.
     let sql = "create task nodb.public.f finalize = d.other.o as select 2";

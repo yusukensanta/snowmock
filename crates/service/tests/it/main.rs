@@ -67,6 +67,7 @@ mod merge;
 mod multi_statement;
 mod nan;
 mod nested_set_types;
+mod not_any_conditions;
 mod number_conversions;
 mod number_formats;
 mod number_formats_written;

@@ -25,6 +25,7 @@ use crate::query::{
     ColumnsOf, HIDDEN, canon_ident, column_name, column_ref, is_by_name, parts, refers_to,
     repeat_name,
 };
+use crate::staged::is_by_place;
 
 /// Returns the names of tables that a qualified column in a subquery reaches past
 /// a column of that name, which the engine would read a field of instead (#567).
@@ -714,9 +715,11 @@ impl Visitor for Walk<'_, '_> {
                     .extend(date_part(function).map(std::ptr::from_ref));
                 Ok(())
             }
-            Expr::Identifier(id) if written(id) => self.check.reference(&[], &id.value),
+            Expr::Identifier(id) if written(id) && !is_by_place(id) => {
+                self.check.reference(&[], &id.value)
+            }
             Expr::CompoundIdentifier(ids) => match ids.split_last() {
-                Some((id, qualifier)) if written(id) => {
+                Some((id, qualifier)) if written(id) && !is_by_place(id) => {
                     let qualifier: Vec<_> = qualifier.iter().map(|q| q.value.clone()).collect();
                     self.check.reference(&qualifier, &id.value)
                 }

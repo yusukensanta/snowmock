@@ -355,3 +355,25 @@ fn an_object_kept_as_written_has_no_column_twice() {
     let error = run("create materialized view m as select x, x from base").unwrap_err();
     assert_eq!(error.code, "002002", "{error}");
 }
+
+/// `$n` over repeated names changes no name that someone wrote (#743).
+#[test]
+fn names_with_a_control_character_stay_as_written() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "select $1 from (select 1 \"x\u{1f}\", 2 \"x\u{1f}\") s",
+        "select $1, $2 from (select 1 \"x\u{1f}\u{1f}\", 2 x) s",
+        "select \"x\u{1f}\u{1f}\" from (select 1 \"x\u{1f}\u{1f}\", 2 x) s",
+    ] {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql:?}: {e:?}"));
+    }
+}
