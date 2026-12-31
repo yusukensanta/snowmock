@@ -131,6 +131,14 @@ impl WindowUDFImpl for Shift {
             let field = Field::clone(default).with_name(args.name());
             return Ok(Arc::new(field.with_nullable(true)));
         }
+        // A number becomes a `BOOLEAN` beside one ([`crate::typed_texts`]).
+        if let [value, _, default] = args.input_fields()
+            && value.data_type().is_numeric()
+            && *default.data_type() == DataType::Boolean
+        {
+            let field = Field::new(args.name(), DataType::Boolean, true);
+            return Ok(Arc::new(field));
+        }
         self.inner.inner().field(args)
     }
 
@@ -176,6 +184,11 @@ fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
         }
     }
     if value.is_numeric() && *default == DataType::Boolean {
+        // The engine casts no `NUMBER` to a `BOOLEAN`: [`crate::typed_texts`] compares
+        // it with 0 once the statement is planned.
+        if matches!(value, DataType::Decimal128(..)) {
+            return as_they_are;
+        }
         return (DataType::Boolean, DataType::Boolean);
     }
     if value == default || !default.is_numeric() {
