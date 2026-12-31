@@ -110,7 +110,7 @@ fn name_of(f: &Function) -> Option<&Ident> {
 /// - `002074` for a `PERCENTILE_DISC` without one `ORDER BY` element;
 /// - `002024` for a `LISTAGG(DISTINCT …)` ordered by something else;
 /// - `001080` for a `*` over nothing but a `GENERATOR`;
-/// - `002014` for a `SEQn` or `UUIDV7` in a `VALUES` list.
+/// - `002014` for a call that gives new values in a `VALUES` list.
 pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
     match statement.visit(&mut Check::default()) {
         ControlFlow::Break(e) => Err(e),
@@ -118,17 +118,30 @@ pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
     }
 }
 
-/// The functions that a `VALUES` list takes no call of (`UUIDV7`: recorded 2026-12-31).
-const NOT_IN_VALUES: &[&str] = &["SEQ1", "SEQ2", "SEQ4", "SEQ8", "UUIDV7"];
+/// The functions that a `VALUES` list takes no call of, also not with a seed (recorded
+/// 2026-12-31).
+const NOT_IN_VALUES: &[&str] = &[
+    "NORMAL",
+    "RANDOM",
+    "RANDSTR",
+    "SEQ1",
+    "SEQ2",
+    "SEQ4",
+    "SEQ8",
+    "UNIFORM",
+    "UUIDV7",
+    "UUID_STRING",
+    "ZIPF",
+];
 
-/// `002014` for a call of one of `refused` in `values`, which are in a `VALUES` list.
-pub(crate) fn check_values(values: &impl Visit, refused: &[&str]) -> ControlFlow<SfError> {
+/// `002014` for a call of one of [`NOT_IN_VALUES`] in `values`, which are in a `VALUES` list.
+pub(crate) fn check_values(values: &impl Visit) -> ControlFlow<SfError> {
     crate::walk::visit_expressions(values, |expr| {
         let name = match expr {
             Expr::Function(f) => name_of(f).map(|name| name.value.to_ascii_uppercase()),
             _ => None,
         };
-        if name.is_some_and(|name| refused.contains(&name.as_str())) {
+        if name.is_some_and(|name| NOT_IN_VALUES.contains(&name.as_str())) {
             let shown = expr.to_string().to_uppercase();
             return ControlFlow::Break(SfError::new(
                 "002014",
@@ -163,7 +176,7 @@ impl Visitor for Check {
         let SetExpr::Values(values) = query.body.as_ref() else {
             return ControlFlow::Continue(());
         };
-        check_values(&values.rows, NOT_IN_VALUES)
+        check_values(&values.rows)
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<SfError> {
