@@ -93,3 +93,22 @@ duplicate column name 'A'
 ERR 2025 42S21 SQL compilation error:
 duplicate column name 'VALUE'
 
+> select *, a from (select * from values (1,2) v(a,b) union all select * from values (3,4) v(a,b)) order by 1
+[{"A":1,"A":1,"B":2},{"A":3,"A":3,"B":4}]
+
+> with c as (select * from values (1,2) v(a,b)) select *, a from c
+[{"A":1,"A":1,"B":2}]
+
+> with c as (select * from values (1,2)) select *, column1 from c
+[{"COLUMN1":1,"COLUMN1":1,"COLUMN2":2}]
+
+> select *, a from (with c as (select * from values (1,2) v(a,b)) select * from c)
+[{"A":1,"A":1,"B":2}]
+
+> select *, a from (select * from values (1,2) v(a,b) intersect select * from values (1,2))
+[{"A":1,"A":1,"B":2}]
+
+> CREATE OR REPLACE VIEW ~v5 AS WITH c AS (SELECT * FROM VALUES (1,2) v(a,b)) SELECT *, a FROM c
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
+
