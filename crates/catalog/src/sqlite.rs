@@ -1986,13 +1986,14 @@ impl MetadataStore for SqliteStore {
             &[&table.database, &table.schema, &table.name],
         )?;
         let outcome = decide(found, mode, &table.name)?;
-        match outcome {
-            Some(Created::AlreadyExisted) => return Ok(Created::AlreadyExisted),
-            Some(Created::Replaced) => {
-                let name = [&*table.database, &*table.schema, &*table.name];
-                set_aside_table(&tx, name, table.created_on)?;
-            }
-            _ => {}
+        if outcome == Some(Created::AlreadyExisted) {
+            return Ok(Created::AlreadyExisted);
+        }
+        let mut held = self.held()?;
+        let rest = streams::flush_made(&tx, &self.server, table.created_on, &held)?;
+        if outcome == Some(Created::Replaced) {
+            let name = [&*table.database, &*table.schema, &*table.name];
+            set_aside_table(&tx, name, table.created_on)?;
         }
         let key = grant::table_key(&table.database, &table.schema, &table.name);
         if let Some(owner) = grant::future_owner(&load_grants(&tx, None)?, &key) {
@@ -2001,6 +2002,9 @@ impl MetadataStore for SqliteStore {
         insert_table(&tx, &table)?;
         change_grants(&tx, |g| grant::created(g, &key, table.created_on))?;
         tx.commit().map_err(|e| sql_err(&e))?;
+        if let Some(rest) = rest {
+            *held = rest;
+        }
         Ok(outcome.unwrap_or(Created::New))
     }
 

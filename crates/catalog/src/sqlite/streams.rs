@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS stream_offsets (
 );
 CREATE INDEX IF NOT EXISTS stream_offsets_of ON stream_offsets (source, position);
 CREATE INDEX IF NOT EXISTS tables_made ON tables (created_on);
+CREATE INDEX IF NOT EXISTS dropped_tables_made ON dropped_tables (created_on);
 CREATE TRIGGER IF NOT EXISTS stream_unlogged_rows AFTER INSERT ON partitions BEGIN
     UPDATE stream_sources SET unlogged = unlogged + 1
         WHERE database = NEW.database AND schema = NEW.schema AND tbl = NEW.tbl;
@@ -130,12 +131,15 @@ impl Count {
 ///
 /// It knows its table by the time that was made, as a transaction does: another
 /// session or another server can rename the table, or put another one in its
-/// place.
+/// place. The time tells nothing once another table was made at the same
+/// moment, so the entry is written before that ([`flush_made`]) or at once,
+/// and its source follows the table. If another server makes that table, the
+/// entry reaches no stream while both are there: a missing row is better than
+/// a wrong one. (Only if this one is then dropped without being kept, the other
+/// one is taken for it.)
 #[derive(Debug, Clone)]
 pub(super) struct Held {
     mark: u32,
-    /// The table's name when it was written, for two that were made at once.
-    table: [String; 3],
     made: i64,
     part: PartitionMeta,
 }
@@ -153,24 +157,19 @@ impl Held {
         sql: &str,
         read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> SfResult<Option<T>> {
-        let [database, schema, name] = &self.table;
         conn.prepare_cached(sql)
-            .and_then(|mut stmt| {
-                let args = params![self.made, database, schema, name];
-                stmt.query_row(args, read).optional()
-            })
+            .and_then(|mut stmt| stmt.query_row([self.made], read).optional())
             .map_err(|e| sql_err(&e))
     }
 
-    /// The name that the table has now. The time alone tells it only when no
-    /// other table was made at that moment.
+    /// The name that the table has now, if no other table was made at that
+    /// moment.
     fn name(&self, conn: &Connection) -> SfResult<Option<[String; 3]>> {
         self.find(
             conn,
             "SELECT database, schema, name FROM tables WHERE created_on = ?1 \
-             AND (database = ?2 AND schema = ?3 AND name = ?4 \
-                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
-                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
+             AND (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                 + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1",
             |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
         )
     }
@@ -190,9 +189,8 @@ impl Held {
             conn,
             "SELECT s.id FROM stream_sources s JOIN dropped_tables d ON d.id = s.dropped \
              WHERE d.created_on = ?1 \
-             AND (d.database = ?2 AND d.schema = ?3 AND d.name = ?4 \
-                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
-                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
+             AND (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                 + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1",
             |r| r.get(0),
         )
     }
@@ -216,16 +214,27 @@ pub(super) fn log(
             return Ok(Vec::new());
         };
         let (database, schema, name) = table;
-        let made = conn
+        let (made, tables_made): (i64, i64) = conn
             .prepare_cached(
-                "SELECT created_on FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+                "SELECT t.created_on, \
+                     (SELECT count(*) FROM tables WHERE created_on = t.created_on) \
+                     + (SELECT count(*) FROM dropped_tables WHERE created_on = t.created_on) \
+                 FROM tables t WHERE t.database = ?1 AND t.schema = ?2 AND t.name = ?3",
             )
-            .and_then(|mut stmt| stmt.query_row([database, schema, name], |r| r.get(0)))
+            .and_then(|mut stmt| {
+                stmt.query_row([database, schema, name], |r| Ok((r.get(0)?, r.get(1)?)))
+            })
             .map_err(|e| sql_err(&e))?;
-        let table = [database, schema, name].map(String::from);
+        if tables_made > 1 {
+            let open = server.mark_to_write(conn, mark)?;
+            let source = make_source(conn, (database, schema, name))?;
+            for part in added.among(parts) {
+                enter(conn, source, part, Some(open))?;
+            }
+            return Ok(Vec::new());
+        }
         let held = added.among(parts).map(|part| Held {
             mark,
-            table: table.clone(),
             made,
             part: part.clone(),
         });
@@ -280,6 +289,52 @@ pub(super) fn flush(
         }
     }
     Ok(rest)
+}
+
+/// Writes the held entries of the table that was made at `made` to the file,
+/// because another one is about to be made with that time. Gives back the
+/// others, or nothing when there is no such entry.
+pub(super) fn flush_made(
+    conn: &Connection,
+    server: &Server,
+    made: Timestamp,
+    held: &[Held],
+) -> SfResult<Option<Vec<Held>>> {
+    let made = made.as_micros();
+    let (same, rest): (Vec<_>, Vec<_>) = held.iter().partition(|h| h.made == made);
+    let Some(first) = same.first() else {
+        return Ok(None);
+    };
+    let source = match (first.source(conn)?, first.name(conn)?) {
+        (Some(source), _) => Some(source),
+        (None, Some([database, schema, name])) => {
+            Some(make_source(conn, (&database, &schema, &name))?)
+        }
+        (None, None) => make_source_of_dropped(conn, made)?,
+    };
+    // Without one the table is gone for good, or another server has made one
+    // with that time already: its rows are for no stream.
+    if let Some(source) = source {
+        for h in same {
+            let open = server.mark_to_write(conn, h.mark)?;
+            enter(conn, source, &h.part, Some(open))?;
+        }
+    }
+    Ok(Some(rest.into_iter().cloned().collect()))
+}
+
+/// A source for the kept version of the only table that was made at `made`.
+fn make_source_of_dropped(conn: &Connection, made: i64) -> SfResult<Option<i64>> {
+    let inserted = conn
+        .execute(
+            "INSERT INTO stream_sources (dropped) SELECT id FROM dropped_tables \
+             WHERE created_on = ?1 \
+             AND (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                 + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1",
+            [made],
+        )
+        .map_err(|e| sql_err(&e))?;
+    Ok((inserted == 1).then(|| conn.last_insert_rowid()))
 }
 
 /// The id of a live stream.
@@ -1173,6 +1228,114 @@ mod tests {
             stream_on(&store, "A", ("D", "S", "V"));
             store.settle_added(7, &[]).unwrap();
             assert_eq!(given(&store, "A"), "", "{renamed}");
+        }
+    }
+
+    /// Also when the other table has the name by then: it tells nothing.
+    #[test]
+    fn held_entries_and_a_table_made_at_once_that_takes_the_name() {
+        for dropped in [false, true] {
+            let file = File::new(&format!("twin-{dropped}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            store.create_table(table("U"), CreateMode::Fail).unwrap();
+            insert(&store, "a", Some(7));
+            let rename = |from: &str, to: &str| {
+                let mut table = store.table("D", "S", from).unwrap().unwrap();
+                table.name = to.into();
+                store.update_table(("D", "S", from), table).unwrap();
+            };
+            if dropped {
+                store.drop_table("D", "S", "T", at).unwrap();
+            } else {
+                rename("T", "AWAY");
+            }
+            rename("U", "T");
+            stream(&store, "TWIN");
+            if !dropped {
+                stream_on(&store, "OWN", ("D", "S", "AWAY"));
+            }
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "TWIN"), "", "{dropped}");
+            if !dropped {
+                assert_eq!(given(&store, "OWN"), "a", "none is lost either");
+            }
+        }
+    }
+
+    /// The other table is made after the rows, by this server or another one,
+    /// or it is only kept as dropped when they are written.
+    #[test]
+    fn held_entries_and_a_later_table_of_the_same_moment() {
+        for how in ["same", "replace", "server", "dropped"] {
+            let file = File::new(&format!("later-{how}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            if how == "dropped" {
+                store.create_table(table("U"), CreateMode::Fail).unwrap();
+                store.drop_table("D", "S", "U", at).unwrap();
+            }
+            insert(&store, "a", Some(7));
+            let rename = |from: &str, to: &str| {
+                let mut table = store.table("D", "S", from).unwrap().unwrap();
+                table.name = to.into();
+                store.update_table(("D", "S", from), table).unwrap();
+            };
+            match how {
+                "dropped" => store.undrop_table("D", "S", "U").unwrap(),
+                "server" => {
+                    let second = file.open();
+                    second.create_table(table("U"), CreateMode::Fail).unwrap();
+                }
+                "replace" => {
+                    store.create_table(table("T"), CreateMode::Replace).unwrap();
+                }
+                _ => {
+                    store.create_table(table("U"), CreateMode::Fail).unwrap();
+                }
+            }
+            if how == "replace" {
+                rename("T", "U");
+                store.undrop_table("D", "S", "T").unwrap();
+            }
+            rename("T", "AWAY");
+            rename("U", "T");
+            stream(&store, "TWIN");
+            stream_on(&store, "OWN", ("D", "S", "AWAY"));
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "TWIN"), "", "{how}");
+            // This server can't know of the other one's table in time.
+            let own = if how == "server" { "" } else { "a" };
+            assert_eq!(given(&store, "OWN"), own, "{how}");
+        }
+    }
+
+    /// The table of the rows is dropped when the other one is made.
+    #[test]
+    fn held_entries_of_a_dropped_table_and_a_later_one_of_the_same_moment() {
+        for kept in [true, false] {
+            let file = File::new(&format!("dropped-first-{kept}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            let mut settings = store.table("D", "S", "T").unwrap().unwrap();
+            settings.settings.retention_days = Some(u64::from(kept));
+            store.update_table(T, settings).unwrap();
+            insert(&store, "a", Some(7));
+            store.drop_table("D", "S", "T", at).unwrap();
+            store.create_table(table("U"), CreateMode::Fail).unwrap();
+            stream_on(&store, "TWIN", ("D", "S", "U"));
+            if kept {
+                store.undrop_table("D", "S", "T").unwrap();
+                stream(&store, "OWN");
+            }
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "TWIN"), "", "{kept}");
+            if kept {
+                assert_eq!(given(&store, "OWN"), "a");
+            }
         }
     }
 
