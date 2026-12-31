@@ -103,6 +103,40 @@ pub(crate) fn check_create(mut c: Cursor<'_>) -> SfResult<()> {
     Ok(())
 }
 
+/// `001008` for a number as the `SCHEDULE` (recorded 2026-12-31). The other
+/// values are looked at where the task is stored, which has their text only.
+pub(crate) fn check_schedule_type(mut c: Cursor<'_>) -> SfResult<()> {
+    let mut depth = 0_usize;
+    while let Some(token) = c.peek() {
+        if depth == 0 {
+            match c.word_at(0).as_deref() {
+                // Behind it is the body.
+                Some("AS") => break,
+                Some("SCHEDULE") if c.peek_at(1) == Some(&Token::Eq) => {
+                    if let Some(Token::Number(number, _)) = c.peek_at(2) {
+                        return Err(SfError::new(
+                            "001008",
+                            "22023",
+                            format!(
+                                "SQL compilation error:\ninvalid value [{number}] for parameter \
+                                 'schedule'"
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c.pos += 1;
+    }
+    Ok(())
+}
+
 /// Passes `COPY GRANTS`, tags and properties, which can stand before `AFTER`.
 fn skip_to_clauses(c: &mut Cursor<'_>) {
     loop {

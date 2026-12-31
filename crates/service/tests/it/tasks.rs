@@ -312,3 +312,63 @@ fn a_block_is_kept_as_written() {
         assert_eq!(ddl(&svc, &token), then, "{sql}");
     }
 }
+
+/// The order of the errors and who can overlap, recorded 2026-12-31.
+#[test]
+fn a_schedule_and_overlapping_are_refused_as_on_snowflake() {
+    let (svc, token) = session();
+    let code = |sql: &str| {
+        svc.execute(&token, sql)
+            .map_or_else(|e| e.error.code, |_| "ok".into())
+    };
+    for (sql, expected) in [
+        ("create task e schedule = 'bad' as select 1", "091086"),
+        ("create task e schedule = 5 as select 1", "001008"),
+        (
+            "create task e schedule = 'bad' after a as select 1",
+            "091086",
+        ),
+        (
+            "create task e schedule = 'bad' after nope as select 1",
+            "091086",
+        ),
+        (
+            "create task e schedule = 'bad' finalize = a as select 1",
+            "091086",
+        ),
+        (
+            "create task if not exists a schedule = 'bad' as select 1",
+            "ok",
+        ),
+        ("create task a schedule = 'bad' as select 1", "002002"),
+        ("alter task c set schedule = 'bad'", "091086"),
+        ("alter task c set schedule = ''", "091086"),
+        ("alter task a set schedule = 5", "001008"),
+        ("alter task a set schedule = null", "ok"),
+        ("alter task if exists nope set schedule = 'bad'", "ok"),
+        (
+            "alter task c set allow_overlapping_execution = true",
+            "091434",
+        ),
+        ("alter task c set allow_overlapping_execution = false", "ok"),
+        (
+            "create task e allow_overlapping_execution = true after a as select 1",
+            "091434",
+        ),
+        (
+            "create task e allow_overlapping_execution = false after a as select 1",
+            "ok",
+        ),
+        (
+            "create task f allow_overlapping_execution = true finalize = a as select 1",
+            "091434",
+        ),
+        (
+            "create task g allow_overlapping_execution = true as select 1",
+            "ok",
+        ),
+        ("alter task g add after a", "ok"),
+    ] {
+        assert_eq!(code(sql), expected, "{sql}");
+    }
+}

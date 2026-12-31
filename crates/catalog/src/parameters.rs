@@ -559,7 +559,8 @@ pub(crate) fn grouped(n: i64) -> String {
 /// Whether `name` is a time zone Snowflake accepts: a name from the tz
 /// database, spelled exactly (recorded, #118: `UTC`, `EST` and `Etc/GMT+9`
 /// pass; `utc`, `JST` and `+09:00` fail).
-fn is_time_zone(name: &str) -> bool {
+#[must_use]
+pub fn is_time_zone(name: &str) -> bool {
     // The lookup ignores case and returns the canonical spelling.
     jiff_tzdb::get(name).is_some_and(|(canonical, _)| canonical == name)
 }
