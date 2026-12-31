@@ -26,7 +26,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::expr::{Cast, InSubquery, ScalarFunction};
+use datafusion::logical_expr::expr::{Cast, InSubquery, Like, ScalarFunction};
 use datafusion::logical_expr::planner::{
     ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawScalarExpr, RawWindowExpr,
 };
@@ -42,7 +42,7 @@ use crate::mixed_bytes::written;
 use crate::sized;
 use crate::typing::TypeOf as _;
 use crate::variant::{self, Kind};
-use crate::{apart, uuid_v7};
+use crate::{apart, concat, uuid_v7};
 
 /// The field of the struct.
 const FIELD: &str = "uuid";
@@ -393,6 +393,44 @@ fn takes(name: &str) -> bool {
             .any(|start| name.starts_with(start))
 }
 
+/// The text functions that take a `UUID` as its text, as `x::VARCHAR` gives it (recorded
+/// 2026-12-31, #1447), by the name the planner sees, each with the arguments that are
+/// texts. `None`: all of them. A `UUID` in another argument is refused as before.
+fn text_arguments(name: &str) -> Option<Option<&'static [usize]>> {
+    let at: &[usize] = match name {
+        "upper" | "lower" | "character_length" | "concat" | "concat_ws" | "replace"
+        | "contains" | "startswith" | "endswith" | "reverse" | "initcap" | "translate" | "md5"
+        | "md5_binary" | "sha1" | "hex_encode" | "base64_encode" | "regexp_like"
+        | "regexp_replace" | "octet_length" | "bit_length" | "ascii" | "soundex"
+        | "editdistance" => return Some(None),
+        "left" | "right" | "repeat" | "sha2" | "substr" => &[0],
+        "split_part" | "split" | "strtok" | "strtok_to_array" | "regexp_substr"
+        | "regexp_count" | "regexp_instr" => &[0, 1],
+        "lpad" | "rpad" => &[0, 2],
+        "ltrim" | "rtrim" | "position" => &[0, 1],
+        "insert" => &[0, 3],
+        "btrim" => &[0, 1],
+        _ => return None,
+    };
+    Some(Some(at))
+}
+
+/// Makes each `UUID` among the text arguments `at` of `args` its text.
+fn as_texts(args: &mut [Expr], at: Option<&[usize]>, schema: &DFSchema) -> bool {
+    let mut changed = false;
+    for (i, arg) in args.iter_mut().enumerate() {
+        // A chain of `||` is a text, and its type takes long to find.
+        if at.is_none_or(|at| at.contains(&i))
+            && !concat::is_chain(arg)
+            && arg.type_of(schema).is_ok_and(|ty| is_uuid(&ty))
+        {
+            *arg = call(TEXT, std::mem::take(arg));
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Planner {
     fn apart(&self, args: &mut [Expr]) -> Result<()> {
         apart::apart(args, self.copies.load(Ordering::Relaxed))
@@ -407,6 +445,17 @@ impl ExprPlanner for Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        let mut expr = expr;
+        let is_variant = |e: &Expr| {
+            e.type_of(schema)
+                .is_ok_and(|ty| Kind::of(&ty) == Some(Kind::Variant))
+        };
+        // Beside a `VARIANT`, what Snowflake makes of the two isn't recorded.
+        if let Some(at) = text_arguments(expr.func.name())
+            && !expr.args.iter().any(is_variant)
+        {
+            as_texts(&mut expr.args, at, schema);
+        }
         let name = expr.func.name();
         let is_one = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_uuid(&ty));
         if let ("date_part", [part, value]) = (name, expr.args.as_slice())
@@ -420,10 +469,6 @@ impl ExprPlanner for Planner {
             return Err(refused(format!("{} of a UUID", name.to_ascii_uppercase())));
         }
         // One of these makes a `VARIANT` of both, but `EQUAL_NULL` compares.
-        let is_variant = |e: &Expr| {
-            e.type_of(schema)
-                .is_ok_and(|ty| Kind::of(&ty) == Some(Kind::Variant))
-        };
         let joins = !HOLD.contains(&name) && !name.starts_with("snowmock_") && name != "equal_null";
         if any && joins && expr.args.iter().any(is_variant) {
             return Err(refused(format!(
@@ -457,6 +502,10 @@ impl ExprPlanner for Planner {
             expr.op,
             B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship
         );
+        if matches!(expr.op, B::StringConcat) {
+            as_texts(std::slice::from_mut(&mut expr.left), None, schema);
+            as_texts(std::slice::from_mut(&mut expr.right), None, schema);
+        }
         // Another expression that has no type yet fails where it is planned.
         if compares {
             let mut sides = [&mut expr.left, &mut expr.right];
@@ -630,6 +679,14 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             *c.expr = text;
             true
         }
+        // `SUBSTR` and `TRIM` are built without a call of `plan_scalar`.
+        Expr::ScalarFunction(f) if ["substr", "btrim"].contains(&f.func.name()) => {
+            match text_arguments(f.func.name()) {
+                Some(at) => as_texts(&mut f.args, at, schema),
+                None => false,
+            }
+        }
+        Expr::Like(like) | Expr::SimilarTo(like) => like_texts(like, schema),
         Expr::InList(list) => {
             let mut values: Vec<&mut Expr> = vec![list.expr.as_mut()];
             values.extend(list.list.iter_mut());
@@ -643,6 +700,18 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         _ => false,
     };
     Ok(Transformed::new_transformed(expr, changed))
+}
+
+/// The text of the `UUID` side of a `LIKE`, whose pattern is a text too.
+fn like_texts(like: &mut Like, schema: &DFSchema) -> bool {
+    let mut changed = false;
+    for side in [&mut like.expr, &mut like.pattern] {
+        if side.type_of(schema).is_ok_and(|ty| is_uuid(&ty)) {
+            **side = call(TEXT, std::mem::take(side.as_mut()));
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Functions that give one of their arguments back, or only ask for NULL.

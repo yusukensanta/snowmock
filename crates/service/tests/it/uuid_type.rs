@@ -65,6 +65,100 @@ fn invalid(text: &str) -> String {
     )
 }
 
+/// A text function, `||` and `LIKE` take a `UUID` as the text of it, with the type and
+/// length of `x::VARCHAR` (recorded 2026-12-31, #1447).
+#[test]
+fn text_functions_take_a_uuid_as_its_text() {
+    let s = Session::new();
+    s.all(&[
+        ("create table w (id uuid)", "Table W successfully created."),
+        ("insert into w values ($U), (null)", "2"),
+    ]);
+    let forms = [
+        "upper(@)",
+        "lower(@)",
+        "length(@)",
+        "len(@)",
+        "@ || 'x'",
+        "'x' || @",
+        "@ || @",
+        "@ || 'x' || @",
+        "@ || 1",
+        "concat(@, 'x', @)",
+        "concat_ws('-', @, @)",
+        "substr(@, 1, 8)",
+        "substring(@, 3)",
+        "trim(@)",
+        "trim(@, '0')",
+        "left(@, 4)",
+        "right(@, 4)",
+        "replace(@, '-', '')",
+        "split_part(@, '-', 1)",
+        "ltrim(@, '0')",
+        "rtrim(@, 'f')",
+        "lpad(@, 40, '*')",
+        "rpad(@, 40, '*')",
+        "position('7b', @)",
+        "charindex('7b', @)",
+        "position(@, @)",
+        "contains(@, '7b')",
+        "contains('x', @)",
+        "startswith(@, '019')",
+        "endswith(@, 'e6f')",
+        "reverse(@)",
+        "repeat(@, 2)",
+        "initcap(@)",
+        "translate(@, '-', '_')",
+        "insert(@, 1, 2, 'zz')",
+        "split(@, '-')",
+        "md5(@)",
+        "md5_hex(@)",
+        "md5_binary(@)",
+        "sha1(@)",
+        "sha2(@)",
+        "hex_encode(@)",
+        "base64_encode(@)",
+        "regexp_like(@, '019.*')",
+        "regexp_substr(@, '[0-9a-f]+')",
+        "regexp_replace(@, '-', '')",
+        "regexp_count(@, '-')",
+        "regexp_instr(@, '-')",
+        "octet_length(@)",
+        "bit_length(@)",
+        "ascii(@)",
+        "strtok(@, '-')",
+        "strtok_to_array(@, '-')",
+        "soundex(@)",
+        "editdistance(@, 'x')",
+        "@ like '019%'",
+        "@ ilike '019%'",
+        "@ not like '019%'",
+        "@ rlike '.*-.*'",
+        "'0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f' like @",
+        "@ like @",
+        "@ like any ('019%', 'x')",
+        "@ like all ('019%')",
+    ];
+    for form in forms {
+        let of = |value: &str| {
+            let sql = format!(
+                "select x, system$typeof(x) from (select {} x from w) order by 1",
+                form.replace('@', value)
+            );
+            s.shown(&sql)
+        };
+        let want = of("id::varchar");
+        assert_eq!(of("id"), want, "{form}");
+    }
+    s.all(&[
+        (
+            "select upper(id) from w where id is not null",
+            &LOWER.to_uppercase(),
+        ),
+        ("select length(uuidv7())", "36"),
+    ]);
+}
+
 #[test]
 fn casts_from_and_to_text() {
     let s = Session::new();
@@ -227,7 +321,6 @@ fn what_is_not_checked_is_refused() {
     for sql in [
         "select hash(id) from t",
         "select hash(uuidv7())",
-        "select upper(uuidv7())",
         "select hash(to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))",
         "select hash(id::variant) from t",
         "select hash_agg(id::variant) from t",
@@ -242,12 +335,6 @@ fn what_is_not_checked_is_refused() {
         "select greatest(id, id::variant) from t",
         "select nvl(id, id::variant) from t",
         "select hash_agg(id) from t",
-        "select upper(id) from t",
-        "select id || 'x' from t",
-        "select concat(id, 'x') from t",
-        "select length(id) from t",
-        "select md5(id) from t",
-        "select id like '0%' from t",
         "select iff(true, id, s) from t",
         "select coalesce(id, s) from t",
         "select greatest(id, id) from t",
@@ -260,10 +347,6 @@ fn what_is_not_checked_is_refused() {
         "select $U::varchar(10)",
         "select $U::char(5)",
         "select object_agg(id, 1) from t",
-        "select contains(id, 'a') from t",
-        "select startswith(id, 'a') from t",
-        "select strtok(id, '-', 1) from t",
-        "select editdistance(id, 'a') from t",
     ] {
         let got = s.shown(sql);
         assert!(got.starts_with("SNOWMOCK-0001"), "{sql}: {got}");
