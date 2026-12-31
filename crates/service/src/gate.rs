@@ -21,7 +21,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use snowmock_core::{SfResult, cancel};
+use snowmock_core::{SfResult, cancel, engine_locks};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The large statements that are planned at once, beside the two of the engine's threads.
@@ -56,6 +56,7 @@ impl Lane {
     /// The caller may hold its session's lock, which no running statement waits for, and
     /// nothing else: one that waits while it holds what a running one needs stops both.
     pub(crate) fn wait<'a>(&self) -> impl Future<Output = Turn<'a>> + use<'a> {
+        engine_locks::assert_none_held();
         let turns = Arc::clone(&self.turns);
         let count = Arc::clone(&self.present);
         async move {

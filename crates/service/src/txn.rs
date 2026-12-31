@@ -28,6 +28,7 @@ use snowmock_catalog::{
     Table,
 };
 use snowmock_core::cancel::commit;
+use snowmock_core::engine_locks::Held;
 use snowmock_core::{Cancel, SfError, SfResult, Timestamp};
 
 use crate::temporary::Temporary;
@@ -189,8 +190,9 @@ thread_local! {
 }
 
 /// [`WRITES`], held until this is dropped. Taking it again on the same
-/// thread gives a guard that holds nothing more.
-pub(crate) struct Writes(Option<std::sync::MutexGuard<'static, ()>>);
+/// thread gives a guard that holds nothing more. Whoever holds it never waits
+/// for the engine or a turn: see [`snowmock_core::engine_locks`].
+pub(crate) struct Writes(Option<(std::sync::MutexGuard<'static, ()>, Held)>);
 
 impl Writes {
     pub(crate) fn hold() -> SfResult<Self> {
@@ -199,7 +201,7 @@ impl Writes {
         }
         let guard = WRITES.lock().map_err(|_| poisoned())?;
         HOLDS_WRITES.set(true);
-        Ok(Self(Some(guard)))
+        Ok(Self(Some((guard, Held::new()))))
     }
 }
 

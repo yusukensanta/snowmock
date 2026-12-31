@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use snowmock_core::engine_locks::Held;
 use snowmock_core::{SfError, SfResult, Timestamp, Value};
 
 use crate::model::ColumnDef;
@@ -61,8 +62,22 @@ static HANDING_OUT: Mutex<()> = Mutex::new(());
 /// again. Every `CREATE` and `DROP`, `ALTER` of a generic object, `GRANT` and
 /// `REVOKE` hold it too, so that none undoes another. It can't be taken twice in
 /// one thread.
-pub fn hold() -> MutexGuard<'static, ()> {
-    HANDING_OUT.lock().unwrap_or_else(PoisonError::into_inner)
+///
+/// The engine's threads take it to hand out values, so whoever holds it never
+/// waits for them or for a turn (#1629).
+pub fn hold() -> Alone {
+    let lock = HANDING_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    Alone {
+        _lock: lock,
+        _held: Held::new(),
+    }
+}
+
+/// [`hold`], until this is dropped.
+#[must_use]
+pub struct Alone {
+    _lock: MutexGuard<'static, ()>,
+    _held: Held,
 }
 
 fn error(code: &str, state: &str, text: &str) -> SfError {
