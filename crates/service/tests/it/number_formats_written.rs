@@ -110,14 +110,13 @@ fn what_fails() {
         ("to_char(12, '$999%')", "SNOWMOCK-0001"),
         ("to_char(12, 'FMTM9')", "SNOWMOCK-0001"),
         ("to_char(12, '999,,999')", "SNOWMOCK-0001"),
+        // Recorded 2026-12-31; a `NULL` bind or variable takes a format.
+        ("to_char(null, '999')", "000939"),
     ] {
         let got = texts(&svc, &token, &format!("select {expression}"));
         assert_eq!(got, [code], "{expression}");
     }
     let null = texts(&svc, &token, "select to_char(null::number, '999')");
-    assert_eq!(null, ["NULL"]);
-    // A `NULL` bind or variable has no type.
-    let null = texts(&svc, &token, "select to_char(null, '999')");
     assert_eq!(null, ["NULL"]);
     let column = texts(
         &svc,
