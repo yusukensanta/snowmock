@@ -653,3 +653,45 @@ fn a_column_in_the_select_list_of_a_body_over_a_table() {
         assert_eq!(session.fails(sql).code, "SNOWMOCK-0001", "{sql}");
     }
 }
+
+/// Where `$n` can't be made a column before the functions are put in, a body
+/// that would read it beside its own `FROM` is refused (#1476). It answered with
+/// a column of that `FROM`: Snowflake answers 101 where this gave 2.
+#[test]
+fn a_place_that_a_body_would_take_is_refused() {
+    let s = Session::new(&[
+        "create table r as select 1 a, 2 b",
+        "create function plus(v int) returns int as 'select a + v from r'",
+        "create function nested(v int) returns int as 'plus(v)'",
+        "create function own(v int) returns int as 'select v from (select 1 z)'",
+        "create function rows_of(v int) returns table(n int) as 'select a + v from r'",
+        "create function sums(v int) returns int as 'select max(a) + v from r'",
+        "create function beside(v int) returns int as '(select max(a) from r) + v'",
+        "create function one() returns table(m int) as 'select 5'",
+    ]);
+    for sql in [
+        "select plus($1) from table(one())",
+        "select nested($1) from table(one())",
+        "select own($1) from table(one())",
+        "select n from table(one()), table(rows_of($1))",
+        "select plus($1) from information_schema.tables",
+    ] {
+        assert_eq!(s.fails(sql).code, "002031", "{sql}");
+    }
+    let sql = "select sums($1) from table(one())";
+    assert_eq!(s.fails(sql).code, "SNOWMOCK-0001", "{sql}");
+    // A body without a `FROM` around the argument still answers.
+    s.check(&[
+        ("select twice($1) from table(one())", &["10"]),
+        ("select beside($1) from table(one())", &["6"]),
+        ("select plus(100) from table(one())", &["101"]),
+    ]);
+    // A place that the body's table has no column for is the statement's.
+    s.check(&[
+        (
+            "create function two() returns table(a int, b int, c int) as 'select 5, 6, 7'",
+            &["Function TWO successfully created."],
+        ),
+        ("select n from table(two()), table(rows_of($3))", &["8"]),
+    ]);
+}
