@@ -48,30 +48,6 @@ pub(crate) fn key([database, schema, view]: &Full) -> ObjectKey {
     }
 }
 
-/// Fails for a name of a query that no table or view has and a stream does:
-/// its definition is kept, and not the changes that it gives (#1562).
-pub(crate) fn check_no_stream(store: &dyn MetadataStore, name: &Full) -> SfResult<()> {
-    let [database, schema, stream] = name;
-    let key = ObjectKey {
-        kind: "STREAM".to_string(),
-        database: Some(database.clone()),
-        schema: Some(schema.clone()),
-        name: stream.clone(),
-        signature: String::new(),
-    };
-    if store.object(&key)?.is_none() {
-        return Ok(());
-    }
-    Err(SfError::new(
-        "SNOWMOCK-0001",
-        "0A000",
-        format!(
-            "snowmock keeps the definition of stream {} and can't read it",
-            name.join(".")
-        ),
-    ))
-}
-
 /// The stored view of a name, if there is one.
 pub(crate) fn object(store: &dyn MetadataStore, name: &Full) -> SfResult<Option<CatalogObject>> {
     store.object(&key(name))
@@ -231,8 +207,15 @@ impl Views<'_> {
                 continue;
             }
             let Some(view) = object(self.store, &name)? else {
-                check_no_stream(self.store, &name)?;
-                return Err(missing(&ObjName(name.to_vec())));
+                let Some(stream) = crate::streams::find(self.store, &name)? else {
+                    return Err(missing(&ObjName(name.to_vec())));
+                };
+                // The statement reads it with its tables. What fails for a
+                // view that reads it is the view's error.
+                if !open.is_empty() {
+                    crate::streams::given(self.store, &stream, None)?;
+                }
+                continue;
             };
             // A temporary view that was made over a view of its name can
             // read that name, and reads itself then (recorded).

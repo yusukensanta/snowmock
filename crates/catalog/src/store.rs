@@ -286,8 +286,11 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         table: (&str, &str, &str),
         at: Timestamp,
     ) -> SfResult<()>;
-    /// What a stream has to give.
-    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows>;
+    /// What a stream has to give: up to the position `until` of the log, or
+    /// all of it.
+    fn stream_rows(&self, stream: &ObjectKey, until: Option<u64>) -> SfResult<StreamRows>;
+    /// The last position that the log of added rows has given.
+    fn log_end(&self) -> SfResult<u64>;
     /// Every partition that the log has of a table. It can be one that the
     /// table doesn't have any more.
     fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>>;

@@ -1,6 +1,6 @@
-//! What the log of the streams holds after each statement (ADR 0020). Reading
-//! a stream is still refused, so the catalog is asked. What an append-only
-//! stream gives was recorded on 2026-12-31
+//! What the log of the streams holds after each statement (ADR 0020), as the
+//! catalog has it; `stream_reads.rs` reads streams. What an append-only stream
+//! gives was recorded on 2026-12-31
 //! (`tests/recorded/append_only_streams.txt`).
 
 #![allow(clippy::unwrap_used)]
@@ -113,8 +113,8 @@ impl Fixture {
             name: stream.to_uppercase(),
             signature: String::new(),
         };
-        let parts = match self.catalog.stream_rows(&key).unwrap() {
-            StreamRows::Since(parts) => parts,
+        let parts = match self.catalog.stream_rows(&key, None).unwrap() {
+            StreamRows::Since { parts, .. } => parts,
             other => return format!("{other:?}"),
         };
         let shown = parts.iter().map(|p| {
@@ -195,10 +195,10 @@ fn each_statement_logs_the_rows_it_adds() {
         f.fails("insert into t select 1 / 0, 'x'");
         f.run("insert into t select 1, 'x' where 1 = 0");
         assert_eq!(f.log("m"), "30-31/2 40 41 50");
-        // Each stream for itself, and reading is still refused.
+        // Each stream for itself, and none is consumed yet.
         f.run("create or replace stream m on table t append_only = true");
         assert_eq!(f.log("m"), "");
-        assert_eq!(f.fails("select * from m"), "SNOWMOCK-0001");
+        f.run("select * from m");
         assert_eq!(
             f.fails("insert into t select id, v from m"),
             "SNOWMOCK-0001"

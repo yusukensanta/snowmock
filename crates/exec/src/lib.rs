@@ -150,6 +150,7 @@ mod stamp_cast;
 mod stamp_guard;
 mod stored;
 mod stored_paths;
+mod stream_columns;
 mod strict_nulls;
 mod sum;
 mod summaries;
@@ -240,6 +241,7 @@ pub use merge::{Merge, MergeAction, Merged};
 pub use probe::ArgumentTypes;
 pub use sequence::{Handed, Numbers, Sequences, Taken};
 pub use session_formats::{FileOutput, OWN_TEXT, SessionFormats, Texts};
+pub use stream_columns::stream_columns;
 pub use table::ScanStats;
 use table::{ScanCounter, SnowTable};
 

@@ -1205,24 +1205,39 @@ impl MetadataStore for MemoryStore {
         Ok(())
     }
 
-    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows> {
+    fn log_end(&self) -> SfResult<u64> {
+        Ok(self.lock_log()?.position)
+    }
+
+    fn stream_rows(&self, stream: &ObjectKey, until: Option<u64>) -> SfResult<StreamRows> {
         let dbs = self.lock()?;
         let offset = live(&mut self.lock_objects()?, stream).and_then(|e| e.offset);
         let Some(offset) = offset else {
             return Ok(StreamRows::NoOffset);
         };
-        let there = dbs
-            .values()
-            .flat_map(|db| db.schemas.values())
-            .any(|s| s.sources.values().any(|source| *source == offset.source));
-        if !there {
+        let schemas = dbs.iter().flat_map(|(database, db)| {
+            let schemas = db.schemas.iter();
+            schemas.map(move |(schema, entry)| (database, schema, entry))
+        });
+        let table = schemas
+            .flat_map(|(d, s, entry)| entry.sources.iter().map(move |(t, id)| (d, s, t, id)))
+            .find(|(.., id)| **id == offset.source)
+            .map(|(d, s, t, _)| [d, s, t].map(Clone::clone));
+        let Some(table) = table else {
             return Ok(StreamRows::Gone);
-        }
+        };
+        let until = until.unwrap_or(u64::MAX);
         let log = self.lock_log()?;
         let since = log.entries.iter().filter(|e| {
-            e.source == offset.source && e.position > offset.position && e.open.is_none()
+            e.source == offset.source
+                && e.position > offset.position
+                && e.position <= until
+                && e.open.is_none()
         });
-        Ok(StreamRows::Since(since.map(|e| e.part.clone()).collect()))
+        Ok(StreamRows::Since {
+            table,
+            parts: since.map(|e| e.part.clone()).collect(),
+        })
     }
 
     fn logged_partitions(

@@ -158,6 +158,8 @@ pub(crate) struct CatalogExec<'a> {
     pub copy_grants: bool,
     /// The settings that the statement's `CREATE TABLE` gives.
     pub table_options: TableOptions,
+    /// Whether the statement can read a stream.
+    pub reads_streams: crate::streams::Reads,
 }
 
 /// Whether an object is a role that can own things. A stored role with a system

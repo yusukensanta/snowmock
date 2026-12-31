@@ -158,7 +158,9 @@ fn answer(sql: &str, out: &QueryOutcome) -> String {
     if sql.to_ascii_uppercase().starts_with("CREATE") {
         return "ok".into();
     }
-    if sql.to_ascii_uppercase().starts_with("DESCRIBE") {
+    if sql.to_ascii_uppercase().starts_with("DESCRIBE TABLE")
+        || sql.to_ascii_uppercase().starts_with("DESCRIBE VIEW")
+    {
         return described(out);
     }
     let rows: Vec<String> = out
@@ -170,7 +172,11 @@ fn answer(sql: &str, out: &QueryOutcome) -> String {
                 .iter()
                 .zip(row)
                 .map(|(c, v)| {
-                    let name = c.name.replace("number of ", "#");
+                    let name = c.name.replace("number of ", "#").replace(SCHEMA, "~");
+                    // Snowflake's own value, of which only the form is the same.
+                    if name == "METADATA$ROW_ID" && is_row_id(v) {
+                        return format!("{}:\"<row id>\"", json_text(&name));
+                    }
                     format!("{}:{}", json_text(&name), json(v))
                 })
                 .collect();
@@ -179,6 +185,12 @@ fn answer(sql: &str, out: &QueryOutcome) -> String {
         })
         .collect();
     format!("[{}]", rows.join(","))
+}
+
+/// Whether a value looks like a `METADATA$ROW_ID`.
+fn is_row_id(value: &Value) -> bool {
+    let digit = |c: char| matches!(c, '0'..='9' | 'a'..='f');
+    matches!(value, Value::Text(text) if text.len() == 40 && text.chars().all(digit))
 }
 
 /// An answer without the parts of a message that snowmock has nowhere yet:
@@ -299,6 +311,8 @@ recorded! {
     refused_forms
     counting_types trim_syntax variant_path_lengths window_sums variant_windows frame_intervals get_path_columns variant_set_comparisons negated_any all_correlated
     any_value_variant
+    append_only_stream_reads
+    append_only_streams
     array_compact
     binary
     binary_functions

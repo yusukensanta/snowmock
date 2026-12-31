@@ -92,6 +92,7 @@ mod sequences;
 mod session_format_tests;
 mod show_exec;
 mod stage_exec;
+mod streams;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod table_query_tests;
@@ -2114,6 +2115,7 @@ impl Service {
             staging: Some(Staging::new(&session.user, &self.stages, mode)),
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
+            reads_streams: streams::Reads::Within,
         };
         let evaluated = exec.set_values(query, names.len(), mode)?;
         drop(exec);
@@ -2160,6 +2162,7 @@ impl Service {
             staging: None,
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
+            reads_streams: crate::streams::Reads::No,
         };
         for item in items {
             if let ConstExpr::GetDdl {
@@ -2331,6 +2334,7 @@ impl Service {
                     staging: Some(Staging::new(&session.user, &self.stages, mode)),
                     copy_grants,
                     table_options,
+                    reads_streams: streams::Reads::of(&other),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let ran = match other {

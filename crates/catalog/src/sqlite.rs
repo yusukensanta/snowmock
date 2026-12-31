@@ -2502,8 +2502,13 @@ impl MetadataStore for SqliteStore {
         Ok(())
     }
 
-    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows> {
-        streams::rows(&*self.conn()?, stream_name(stream))
+    fn stream_rows(&self, stream: &ObjectKey, until: Option<u64>) -> SfResult<StreamRows> {
+        let until = until.map_or(i64::MAX, |at| i64::try_from(at).unwrap_or(i64::MAX));
+        streams::rows(&*self.conn()?, stream_name(stream), until)
+    }
+
+    fn log_end(&self) -> SfResult<u64> {
+        streams::last_position(&*self.conn()?)
     }
 
     fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {

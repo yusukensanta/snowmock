@@ -196,13 +196,15 @@ impl SnowTable {
 
     /// A batch read from a partition, with the table columns `wanted` (indices,
     /// in `schema`'s order): the file's own where it has them, the fill value
-    /// where not. `first` is the number of the batch's first row.
+    /// where not. `first` is the number of the batch's first row, and `place`
+    /// the partition with that row's place in it.
     fn arrange(
         &self,
         batch: &RecordBatch,
         wanted: &[usize],
         schema: &SchemaRef,
         first: i64,
+        place: (&str, i64),
     ) -> DfResult<RecordBatch> {
         let file = batch.schema();
         let file_ids: Vec<Option<u32>> = file
@@ -229,6 +231,13 @@ impl SnowTable {
                     )?);
                 }
                 let (id, name) = &self.columns[w];
+                if let Some(made) = crate::stream_columns::values(*id, place.0, place.1, rows) {
+                    return Ok(cast_with_options(
+                        &made,
+                        field.data_type(),
+                        &CastOptions::default(),
+                    )?);
+                }
                 let missing = &self.fills[w];
                 let found = if by_id {
                     file_ids.iter().position(|f| *f == Some(*id))
@@ -476,7 +485,8 @@ impl TableProvider for SnowTable {
         // The number of the next partition's first row, also after one that is skipped.
         let mut next = 0i64;
         for (partition, keep) in self.partitions.iter().zip(&keep) {
-            let mut row = next;
+            let start = next;
+            let mut row = start;
             next = next.saturating_add_unsigned(partition.row_count);
             if !keep {
                 continue;
@@ -488,7 +498,8 @@ impl TableProvider for SnowTable {
                 .await
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             for b in read {
-                batches.push(self.arrange(&b, &wanted, &schema, row)?);
+                let place = (partition.path.as_str(), row - start);
+                batches.push(self.arrange(&b, &wanted, &schema, row, place)?);
                 row = row.saturating_add_unsigned(u64::try_from(b.num_rows()).unwrap_or(0));
             }
         }

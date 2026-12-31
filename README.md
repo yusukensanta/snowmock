@@ -166,7 +166,8 @@ snow object list table -c snowmock --database d --schema s
 | Transactions | `BEGIN`, `COMMIT`, `ROLLBACK` for one session; other sessions see uncommitted changes |
 | Cancelling and time limits | A driver's cancel, `SYSTEM$CANCEL_QUERY` and `STATEMENT_TIMEOUT_IN_SECONDS` end a statement, but not while it is being planned or once it has started to change something ([note](docs/internals/cancel.md)) |
 | Warehouses, roles, users, grants | Stored and shown; nothing runs on a warehouse and no permission is checked |
-| Streams, tasks, dynamic tables, materialized views, policies | `CREATE` succeeds, but they have no effect and can't be read or run |
+| Streams | A `SELECT` reads an append-only stream on a table; no statement consumes one yet, and of the others only the definition is kept ([note](docs/internals/micro-partitions.md#the-log-of-added-rows)) |
+| Tasks, dynamic tables, materialized views, policies | `CREATE` succeeds, but they have no effect and can't be read or run |
 | External stages (`URL`) | Definitions only: nothing reaches cloud storage, so their files can't be listed, loaded or queried ([decision](docs/adr/0017-external-stages-are-definitions.md)) |
 | Time Travel (`AT`, `BEFORE`), geospatial types and functions (other than `HAVERSINE`) | Not yet; `UNDROP` of a table, schema or database works |
 

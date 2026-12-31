@@ -119,6 +119,7 @@ mod sql_functions;
 mod stage_status;
 mod stddev_numbers;
 mod stream_log;
+mod stream_reads;
 mod subquery_errors;
 mod subquery_in_aggregate;
 mod summaries;

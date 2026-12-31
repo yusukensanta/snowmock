@@ -83,6 +83,7 @@ mod print;
 mod prior_brackets;
 mod qualify;
 mod recursive_literals;
+mod relation_places;
 pub use qualify::name_window_in_qualify;
 mod query;
 mod recursion_types;
@@ -178,6 +179,7 @@ pub use redact::{
     is_foreign, redact, redact_encryption, redact_for_log, redact_stored, redact_stored_alert,
     redact_stored_program,
 };
+pub use relation_places::{RelationPlace, Sampled};
 pub use results::{Results, default_with_results};
 pub use row_counts::check_row_count_variable;
 pub use sequence::{

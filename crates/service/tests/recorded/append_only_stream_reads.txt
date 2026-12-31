@@ -1,0 +1,171 @@
+> create or replace table t (id int not null, v varchar(5))
+ok
+
+> insert into t values (1,'a')
+[{"#rows inserted":1}]
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace view w as select * from s
+ok
+
+> insert into t values (2,'b'),(3,'c')
+[{"#rows inserted":2}]
+
+> select * from w order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"c"}]
+
+> select $1, $3 from s order by 1
+[{"$1":2,"$3":"INSERT"},{"$1":3,"$3":"INSERT"}]
+
+> select id from s where metadata$isupdate
+[]
+
+> select count(*), count(distinct metadata$row_id), max(length(metadata$row_id)) from s
+[{"COUNT(*)":2,"COUNT(DISTINCT METADATA$ROW_ID)":2,"MAX(LENGTH(METADATA$ROW_ID))":40}]
+
+> select t.id, s.v from t left join s on t.id = s.id order by 1
+[{"ID":1,"V":null},{"ID":2,"V":"b"},{"ID":3,"V":"c"}]
+
+> select metadata$action from t
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'METADATA$ACTION'
+
+> select metadata$nope from s
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'METADATA$NOPE'
+
+> select * exclude v from s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>"}]
+
+> select * from s at(offset => 0)
+ERR 1857 01000 SQL compilation error: Cannot select from stream S: Selecting from streams with time travel is not supported in line 14 position {3}
+snowmock: ERR SNOWMOCK-0001 0A000 Time Travel (AT and BEFORE) is not supported by snowmock yet
+
+> select id, count(*) over () n from s qualify row_number() over (order by id) = 1
+[{"ID":2,"N":2}]
+
+> select * from s sample (100)
+ERR 95212 0A000 SQL compilation error: line 1 at position 14:
+Change tracking is not supported on queries with a SAMPLE or TABLESAMPLE clause.
+
+> select count(*) from s a join s b sample (0) on a.id = b.id
+ERR 95212 0A000 SQL compilation error: line 1 at position 30:
+Change tracking is not supported on queries with a SAMPLE or TABLESAMPLE clause.
+
+> create or replace table e (id int)
+ok
+
+> insert into e values (2)
+[{"#rows inserted":1}]
+
+> select count(*) from e sample (0) join s on e.id = s.id
+[{"COUNT(*)":0}]
+
+> create or replace function f() returns number as 'select count(*) from s'
+ok
+
+> select f()
+[{"F()":2}]
+
+> set n = (select count(*) from s)
+[{"status":"Statement executed successfully."}]
+
+> select $n, count(*) n from s
+[{"$N":2,"N":2}]
+
+> alter table t add column z int
+[{"status":"Statement executed successfully."}]
+
+> select id, z from s order by id
+[{"ID":2,"Z":null},{"ID":3,"Z":null}]
+
+> select id from w
+ERR 2057 42601 SQL compilation error:
+View definition for '~W' declared 5 column(s), but view query produces 6 column(s).
+
+> create or replace table g (id int)
+ok
+
+> create or replace stream sg on table g append_only = true
+ok
+
+> alter table g add column "METADATA$ACTION" int
+[{"status":"Statement executed successfully."}]
+
+> select id from sg
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'METADATA$ACTION'
+
+> create or replace table n (id int, x number(10,2))
+ok
+
+> create or replace stream sn on table n append_only = true
+ok
+
+> insert into n values (1,12345678.91)
+[{"#rows inserted":1}]
+
+> delete from n
+[{"#rows deleted":1}]
+
+> alter table n alter x set data type number(4,2)
+[{"status":"Statement executed successfully."}]
+
+> select id, x from sn
+[{"ID":1,"X":12345678.91}]
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB4](4,2){nullable}, value 12345678.91
+
+> select id from sn
+[{"ID":1}]
+
+> create or replace table p (id int)
+ok
+
+> create or replace stream sp on table p append_only = true
+ok
+
+> create or replace view vp as select id from sp
+ok
+
+> create or replace table k (id int)
+ok
+
+> insert into p values (1)
+[{"#rows inserted":1}]
+
+> create or replace temporary table p (id int)
+ok
+
+> select id from sp
+ERR 707 02000 Time travel data is not available for table P. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: [{"ID":1}]
+
+> drop table p
+[{"status":"P successfully dropped."}]
+
+> select id from sp
+[{"ID":1}]
+
+> drop table p
+[{"status":"P successfully dropped."}]
+
+> select 1 a,
+    2 from
+    sp x
+ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP' in line 3 position 2.
+
+> select id from vp
+ERR 2037 42601 SQL compilation error:
+Failure during expansion of view 'VP': Base table '~P' dropped, cannot read from stream 'SP' in line 1 position 44.
+snowmock: ERR 2037 42601 SQL compilation error:
+Failure during expansion of view 'VP': Base table '~P' dropped, cannot read from stream 'SP'.
+
+> insert into k select id from sp
+ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP' in line 1 position 29.
+snowmock: ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP'.
+
+> create or replace view vq as select * from sp
+ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP' in line 1 position 43.
+snowmock: ok
