@@ -166,7 +166,7 @@ snow object list table -c snowmock --database d --schema s
 | トランザクション | 1つのセッションの中の `BEGIN`、`COMMIT`、`ROLLBACK`。ほかのセッションからは、コミット前の変更が見えます |
 | 取り消しと時間制限 | ドライバーの取り消し、`SYSTEM$CANCEL_QUERY`、`STATEMENT_TIMEOUT_IN_SECONDS` で、文を終了できます。ただし、実行計画の作成中と、何かを変更し始めたあとは、終了できません（[ノート](docs/internals/cancel.md)） |
 | ウェアハウス、ロール、ユーザー、付与 | 保存され、表示されます。ウェアハウスの上では何も動かず、権限は確認されません |
-| ストリーム | テーブルの追加専用（append-only）ストリームは `SELECT` で読み取れます。消費する文はまだ実行できず、ほかのストリームは定義だけを保存します（[ノート](docs/internals/micro-partitions.md#the-log-of-added-rows)） |
+| ストリーム | テーブルの追加専用（append-only）ストリームは `SELECT` で読み取れ、`CREATE TABLE … AS` と、トランザクションの外の `INSERT … SELECT` で消費できます。ほかのストリームは定義だけを保存します（[ノート](docs/internals/micro-partitions.md#the-log-of-added-rows)） |
 | タスク、動的テーブル、マテリアライズドビュー、ポリシー | `CREATE` は成功しますが、効果はなく、読み取りも実行もできません |
 | 外部ステージ（`URL`） | 定義だけです。クラウドストレージには接続しないので、そのファイルは、一覧も、取り込みも、問い合わせもできません（[決定の記録](docs/adr/0017-external-stages-are-definitions.md)） |
 | Time Travel（`AT`、`BEFORE`）、地理空間の型と関数（`HAVERSINE` 以外） | 未対応。テーブル、スキーマ、データベースの `UNDROP` は動きます |

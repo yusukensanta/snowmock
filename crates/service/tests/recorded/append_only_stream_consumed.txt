@@ -1,0 +1,293 @@
+> create or replace table t (id int, v varchar(5))
+ok
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace stream s2 on table t append_only = true
+ok
+
+> create or replace table k (id int)
+ok
+
+> create or replace function f() returns number as 'select count(*) from s'
+ok
+
+> create or replace view w as select id from s
+ok
+
+> insert into t values (1,'a')
+[{"#rows inserted":1}]
+
+> explain using text insert into k select id from s
+[{"content":"GlobalStats:\n    partitionsTotal=1\n    partitionsAssigned=1\n    bytesAssigned=1024\nOperations:\n1:0     ->Result  #rows inserted  \n1:1          ->Insert  ~K  \n1:2               ->Filter  T_INSERT.METADATA$ORIGINAL_PARTITION_ROW_NUMBER IS NULL  \n1:3                    ->TableScan  ~T as T_INSERT  ID, METADATA$ORIGINAL_PARTITION_ROW_NUMBER  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1024}\n"}]
+snowmock: [{"content":"GlobalStats:
+    partitionsTotal=1
+    partitionsAssigned=1
+    bytesAssigned=944
+Operations:
+1:0     ->Result  number of rows inserted  
+1:1          ->Insert  SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.K  
+1:2               ->TableScan  SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.S  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=944}
+"}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> explain using text create table k0 as select id from s
+[{"content":"GlobalStats:\n    partitionsTotal=1\n    partitionsAssigned=1\n    bytesAssigned=1024\nOperations:\n1:0     ->Result  \n1:1          ->CreateTableAsSelect  ~K0  \n1:2               ->Filter  T_INSERT.METADATA$ORIGINAL_PARTITION_ROW_NUMBER IS NULL  \n1:3                    ->TableScan  ~T as T_INSERT  ID, METADATA$ORIGINAL_PARTITION_ROW_NUMBER  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1024}\n"}]
+snowmock: [{"content":"GlobalStats:
+    partitionsTotal=1
+    partitionsAssigned=1
+    bytesAssigned=944
+Operations:
+1:0     ->Result  
+1:1          ->CreateTableAsSelect  SNOWMOCK.SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.K0  
+1:2               ->TableScan  SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.S  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=944}
+"}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into k select iff(system$stream_has_data('s'), 1, 0)
+[{"#rows inserted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into k select f()
+[{"#rows inserted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (2,'b')
+[{"#rows inserted":1}]
+
+> insert into k values (f())
+ERR 2014 22000 SQL compilation error:
+Invalid expression [(SELECT COUNT(*) AS "COUNT(*)" FROM (SELECT T.ID AS "ID", T.V AS "V", SYSTEM$METADATA_ACTION() AS "METADATA$ACTION", SYSTEM$METADATA_ISUPDATE() AS "METADATA$ISUPDATE", SYSTEM$METADATA_ROW_ID() AS "METADATA$ROW_ID" FROM ~T AS T) CHANGES (INFORMATION => APPENDONLY, KIND => DELTA) AT(STREAM => '~S') END(STREAM_ADVANCE => '~S') S)] in VALUES clause
+snowmock: ERR SNOWMOCK-0001 0A000 a subquery in a VALUES clause is not supported by snowmock yet
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into t values (3,'c')
+[{"#rows inserted":1}]
+
+> insert into k values ((select count(*) from s))
+ERR 2014 22000 SQL compilation error:
+Invalid expression [(SELECT COUNT(*) AS "COUNT(*)" FROM (SELECT T.ID AS "ID", T.V AS "V", SYSTEM$METADATA_ACTION() AS "METADATA$ACTION", SYSTEM$METADATA_ISUPDATE() AS "METADATA$ISUPDATE", SYSTEM$METADATA_ROW_ID() AS "METADATA$ROW_ID" FROM ~T AS T) CHANGES (INFORMATION => APPENDONLY, KIND => DELTA) AT(STREAM => '~S') END(STREAM_ADVANCE => '~S') S)] in VALUES clause
+snowmock: [{"#rows inserted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":2}]
+snowmock: [{"COUNT(*)":0}]
+
+> insert into t values (4,'d')
+[{"#rows inserted":1}]
+
+> insert into k select f() from k where false
+[{"#rows inserted":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (5,'e')
+[{"#rows inserted":1}]
+
+> insert into k with c as (select * from s) select 5
+[{"#rows inserted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (6,'f')
+[{"#rows inserted":1}]
+
+> insert into k select a.id from s a join s2 b on a.id = b.id
+[{"#rows inserted":1}]
+
+> select (select count(*) from s) a, (select count(*) from s2) b
+[{"A":0,"B":0}]
+
+> insert into t values (7,'g')
+[{"#rows inserted":1}]
+
+> insert into k select v from s
+ERR 100038 22018 DML operation to table K failed on column ID with error: Numeric value 'g' is not recognized
+snowmock: ERR 100038 22018 DML operation to table ~K failed on column ID with error: Numeric value 'g' is not recognized
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into nope select id from s
+ERR 2003 42S02 SQL compilation error:
+Table 'NOPE' does not exist or not authorized.
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into k (nope) select id from s
+ERR 904 42000 SQL compilation error: error line 1 at position 15
+invalid identifier 'NOPE'
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into k select id, v from s
+ERR 2020 21S01 SQL compilation error:
+Insert value list does not match column list expecting 1 but got 2
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> create or replace table n (id int not null)
+ok
+
+> insert into n select null from s
+ERR 100072 22000 DML operation to table N failed on column ID with error: NULL result in a non-nullable column
+snowmock: ERR 100072 22000 DML operation to table ~N failed on column ID with error: NULL result in a non-nullable column
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert overwrite into k select id from s
+[{"#rows inserted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> select id from k
+[{"ID":7}]
+
+> insert into t values (8,'h')
+[{"#rows inserted":1}]
+
+> insert overwrite into t select id, v from s
+[{"#rows inserted":1}]
+
+> select id, v from t
+[{"ID":8,"V":"h"}]
+
+> select id, v from s
+[{"ID":8,"V":"h"}]
+
+> insert overwrite into t select id + 1, v from s where false
+[{"#rows inserted":0}]
+
+> select id from t
+[]
+
+> select id from s
+[]
+
+> insert into t values (9,'i')
+[{"#rows inserted":1}]
+
+> create or replace temporary table tt (id int)
+ok
+
+> insert into tt select id from s
+[{"#rows inserted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (10,'j')
+[{"#rows inserted":1}]
+
+> create temporary table tt2 as select id from w
+ok
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (11,'k')
+[{"#rows inserted":1}]
+
+> create or replace table k2 as select * from s
+ok
+
+> describe table k2
+ID NUMBER(38,0) null
+V VARCHAR(5) null
+METADATA$ACTION VARCHAR(16777216) null
+METADATA$ISUPDATE BOOLEAN null
+METADATA$ROW_ID VARCHAR(16777216) null
+
+> select * from k2
+[{"ID":11,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"k"}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (12,'l')
+[{"#rows inserted":1}]
+
+> create or replace table k2 as select k2.id from k2 join s on true
+ok
+
+> select id from k2
+[{"ID":11}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (13,'m')
+[{"#rows inserted":1}]
+
+> create or replace table k3 (id int) as select 1 where exists (select 1 from s where false)
+ok
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (14,'n')
+[{"#rows inserted":1}]
+
+> create or replace table k4 (id int, x int) as select id from s
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> create or replace table k4 like w
+ok
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> select id from s
+[{"ID":14}]
+
+> create or replace table k5 as select * from table(result_scan(last_query_id()))
+ok
+
+> select id from k5
+[{"ID":14}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> insert into k select id from s where 1 = 1 order by id limit 0
+[{"#rows inserted":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (15,'o')
+[{"#rows inserted":1}]
+
+> truncate table k
+[{"status":"Statement executed successfully."}]
+
+> insert into k select id from s union all select id from s
+[{"#rows inserted":2}]
+
+> select id from k
+[{"ID":15},{"ID":15}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]

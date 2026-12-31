@@ -298,9 +298,9 @@ fn a_transaction_reads_what_was_there_when_it_began() {
     assert_eq!(f.run(ids), ["2", "4", "5", "6"]);
 }
 
-/// A statement that writes would move the offset, which snowmock doesn't yet.
+/// These would move the offset, which snowmock doesn't do for them yet.
 #[test]
-fn a_statement_that_writes_does_not_read_a_stream() {
+fn statements_that_do_not_consume_a_stream_yet() {
     let f = Fixture::new();
     f.run("insert into t values (2, 'b')");
     f.run("create table k (id int, v varchar)");
@@ -309,9 +309,6 @@ fn a_statement_that_writes_does_not_read_a_stream() {
     let refused = "SNOWMOCK-0001";
     for from in ["s", "w"] {
         for sql in [
-            "insert into k select id, v from ~",
-            "insert into k select 1, 'q' where exists (select 1 from ~ where false)",
-            "insert overwrite into k select id, v from ~",
             "insert all into k values (id, v) select id, v from ~",
             "insert all when (select count(*) from ~) > 0 then into k values (1, 'a') select 1 x",
             "update k set v = 'x' where id in (select id from ~)",
@@ -319,19 +316,15 @@ fn a_statement_that_writes_does_not_read_a_stream() {
             "delete from k where id in (select id from ~)",
             "delete from k using ~ x where k.id = x.id",
             "merge into k using ~ x on k.id = x.id when not matched then insert values (x.id, x.v)",
-            "create table c as select id, v from ~",
-            "create or replace table k as select id, v from ~",
             "copy into @g/out from (select id, v from ~)",
-            "explain using text insert into k select id, v from ~",
-            "execute immediate 'insert into k select id, v from ~'",
-            "execute immediate 'begin insert into k select id, v from ~; end'",
+            "execute immediate 'delete from k where id in (select id from ~)'",
+            "execute immediate 'begin delete from k where id in (select id from ~); end'",
         ] {
             let sql = sql.replace('~', from);
             assert_eq!(f.fails(&sql).0, refused, "{sql}");
         }
     }
     assert_eq!(f.fails("insert into k values (f(), 'x')").0, refused);
-    assert_eq!(f.fails("insert into k select f(), 'x'").0, refused);
     assert_eq!(f.run("select count(*) from k"), ["0"]);
     assert_eq!(f.run("select id from s"), ["2"]);
     // The target isn't read.

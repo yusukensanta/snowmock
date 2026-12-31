@@ -22,6 +22,7 @@ mod cancel_tests;
 mod catalog_exec;
 mod clone_exec;
 mod constraints;
+mod consuming;
 mod context;
 #[cfg(test)]
 mod context_query_tests;
@@ -92,6 +93,7 @@ mod sequences;
 mod session_format_tests;
 mod show_exec;
 mod stage_exec;
+mod stream_turns;
 mod streams;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -2278,14 +2280,7 @@ impl Service {
         let bind_count = snowmock_sql::bind_count(sql);
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
         decide_transaction(sql, &compiled, mode).map_err(with_id)?;
-        let (compiled, copy_grants) = match compiled {
-            Compiled::CopyGrants(create) => (*create, true),
-            other => (other, false),
-        };
-        let (compiled, table_options) = match compiled {
-            Compiled::WithOptions(create, options) => (*create, options),
-            other => (other, snowmock_sql::TableOptions::default()),
-        };
+        let (compiled, options) = without_options(compiled);
         let array_bind_supported = compiled.supports_array_binding();
         // From the statement, not its output: a describe-only request reports
         // the same kind as running the statement would.
@@ -2314,42 +2309,10 @@ impl Service {
             }
             Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
             other => {
-                let session = &mut *s;
-                let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
-                let mut exec = catalog_exec::CatalogExec {
-                    store: &store,
-                    temporary: &session.temporary.tables,
-                    engine: &self.engine,
-                    numbers: None,
-                    binds,
-                    context: &mut session.context,
-                    facts: context::facts!(session),
-                    session_parameters: &session.parameters,
-                    texts: snowmock_exec::Texts::Session,
-                    variables: &session.variables,
-                    history: history(&self.results, &session.queries, &session.user),
-                    now: self.clock.now(),
-                    large: &self.large,
-                    turn: Cell::new(turn),
-                    held: RefCell::default(),
-                    staging: Some(Staging::new(&session.user, &self.stages, mode)),
-                    copy_grants,
-                    table_options,
-                    streams: streams::Reads::of(&other).into(),
-                };
-                let around = (session.user.as_str(), &self.stages, &session.txn);
-                let ran = match other {
-                    // Nothing runs, so no transaction begins or ends.
-                    Compiled::Explain { format, statement } => exec
-                        .explain(format, *statement, mode == Mode::Describe)
-                        .map(|out| (out, None)),
-                    other @ Compiled::Unload(_) => {
-                        unload::run(&mut exec, other, around, mode, &query_id)
-                    }
-                    other => grant_exec::run(&mut exec, other, around, mode, &session.account),
-                };
+                let ran =
+                    self.run_compiled(s, (sql, &query_id), (other, options), (binds, mode), turn);
                 if changes_rows {
-                    record_own_transaction(&session.txn, ran.as_ref().err(), now);
+                    record_own_transaction(&s.txn, ran.as_ref().err(), now);
                 }
                 let (out, asked) = ran.map_err(with_id)?;
                 transfer = asked;
@@ -2372,6 +2335,102 @@ impl Service {
             transfer,
             statements: Vec::new(),
         })
+    }
+
+    /// Runs a statement against the catalog, from its text (`written`, with the
+    /// query's id) once more when it has waited for another one that consumed a
+    /// stream it reads ([`stream_turns`]).
+    fn run_compiled(
+        &self,
+        s: &mut Session,
+        written: (&str, &str),
+        compiled: (Compiled, (bool, snowmock_sql::TableOptions)),
+        (binds, mode): (&BTreeMap<usize, Bind>, Mode),
+        turn: Option<Turn<'_>>,
+    ) -> SfResult<(catalog_exec::Output, Option<stage_exec::Transfer>)> {
+        let (sql, query_id) = written;
+        let mut next = Some(compiled);
+        let is_large = turn.is_some();
+        let (mut turn, mut again) = (turn, consuming::Again::default());
+        loop {
+            let (other, (copy_grants, table_options)) = match next.take() {
+                Some(first) => first,
+                None => without_options(snowmock_sql::compile(sql)?),
+            };
+            let session = &mut *s;
+            let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+            let reads = streams::Reads::of(&other).when(mode);
+            let mut exec = catalog_exec::CatalogExec {
+                store: &store,
+                temporary: &session.temporary.tables,
+                engine: &self.engine,
+                numbers: None,
+                binds,
+                context: &mut session.context,
+                facts: context::facts!(session),
+                session_parameters: &session.parameters,
+                texts: snowmock_exec::Texts::Session,
+                variables: &session.variables,
+                history: history(&self.results, &session.queries, &session.user),
+                now: self.clock.now(),
+                large: &self.large,
+                turn: Cell::new(turn),
+                held: RefCell::default(),
+                staging: Some(Staging::new(&session.user, &self.stages, mode)),
+                copy_grants,
+                table_options,
+                streams: consuming::Use::with(reads, std::mem::take(&mut again)),
+            };
+            let around = (session.user.as_str(), &self.stages, &session.txn);
+            let ran = match other {
+                // Nothing runs, so no transaction begins or ends.
+                Compiled::Explain { format, statement } => exec
+                    .explain(format, *statement, mode == Mode::Describe)
+                    .map(|out| (out, None)),
+                other @ Compiled::Unload(_) => {
+                    unload::run(&mut exec, other, around, mode, query_id)
+                }
+                other => grant_exec::run(&mut exec, other, around, mode, &session.account),
+            };
+            if ran.is_err() && exec.streams.refused.get() {
+                // What is wrong with the statement itself comes first.
+                let (statement, _) = without_options(snowmock_sql::compile(sql)?);
+                exec.streams.reads.set(streams::Reads::Within);
+                let format = snowmock_sql::ExplainFormat::Text;
+                return exec.explain(format, statement, false).and(ran);
+            }
+            // Another statement consumes a stream that this one read.
+            let waits_for = ran.is_err().then(|| exec.streams.start_over()).flatten();
+            let Some((streams, along)) = waits_for else {
+                return ran;
+            };
+            // That one can need a turn as a large one. This one can have given
+            // its turn up while it was evaluated, and needs one again.
+            let had_turn = exec.turn.take().map(drop).is_some() || is_large;
+            drop(exec);
+            again = along;
+            // Nothing of it is written, so it can be cancelled while it waits,
+            // also when it has committed a transaction before.
+            snowmock_core::cancel::current().next_statement();
+            again.turns = stream_turns::StreamTurn::wait_for(streams)?;
+            turn = if had_turn {
+                Some(self.large.enter()?)
+            } else {
+                None
+            };
+        }
+    }
+}
+
+/// A `CREATE` apart from its `COPY GRANTS` and its settings of the table.
+fn without_options(compiled: Compiled) -> (Compiled, (bool, snowmock_sql::TableOptions)) {
+    let (compiled, copy_grants) = match compiled {
+        Compiled::CopyGrants(create) => (*create, true),
+        other => (other, false),
+    };
+    match compiled {
+        Compiled::WithOptions(create, options) => (*create, (copy_grants, options)),
+        other => (other, (copy_grants, snowmock_sql::TableOptions::default())),
     }
 }
 

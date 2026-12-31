@@ -213,7 +213,7 @@ impl Views<'_> {
                 // The statement reads it with its tables. What fails for a
                 // view that reads it is the view's error.
                 if !open.is_empty() {
-                    crate::streams::given(self.store, &stream, None)?;
+                    crate::streams::given(self.store, &stream, None, None)?;
                 }
                 continue;
             };

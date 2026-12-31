@@ -3677,7 +3677,9 @@ pub(crate) fn transaction(
                 if txn.is_open() {
                     snowmock_core::cancel::commit()?;
                 }
+                let end = txn.log_end()?;
                 txn.commit(exec.store)?;
+                exec.streams.after_commit_of(end);
             }
             Ok(None)
         }
@@ -3990,6 +3992,27 @@ pub(crate) mod tests {
                 .0
         }
 
+        /// Keeps the stream `DB.PUBLIC.<name>` busy, as a statement that
+        /// consumes it does.
+        pub(crate) fn busy_stream(&self, name: &str) -> crate::stream_turns::StreamTurn {
+            let stream = self.stream(name);
+            let key = crate::stream_turns::Key::new(&self.svc.large, &stream);
+            crate::stream_turns::StreamTurn::try_take(&key).unwrap()
+        }
+
+        /// The stream `DB.PUBLIC.<name>`.
+        pub(crate) fn stream(&self, name: &str) -> snowmock_catalog::StreamId {
+            let key = snowmock_catalog::ObjectKey {
+                kind: "STREAM".into(),
+                database: Some("DB".into()),
+                schema: Some("PUBLIC".into()),
+                name: name.into(),
+                signature: String::new(),
+            };
+            let made = self.svc.catalog.object(&key).unwrap().unwrap().created_on;
+            snowmock_catalog::StreamId { key, made }
+        }
+
         /// Another session, in `DB.PUBLIC`.
         pub(crate) fn other_session(&self) -> Self {
             let other = Self {
@@ -4017,10 +4040,6 @@ pub(crate) mod tests {
             self.svc.stages.list(kind).unwrap().len()
         }
 
-        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
-            self.svc.execute(&self.token, sql).map_err(|e| e.error)
-        }
-
         pub(crate) fn run(&self, sql: &str) -> QueryOutcome {
             self.svc
                 .execute(&self.token, sql)
@@ -4036,6 +4055,10 @@ pub(crate) mod tests {
 
         pub(crate) fn error(&self, sql: &str) -> SfError {
             self.svc.execute(&self.token, sql).unwrap_err().error
+        }
+
+        pub(crate) fn try_run(&self, sql: &str) -> Result<QueryOutcome, SfError> {
+            self.svc.execute(&self.token, sql).map_err(|e| e.error)
         }
 
         /// What a driver does with a `PUT`: asks where to upload, then uploads.

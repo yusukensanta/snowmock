@@ -1309,6 +1309,8 @@ pub fn first_word(sql: &str) -> Option<String> {
 
 /// Whether `sql` begins as `UPDATE`, `DELETE`, `MERGE` or `INSERT OVERWRITE`: it
 /// rewrites rows, and takes turns with the others that do so to the same table.
+/// Or whether it is an `INSERT … SELECT` or a `CREATE TABLE … AS`, which take
+/// turns with the others that consume the same stream.
 #[must_use]
 pub fn changes_rows_of_a_table(sql: &str) -> bool {
     let mut scanner = Scanner::new(sql);
@@ -1321,9 +1323,65 @@ pub fn changes_rows_of_a_table(sql: &str) -> bool {
     };
     match word().as_deref() {
         Some("UPDATE" | "DELETE" | "MERGE") => true,
-        Some("INSERT") => word().as_deref() == Some("OVERWRITE"),
+        Some("INSERT") => match word().as_deref() {
+            Some("OVERWRITE") => true,
+            Some("INTO") => selects(&mut scanner),
+            _ => false,
+        },
+        Some("CREATE") => loop {
+            match word().as_deref() {
+                Some("TABLE") => return is_from_a_query(&mut scanner),
+                Some(
+                    "OR" | "REPLACE" | "LOCAL" | "GLOBAL" | "TEMP" | "TEMPORARY" | "VOLATILE"
+                    | "TRANSIENT",
+                ) => {}
+                _ => return false,
+            }
+        },
         _ => false,
     }
+}
+
+/// Whether an `AS` with a query behind it comes. A `WITH` alone is a tag's or a
+/// policy's.
+fn is_from_a_query(scanner: &mut Scanner<'_>) -> bool {
+    let mut after_as = false;
+    while let Ok(Some(token)) = scanner.next() {
+        after_as = match token {
+            Tok::Word {
+                text,
+                quoted: false,
+            } => {
+                let is = |word: &str| text.eq_ignore_ascii_case(word);
+                if after_as && (is("SELECT") || is("WITH")) {
+                    return true;
+                }
+                is("AS")
+            }
+            Tok::LParen => after_as,
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Whether a query comes before a `VALUES`, whose rows can be long.
+fn selects(scanner: &mut Scanner<'_>) -> bool {
+    while let Ok(Some(token)) = scanner.next() {
+        if let Tok::Word {
+            text,
+            quoted: false,
+        } = token
+        {
+            if text.eq_ignore_ascii_case("SELECT") || text.eq_ignore_ascii_case("WITH") {
+                return true;
+            }
+            if text.eq_ignore_ascii_case("VALUES") {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// Compiles a statement about staged files, or returns `None` when `sql` is
@@ -1933,12 +1991,24 @@ mod first_words_tests {
             "  -- why\n /* and */ DELETE from t",
             "Merge into t using s on 1 when matched then delete",
             "insert overwrite into t select 1",
+            // These can wait for a stream.
+            "insert into t (a, \"values\") select 1, 2",
+            "insert into t with c as (select 1) select * from c",
+            "create or replace local temporary table if not exists t (a int) as (select 1)",
+            "create table t copy grants as select 1",
+            "create table t (a int) with tag (x = 'y') as with c as (select 1) select * from c",
         ] {
             assert!(changes_rows_of_a_table(sql), "{sql}");
         }
         // These run on a shared thread, as before.
         for sql in [
             "insert into t values (1)",
+            "insert into t (a) values ('select')",
+            "create table t (a int default 1)",
+            "create table t (a int with tag (x = 'y')) with tag (x = 'as select')",
+            "create external table t with location = @s",
+            "create dynamic table t as select 1",
+            "create view v as select 1",
             "select 'update'",
             "begin update t set a = 1; end",
             "execute immediate 'delete from t'",

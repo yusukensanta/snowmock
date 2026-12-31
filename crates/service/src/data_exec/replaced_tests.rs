@@ -9,7 +9,7 @@ use snowmock_core::Value;
 use crate::data_exec::CHANGE_ATTEMPTS;
 use crate::stage_exec::tests::Fixture;
 
-type Change = Box<dyn FnOnce() + Send>;
+pub(super) type Change = Box<dyn FnOnce() + Send>;
 
 /// By table name, what another session does before a statement looks at the
 /// table again, and how many such looks pass before it. The tests run side by
@@ -42,7 +42,7 @@ pub(crate) fn meanwhile(table: &str) {
 
 /// Lets another session run `change` after a statement has looked at `table`
 /// again `looks` times.
-fn wait(f: &Fixture, table: &str, looks: usize, change: &[&str]) {
+pub(super) fn wait(f: &Fixture, table: &str, looks: usize, change: &[&str]) {
     let other = f.other_session();
     let change: Vec<String> = change.iter().map(ToString::to_string).collect();
     let run = move || {
@@ -50,11 +50,22 @@ fn wait(f: &Fixture, table: &str, looks: usize, change: &[&str]) {
             other.then(&sql);
         }
     };
-    waiting_changes().insert(table.to_string(), (looks, Box::new(run)));
+    before_the_write(table, looks, Box::new(run));
+}
+
+/// As [`wait`], for anything that is done outside of the statement.
+pub(super) fn before_the_write(table: &str, looks: usize, change: Change) {
+    waiting_changes().insert(table.to_string(), (looks, change));
 }
 
 /// Runs `sql` with `change` as in [`wait`]. Gives the statement's first row.
-fn race(f: &Fixture, table: &str, looks: usize, change: &[&str], sql: &str) -> Vec<Value> {
+pub(super) fn race(
+    f: &Fixture,
+    table: &str,
+    looks: usize,
+    change: &[&str],
+    sql: &str,
+) -> Vec<Value> {
     wait(f, table, looks, change);
     let mut done = f.then(sql);
     assert!(
