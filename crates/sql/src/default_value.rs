@@ -83,7 +83,7 @@ impl SqlQuery {
     /// has none.
     ///
     /// # Errors
-    /// What `default` returns; `002014` for one that calls `UUIDV7`.
+    /// What `default` returns; `002014` for one that calls a function that gives new values.
     pub fn with_defaults(
         &self,
         default: &dyn Fn(usize) -> SfResult<EngineExpr>,
@@ -102,7 +102,7 @@ impl SqlQuery {
             for cell in values.rows.iter_mut().flat_map(|row| &mut row.content) {
                 if let Some(at) = marked(cell_value(cell)) {
                     let value = default(at)?.0;
-                    if let ControlFlow::Break(e) = check_values(&value, &["UUIDV7"]) {
+                    if let ControlFlow::Break(e) = check_values(&value) {
                         return Err(e);
                     }
                     set_cell_value(cell, value);

@@ -88,3 +88,68 @@ fn values_behind_a_comma_is_a_table() {
         assert_eq!(svc.execute(&token, sql).unwrap_err().error.code, "001003");
     }
 }
+
+/// Recorded on Snowflake 2026-12-31 (#1566): a `VALUES` list takes no call that gives new
+/// values, also one with a seed, and no `DEFAULT` that stands for one in an `INSERT`. A column
+/// that the statement leaves out, `MERGE`, `UPDATE` and `INSERT ALL` take them.
+#[test]
+fn a_values_list_takes_no_call_that_gives_new_values() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_700_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("values".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let error = |sql: &str| match svc.execute(&token, sql) {
+        Ok(_) => String::new(),
+        Err(e) => format!("{} {}", e.error.code, e.error.message),
+    };
+    let ran = |sql: &str| assert_eq!(error(sql), "", "{sql}");
+    ran("create database d");
+    ran("use schema d.public");
+    ran("create table t (a varchar default uuid_string(), b int, c int default random())");
+    for (sql, call) in [
+        ("select * from values (uuid_string())", "UUID_STRING()"),
+        (
+            "select * from values (uuid_string('fe971b24-9572-4005-b22f-351e9c09274d', 'x'))",
+            "UUID_STRING('FE971B24-9572-4005-B22F-351E9C09274D', 'X')",
+        ),
+        ("select * from values (random(5))", "RANDOM(5)"),
+        (
+            "select * from values (uniform(1, 9, 3))",
+            "UNIFORM(1, 9, 3)",
+        ),
+        ("select * from values (randstr(3, 1))", "RANDSTR(3, 1)"),
+        ("select * from values (normal(0, 1, 2))", "NORMAL(0, 1, 2)"),
+        ("select * from values (zipf(1, 9, 4))", "ZIPF(1, 9, 4)"),
+        ("select * from values ((select random()))", "RANDOM()"),
+        (
+            "insert into t values (uuid_string(), 1, 2)",
+            "UUID_STRING()",
+        ),
+        ("insert into t (b) values (1), (random())", "RANDOM()"),
+        ("insert into t values (default, 1, 2)", "UUID_STRING()"),
+        ("insert into t values ('x', 1, default)", "RANDOM()"),
+    ] {
+        let want =
+            format!("002014 SQL compilation error:\nInvalid expression [{call}] in VALUES clause");
+        assert_eq!(error(sql), want, "{sql}");
+    }
+    for sql in [
+        "insert into t (b) values (1)",
+        "merge into t using (select 7 b) s on t.b = s.b \
+         when not matched then insert (a, b, c) values (uuid_string(), s.b, random())",
+        "merge into t using (select 8 b) s on t.b = s.b \
+         when not matched then insert values (default, s.b, default)",
+        "insert all into t values (default, b, default) select 10 b",
+        "update t set c = default, a = uuid_string()",
+    ] {
+        ran(sql);
+    }
+    // A view is made, and reading it fails.
+    ran("create view v as select * from values (random())");
+    assert!(error("select * from v").starts_with("002037 "));
+}
