@@ -163,6 +163,77 @@ fn text_functions_take_a_uuid_as_its_text() {
     ]);
 }
 
+/// A conditional or a set operation of a `UUID` and text is a `UUID`, and reads the text as
+/// one (recorded 2026-12-31, #1447).
+#[test]
+fn a_uuid_beside_text_in_a_conditional_or_a_set_operation() {
+    let s = Session::new();
+    let upper = LOWER.to_uppercase();
+    let f = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    let a = "a0000000-0000-0000-0000-000000000000";
+    s.all(&[
+        (
+            "create table c (n int, id uuid, s varchar)",
+            "Table C successfully created.",
+        ),
+        (
+            &format!(
+                "insert into c values (1, '{LOWER}', '{upper}'), (2, null, '{f}'), (3, '{a}', null)"
+            ),
+            "3",
+        ),
+    ]);
+    // By the rows 1, 2 and 3.
+    for (of, want) in [
+        ("iff(n > 1, id, s)", [LOWER, "NULL", a]),
+        (
+            "case when n = 1 then s when n = 2 then id else s end",
+            [LOWER, "NULL", "NULL"],
+        ),
+        ("decode(n, 1, id, 2, s, id)", [LOWER, f, a]),
+        ("coalesce(id, s)", [LOWER, f, a]),
+        ("coalesce(s, id)", [LOWER, f, a]),
+        ("nvl(id, s)", [LOWER, f, a]),
+        ("ifnull(s, id)", [LOWER, f, a]),
+        ("nvl2(n, id, s)", [LOWER, "NULL", a]),
+        ("greatest(id, s)", [LOWER, "NULL", "NULL"]),
+        ("least(s, id)", [LOWER, "NULL", "NULL"]),
+        ("greatest_ignore_nulls(id, s)", [LOWER, f, a]),
+        ("nullif(id, s)", ["NULL", "NULL", a]),
+        (
+            "iff(n = 1, id, 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF')",
+            [LOWER, f, f],
+        ),
+    ] {
+        let sql = format!("select {of}, system$typeof({of}) from c order by n");
+        let want = want.map(|v| format!("{v}|UUID[SB16]")).join("/");
+        assert_eq!(s.shown(&sql), want, "{of}");
+    }
+    let bad = invalid("abc");
+    s.all(&[
+        ("select coalesce(id, 'abc') from c where n = 2", &bad),
+        ("select id from c union all select 'abc'", &bad),
+        (
+            "select id from c union all select s from c order by 1",
+            &format!("{LOWER}/{LOWER}/{a}/{f}/NULL/NULL"),
+        ),
+        (
+            "select s from c union select id from c order by 1",
+            &format!("{LOWER}/{a}/{f}/NULL"),
+        ),
+        (
+            "select s from c intersect select id from c order by 1",
+            &format!("{LOWER}/NULL"),
+        ),
+        ("select s from c except select id from c", f),
+        (
+            "create table u as select s x from c union all select id from c",
+            "Table U successfully created.",
+        ),
+        ("select distinct system$typeof(x) from u", "UUID[SB16]"),
+    ]);
+}
+
 #[test]
 fn casts_from_and_to_text() {
     let s = Session::new();
@@ -325,6 +396,8 @@ fn what_is_not_checked_is_refused() {
     for sql in [
         "select hash(id) from t",
         "select hash(uuidv7())",
+        "select iff(true, id, 5) from t",
+        "select nullif(s, id) from t",
         "select hash(to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))",
         "select hash(id::variant) from t",
         "select hash_agg(id::variant) from t",
@@ -339,11 +412,7 @@ fn what_is_not_checked_is_refused() {
         "select greatest(id, id::variant) from t",
         "select nvl(id, id::variant) from t",
         "select hash_agg(id) from t",
-        "select iff(true, id, s) from t",
-        "select coalesce(id, s) from t",
-        "select greatest(id, id) from t",
         "select rank() over (order by id) from t",
-        "select id from t union all select s from t",
         "select id + 1 from t",
         "select -id from t",
         "select any_value(id) from t",

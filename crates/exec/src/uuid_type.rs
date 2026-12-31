@@ -24,7 +24,7 @@ use arrow::array::{
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
+use datafusion::common::{Column, DFSchema, JoinType, NullEquality, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, InSubquery, Like, ScalarFunction};
 use datafusion::logical_expr::planner::{
@@ -437,6 +437,68 @@ fn as_texts(args: &mut [Expr], at: &[usize], schema: &DFSchema) -> bool {
     changed
 }
 
+/// Reads the texts among `values`, which are results of one conditional, as `UUID`s when
+/// another of them is one: Snowflake's result is then a `UUID` (recorded 2026-12-31,
+/// #1447). Nothing changes beside another type, which [`check`] refuses.
+fn read_beside(mut values: Vec<&mut Expr>, schema: &DFSchema) -> Result<bool> {
+    let mut types = Vec::with_capacity(values.len());
+    for value in &values {
+        // A chain of `||` is a text, and its type takes long to find.
+        types.push(if concat::is_chain(value) {
+            DataType::Utf8
+        } else {
+            value.type_of(schema)?
+        });
+    }
+    let taken = |ty: &DataType| is_uuid(ty) || is_text(ty) || ty.is_null();
+    if !types.iter().any(is_uuid) || !types.iter().all(taken) {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for (value, ty) in values.iter_mut().zip(&types) {
+        if is_text(ty) {
+            **value = call(CAST, std::mem::take(*value));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// The arguments of the conditional `name` that it may return, read by [`read_beside`].
+fn conditional_texts(name: &str, args: &mut [Expr], schema: &DFSchema) -> Result<()> {
+    let skip = match name {
+        "coalesce"
+        | "nvl"
+        | "ifnull"
+        | "greatest"
+        | "least"
+        | "greatest_ignore_nulls"
+        | "least_ignore_nulls" => 0,
+        "iff" | "nvl2" => 1,
+        // `NULLIF` returns its first argument, so only the second is read for it.
+        "nullif"
+            if args
+                .first()
+                .is_some_and(|a| a.type_of(schema).is_ok_and(|ty| is_uuid(&ty))) =>
+        {
+            0
+        }
+        crate::branches::CASE => {
+            if let Some(Expr::Case(case)) = args.first_mut() {
+                let thens = case
+                    .when_then_expr
+                    .iter_mut()
+                    .map(|(_, then)| then.as_mut());
+                read_beside(thens.chain(case.else_expr.as_deref_mut()).collect(), schema)?;
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    read_beside(args.iter_mut().skip(skip).collect(), schema)?;
+    Ok(())
+}
+
 impl Planner {
     fn apart(&self, args: &mut [Expr]) -> Result<()> {
         apart::apart(args, self.copies.load(Ordering::Relaxed))
@@ -455,6 +517,7 @@ impl ExprPlanner for Planner {
         if let Some(at) = text_arguments(expr.func.name()) {
             as_texts(&mut expr.args, at, schema);
         }
+        conditional_texts(expr.func.name(), &mut expr.args, schema)?;
         let name = expr.func.name();
         let is_one = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_uuid(&ty));
         if let ("date_part", [part, value]) = (name, expr.args.as_slice())
@@ -718,7 +781,12 @@ fn like_texts(like: &mut Like, schema: &DFSchema) -> bool {
 }
 
 /// Functions that give one of their arguments back, or only ask for NULL.
-const PASS: [&str; 14] = [
+const PASS: [&str; 19] = [
+    "greatest",
+    "least",
+    "greatest_ignore_nulls",
+    "least_ignore_nulls",
+    "nvl2",
     CAST,
     TO,
     TRY_TO,
@@ -782,6 +850,35 @@ const fn compares(op: Operator) -> bool {
     )
 }
 
+/// Refuses a function of [`PASS`] that may return one of several values, of which some are
+/// `UUID`s and others not.
+fn pass(f: &ScalarFunction, schema: &DFSchema) -> Result<()> {
+    let types = f
+        .args
+        .iter()
+        .map(|a| a.type_of(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let one = types.iter().all(|ty| is_uuid(ty) || ty.is_null());
+    // The others have arguments that are no values.
+    let mixes = matches!(
+        f.func.name(),
+        "coalesce"
+            | "nvl"
+            | "nullif"
+            | "greatest"
+            | "least"
+            | "greatest_ignore_nulls"
+            | "least_ignore_nulls"
+    );
+    if mixes && types.iter().any(is_uuid) && !one {
+        return Err(refused(format!(
+            "{} of a UUID and another type",
+            f.func.name()
+        )));
+    }
+    Ok(())
+}
+
 /// Fails if an expression of `expr` uses a `UUID` in a way that isn't known to
 /// give Snowflake's answer.
 fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
@@ -812,22 +909,7 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
                     .fields()
                     .iter()
                     .all(|f| is_uuid(f.data_type())) => {}
-            Expr::ScalarFunction(f) if PASS.contains(&f.func.name()) => {
-                let types = f
-                    .args
-                    .iter()
-                    .map(|a| a.type_of(schema))
-                    .collect::<Result<Vec<_>>>()?;
-                let one = types.iter().all(|ty| is_uuid(ty) || ty.is_null());
-                // The others have arguments that are no values.
-                let mixes = matches!(f.func.name(), "coalesce" | "nvl" | "nullif");
-                if mixes && types.iter().any(is_uuid) && !one {
-                    return Err(refused(format!(
-                        "{} of a UUID and another type",
-                        f.func.name()
-                    )));
-                }
-            }
+            Expr::ScalarFunction(f) if PASS.contains(&f.func.name()) => pass(f, schema)?,
             Expr::Case(case) => {
                 let mut branches = case.when_then_expr.iter().map(|(_, then)| then.as_ref());
                 let mut types = branches
@@ -952,10 +1034,29 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         return Ok(plan);
     }
     let plan = plan.transform_up_with_subqueries(|node| {
-        let schema = input_schema(&node)?;
+        let mut schema = input_schema(&node)?;
         let mut node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema)))?;
         if let LogicalPlan::Values(values) = &mut node.data {
             node.transformed |= listed(&mut values.values);
+        }
+        match &mut node.data {
+            LogicalPlan::Union(union) => {
+                node.transformed |= inputs_beside(&mut union.inputs)?;
+            }
+            // An `EXCEPT` and an `INTERSECT` are joins that take a NULL for a NULL.
+            LogicalPlan::Join(join)
+                if matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                    && join.null_equality == NullEquality::NullEqualsNull =>
+            {
+                let mut inputs = [Arc::clone(&join.left), Arc::clone(&join.right)];
+                if inputs_beside(&mut inputs)? {
+                    [join.left, join.right] = inputs;
+                    node.transformed = true;
+                    // Its keys are read by the columns as they are now.
+                    schema = input_schema(&node.data)?;
+                }
+            }
+            _ => {}
         }
         match &node.data {
             LogicalPlan::Union(union) => {
@@ -995,6 +1096,41 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         }
     })?;
     Ok(plan.data)
+}
+
+/// Reads the text columns of the inputs of a set operation as `UUID`s where another input
+/// has them (recorded 2026-12-31, #1447). Whether it changed.
+fn inputs_beside(inputs: &mut [Arc<LogicalPlan>]) -> Result<bool> {
+    let columns = inputs.first().map_or(0, |i| i.schema().fields().len());
+    let mut read = vec![false; columns];
+    for (at, read) in read.iter_mut().enumerate() {
+        let types = inputs.iter().map(|i| i.schema().field(at).data_type());
+        let types: Vec<&DataType> = types.filter(|ty| !ty.is_null()).collect();
+        let taken = |ty: &&DataType| is_uuid(ty) || is_text(ty);
+        *read = types.iter().any(|ty| is_uuid(ty))
+            && types.iter().any(|ty| is_text(ty))
+            && types.iter().all(taken);
+    }
+    if !read.contains(&true) {
+        return Ok(false);
+    }
+    for input in inputs {
+        let schema = Arc::clone(input.schema());
+        let exprs = schema.iter().enumerate().map(|(at, (qualifier, field))| {
+            let column = Expr::Column(Column::from((qualifier, field)));
+            if read[at] && is_text(field.data_type()) {
+                call(CAST, column).alias_qualified(qualifier.cloned(), field.name())
+            } else {
+                column
+            }
+        });
+        let exprs: Vec<Expr> = exprs.collect();
+        let plan = LogicalPlanBuilder::from(input.as_ref().clone())
+            .project(exprs)?
+            .build()?;
+        *input = Arc::new(plan);
+    }
+    Ok(true)
 }
 
 /// The values of `from` as a column of `UUID`s stores them.
