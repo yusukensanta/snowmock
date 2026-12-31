@@ -742,3 +742,64 @@ fn what_cant_be_a_streams_source() {
         run(&svc, &token, &format!("create stream ok{i} on {on}"));
     }
 }
+
+/// A query of a stream says that snowmock can't read it, not that it isn't there
+/// (#1562).
+#[test]
+fn a_query_of_a_stream_says_that_it_cant_be_read() {
+    let (svc, token) = session();
+    for sql in [
+        "create table src (a int)",
+        "create stream s on table src",
+        "create table t (a int)",
+        "create view w as select * from src",
+        // Taken, as other queries that only snowmock can't plan.
+        "create view v as select * from s",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let error = |sql: &str| svc.execute(&token, sql).map(|_| ()).unwrap_err().error;
+    for sql in [
+        "select * from s",
+        "select count(*) from d.public.s",
+        "select * from t join s on t.a = s.a",
+        "with c as (select * from s) select * from c",
+        "select (select max(a) from s)",
+        "select * from w, s",
+        "select * from v",
+        "insert into t select a from s",
+        "create table t2 as select * from s",
+        "merge into t using s on t.a = s.a when not matched then insert values (s.a)",
+        "update t set a = s.a from s",
+        "delete from t using s where t.a = s.a",
+    ] {
+        let found = error(sql);
+        assert_eq!(found.code, "SNOWMOCK-0001", "{sql}: {found}");
+        assert!(
+            found
+                .message
+                .contains("snowmock keeps the definition of stream D.PUBLIC.S and can't read it"),
+            "{sql}: {found}"
+        );
+    }
+    // What is no stream, and what a stream is no table for, is as before.
+    for sql in [
+        "select * from nosuch",
+        "select * from w, nosuch",
+        "insert into s values (1)",
+        "truncate table s",
+        "delete from s",
+    ] {
+        assert_eq!(error(sql).code, "002003", "{sql}");
+    }
+    // A function over a stream is created, as a view is, and fails when called.
+    run(&svc, &token, "create function f() returns int as 'select max(a) from s'");
+    assert_eq!(error("select f()").code, "SNOWMOCK-0001");
+    // No handler of a script catches it, as with the rest that snowmock can't do.
+    let script = "execute immediate $$ begin select * from s; return 'ok'; \
+                  exception when other then return 'caught'; end $$";
+    assert_eq!(error(script).code, "SNOWMOCK-0001");
+    // A table of the stream's name is read.
+    run(&svc, &token, "create table s (a int)");
+    run(&svc, &token, "select * from s");
+}
