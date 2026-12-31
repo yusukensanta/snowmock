@@ -56,3 +56,40 @@ duplicate column name 'A'
 > CREATE OR REPLACE VIEW ~v2 AS SELECT *, a FROM (SELECT * FROM ~base UNION ALL SELECT * FROM ~base)
 ERR 2025 42S21 SQL compilation error:
 duplicate column name 'A'
+
+> with u as (select 1 a) select *, a from u, lateral split_to_table('x,y', ',') order by index
+[{"A":1,"A":1,"INDEX":1,"SEQ":1,"VALUE":"x"},{"A":1,"A":1,"INDEX":2,"SEQ":1,"VALUE":"y"}]
+
+> with u as (select 1 a) select *, a from u, lateral (select u.a * 2 b) x
+[{"A":1,"A":1,"B":2}]
+
+> with u as (select 1 a) select *, a from (select 1 b) s, lateral (select s.b * 2 c), u
+[{"A":1,"A":1,"B":1,"C":2}]
+
+> with u as (select 1 a) select *, a from table(generator(rowcount => 2)), u
+[{"A":1,"A":1},{"A":1,"A":1}]
+
+> with u as (select 1 a) select *, a from u, lateral flatten(input => [], outer => true) f(p, q)
+[{"A":1,"A":1,"INDEX":null,"P":1,"PATH":"","Q":null,"THIS":"[]","VALUE":null}]
+
+> with u as (select 1 a) select *, a from table(flatten(input => [], outer => true)) f, u
+[{"A":1,"A":1,"INDEX":null,"KEY":null,"PATH":"","SEQ":1,"THIS":"[]","VALUE":null}]
+
+> with u as (select 1 a) select *, seq from table(flatten(input => [], outer => true)) f, u
+[{"A":1,"INDEX":null,"KEY":null,"PATH":"","SEQ":1,"SEQ":1,"THIS":"[]","VALUE":null}]
+
+> with u as (select 1 a) select *, a from u, lateral (select u.a a) x
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'A'
+
+> with u as (select 1 a) select x.*, a from u, lateral (select u.a * 2 a) x
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'A'
+> CREATE OR REPLACE VIEW ~v3 AS SELECT *, a FROM ~base, LATERAL (SELECT ~base.a * 2 d) x
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
+
+> CREATE OR REPLACE VIEW ~v4 AS SELECT *, value FROM ~base, LATERAL split_to_table('a', ',')
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'VALUE'
+

@@ -2965,10 +2965,7 @@ impl QualifyWildcards<'_> {
     fn derived_source(&self, factor: &TableFactor) -> Option<(Option<String>, Vec<String>)> {
         match factor {
             TableFactor::Derived {
-                lateral: false,
-                subquery,
-                alias,
-                ..
+                subquery, alias, ..
             } => {
                 let named = |name: &ObjectName| self.named_columns(name, &[]);
                 let columns =
@@ -3006,6 +3003,10 @@ impl QualifyWildcards<'_> {
     /// A source as one of several: a subquery or CTE by its name, a table by
     /// its alias or else its full name.
     fn source(&self, factor: &TableFactor) -> Option<Qualified> {
+        // A `GENERATOR` has rows and no columns.
+        if crate::aggregates::is_generator(factor) {
+            return Some((Vec::new(), Vec::new()));
+        }
         if let Some((name, columns)) = self.derived_source(factor) {
             return Some((name.into_iter().collect(), columns));
         }
