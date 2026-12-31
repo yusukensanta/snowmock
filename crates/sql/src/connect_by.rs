@@ -26,6 +26,7 @@ mod items;
 mod join;
 mod join_names;
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use crate::walk::VisitMut;
@@ -39,6 +40,7 @@ use sqlparser::ast::{
 };
 
 use crate::aliases::{Kind, is_aggregate};
+use crate::ambiguous::date_part;
 use crate::limits;
 use crate::query::{call, canon_ident};
 use crate::source::{OnDemand, computed_name};
@@ -102,16 +104,8 @@ fn without_root(item: &mut SelectItem) {
     while let Expr::Nested(inner) = column {
         column = inner;
     }
-    // `CURRENT_USER` and its like parse as names, and are no columns.
-    let called = |id: &Ident| {
-        id.quote_style.is_none()
-            && matches!(
-                canonical(id).as_str(),
-                "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER"
-            )
-    };
     match column {
-        Expr::Identifier(id) if !called(id) => *expr = column.clone(),
+        Expr::Identifier(id) if !is_niladic(id) => *expr = column.clone(),
         Expr::CompoundIdentifier(_) => *expr = column.clone(),
         _ => {}
     }
@@ -1461,15 +1455,152 @@ fn check_unqualified(expr: &Expr) -> SfResult<()> {
     found.map_or(Ok(()), |name| Err(invalid(&name)))
 }
 
-/// Snowflake's `ORDER BY` after `CONNECT BY` reads the result only (recorded
-/// 2026-12-26 and 2026-12-28). Returns whether it has to sort a query around
-/// the hierarchy, to read no other column.
-fn check_order(query: &Query, items: &[SelectItem]) -> SfResult<bool> {
+/// The columns that `WHERE` and `CONNECT BY` read by name, outside subqueries.
+/// Those of `START WITH` alone aren't among them.
+struct Read<'a> {
+    table: &'a str,
+    depth: usize,
+    names: Vec<String>,
+    /// The `DAY` of `DATEADD(DAY, …)` and its like, which are no columns.
+    date_parts: BTreeSet<*const Expr>,
+}
+
+impl sqlparser::ast::Visitor for Read<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(function) = expr {
+            // `TIME_SLICE(x, 1, DAY)` too, which `date_part` leaves to the
+            // check for names that repeat.
+            let part = date_part(function).or_else(|| slice_part(function));
+            self.date_parts.extend(part.map(std::ptr::from_ref));
+        }
+        if self.depth == 0
+            && !self.date_parts.contains(&std::ptr::from_ref(expr))
+            && let Some(id) = own_column(expr, self.table)
+            && !is_niladic(&id)
+        {
+            self.names.push(canonical(&id));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The argument of `TIME_SLICE` that names a part of a date.
+fn slice_part(function: &Function) -> Option<&Expr> {
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    match list.args.get(2)? {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(part))
+            if canonical_name(function) == "TIME_SLICE" =>
+        {
+            Some(part)
+        }
+        _ => None,
+    }
+}
+
+/// `CURRENT_USER` and its like, which parse as names and are no columns.
+fn is_niladic(id: &Ident) -> bool {
+    id.quote_style.is_none()
+        && matches!(
+            canonical(id).as_str(),
+            "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "CURRENT_USER"
+        )
+}
+
+fn read_by_conditions(select: &Select, table: &str) -> Vec<String> {
+    let mut read = Read {
+        table,
+        depth: 0,
+        names: Vec::new(),
+        date_parts: BTreeSet::new(),
+    };
+    let connect = select.connect_by.iter().filter_map(|clause| match clause {
+        ConnectByKind::ConnectBy { relationships, .. } => Some(relationships),
+        ConnectByKind::StartWith { .. } => None,
+    });
+    for condition in connect.flatten().chain(&select.selection) {
+        let _ = crate::walk::Visit::visit(condition, &mut read);
+    }
+    read.names
+}
+
+/// What `ORDER BY` can read beside the result: nothing over a join, beside
+/// `DISTINCT` or beside an aggregate.
+fn orderable(select: &Select, table: &str, joined: bool) -> Vec<String> {
+    let aggregated = select.projection.iter().any(|i| functions(i).aggregate);
+    if joined || aggregated || select.distinct.is_some() {
+        return Vec::new();
+    }
+    read_by_conditions(select, table)
+}
+
+/// The names in `expr` without a table's before them.
+fn plain_names(expr: &Expr) -> Vec<String> {
+    let mut expr = expr.clone();
+    let mut names = Vec::new();
+    let _ = crate::walk::visit_expressions_mut(&mut expr, |e| {
+        if let Expr::Identifier(id) = e {
+            names.push(canonical(id));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    names
+}
+
+/// The names that the one `*` of `items` leaves out. With two, one can give what
+/// the other leaves out, so none count.
+fn excluded_names(items: &[SelectItem]) -> Vec<String> {
+    let mut wildcards = items.iter().filter_map(|item| match item {
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => Some(options),
+        _ => None,
+    });
+    let (Some(one), None) = (wildcards.next(), wildcards.next()) else {
+        return Vec::new();
+    };
+    let names = match &one.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => std::slice::from_ref(name),
+        Some(ExcludeSelectItem::Multiple(names)) => names,
+        None => &[],
+    };
+    names
+        .iter()
+        .filter_map(|name| {
+            name.0
+                .last()
+                .and_then(ObjectNamePart::as_ident)
+                .map(canonical)
+        })
+        .collect()
+}
+
+/// Snowflake's `ORDER BY` after `CONNECT BY` reads the result, and the columns
+/// in `read`, which its conditions read (recorded 2026-12-26, 2026-12-28 and
+/// 2026-12-31). Returns `None` where the hierarchy's own `ORDER BY` does that,
+/// and otherwise the columns that a query around the hierarchy sorts by and
+/// leaves out of its result.
+fn check_order(
+    query: &Query,
+    items: &[SelectItem],
+    read: &[String],
+) -> SfResult<Option<Vec<String>>> {
     let Some(order_by) = &query.order_by else {
-        return Ok(false);
+        return Ok(None);
     };
     let OrderByKind::Expressions(exprs) = &order_by.kind else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut wildcard = false;
     let mut excluded = false;
@@ -1479,19 +1610,37 @@ fn check_order(query: &Query, items: &[SelectItem]) -> SfResult<bool> {
             excluded |= options.opt_exclude.is_some();
         }
     }
+    let left_out = excluded_names(items);
+    let listed = |name: &str| items.iter().filter_map(name_of).any(|n| n == name);
+    let carried = |name: &str| {
+        !listed(name)
+            && name != LEVEL
+            && (!wildcard || left_out.iter().any(|n| n == name))
+            && read.iter().any(|n| n == name)
+    };
     let mut around = false;
+    let mut hidden: Vec<String> = Vec::new();
+    let mut hide = |name: String| {
+        if !hidden.contains(&name) {
+            hidden.push(name);
+        }
+    };
     for order in exprs {
         match &order.expr {
             Expr::Value(v) if matches!(v.value, Value::Number(..)) => {}
             Expr::Identifier(id) => {
                 let name = canonical(id);
-                let listed = items.iter().filter_map(name_of).any(|n| n == name);
-                if !listed && !wildcard {
+                if carried(&name) {
+                    around = true;
+                    hide(name);
+                    continue;
+                }
+                if !listed(&name) && !wildcard {
                     return Err(invalid(&name));
                 }
                 // The hierarchy's level and what a wildcard excludes aren't
                 // in the result.
-                around |= !listed && (excluded || name == LEVEL);
+                around |= !listed(&name) && (excluded || name == LEVEL);
             }
             expr => {
                 check_unqualified(expr)?;
@@ -1508,14 +1657,19 @@ fn check_order(query: &Query, items: &[SelectItem]) -> SfResult<bool> {
                     ));
                 }
                 around = true;
+                plain_names(expr)
+                    .into_iter()
+                    .filter(|name| carried(name))
+                    .for_each(&mut hide);
             }
         }
     }
-    Ok(around)
+    Ok(around.then_some(hidden))
 }
 
-/// `SELECT * FROM (select)`, whose `ORDER BY` reads the columns of `select`.
-fn around(select: Select) -> SfResult<Select> {
+/// `SELECT * FROM (select)`, whose `ORDER BY` reads the columns of `select`,
+/// and those in `hidden` of `table`, which the result doesn't have.
+fn around(mut select: Select, table: &str, hidden: &[String]) -> SfResult<Select> {
     let mut statements = limits::parse("SELECT * FROM (SELECT 1) AS r")?;
     let Some(Statement::Query(query)) = statements.pop() else {
         return Err(SfError::internal("no SELECT"));
@@ -1529,9 +1683,21 @@ fn around(select: Select) -> SfResult<Select> {
     else {
         return Err(SfError::internal("no subquery"));
     };
+    select
+        .projection
+        .extend(hidden.iter().map(|name| SelectItem::ExprWithAlias {
+            expr: column(table, name),
+            alias: quoted(name),
+        }));
     *subquery.body = SetExpr::Select(Box::new(select));
     if let Some(alias) = alias {
         alias.name = quoted(RESULT);
+    }
+    if !hidden.is_empty()
+        && let Some(SelectItem::Wildcard(options)) = outer.projection.first_mut()
+    {
+        let names = hidden.iter().map(|n| ObjectName::from(vec![quoted(n)]));
+        options.opt_exclude = Some(ExcludeSelectItem::Multiple(names.collect()));
     }
     Ok(*outer)
 }
@@ -1853,7 +2019,8 @@ fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()
             item(listed, text, &table.alias, joined, &mut carried)
         })
         .collect::<SfResult<Vec<_>>>()?;
-    let sorted_around = check_order(query, &items)?;
+    let read = orderable(&select, &table.alias, joined);
+    let sorted_around = check_order(query, &items, &read)?;
     let level_in_where = level_of_the_list(&select, &items, joined)?;
     exclude(&mut items, &carried);
 
@@ -1881,8 +2048,8 @@ fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()
     let mut ctes = vec![read_once(&source_name, factor)?];
     ctes.extend(subqueries);
     ctes.push(cte(name, recursion));
-    if sorted_around {
-        body = Box::new(around(*body)?);
+    if let Some(hidden) = sorted_around {
+        body = Box::new(around(*body, &table.alias, &hidden)?);
     }
     *query.body = SetExpr::Select(body);
     add_ctes(query, ctes);
