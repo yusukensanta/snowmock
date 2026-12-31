@@ -298,16 +298,22 @@ impl Transaction {
         // No table changes while its list is worked out and put back.
         let _writes = Writes::hold()?;
         let mut kept = Vec::new();
-        // With the log in one step: a server that starts takes what is still
-        // marked there for rows that the tables have.
-        let done = store.atomically(&mut || {
-            kept.clear();
-            let undone = Self::undo(store, &changes, false, &mut kept)?;
-            match mark.filter(|_| logged) {
-                Some(mark) => store.settle_added(mark, &undone),
-                None => Ok(()),
-            }
-        });
+        // Without a change in the store it isn't written: it would have to wait
+        // for another server that writes.
+        let done = if changes.values().all(|change| change.temporary) {
+            Ok(())
+        } else {
+            // With the log in one step: a server that starts takes what is
+            // still marked there for rows that the tables have.
+            store.atomically(&mut || {
+                kept.clear();
+                let undone = Self::undo(store, &changes, false, &mut kept)?;
+                match mark.filter(|_| logged) {
+                    Some(mark) => store.settle_added(mark, &undone),
+                    None => Ok(()),
+                }
+            })
+        };
         if done.is_err() && store.keeps_all_or_nothing() {
             // Nothing was undone: the transaction is still open.
             *self.changes.lock().map_err(|_| poisoned())? = Some(changes);

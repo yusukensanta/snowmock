@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS stream_offsets (
 );
 CREATE INDEX IF NOT EXISTS stream_offsets_of ON stream_offsets (source, position);
 CREATE INDEX IF NOT EXISTS tables_made ON tables (created_on);
+CREATE INDEX IF NOT EXISTS dropped_tables_made ON dropped_tables (created_on);
 CREATE TRIGGER IF NOT EXISTS stream_unlogged_rows AFTER INSERT ON partitions BEGIN
     UPDATE stream_sources SET unlogged = unlogged + 1
         WHERE database = NEW.database AND schema = NEW.schema AND tbl = NEW.tbl;
@@ -130,7 +131,8 @@ impl Count {
 ///
 /// It knows its table by the time that was made, as a transaction does: another
 /// session or another server can rename the table, or put another one in its
-/// place.
+/// place. An entry whose table was made at the same moment as another one is
+/// written at once instead, where its source follows the table.
 #[derive(Debug, Clone)]
 pub(super) struct Held {
     mark: u32,
@@ -216,12 +218,25 @@ pub(super) fn log(
             return Ok(Vec::new());
         };
         let (database, schema, name) = table;
-        let made = conn
+        let (made, tables_made): (i64, i64) = conn
             .prepare_cached(
-                "SELECT created_on FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
+                "SELECT t.created_on, \
+                     (SELECT count(*) FROM tables WHERE created_on = t.created_on) \
+                     + (SELECT count(*) FROM dropped_tables WHERE created_on = t.created_on) \
+                 FROM tables t WHERE t.database = ?1 AND t.schema = ?2 AND t.name = ?3",
             )
-            .and_then(|mut stmt| stmt.query_row([database, schema, name], |r| r.get(0)))
+            .and_then(|mut stmt| {
+                stmt.query_row([database, schema, name], |r| Ok((r.get(0)?, r.get(1)?)))
+            })
             .map_err(|e| sql_err(&e))?;
+        if tables_made > 1 {
+            let open = server.mark_to_write(conn, mark)?;
+            let source = make_source(conn, (database, schema, name))?;
+            for part in added.among(parts) {
+                enter(conn, source, part, Some(open))?;
+            }
+            return Ok(Vec::new());
+        }
         let table = [database, schema, name].map(String::from);
         let held = added.among(parts).map(|part| Held {
             mark,

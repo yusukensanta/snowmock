@@ -458,8 +458,13 @@ fn a_cancelled_rollback_leaves_the_transaction_open() {
                     run(&service, &token, "insert into p values (1)");
                 }
                 let case = format!("{catalog:?}")[..6].to_string() + end;
-                let error = cancelled(&service, &token, "rollback", false).unwrap_err();
-                assert_eq!(error.error.code, "000604", "{case}");
+                // The last one was undone in part: its first word was taken for none.
+                for form in ["rollback", "/* a */ -- b\n rollback work", "; rollback"] {
+                    let Err(error) = cancelled(&service, &token, form, false) else {
+                        panic!("{case}: {form} was not cancelled");
+                    };
+                    assert_eq!(error.error.code, "000604", "{case} {form}");
+                }
                 let count = |table: &str| {
                     let sql = format!("select id from {table}");
                     run(&service, &token, &sql).rows.len()
