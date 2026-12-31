@@ -12,3 +12,25 @@
 
 > with c as (select 1 a), e as (select * from c) select * from (with c as (select 9 z) select *, a from e)
 [{"A":1,"A":1}]
+
+> CREATE OR REPLACE TABLE ~base AS SELECT * FROM VALUES (1,10),(2,20) v(a,b)
+ok
+
+> with c as (select * from ~base), e as (select * from c) select *, a from e order by 1
+[{"A":1,"A":1,"B":10},{"A":2,"A":2,"B":20}]
+
+> with c as (select * from ~base) select *, b from (select * from c) order by 1
+[{"A":1,"B":10,"B":10},{"A":2,"B":20,"B":20}]
+
+> with c as (select *, a from ~base), e as (select * from c) select *, b from e order by 1
+[{"A":1,"A":1,"B":10,"B":10},{"A":2,"A":2,"B":20,"B":20}]
+
+> with c(x, y) as (select * from ~base), e as (select * from c) select *, x from e order by 1
+[{"X":1,"X":1,"Y":10},{"X":2,"X":2,"Y":20}]
+
+> with c as (select * from ~base t(p, q)), e as (select * from c) select *, p from e order by 1
+[{"P":1,"P":1,"Q":10},{"P":2,"P":2,"Q":20}]
+
+> CREATE OR REPLACE VIEW ~v AS WITH c AS (SELECT * FROM ~base), e AS (SELECT * FROM c) SELECT *, a FROM e
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'A'
