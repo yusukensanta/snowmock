@@ -306,9 +306,11 @@ fn invalid_identifier(name: &str, span: Span) -> SfError {
     )
 }
 
+const AMBIGUOUS: &str = "002028";
+
 fn ambiguous(name: &str) -> SfError {
     SfError::new(
-        "002028",
+        AMBIGUOUS,
         "42601",
         format!("SQL compilation error:\nambiguous column name '{name}'"),
     )
@@ -722,8 +724,35 @@ struct Resolver<'a> {
     found: Vec<StagedRead>,
     /// Whether the query names places only as a quoted `"$n"`. Such a name
     /// takes a place where that gives an answer, and is otherwise left to the
-    /// engine: no statement fails here for it.
+    /// engine: no statement fails here for it, but one where several sources
+    /// can have the name (#743, recorded 2026-12-31).
     lenient: bool,
+}
+
+/// The listed columns that the `*` and `t.*` of `select` show.
+fn starred(select: &Select, sources: &[Source]) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in &select.projection {
+        let of = match item {
+            SelectItem::Wildcard(_) => None,
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(of), _) => {
+                match of.0.last().and_then(ObjectNamePart::as_ident) {
+                    Some(of) => Some(of),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        for source in sources
+            .iter()
+            .filter(|s| of.is_none_or(|of| s.is(&of.value)))
+        {
+            if let Columns::Known(columns) = &source.columns {
+                names.extend(columns.iter().cloned());
+            }
+        }
+    }
+    names
 }
 
 /// The items of a `FROM` in the order the visitor meets them.
@@ -1479,7 +1508,7 @@ impl Resolver<'_> {
             return Ok(());
         }
         let found = match self.column(qualifier, name, key) {
-            Err(_) if self.lenient => return Ok(()),
+            Err(e) if self.lenient && e.code != AMBIGUOUS => return Ok(()),
             found => found?,
         };
         if let Some(mut ids) = found {
@@ -1701,13 +1730,21 @@ impl VisitorMut for Resolver<'_> {
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<SfError> {
         if matches!(self.bodies.last(), Some(Body::Select(body)) if std::ptr::eq(*body, select)) {
+            let lenient = self.lenient;
             if let Some(frame) = self.frames.last_mut() {
                 let names = select.projection.iter().filter_map(|item| match item {
                     SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
                     SelectItem::UnnamedExpr(expr) => column_ref(expr).map(|id| id.value.clone()),
                     _ => None,
                 });
-                frame.results = Some(names.collect());
+                let mut names: Vec<String> = names.collect();
+                // A column that a `*` brings in is one of the result too: `ORDER BY "$1"`
+                // reads it, where several sources would be ambiguous (recorded
+                // 2026-12-31). An unquoted `$n` is left as it was.
+                if lenient {
+                    names.extend(starred(select, &frame.sources));
+                }
+                frame.results = Some(names);
             }
         } else {
             self.frames.pop();
@@ -1810,7 +1847,7 @@ impl SqlQuery {
         let lenient = resolver.lenient;
         if let ControlFlow::Break(e) = VisitMut::visit(&mut *out.query, &mut resolver) {
             // What the resolver can't read, such as a `PIVOT`, runs as it did.
-            if lenient {
+            if lenient && e.code != AMBIGUOUS {
                 return Ok((self.clone(), Vec::new()));
             }
             return Err(e);
