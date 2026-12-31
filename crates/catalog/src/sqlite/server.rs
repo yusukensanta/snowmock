@@ -7,8 +7,9 @@
 //! system lets go of it when the process ends, however it ends.
 //!
 //! The files are made, and those of others taken away, only by who has
-//! `SQLite`'s write lock, so no two servers do that at once. A server that ends
-//! takes its own away without it, while it still has the file's lock.
+//! `SQLite`'s write lock, so no two servers do that at once. The file of a server
+//! that has ended stays, without a lock, until the next start. Only a store that
+//! is dropped, as in a test, takes its own away, while it still has the lock.
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -74,7 +75,7 @@ impl Server {
         }
         take_write_lock(conn)?;
         let (number, file) = match &self.database {
-            Some(database) => show(database),
+            Some(database) => show(database, File::try_lock),
             None => (draw(), None),
         };
         *shown = Some((number, file));
@@ -118,8 +119,9 @@ pub(super) fn number_of(mark: i64) -> u32 {
     u32::try_from(mark >> 32).unwrap_or_default()
 }
 
-/// Makes a file with a number that no other server has, and locks it.
-fn show(database: &Path) -> (u32, Option<File>) {
+/// Makes a file with a number that no other server has, and locks it with
+/// `lock`.
+fn show(database: &Path, lock: impl Fn(&File) -> Result<(), TryLockError>) -> (u32, Option<File>) {
     let without = "a second server on this data directory takes the open transactions of \
                    this one for those of a stopped one, so streams can have wrong rows";
     loop {
@@ -128,7 +130,7 @@ fn show(database: &Path) -> (u32, Option<File>) {
         let mut options = OpenOptions::new();
         // Also to read: on some network file systems only that can be locked.
         match options.read(true).write(true).create_new(true).open(&path) {
-            Ok(file) => match file.try_lock() {
+            Ok(file) => match lock(&file) {
                 Ok(()) => return (number, Some(file)),
                 // Nobody else can have it, so this is no lock to rely on either.
                 Err(e) => {
@@ -220,6 +222,27 @@ mod tests {
         assert_eq!(server.mark(1).unwrap(), Some(mark));
         assert_eq!(server.mark_to_write(&conn, 2).unwrap(), mark + 1);
         assert_eq!(server.running(&[number_of(mark)].into()), BTreeSet::new());
+    }
+
+    /// A file that can't be locked is taken away, and no other is tried.
+    #[test]
+    fn a_file_system_without_locks_leaves_no_file() {
+        let directory = format!("snowmock-server-unlocked-{}", std::process::id());
+        let directory = std::env::temp_dir().join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let tried = std::cell::Cell::new(0);
+        let refuse = |error: fn() -> TryLockError| {
+            show(&directory.join("db"), |_| {
+                tried.set(tried.get() + 1);
+                Err(error())
+            })
+        };
+        assert!(refuse(|| TryLockError::WouldBlock).1.is_none());
+        let unsupported = || TryLockError::Error(ErrorKind::Unsupported.into());
+        assert!(refuse(unsupported).1.is_none());
+        assert_eq!(tried.get(), 2);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// Only names that a server writes are its files.

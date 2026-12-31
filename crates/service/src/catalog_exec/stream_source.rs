@@ -1,7 +1,7 @@
 //! The source of a new stream has to exist, and be one that can have a stream
 //! (recorded on Snowflake 2026-12-31, #1560 and #1570).
 
-use snowmock_catalog::{CreateMode, ObjectKey, does_not_exist};
+use snowmock_catalog::{CreateMode, ObjectKey, TableKind, does_not_exist};
 use snowmock_core::{SfError, SfResult};
 
 use super::{CatalogExec, found_type};
@@ -19,6 +19,34 @@ const AS_TABLE: [&str; 6] = [
 ];
 
 impl CatalogExec<'_> {
+    /// Gives a stream that was just made its offset (ADR 0020), if it is an
+    /// append-only one on a table. The others can't be read, and neither can
+    /// one on a temporary table, one with `AT` or `BEFORE`, or one that shows
+    /// the initial rows.
+    pub(super) fn start_stream(&self, stream: &ObjectKey) -> SfResult<()> {
+        let Some(object) = self.store.object(stream)? else {
+            return Ok(());
+        };
+        let source = object
+            .definition
+            .as_deref()
+            .map(snowmock_sql::stream_source);
+        let Some(Ok(source)) = source else {
+            return Ok(());
+        };
+        if source.kind != "table" || !source.append_only || source.initial_rows {
+            return Ok(());
+        }
+        let (database, schema, name) = self.resolve_table(&source.name, "CREATE STREAM")?;
+        match self.store.table(&database, &schema, &name)? {
+            Some(table) if table.kind != TableKind::Temporary => {
+                self.store
+                    .start_stream(stream, (&database, &schema, &name), self.now)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Fails for a `CREATE STREAM` whose source isn't there or is of another type.
     /// Only a stream that is created is looked at: one that is stored stays when its
     /// source goes.

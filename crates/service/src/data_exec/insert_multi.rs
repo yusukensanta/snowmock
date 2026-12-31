@@ -388,12 +388,13 @@ impl CatalogExec<'_> {
     fn commit_version(&self, overwrite: bool, version: Version<'_>) -> SfResult<()> {
         let [d, s, t] = &version.name;
         let name = (d.as_str(), s.as_str(), t.as_str());
+        let added = Added::all(&version.parts);
         if overwrite {
             let empty = History::Replace(Vec::new());
-            self.replace_read(name, version.read, version.parts, version.keep, empty)?;
+            let parts = (version.parts, added);
+            self.replace_read(name, version.read, parts, version.keep, empty)?;
         } else {
-            self.store
-                .add_partitions(name, version.parts, Added::none())?;
+            self.store.add_partitions(name, version.parts, added)?;
         }
         self.store.touch_table(name, self.now)
     }

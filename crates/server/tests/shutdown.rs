@@ -1,6 +1,8 @@
 //! Ctrl-C and SIGTERM end the server, also while a statement runs (#342), and a
 //! statement that is cut off leaves the data directory as it was before it or as it is
-//! after it. These start the binary, as only a process can be stopped.
+//! after it. So does one that is killed, and two on one directory leave each other's
+//! open transactions alone (ADR 0020). These start the binary, as only a process can
+//! be stopped.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)] // it measures real time
@@ -13,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use snowmock_catalog::{MetadataStore as _, ObjectKey, SqliteStore, StreamRows};
 
 /// A directory of its own that goes with the test.
 struct Directory(PathBuf);
@@ -297,4 +300,117 @@ fn a_write_that_is_cut_off_is_there_wholly_or_not_at_all() {
     let server = start();
     server.run(update);
     assert_eq!(state(&server), [before[0], before[1] + 1, before[2] + 1]);
+}
+
+/// The ids of the rows that the stream `d.public.<name>` has to give, each from a
+/// partition of its own. Reading a stream is refused, so its log is read, as a server
+/// that starts on the directory does.
+fn logged(directory: &Path, name: &str) -> String {
+    let store = SqliteStore::open(&directory.join("metadata.sqlite3")).unwrap();
+    let key = ObjectKey {
+        kind: "STREAM".into(),
+        database: Some("D".into()),
+        schema: Some("PUBLIC".into()),
+        name: name.to_uppercase(),
+        signature: String::new(),
+    };
+    let StreamRows::Since(parts) = store.stream_rows(&key).unwrap() else {
+        panic!("{name} can't be read");
+    };
+    let ids = parts.iter().map(|p| {
+        assert_eq!(p.row_count, 1);
+        p.columns[0].min.clone().unwrap()
+    });
+    ids.collect::<Vec<_>>().join(" ")
+}
+
+/// The files that show which servers have open entries in the log.
+fn lock_files(directory: &Path) -> usize {
+    let files = std::fs::read_dir(directory).unwrap().flatten();
+    files
+        .filter(|f| f.file_name().to_string_lossy().contains(".open-"))
+        .count()
+}
+
+fn with_tables(name: &str) -> (Directory, Server) {
+    let directory = Directory::new(name);
+    let server = Server::start(Some(&directory.0), 1);
+    for sql in [
+        "create database d",
+        "create table d.public.t (id int)",
+        "create stream d.public.early on table d.public.t append_only = true",
+        "create table d.public.plain (id int)",
+    ] {
+        server.run(sql);
+    }
+    (directory, server)
+}
+
+/// A second server that starts, and a stream that it makes, change nothing about what the
+/// first one has open.
+#[test]
+fn a_second_server_leaves_an_open_transaction_alone() {
+    let (directory, first) = with_tables("two-servers");
+    let at = &directory.0;
+    first.run("begin");
+    first.run("insert into d.public.t values (1)");
+    // No stream is on this table yet.
+    first.run("insert into d.public.plain values (10)");
+    assert_eq!(lock_files(at), 1);
+
+    let second = Server::start(Some(at), 1);
+    second.run("create stream d.public.late on table d.public.t append_only = true");
+    second.run("create stream d.public.other on table d.public.plain append_only = true");
+    second.run("begin");
+    second.run("insert into d.public.t values (2)");
+    assert_eq!(lock_files(at), 2);
+    second.run("insert into d.public.plain values (20)");
+    let all = || ["early", "late", "other"].map(|name| logged(at, name));
+    assert_eq!(all(), ["", "", ""]);
+    second.run("commit");
+    assert_eq!(all(), ["2", "2", "20"]);
+    first.run("commit");
+    assert_eq!(all(), ["2 1", "2 1", "20 10"]);
+
+    // A third one, and an end without the rows.
+    first.run("begin");
+    first.run("insert into d.public.t values (3)");
+    let third = Server::start(Some(at), 1);
+    third.run("insert into d.public.t values (4)");
+    first.run("rollback");
+    assert_eq!(all(), ["2 1 4", "2 1 4", "20 10"]);
+    let rows = third.run("select count(*) from d.public.t");
+    assert_eq!(rows, json!([["3"]]));
+    for server in [first, second, third] {
+        server.stop();
+    }
+    // Their files are left, without a lock, and the next start takes them away.
+    assert_eq!(lock_files(at), 2);
+    let _next = Server::start(Some(at), 1);
+    assert_eq!(lock_files(at), 0);
+    assert_eq!(all(), ["2 1 4", "2 1 4", "20 10"]);
+}
+
+/// What a killed server had open is in the tables (ADR 0013), so the next start gives it
+/// to the streams.
+#[test]
+fn a_killed_server_leaves_its_rows_to_the_next_start() {
+    let (directory, mut first) = with_tables("killed-server");
+    let at = &directory.0;
+    first.run("begin");
+    first.run("insert into d.public.t values (1)");
+    let second = Server::start(Some(at), 1);
+    second.run("insert into d.public.t values (2)");
+    first.process.kill().unwrap();
+    first.process.wait().unwrap();
+    assert_eq!(lock_files(at), 1);
+    let rows = second.run("select count(*) from d.public.t");
+    assert_eq!(rows, json!([["2"]]));
+    second.stop();
+
+    let next = Server::start(Some(at), 1);
+    assert_eq!(lock_files(at), 0);
+    assert_eq!(logged(at, "early"), "2 1");
+    next.run("insert into d.public.t values (3)");
+    assert_eq!(logged(at, "early"), "2 1 3");
 }
