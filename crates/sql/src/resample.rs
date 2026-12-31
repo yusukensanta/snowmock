@@ -35,6 +35,8 @@ const NEXT: &str = "__SNOWMOCK_NEXT";
 /// The smallest and the largest value of the partition.
 const LOWEST: &str = "__SNOWMOCK_LOWEST";
 const HIGHEST: &str = "__SNOWMOCK_HIGHEST";
+/// The smallest value of all partitions.
+const ANCHOR: &str = "__SNOWMOCK_ANCHOR";
 
 fn syntax(found: &dyn std::fmt::Display) -> SfError {
     SfError::new(
@@ -554,6 +556,25 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
     Ok(output)
 }
 
+/// Makes `item`, a window function of a template, one of `value` over the
+/// partitions, in the order of `value`.
+fn over(item: &mut SelectItem, value: &Expr, partitions: &[Expr]) {
+    let SelectItem::ExprWithAlias {
+        expr: Expr::Function(function),
+        ..
+    } = item
+    else {
+        return;
+    };
+    set_arguments(function, vec![value.clone()]);
+    if let Some(WindowType::WindowSpec(spec)) = &mut function.over {
+        spec.partition_by = partitions.to_vec();
+        for order in &mut spec.order_by {
+            order.expr = value.clone();
+        }
+    }
+}
+
 /// The `SELECT` in the `FROM` of `query`, which a template has.
 fn inner(query: &mut Query) -> SfResult<&mut Select> {
     let SetExpr::Select(select) = query.body.as_mut() else {
@@ -595,6 +616,12 @@ fn stepped(
             Expr::Identifier(quoted(NEXT)),
             Expr::Identifier(quoted(LOWEST)),
             Expr::Identifier(quoted(HIGHEST)),
+            // The smallest value of all, which the partitions of a `FLOAT` step from.
+            if partitions.is_empty() {
+                Expr::value(Value::Null)
+            } else {
+                Expr::Identifier(quoted(ANCHOR))
+            },
             Expr::value(Value::SingleQuotedString(increment)),
         ],
     );
@@ -625,20 +652,20 @@ fn stepped(
         .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(quoted(column))))
         .collect();
     for mut window in neighbours.projection.drain(..).skip(1) {
-        if let SelectItem::ExprWithAlias {
-            expr: Expr::Function(function),
-            ..
-        } = &mut window
-        {
-            set_arguments(function, vec![value.clone()]);
-            if let Some(WindowType::WindowSpec(spec)) = &mut function.over {
-                spec.partition_by = partitions.to_vec();
-                for order in &mut spec.order_by {
-                    order.expr = value.clone();
-                }
-            }
-        }
+        over(&mut window, &value, partitions);
         items.push(window);
+    }
+    if !partitions.is_empty() {
+        let mut anchor = template(&format!(
+            "SELECT first_value(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{ANCHOR}\""
+        ))?;
+        let SetExpr::Select(select) = anchor.body.as_mut() else {
+            return Err(unnesting());
+        };
+        for mut item in select.projection.drain(..) {
+            over(&mut item, &value, &[]);
+            items.push(item);
+        }
     }
     neighbours.projection = items;
     Ok(query)
