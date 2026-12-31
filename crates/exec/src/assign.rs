@@ -434,6 +434,12 @@ impl Target {
             let stored = uuid_type::stored(from).map_err(|e| self.failed(column, e))?;
             return stored.ok_or_else(|| mismatch(column, field));
         }
+        // As the cast to VARCHAR has it, then with the check of its length.
+        if matches!(column.ty, SfType::Varchar { .. }) && uuid_type::is_uuid(from.data_type()) {
+            let field = Field::new(field.name(), DataType::Utf8, true);
+            let texts = uuid_type::texts(from);
+            return self.convert(at, to, (&field, &texts), constant, storing, explain);
+        }
         let read;
         let from = match variant::Kind::of(from.data_type()) {
             Some(variant::Kind::Variant) => {

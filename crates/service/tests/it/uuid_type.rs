@@ -86,10 +86,17 @@ fn casts_from_and_to_text() {
         ("select try_cast('0190f3c27b1e7a3c8f2d1a2b3c4d5e6f' as uuid)", "NULL"),
         ("select try_cast(' 0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f' as uuid)", "NULL"),
         ("select $U::uuid", LOWER),
-        // All 36 characters, whatever the length.
         ("select $U::varchar", LOWER),
-        ("select $U::varchar(10)", LOWER),
-        ("select $U::char(5)", LOWER),
+        ("select $U::varchar(36), system$typeof($U::varchar(36))", &format!("{LOWER}|VARCHAR(36)[LOB]")),
+        ("select system$typeof($U::varchar)", "VARCHAR(134217728)[LOB]"),
+        ("select system$typeof(to_varchar($U))", "VARCHAR(134217728)[LOB]"),
+        ("select system$typeof($U::varchar || 'a')", "VARCHAR(134217728)[LOB]"),
+        ("select try_cast(null as uuid)", "NULL"),
+        ("select try_cast($U as uuid)", LOWER),
+        (
+            "select try_cast($U as varchar)",
+            "001065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types UUID and VARCHAR(134217728)",
+        ),
         ("select listagg($U)", LOWER),
         ("select to_char($U)", LOWER),
         ("select system$typeof($U)", "UUID[SB16]"),
@@ -216,6 +223,7 @@ fn what_is_not_checked_is_refused() {
             "002016 22000 SQL compilation error:\nFunction MAX does not support UUID argument type",
         ),
     ]);
+    // Snowflake takes most of these, so the error is snowmock's own.
     for sql in [
         "select hash(id) from t",
         "select hash_agg(id) from t",
@@ -241,17 +249,36 @@ fn what_is_not_checked_is_refused() {
         "insert into t (id) select parse_json('\"0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f\"')",
         "select id + 1 from t",
         "select -id from t",
-        "select to_binary(id) from t",
         "select extract(year from id) from t",
         "select any_value(id) from t",
         "select approx_count_distinct(id) from t",
         "copy into @~/x from (select id from t) file_format = (type = parquet)",
+        "select id::varchar(10) from t",
+        "select id::char(5) from t",
+        "select id = to_variant(1) from t",
+        "select id in (to_variant(1)) from t",
+        "select equal_null(id, to_variant(1)) from t",
+        "select array_contains(id, array_construct(1)) from t",
+        "select contains(id, 'a') from t",
+        "select startswith(id, 'a') from t",
+        "select strtok(id, '-', 1) from t",
+        "select editdistance(id, 'a') from t",
+        "select extract(epoch_millisecond from id) from t",
+        "select date_part(epoch_millisecond, id) from t",
     ] {
         let got = s.shown(sql);
-        let refused = ["SNOWMOCK-0001", "002", "001"]
-            .iter()
-            .any(|c| got.starts_with(c));
-        assert!(refused, "{sql}: {got}");
+        assert!(got.starts_with("SNOWMOCK-0001"), "{sql}: {got}");
+    }
+    for (sql, code) in [
+        ("select to_binary(id) from t", "001007 22023"),
+        ("select try_cast(id as binary) from t", "001007 22023"),
+        (
+            "select a.s from t a asof join t b match_condition (a.id >= b.id)",
+            "010003 42601",
+        ),
+    ] {
+        let got = s.shown(sql);
+        assert!(got.starts_with(code), "{sql}: {got}");
     }
 }
 
@@ -364,4 +391,60 @@ fn a_value_that_comes_back_is_still_one() {
             .any(|c| got.starts_with(c));
         assert!(refused && got.contains(' '), "{sql}: {got}");
     }
+}
+
+#[test]
+fn a_column_of_text_and_a_file_take_one() {
+    let s = Session::new();
+    let failed = |column: &str, text: &str| {
+        let to = format!(
+            "DML operation to table D.PUBLIC.V failed on column {column} with error: UUID '"
+        );
+        invalid(text).replacen("UUID '", &to, 1)
+    };
+    let long = format!(
+        "100078 22000 DML operation to table D.PUBLIC.V failed on column T with error: String '{LOWER}' is too long and would be truncated"
+    );
+    s.shown("create table t (id uuid, n int)");
+    s.shown("insert into t select $U, 1 union all select null, 2");
+    s.shown("create table v (s varchar, t varchar(10))");
+    s.shown("create stage st");
+    s.all(&[
+        ("insert into v (s) values ($U)", "1"),
+        ("insert into v (s) values (null), ($U)", "2"),
+        ("insert into v (s) select id from t where n = 1", "1"),
+        ("update v set s = $U", "4|0"),
+        ("select distinct s from v", LOWER),
+        ("insert into v (t) values ($U)", &long),
+        ("insert into v (t) select id from t where n = 1", &long),
+        ("create table w (s varchar) as select id from t", "Table W successfully created."),
+        ("select s, system$typeof(s) from w order by s", &format!("{LOWER}|VARCHAR(16777216)[LOB]/NULL|VARCHAR(16777216)[LOB]")),
+        ("copy into @st/q/d.csv from t file_format = (type = csv field_optionally_enclosed_by = '\"' compression = none) single = true", "2|45|45"),
+        ("create file format line type = csv field_delimiter = '~'", "File format LINE successfully created."),
+        // Not in quotes.
+        ("select $1 from @st/q (file_format => 'line') where $1 like '0190%'", &format!("{LOWER},1")),
+        ("select $1, $2 from @st/q order by 2", &format!("{LOWER}|1/NULL|2")),
+        ("select count(*) from t", "2"),
+    ]);
+    // Text beside a `UUID` is one, whatever the column.
+    for text in ["x", ""] {
+        let sql = format!("insert into v (s) values ($U), ('{text}')");
+        assert!(
+            s.shown(&sql)
+                .ends_with(&invalid(text)["260024 22018 ".len()..]),
+            "{}",
+            s.shown(&sql)
+        );
+        assert_eq!(s.shown(&sql).get(..12), failed("S", text).get(..12));
+    }
+    assert_eq!(s.shown("select count(*) from v"), "4");
+    s.shown("create table l (id uuid, n int)");
+    assert!(
+        s.shown("copy into l from @st/q file_format = (type = csv)")
+            .contains("LOADED")
+    );
+    s.all(&[(
+        "select id, n from l order by n",
+        &format!("{LOWER}|1/NULL|2"),
+    )]);
 }

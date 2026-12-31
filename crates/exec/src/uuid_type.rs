@@ -11,29 +11,29 @@
 //!   text is `260024`, and another type `001007`.
 //! - [`Planner`] and [`rewrite`] read text beside a `UUID` as one, in a
 //!   comparison, `IN` and `BETWEEN`.
-//! - [`rewrite`] makes text of one for a cast to `VARCHAR`, which has all 36
-//!   characters whatever the length says, and refuses every use of one that
+//! - [`rewrite`] makes text of one for a cast to `VARCHAR`, and refuses every use of one that
 //!   isn't known to give Snowflake's answer.
 
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{Array, ArrayRef, AsArray, FixedSizeBinaryBuilder, StringArray, StructArray};
 use arrow::buffer::NullBuffer;
-use arrow::datatypes::{DataType, Field, Fields};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, ScalarValue};
+use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::expr::InSubquery;
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::expr::{Cast, InSubquery, ScalarFunction};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawScalarExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, WindowFrameUnits,
+    ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFrameUnits,
 };
 use snowmock_core::{SfError, SfResult};
 use uuid::Uuid;
 
 use crate::ltz::{input_schema, is_text, map_named};
 use crate::mixed_bytes::written;
+use crate::sized;
 use crate::typing::TypeOf as _;
 
 /// The field of the struct.
@@ -44,6 +44,10 @@ pub(crate) const TEXT_LENGTH: usize = 36;
 const CAST: &str = "snowmock_uuid";
 const TRY_CAST: &str = "snowmock_try_uuid";
 const TEXT: &str = "snowmock_uuid_text";
+/// [`CAST`] of a text beside a `UUID` in a `VALUES` list, where an empty text
+/// fails too (recorded 2026-12-31).
+const LISTED: &str = "snowmock_uuid_cell";
+const ALL: [&str; 4] = [CAST, TRY_CAST, TEXT, LISTED];
 
 /// Made once: the type of each cell of a result is compared with them.
 static FIELDS: LazyLock<Fields> =
@@ -112,6 +116,12 @@ pub(crate) fn from_texts(texts: &ArrayRef, bad: Bad) -> Result<ArrayRef> {
     Ok(Arc::new(column))
 }
 
+/// The texts of a column of `UUID`s.
+pub(crate) fn texts(values: &ArrayRef) -> ArrayRef {
+    let texts = (0..values.len()).map(|row| text_at(values, row));
+    Arc::new(texts.collect::<StringArray>())
+}
+
 /// The text of the value in `row` of a column of `UUID`s; `None` for NULL.
 pub(crate) fn text_at(values: &ArrayRef, row: usize) -> Option<String> {
     let values = values.as_struct();
@@ -139,7 +149,7 @@ struct Convert {
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
-    [CAST, TRY_CAST, TEXT].into_iter().map(function)
+    ALL.into_iter().map(function)
 }
 
 fn function(name: &'static str) -> ScalarUDF {
@@ -149,13 +159,32 @@ fn function(name: &'static str) -> ScalarUDF {
     })
 }
 
-/// `001007`: a cast of `ty`, which isn't text, to a `UUID`. The engine tells a
-/// function its argument's type alone, so [`rewrite`] writes the value.
-fn no_cast_to(value: &str) -> DataFusionError {
+/// `001007`: the conversion `value`, which `function` makes, isn't there.
+fn invalid_type(value: &str, function: &str) -> DataFusionError {
     sf(SfError::new(
         "001007",
         "22023",
-        format!("SQL compilation error:\ninvalid type [{value}] for parameter 'TO_UUID'"),
+        format!("SQL compilation error:\ninvalid type [{value}] for parameter '{function}'"),
+    ))
+}
+
+/// Whether the cast function's `try` argument is set.
+fn tries(f: &ScalarFunction) -> bool {
+    matches!(
+        f.args.get(2),
+        Some(Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+    )
+}
+
+/// `001065`: `TRY_CAST` of a `UUID` to text.
+fn no_try_cast(length: i64) -> DataFusionError {
+    sf(SfError::new(
+        "001065",
+        "22023",
+        format!(
+            "SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types \
+             UUID and VARCHAR({length})"
+        ),
     ))
 }
 
@@ -169,10 +198,14 @@ impl ScalarUDFImpl for Convert {
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(match self.name {
-            TEXT => DataType::Utf8,
-            _ => struct_type(),
-        })
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(match self.name {
+            TEXT => sized::longest(Field::new(self.name, DataType::Utf8, true)),
+            _ => Field::new(self.name, struct_type(), true),
+        }))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -181,11 +214,9 @@ impl ScalarUDFImpl for Convert {
         };
         let array = value.to_array(1)?;
         let result: ArrayRef = match (self.name, array.data_type()) {
-            (TEXT, ty) if is_uuid(ty) => {
-                let texts = (0..array.len()).map(|row| text_at(&array, row));
-                Arc::new(texts.collect::<StringArray>())
-            }
-            (CAST | TRY_CAST, ty) if is_uuid(ty) => array,
+            (TEXT, ty) if is_uuid(ty) => texts(&array),
+            (CAST | TRY_CAST | LISTED, ty) if is_uuid(ty) => array,
+            (LISTED, ty) if is_text(ty) || ty.is_null() => from_texts(&array, Bad::FailsEmpty)?,
             (CAST, ty) if is_text(ty) || ty.is_null() => from_texts(&array, Bad::Fails)?,
             (TRY_CAST, ty) if is_text(ty) || ty.is_null() => from_texts(&array, Bad::Null)?,
             (_, ty) => return Err(refused(format!("{} of {ty}", self.name))),
@@ -200,9 +231,9 @@ impl ScalarUDFImpl for Convert {
 }
 
 fn call(name: &'static str, value: Expr) -> Expr {
-    static CALLS: LazyLock<[Arc<ScalarUDF>; 3]> =
-        LazyLock::new(|| [CAST, TRY_CAST, TEXT].map(|name| Arc::new(function(name))));
-    let at = [CAST, TRY_CAST, TEXT].iter().position(|n| *n == name);
+    static CALLS: LazyLock<[Arc<ScalarUDF>; 4]> =
+        LazyLock::new(|| ALL.map(|name| Arc::new(function(name))));
+    let at = ALL.iter().position(|n| *n == name);
     let function = Arc::clone(&CALLS[at.unwrap_or_default()]);
     Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
         function,
@@ -223,6 +254,8 @@ fn meet(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     for (value, ty) in values.iter_mut().zip(&types) {
         if is_text(ty) || ty.is_null() {
             **value = call(CAST, std::mem::take(*value));
+        } else if crate::variant::Kind::of(ty).is_some() {
+            return Err(refused("a comparison of a UUID and a VARIANT"));
         } else if !is_uuid(ty) {
             let name = crate::mixed_bytes::type_name(value, schema)?;
             return Err(sf(SfError::new(
@@ -244,7 +277,42 @@ fn meet(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
 #[derive(Debug)]
 pub(crate) struct Planner;
 
+/// Whether Snowflake takes a `UUID` for the scalar function `name`, or this
+/// module or the function itself says what is wrong with one.
+fn takes(name: &str) -> bool {
+    let known = [
+        "iff",
+        "nvl2",
+        "ifnull",
+        "decode",
+        "equal_null",
+        "greatest",
+        "least",
+        "hash",
+        "zeroifnull",
+    ];
+    PASS.contains(&name)
+        || known.contains(&name)
+        || ["snowmock_", "to_", "try_to_"]
+            .iter()
+            .any(|start| name.starts_with(start))
+}
+
 impl ExprPlanner for Planner {
+    /// Other functions have errors of their own for the engine's type.
+    fn plan_scalar(
+        &self,
+        expr: RawScalarExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawScalarExpr>> {
+        let name = expr.func.name();
+        let is_one = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_uuid(&ty));
+        if !takes(name) && expr.args.iter().any(is_one) {
+            return Err(refused(format!("{} of a UUID", name.to_ascii_uppercase())));
+        }
+        Ok(PlannerResult::Original(expr))
+    }
+
     fn plan_binary_op(
         &self,
         mut expr: RawBinaryExpr,
@@ -286,7 +354,7 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
         node.apply_expressions(|expr| {
             found |= expr.exists(|e| {
                 Ok(matches!(e, Expr::ScalarFunction(f)
-                    if [CAST, TRY_CAST, TEXT].contains(&f.func.name())))
+                    if ALL.contains(&f.func.name())))
             })?;
             Ok(TreeNodeRecursion::Continue)
         })?;
@@ -314,22 +382,12 @@ fn target(to: &DataType) -> Option<(&'static str, String)> {
     Some((function, ty))
 }
 
-/// `001007`: a cast of the `UUID` `value` to `ty`, which `function` makes.
-fn no_cast(value: &Expr, function: &str, ty: &str) -> DataFusionError {
-    sf(SfError::new(
-        "001007",
-        "22023",
-        format!(
-            "SQL compilation error:\ninvalid type [CAST({} AS {ty})] for parameter '{function}'",
-            written(value)
-        ),
-    ))
-}
-
-/// [`no_cast`] by the engine's type.
+/// `001007`: a cast of the `UUID` `value` to the engine's type `to`.
 fn no_cast_from(value: &Expr, to: &DataType) -> DataFusionError {
     match target(to) {
-        Some((function, ty)) => no_cast(value, function, &ty),
+        Some((function, ty)) => {
+            invalid_type(&format!("CAST({} AS {ty})", written(value)), function)
+        }
         None => refused("a cast of a UUID to this type"),
     }
 }
@@ -369,8 +427,10 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                         _ if crate::variant::Kind::of(&ty).is_some() => {
                             refused("a cast of this type to UUID")
                         }
-                        CAST => no_cast_to(&format!("CAST({} AS UUID)", written(value))),
-                        _ => no_cast_to(&format!("TRY_CAST({})", written(value))),
+                        CAST => {
+                            invalid_type(&format!("CAST({} AS UUID)", written(value)), "TO_UUID")
+                        }
+                        _ => invalid_type(&format!("TRY_CAST({})", written(value)), "TO_UUID"),
                     });
                 }
             }
@@ -379,8 +439,19 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::ScalarFunction(f) if f.func.name() == "snowmock_cast_varchar" => {
             match f.args.first() {
                 Some(value) if of(value)? => {
-                    let value = f.args.swap_remove(0);
-                    return Ok(Transformed::yes(call(TEXT, value)));
+                    let length = match f.args.get(1) {
+                        Some(Expr::Literal(ScalarValue::Int64(Some(n)), _)) => *n,
+                        _ => 0,
+                    };
+                    if tries(f) {
+                        return Err(no_try_cast(length));
+                    }
+                    // Snowflake keeps all 36 characters in the shorter type.
+                    if length < 36 {
+                        return Err(refused("a cast of a UUID to a VARCHAR under 36 characters"));
+                    }
+                    f.args[0] = call(TEXT, std::mem::take(&mut f.args[0]));
+                    true
                 }
                 _ => false,
             }
@@ -388,7 +459,12 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::ScalarFunction(f) if f.func.name() == "snowmock_cast_binary" => {
             match f.args.first() {
                 Some(value) if of(value)? => {
-                    return Err(no_cast(value, "TO_BINARY", "BINARY(67108864)"));
+                    let value = if tries(f) {
+                        format!("TRY_CAST({})", written(value))
+                    } else {
+                        format!("CAST({} AS BINARY(67108864))", written(value))
+                    };
+                    return Err(invalid_type(&value, "TO_BINARY"));
                 }
                 _ => false,
             }
@@ -423,8 +499,9 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// Functions that give one of their arguments back, or only ask for NULL.
-const PASS: [&str; 10] = [
+const PASS: [&str; 11] = [
     CAST,
+    LISTED,
     TRY_CAST,
     TEXT,
     "coalesce",
@@ -562,6 +639,56 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
     .map(|_| ())
 }
 
+/// `010003`: an `ASOF` join can't match by a `UUID` (recorded 2026-12-31).
+fn no_match_condition() -> DataFusionError {
+    sf(SfError::new(
+        "010003",
+        "42601",
+        "SQL compilation error:\nMATCH_CONDITION clause is invalid: The left and right side \
+         expressions must be numeric or timestamp expressions.",
+    ))
+}
+
+/// Reads the texts beside a `UUID` in a column of an `INSERT`'s `VALUES` as
+/// `UUID`s, whatever the table's column is (recorded 2026-12-31). The cells of
+/// that list are text already, a `UUID`'s by the engine's own cast. Whether it
+/// changed.
+fn listed(rows: &mut [Vec<Expr>]) -> bool {
+    fn is_one(cell: &Expr) -> bool {
+        match cell {
+            Expr::Alias(a) => is_one(&a.expr),
+            Expr::Cast(c) => is_one(&c.expr),
+            Expr::ScalarFunction(f) if f.func.name() == snowmock_sql::LIST_CELL => {
+                f.args.first().is_some_and(is_one)
+            }
+            Expr::ScalarFunction(f) => f.func.name() == TEXT,
+            _ => false,
+        }
+    }
+    let mut changed = false;
+    for at in 0..rows.first().map_or(0, Vec::len) {
+        if !rows.iter().any(|row| is_one(&row[at])) {
+            continue;
+        }
+        for cell in rows.iter_mut().map(|row| &mut row[at]) {
+            let null = matches!(&*cell, Expr::Literal(value, _) if value.is_null());
+            if !null && !is_one(cell) {
+                let value = std::mem::take(cell);
+                *cell = match value.type_of(&DFSchema::empty()) {
+                    Ok(ty) if ty != DataType::Utf8 => {
+                        let text = Expr::Cast(Cast::new(Box::new(value), DataType::Utf8));
+                        let read = call(TEXT, call(LISTED, text));
+                        Expr::Cast(Cast::new(Box::new(read), ty))
+                    }
+                    _ => call(TEXT, call(LISTED, value)),
+                };
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// `plan` with its casts and comparisons of `UUID`s, and Snowflake's error or
 /// `SNOWMOCK-0001` for what else it does with one.
 pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -570,7 +697,18 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
     }
     let plan = plan.transform_up_with_subqueries(|node| {
         let schema = input_schema(&node)?;
-        let node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema)))?;
+        let mut node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema)))?;
+        if let LogicalPlan::Values(values) = &mut node.data {
+            node.transformed |= listed(&mut values.values);
+        }
+        if let LogicalPlan::AsOfJoin(join) = &node.data {
+            let matched = &join.match_condition;
+            for side in [&matched.left, &matched.right] {
+                if is_uuid(&side.type_of(&schema)?) {
+                    return Err(no_match_condition());
+                }
+            }
+        }
         node.data.apply_expressions(|e| {
             check(e, &schema)?;
             Ok(TreeNodeRecursion::Continue)

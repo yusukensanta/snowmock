@@ -5,8 +5,11 @@
 A [`UUID`](https://docs.snowflake.com/en/sql-reference/data-types-uuid) is a type of its own of 16 bytes, neither text nor binary. Recorded on Snowflake 10.44, 2026-12-30 and 2026-12-31:
 
 - **Text to `UUID`.** Only the form 8-4-4-4-12, in either case; it prints in lower case. Other text is `260024`, and NULL under `TRY_CAST`. An empty text is NULL in a cast and a comparison, and fails in an `INSERT`. Another type is `001007`.
-- **`UUID` to text.** 36 characters, also for `VARCHAR(10)`. A cast to `BINARY`, a number, `BOOLEAN` or a date is `001007`.
+- **`UUID` to text.** 36 characters, also for `VARCHAR(10)`. `TRY_CAST` to text is `001065`. A column of text takes a `UUID`, with the check of its length. A cast to `BINARY`, a number, `BOOLEAN` or a date is `001007`.
 - **Comparison.** By the bytes, unsigned, NULL last. Text beside a `UUID` is read as one; a number is `001038`.
+- **`VALUES` of an `INSERT`.** Text in the same column as a `UUID` is read as one, also for a column of text; there an empty text fails.
+- **Files.** A CSV file has the text, never in quotes; an empty field is NULL and `""` fails. Text in a Parquet file is read as a `UUID`.
+- **Where the type is lost.** `USING` of `EXECUTE IMMEDIATE` and `GETVARIABLE` give text.
 - **Aggregates.** `MIN`, `MAX` and `MODE` are `002016`, `SUM` and `AVG` `001044`.
 - **Names.** `UUID[SB16]` in `SYSTEM$TYPEOF`, `UUID` in `DESCRIBE TABLE` and `INFORMATION_SCHEMA`, `{"type":"UUID","nullable":true}` in `SHOW COLUMNS`, `uuid` in `SHOW VARIABLES`. The SQL API gives a column of it the type `text` with the length 0.
 - **Functions.** A parameter takes text. An argument that is a `UUID` goes to a parameter that is one, else a `VARIANT`, else a `VARCHAR`; text goes to a `VARCHAR`, a `BOOLEAN`, then a `UUID`, before a `DATE` or a number.
@@ -24,7 +27,7 @@ A [`UUID`](https://docs.snowflake.com/en/sql-reference/data-types-uuid) is a typ
 
 ## Differences
 
-- Refused with `SNOWMOCK-0001`, though Snowflake takes them: a `UUID` in a `VARIANT`, an `OBJECT` or an `ARRAY`, and a `VARIANT` as one; text functions, `||` and `LIKE` without a cast to `VARCHAR`; `IFF`, `COALESCE`, `CASE`, `GREATEST` and set operations of a `UUID` and text; `HASH`, `HASH_AGG`, `ANY_VALUE`, `APPROX_COUNT_DISTINCT` and other aggregates but `COUNT` and `LISTAGG`; a window ordered by one without a frame of rows; unloading to Parquet.
+- Refused with `SNOWMOCK-0001`, though Snowflake takes them: a `UUID` in a `VARIANT`, an `OBJECT` or an `ARRAY`, and a `VARIANT` as one; text functions, `||` and `LIKE` without a cast to `VARCHAR`; `IFF`, `COALESCE`, `CASE`, `GREATEST` and set operations of a `UUID` and text; `HASH`, `HASH_AGG`, `ANY_VALUE`, `APPROX_COUNT_DISTINCT` and other aggregates but `COUNT` and `LISTAGG`; a comparison with a `VARIANT`; a cast to a `VARCHAR` of less than 36 characters; a window ordered by one without a frame of rows; a `UUID` in a Parquet file that isn't text.
 - `TO_UUID`, `TRY_TO_UUID`, `UUIDV7` and `EXTRACT(EPOCH_MILLISECOND FROM …)` are missing (#1447).
 - An `INSERT` of a number says `NUMBER(38,0)` where Snowflake says `NUMBER(1,0)`, as for other column types.
 - A number in the same column of an `INSERT`'s `VALUES` as a `UUID` is `260024`; Snowflake says `002013`. In a `VALUES` list of a query, a `UUID` beside text is refused.

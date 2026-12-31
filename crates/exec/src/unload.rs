@@ -210,7 +210,10 @@ pub fn text(
 
 /// Whether values of this type are never in the enclosing character.
 fn never_enclosed(ty: SfType) -> bool {
-    matches!(ty, SfType::Number { .. } | SfType::Float | SfType::Boolean)
+    matches!(
+        ty,
+        SfType::Number { .. } | SfType::Float | SfType::Boolean | SfType::Uuid
+    )
 }
 
 impl CsvFormat {
