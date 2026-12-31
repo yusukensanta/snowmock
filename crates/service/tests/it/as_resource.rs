@@ -710,7 +710,7 @@ fn a_finalizer_has_the_root_of_that_name() {
         "create database other",
         "create task other.public.a as select 1",
         // Only a root whose clauses aren't read is taken from another schema.
-        "create task other.public.b execute as user tester after other.public.a as select 1",
+        "create task other.public.b after other.public.a execute as user tester as select 1",
         "use schema d.public",
         "create task g finalize = other.public.b as select 1",
     ] {

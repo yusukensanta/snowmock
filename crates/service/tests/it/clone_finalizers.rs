@@ -90,7 +90,7 @@ fn a_root_that_is_not_cloned_stays_as_written() {
     let mut setup = SETUP.to_vec();
     setup.push("create task d.dotted.a schedule = '1 minute' as select 1");
     // Only a root whose clauses aren't read is taken from another schema.
-    setup.push("create task d.full.z execute as user tester after d.full.a as select 1");
+    setup.push("create task d.full.z after d.full.a execute as user tester as select 1");
     setup.push("create task d.dotted.g finalize = d.full.z as select 2");
     setup.push("create schema d.dotted2 clone d.dotted");
     let session = session(&setup);
