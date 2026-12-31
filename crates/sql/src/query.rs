@@ -2508,16 +2508,52 @@ pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
 const WIDEST_WILDCARD: usize = 10_000;
 
 /// The columns of the CTE or table that a name means, when they are known,
-/// and whether it is a CTE.
+/// and whether it is a CTE. A CTE whose columns aren't known has none.
 type NamedColumns<'a> = dyn Fn(&ObjectName) -> Option<(Vec<String>, bool)> + 'a;
 
-/// [`wildcard_columns`] of a query. Under a `WITH` of its own the names mean
-/// other CTEs than `lookup` knows, so it is not asked there.
+/// [`wildcard_columns`] of a query. A `WITH` of its own gives names to CTEs,
+/// each of which can read those before it.
 fn query_columns(query: &Query, lookup: &NamedColumns<'_>) -> Option<Vec<String>> {
-    match query.with {
-        None => wildcard_columns(&query.body, lookup),
-        Some(_) => wildcard_columns(&query.body, &|_| None),
+    let Some(with) = &query.with else {
+        return wildcard_columns(&query.body, lookup);
+    };
+    let mut own: Vec<(&str, Option<Vec<String>>)> = Vec::new();
+    for cte in &with.cte_tables {
+        let columns = query_columns(&cte.query, &|name| with_own(name, &own, lookup));
+        own.push((
+            &cte.alias.name.value,
+            after_list(columns, &cte.alias.columns),
+        ));
     }
+    wildcard_columns(&query.body, &|name| with_own(name, &own, lookup))
+}
+
+/// What `name` means where the CTEs `own` can be read too. A CTE further out
+/// counts, as on Snowflake (#360).
+fn with_own(
+    name: &ObjectName,
+    own: &[(&str, Option<Vec<String>>)],
+    lookup: &NamedColumns<'_>,
+) -> Option<(Vec<String>, bool)> {
+    let outer = lookup(name);
+    if !matches!(outer, Some((_, true)))
+        && let [ObjectNamePart::Identifier(id)] = name.0.as_slice()
+        && let Some((_, columns)) = own.iter().rev().find(|(of, _)| *of == id.value)
+    {
+        return Some((columns.clone().unwrap_or_default(), true));
+    }
+    outer
+}
+
+/// The columns of a CTE with `list` after its name, which names all of them:
+/// another number of names is an error.
+fn after_list(columns: Option<Vec<String>>, list: &[TableAliasColumnDef]) -> Option<Vec<String>> {
+    if list.is_empty() {
+        return columns;
+    }
+    columns
+        .filter(|columns| columns.len() == list.len())
+        .map(|_| list.iter().map(|c| c.name.value.clone()).collect())
 }
 
 /// [`known_columns`], also for a SELECT with a plain `*` over one subquery,
@@ -2530,6 +2566,16 @@ fn wildcard_columns(body: &SetExpr, lookup: &NamedColumns<'_>) -> Option<Vec<Str
     let select = match body {
         SetExpr::Select(select) => select,
         SetExpr::Query(q) => return query_columns(q, lookup),
+        // The first branch names the columns, unless they are matched by name.
+        SetExpr::SetOperation {
+            left,
+            right,
+            set_quantifier,
+            ..
+        } => {
+            let left = wildcard_columns(left, lookup)?;
+            return names_of_both(*set_quantifier, left, || wildcard_columns(right, lookup));
+        }
         _ => return None,
     };
     let [from] = select.from.as_slice() else {
@@ -2554,7 +2600,8 @@ fn wildcard_columns(body: &SetExpr, lookup: &NamedColumns<'_>) -> Option<Vec<Str
             ..
         } => match lookup(name)? {
             // Snowflake ignores a list after a reference to a CTE.
-            (columns, true) => columns,
+            (columns, true) if !columns.is_empty() => columns,
+            (_, true) => return None,
             (columns, false) => listed(alias.as_ref(), columns)?,
         },
         _ => return None,
@@ -3351,7 +3398,7 @@ impl QualifyWildcards<'_> {
                 None => self.ctes.get(&id.value),
             };
             if let Some(columns) = found {
-                return columns.clone().map(|columns| (columns, true));
+                return Some((columns.clone().unwrap_or_default(), true));
             }
         }
         // A CTE of that name elsewhere in the statement: what it is here isn't told.
@@ -3368,14 +3415,7 @@ impl QualifyWildcards<'_> {
         let mut defined: Vec<(*const Cte, String, Option<Vec<String>>)> = Vec::new();
         for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
             let visible = |name: &ObjectName| self.named_columns(name, &defined);
-            let mut columns = query_columns(&cte.query, &visible);
-            let list = &cte.alias.columns;
-            // A list names all of them: another number of names is an error.
-            if !list.is_empty() {
-                columns = columns
-                    .filter(|columns| columns.len() == list.len())
-                    .map(|_| list.iter().map(|c| c.name.value.clone()).collect());
-            }
+            let columns = after_list(query_columns(&cte.query, &visible), &cte.alias.columns);
             let name = cte.alias.name.value.clone();
             defined.push((std::ptr::from_ref(cte), name, columns));
         }
