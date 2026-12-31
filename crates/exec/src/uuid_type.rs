@@ -605,11 +605,12 @@ fn in_subquery(e: &mut InSubquery, schema: &DFSchema) -> Result<bool> {
 }
 
 /// The engine refuses a frame by the values of a struct, also for the functions that read
-/// no frame: one of [`RANKS`] ordered by a `UUID` gets a frame of rows. Whether it did.
+/// no frame: one of [`RANKS`] ordered by a `UUID`, with the frame it has when none is
+/// written, gets a frame of rows. Whether it did.
 fn unframed(w: &mut WindowFunction, schema: &DFSchema) -> bool {
     let ordered = |key: &Sort| key.expr.type_of(schema).is_ok_and(|ty| is_uuid(&ty));
     if !RANKS.contains(&w.fun.name())
-        || w.params.window_frame.units != WindowFrameUnits::Range
+        || w.params.window_frame != WindowFrame::new(Some(false))
         || !w.params.order_by.iter().any(ordered)
     {
         return false;
@@ -841,8 +842,8 @@ fn window(w: &WindowFunction, schema: &DFSchema) -> Result<()> {
             }
         }
     }
-    // The engine has no frame by the values of a struct, and these read none.
-    if !RANKS.contains(&w.fun.name()) && w.params.window_frame.units == WindowFrameUnits::Range {
+    // The engine has no frame by the values of a struct.
+    if w.params.window_frame.units == WindowFrameUnits::Range {
         for key in &w.params.order_by {
             if of(&key.expr)? {
                 return Err(refused("a window ordered by a UUID"));

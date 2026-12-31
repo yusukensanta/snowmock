@@ -377,6 +377,7 @@ fn what_is_not_checked_is_refused() {
     for sql in [
         "select hash(id) from t",
         "select hash(uuidv7())",
+        "select rank() over (order by id range between current row and unbounded following) from t",
         "select hash(to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))",
         "select hash(id::variant) from t",
         "select hash_agg(id::variant) from t",
