@@ -23,7 +23,7 @@ use crate::coerce;
 use crate::comparisons;
 use crate::{mixed_bytes, mixed_texts};
 use arrow::array::{AsArray, Float64Array};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
@@ -33,7 +33,7 @@ use datafusion::logical_expr::{
     ScalarUDFImpl, Signature, Volatility, cast, lit,
 };
 
-use crate::arith::Fixed;
+use crate::arith::{Fixed, Operand, operand};
 use crate::boolean_numbers;
 use crate::date_compare;
 use crate::format_funcs;
@@ -276,6 +276,9 @@ impl Planner {
                 None => mixed_texts::nullif_boolean(&expr.args, schema, &self.nullif_boolean)?,
             };
             if let Some(planned) = planned {
+                return Ok(PlannerResult::Planned(planned));
+            }
+            if let Some(planned) = nullif_float(&expr.args, schema)? {
                 return Ok(PlannerResult::Planned(planned));
             }
         }
@@ -523,6 +526,71 @@ impl ScalarUDFImpl for NullIfBoolean {
         let truth = arrow::compute::kernels::cmp::neq(&as_float, &zero)?;
         let boolean = boolean.to_array(rows)?;
         let equal = arrow::compute::kernels::cmp::eq(&truth, &boolean.as_boolean())?;
+        Ok(ColumnarValue::Array(arrow::compute::nullif(
+            &number, &equal,
+        )?))
+    }
+}
+
+/// `NULLIF` of a fixed-point number and a `FLOAT`: the two are compared as `FLOAT`s,
+/// and the first is returned as it is, with its type and all its digits (recorded
+/// on Snowflake 2026-12-31, #1581). `None` for other arguments.
+fn nullif_float(args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+    let [first, second] = args else {
+        return Ok(None);
+    };
+    let ty = first.type_of(schema)?;
+    if !ty.is_numeric() || ty.is_floating() || !second.type_of(schema)?.is_floating() {
+        return Ok(None);
+    }
+    // A whole number has its own digits, not those of the engine's integer.
+    let first = match operand(first, schema) {
+        Some(Operand::Number((p, 0))) if matches!(first, Expr::Literal(..)) => {
+            cast(first.clone(), DataType::Decimal128(p, 0))
+        }
+        _ => first.clone(),
+    };
+    let call = ScalarUDF::from(NullIfFloat {
+        signature: Signature::any(2, Volatility::Immutable),
+    });
+    Ok(Some(call.call(vec![first, second.clone()])))
+}
+
+/// The `NULLIF` of [`nullif_float`], which takes each argument once. It has the
+/// engine's name, by which other passes know a `NULLIF` (`widths`, `literal_digits`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NullIfFloat {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for NullIfFloat {
+    fn name(&self) -> &'static str {
+        "nullif"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let Some(number) = arg_types.first() else {
+            return internal_err!("NULLIF takes two arguments");
+        };
+        Ok(number.clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = args.number_rows;
+        let [number, float] = args.args.as_slice() else {
+            return internal_err!("NULLIF takes two arguments");
+        };
+        let number = number.to_array(rows)?;
+        let as_float = arrow::compute::cast(&number, &DataType::Float64)?;
+        // Adding zero turns -0.0, which the comparison tells apart, into 0.0.
+        let float = float.to_array(rows)?;
+        let float = arrow::compute::cast(&float, &DataType::Float64)?;
+        let float: Float64Array = float.as_primitive::<Float64Type>().unary(|v| v + 0.0);
+        let equal = arrow::compute::kernels::cmp::eq(&as_float, &float)?;
         Ok(ColumnarValue::Array(arrow::compute::nullif(
             &number, &equal,
         )?))
