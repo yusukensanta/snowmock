@@ -365,6 +365,94 @@ const REFUSED_AS_RECORDED: &[&str] = &[
     "1 in (null::int, length('a'))",
 ];
 
+/// Snowflake checks the number and the types of the arguments before it looks at the list,
+/// so a call that fails for those isn't `002014` (#1585, recorded 2026-12-31).
+#[test]
+fn a_call_with_wrong_arguments_fails_for_those() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_700_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("values".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let code = |sql: &str| match svc.execute(&token, sql) {
+        Ok(_) => String::new(),
+        Err(e) => e.error.code,
+    };
+    for cell in WRONG_ARGUMENTS {
+        let got = code(&format!("select * from values ({cell})"));
+        assert_ne!(got, "002014", "{cell}");
+        assert_ne!(got, "", "{cell}");
+    }
+    for cell in RIGHT_ARGUMENTS {
+        let got = code(&format!("select * from values ({cell})"));
+        assert_eq!(got, "002014", "{cell}");
+    }
+}
+
+const WRONG_ARGUMENTS: &[&str] = &[
+    "random(), n102",
+    "null, n102), (power(1::int, n102), n102",
+    "length('a'), n102",
+    "length(n102)",
+    "length('a')), (booland(true, false)",
+    "upper(replace('a', 'a', 'b')) || n102",
+    "length(booland(true, false))",
+    "round(length('a', 'b'))",
+    "sqrt(t.x)",
+    "booland(true, false)",
+    "boolor(true, false)",
+    "boolnot(true)",
+    "length()",
+    "length(1, 2)",
+    "sqrt(true)",
+    "sqrt(current_date)",
+    "lpad('a')",
+    "quarter(1)",
+    "quarter('a')",
+    "months_between('a', 'b')",
+    "replace('a')",
+    "md5()",
+    "sha2(true, false)",
+    "sin(1, 2)",
+    "round(true)",
+    "round(current_date, 1)",
+    "date_from_parts(1, 2)",
+    "datediff(1, 2, 3)",
+    "power(2)",
+    "hex_decode_string(1, 2)",
+    "ascii(array_construct(1))",
+    "jarowinkler_similarity(1, 2, 3)",
+    "timestamp_from_parts(1, 2, 3)",
+];
+
+const RIGHT_ARGUMENTS: &[&str] = &[
+    "length(current_user)",
+    "length('a')), (current_user",
+    "length('a')), (sq.nextval",
+    "length('a')), (trunc(current_date, 'mm')",
+    "length('a')), (datediff(yrs, current_date, current_date)",
+    "length('a')), (dateadd(mons, 1, current_date)",
+    "datediff('day', '2026-01-01'::date, '2026-02-01'::date)",
+    "base64_encode('abc', 0, '+/=')",
+    "bitand(x'0F', x'F0', 'LEFT')",
+    "bitand(x'0F', to_binary('F0'))",
+    "round(12.345, 1, 'HALF_TO_EVEN')",
+    "timestamp_from_parts(current_date, current_time)",
+    "boolxor('a', 'b')",
+    "sqrt('a')",
+    "dayname('a')",
+    "ceil('a', 1)",
+    "true rlike 'a'",
+    "1 ilike '1'",
+    "booland(1, 0)",
+    "length(true)",
+    "md5(current_date)",
+];
+
 /// Statements with the call that the message of `002014` shows; empty where it shows
 /// another text than Snowflake.
 const REFUSED: &[(&str, &str)] = &[

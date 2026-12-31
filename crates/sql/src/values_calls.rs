@@ -11,10 +11,13 @@ use std::ops::ControlFlow;
 use snowmock_core::SfError;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, UnaryOperator, Value, Visitor,
+    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Query, UnaryOperator, Value,
+    Visitor,
 };
 
 use crate::walk::Visit;
+
+mod shape;
 
 /// The functions that give new values: refused wherever they are written, also with a seed.
 const GENERATORS: &[&str] = &[
@@ -152,8 +155,190 @@ const UNLESS_NULL: &[&str] = &[
 
 /// `002014` for what a `VALUES` list takes not, in `values`, which are in one.
 pub(crate) fn check(values: &impl Visit) -> ControlFlow<SfError> {
+    // What fails to compile fails for that, wherever it is in the list.
+    if values.visit(&mut Unfit::default()).is_break() {
+        return ControlFlow::Continue(());
+    }
     values.visit(&mut Refuse::default())
 }
+
+/// Breaks at a name that no list knows, or at a call whose arguments don't fit its
+/// function: Snowflake reports those first (recorded 2026-12-31).
+#[derive(Default)]
+struct Unfit {
+    /// How many subqueries the walk is in: they have names of their own.
+    queries: usize,
+}
+
+impl Visitor for Unfit {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.queries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        let unfit = match expr {
+            Expr::Identifier(name) => self.queries == 0 && !is_word(&name.value),
+            // A sequence's next value is no column.
+            Expr::CompoundIdentifier(parts) => {
+                let next = parts
+                    .last()
+                    .is_some_and(|part| part.value.eq_ignore_ascii_case("NEXTVAL"));
+                self.queries == 0 && !next
+            }
+            Expr::Function(f) => name_of(f).is_some_and(|name| {
+                let args = arguments(f);
+                match name.as_str() {
+                    // `TRUNC` also cuts dates, to a part.
+                    "CEIL" | "ROUND" => {
+                        args.len() > 3 || !args.first().is_some_and(|a| shape::is_number(a))
+                    }
+                    name => {
+                        (WITH_NULL_TOO.contains(&name) || UNLESS_NULL.contains(&name))
+                            && !shape::fits(name, &args)
+                    }
+                }
+            }),
+            _ => false,
+        };
+        if unfit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// The functions that are written without brackets.
+const BARE_CALLS: &[&str] = &[
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+];
+
+/// Whether a bare word isn't a column: a call, a part of a date, or the place of a
+/// `DEFAULT`.
+fn is_word(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    crate::default_value::is_marker(&name)
+        || BARE_CALLS.contains(&name.as_str())
+        || DATE_PARTS.contains(&name.as_str())
+}
+
+/// The parts of a date as the engine reads them (`date_trunc.rs` and `date_part.rs`).
+const DATE_PARTS: &[&str] = &[
+    "D",
+    "DAY",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFWEEKISO",
+    "DAYOFWEEK_ISO",
+    "DAYOFYEAR",
+    "DAYS",
+    "DD",
+    "DOW",
+    "DOW_ISO",
+    "DOY",
+    "DW",
+    "DW_ISO",
+    "DY",
+    "EPOCH",
+    "EPOCH_MICROSECOND",
+    "EPOCH_MICROSECONDS",
+    "EPOCH_MILLISECOND",
+    "EPOCH_MILLISECONDS",
+    "EPOCH_NANOSECOND",
+    "EPOCH_NANOSECONDS",
+    "EPOCH_SECOND",
+    "EPOCH_SECONDS",
+    "H",
+    "HH",
+    "HOUR",
+    "HOURS",
+    "HR",
+    "HRS",
+    "M",
+    "MI",
+    "MICROSECOND",
+    "MICROSECONDS",
+    "MILLISECON",
+    "MILLISECOND",
+    "MILLISECONDS",
+    "MIN",
+    "MINS",
+    "MINUTE",
+    "MINUTES",
+    "MM",
+    "MON",
+    "MONS",
+    "MONTH",
+    "MONTHS",
+    "MS",
+    "MSEC",
+    "MSECONDS",
+    "MSECS",
+    "NANOSEC",
+    "NANOSECOND",
+    "NANOSECONDS",
+    "NANOSECS",
+    "NS",
+    "NSEC",
+    "NSECOND",
+    "NSECONDS",
+    "NSECS",
+    "Q",
+    "QTR",
+    "QTRS",
+    "QUARTER",
+    "QUARTERS",
+    "S",
+    "SEC",
+    "SECOND",
+    "SECONDS",
+    "SECS",
+    "TIMEZONE_HOUR",
+    "TIMEZONE_MINUTE",
+    "TZH",
+    "TZM",
+    "US",
+    "USEC",
+    "USECONDS",
+    "USECS",
+    "W",
+    "WEEK",
+    "WEEKDAY",
+    "WEEKDAY_ISO",
+    "WEEKISO",
+    "WEEKOFYEAR",
+    "WEEKS",
+    "WEEK_ISO",
+    "WK",
+    "WOY",
+    "WY",
+    "Y",
+    "YEAR",
+    "YEARDAY",
+    "YEAROFWEEK",
+    "YEAROFWEEKISO",
+    "YEARS",
+    "YEAR_OF_WEEK",
+    "YEAR_OF_WEEK_ISO",
+    "YR",
+    "YRS",
+    "YY",
+    "YYY",
+    "YYYY",
+];
 
 #[derive(Default)]
 struct Refuse {
@@ -393,12 +578,13 @@ fn has_fraction(value: &Expr) -> bool {
 /// runs, and a text as the second is a part of a date for `TRUNC`.
 fn rounds(floor: bool, args: &[&Expr]) -> bool {
     match args {
+        _ if args.len() > 3 || !args.first().is_some_and(|a| shape::is_number(a)) => false,
         [value] => !floor && !may_be_null(value) && has_fraction(value),
         [value, scale, ..] => {
             let part = matches!(scale, Expr::Identifier(_))
                 || matches!(scale, Expr::Value(v)
                     if matches!(v.value, Value::SingleQuotedString(_)));
-            !part && !may_be_null(value) && !may_be_null(scale)
+            !part && !may_be_null(value) && !may_be_null(scale) && shape::is_number(scale)
         }
         [] => false,
     }
@@ -412,9 +598,10 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
         let no = match name.as_str() {
             name if GENERATORS.contains(&name) => true,
             _ if folded => false,
+            "ROUND" | "TRUNC" | "TRUNCATE" => rounds(false, &args),
+            name if !shape::fits(name, &args) => false,
             name if WITH_NULL_TOO.contains(&name) => true,
             name if UNLESS_NULL.contains(&name) => !args.iter().any(|a| may_be_null(a)),
-            "ROUND" | "TRUNC" | "TRUNCATE" => rounds(false, &args),
             _ => false,
         };
         return no.then(|| {
@@ -436,7 +623,8 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
             expr: value,
             field: CeilFloorKind::Scale(scale),
         } => scale.value != Value::Null && !may_be_null(value),
-        Expr::Position { .. } | Expr::RLike { .. } => true,
+        Expr::Position { expr, r#in } => shape::is_text(expr) && shape::is_text(r#in),
+        Expr::RLike { expr, pattern, .. } => shape::is_text(expr) && shape::is_text(pattern),
         Expr::ILike {
             expr: value,
             pattern,
