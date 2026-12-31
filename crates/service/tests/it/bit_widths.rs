@@ -94,3 +94,77 @@ fn the_digits_of_a_cast_to_an_integer() {
     run("with recursive r(i, b) as (select 1, bitxor('7'::int, 0) \
          union all select i + 1, b from r where i < 3) select * from r");
 }
+
+/// Arithmetic over a bit function of a cast to an integer name has its 38 digits too
+/// (#1530, recorded 2026-12-31).
+#[test]
+fn arithmetic_over_a_widened_bit_function() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    };
+    let of = |sql: &str| run(sql).rows[0][0].clone();
+    for (expr, scale) in [
+        ("bitxor(a, 3) + 1", 0),
+        ("bitxor(a, 3) - 1", 0),
+        ("bitxor(a, 3) * 1.5", 1),
+        ("bitxor(a, 3) / 2", 6),
+        ("mod(bitxor(a, 3), 2)", 0),
+        ("bitxor(a, 3) % 2", 0),
+        ("-bitxor(a, 3) + 1", 0),
+        ("bitxor(a, 3) + 1.5", 1),
+        ("2 * bitxor(a, 3) * 2", 0),
+        ("(bitxor(a, 3) + 1) * 10", 0),
+        ("bitxor(a, 3) + '1'", 0),
+        ("bitxor(a, 3) * '1.5'", 1),
+        // A chain that becomes one call while it is optimized.
+        (
+            "bitxor(a, 3) + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1",
+            0,
+        ),
+    ] {
+        let sql = format!("select system$typeof({expr}) from (select '7'::int a)");
+        let want = Value::text(format!("NUMBER(38,{scale})"));
+        assert_eq!(of(&sql), want, "{expr}");
+    }
+    let above = of("select system$typeof(x + 1) from \
+         (select bitxor(a, 3) x from (select '7'::int a))");
+    assert_eq!(above, Value::text("NUMBER(38,0)"));
+    let summed =
+        of("select system$typeof(sum(bitxor(a, 3) + 1)) from (select '7'::int a) group by a");
+    assert_eq!(summed, Value::text("NUMBER(38,0)"));
+    // A `VALUES` list takes the wider type too.
+    for (sql, want) in [
+        ("select * from values (bitxor('7'::int, 3) + 1)", "5"),
+        (
+            "select column1 + 1 from values (bitxor('7'::int, 3) + 1, 2)",
+            "6",
+        ),
+        (
+            "select sum(column1) from values (-bitxor('7'::int, 3) * 2)",
+            "-8",
+        ),
+        ("select * from values (bitxor('7'::int, 3))", "4"),
+        (
+            "select * from values (bitxor('7'::int, 3) + 1), (null)",
+            "5",
+        ),
+    ] {
+        let value = of(&format!("select x::varchar from ({sql}) v(x) limit 1"));
+        assert_eq!(value, Value::text(want), "{sql}");
+    }
+    // The values stay, and a narrow one keeps its digits.
+    let value = of("select (bitxor(a, 3) + 1)::varchar from (select '7'::int a)");
+    assert_eq!(value, Value::text("5"));
+    let narrow = of("select system$typeof(bitxor(a, 3) + 1) from (select 7::number(5,0) a)");
+    assert_eq!(narrow, Value::text("NUMBER(6,0)"));
+}

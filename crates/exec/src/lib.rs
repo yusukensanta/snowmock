@@ -1658,10 +1658,11 @@ fn passes(
         .and_then(all_of_one::rewrite)
         .and_then(scalar_subqueries::planned)
         .and_then(concat::joined)
+        // Before the chains are one call each: it widens steps of them.
+        .and_then(bitwise::int_casts)
         .and_then(arith_chains::joined)
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
-        .and_then(bitwise::int_casts)
         .and_then(ltz::typed_unions)
         .and_then(stamp_guard::check_try_casts)
         .and_then(uuid_type::rewrite)

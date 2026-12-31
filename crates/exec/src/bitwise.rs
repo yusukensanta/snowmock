@@ -17,21 +17,23 @@ use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Decimal128Array};
 use arrow::compute::cast;
 use arrow::compute::kernels::cast_utils::parse_decimal;
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
-use datafusion::common::ScalarValue;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{
     Cast, ColumnarValue, Distinct, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility,
+    ScalarUDF, ScalarUDFImpl, Signature, TryCast, Values, Volatility,
 };
 use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::SfError;
 
 use crate::args::{self, Texts};
+use crate::arith;
+use crate::ltz::{input_schema, map_named};
 use crate::null_args;
-use crate::typing::IsBytes as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Op {
@@ -215,17 +217,49 @@ pub(crate) fn int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
             [input] => Some((*input).clone()),
             _ => None,
         };
-        node.map_expressions(|expr| {
-            expr.transform_up(|expr| Ok(of_int_casts(expr, input.as_ref(), &mut widened)))
-        })
+        let schema = input_schema(&node)?;
+        let mut node = map_named(node, |expr| {
+            expr.transform_up(|expr| {
+                let mut expr = of_int_casts(expr, input.as_ref(), &mut widened);
+                // The arithmetic over a widened result, also in the nodes above.
+                if widened && let Expr::ScalarFunction(call) = &mut expr.data {
+                    expr.transformed |= arith::widen(call, &schema);
+                }
+                Ok(expr)
+            })
+        })?;
+        // Which the node above reads.
+        if widened {
+            node.data = match node.data.recompute_schema()? {
+                LogicalPlan::Values(values) => LogicalPlan::Values(retyped(values)?),
+                plan => plan,
+            };
+        }
+        Ok(node)
     })?;
-    if !widened {
-        return Ok(marked.data);
+    Ok(marked.data)
+}
+
+/// `values` with the types of its first row in the columns of numbers, which the
+/// engine keeps when it recomputes the schema.
+fn retyped(mut values: Values) -> Result<Values> {
+    let Some(row) = values.values.first() else {
+        return Ok(values);
+    };
+    let empty = DFSchema::empty();
+    let mut fields = Vec::with_capacity(row.len());
+    for ((qualifier, field), value) in values.schema.iter().zip(row) {
+        let mut field = Arc::clone(field);
+        if let DataType::Decimal128(..) = field.data_type()
+            && let ty @ DataType::Decimal128(..) = value.type_of(&empty)?
+        {
+            field = Arc::new(field.as_ref().clone().with_data_type(ty));
+        }
+        fields.push((qualifier.cloned(), field));
     }
-    marked
-        .data
-        .transform_up_with_subqueries(|node| node.recompute_schema().map(Transformed::yes))
-        .map(|t| t.data)
+    let metadata = values.schema.metadata().clone();
+    values.schema = Arc::new(DFSchema::new_with_metadata(fields, metadata)?);
+    Ok(values)
 }
 
 fn of_int_casts(expr: Expr, input: Option<&LogicalPlan>, widened: &mut bool) -> Transformed<Expr> {
