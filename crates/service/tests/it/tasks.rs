@@ -713,6 +713,12 @@ fn what_cant_be_a_streams_source() {
         ("on interactive table src", "001003", "42000"),
         ("on table", "001003", "42000"),
         ("on table;", "001003", "42000"),
+        (
+            "copy grants with tag (g = 'v') on table src",
+            "001003",
+            "42000",
+        ),
+        ("copy grants comment = 'c' on table src", "001003", "42000"),
     ] {
         let sql = format!("create or replace stream x {clauses}");
         let found = error(&sql);
@@ -726,6 +732,12 @@ fn what_cant_be_a_streams_source() {
     assert_eq!(message, "DIRECTORY not enabled for the stage PLAIN");
     // The name is not looked at first.
     assert_eq!(error("create stream s").code, "091062");
+    // The option that an `ALTER` of another property leaves has no `ENABLE`.
+    run(
+        &svc,
+        &token,
+        "alter stage st set directory = (auto_refresh = false)",
+    );
     for (i, on) in ["stage st", "directory table st"].into_iter().enumerate() {
         run(&svc, &token, &format!("create stream ok{i} on {on}"));
     }

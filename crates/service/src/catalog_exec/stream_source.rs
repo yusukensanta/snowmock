@@ -5,7 +5,7 @@ use snowmock_catalog::{CreateMode, ObjectKey, does_not_exist};
 use snowmock_core::{SfError, SfResult};
 
 use super::{CatalogExec, found_type};
-use crate::stage_exec::has_directory;
+use crate::stage_exec::may_have_directory;
 
 /// What is stored beside the tables and could be named as one. Whether Snowflake
 /// takes each as `ON TABLE` isn't recorded, so none is refused.
@@ -65,7 +65,7 @@ impl CatalogExec<'_> {
             }
             "VIEW" => is("VIEW")?,
             "STAGE" => match stored("STAGE")? {
-                Some(stage) if !has_directory(&stage) => {
+                Some(stage) if !may_have_directory(&stage) => {
                     return Err(SfError::new(
                         "393901",
                         "55000",
@@ -74,7 +74,7 @@ impl CatalogExec<'_> {
                 }
                 stage => stage.is_some(),
             },
-            "DIRECTORY TABLE" => stored("STAGE")?.is_some_and(|stage| has_directory(&stage)),
+            "DIRECTORY TABLE" => stored("STAGE")?.is_some_and(|stage| may_have_directory(&stage)),
             other => is(other)?,
         };
         if found {
