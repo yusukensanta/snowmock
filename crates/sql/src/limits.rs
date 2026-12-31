@@ -239,11 +239,13 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     crate::from_values::wrap(&mut tokens);
     crate::table_query::rewrite(&mut tokens);
     crate::star::braced(&mut tokens);
+    crate::prior_brackets::take(&mut tokens);
     let mut statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()
         .map_err(|e| shape.error(&e))?;
     for statement in &mut statements {
+        crate::prior_brackets::restore(statement);
         settle(statement)?;
         like_any::expand(statement)?;
     }

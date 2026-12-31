@@ -80,6 +80,7 @@ mod percentile_over;
 mod pipe;
 mod pivot_names;
 mod positions_in_functions;
+mod prior_brackets;
 mod qualify;
 mod recorded;
 mod recorded_calls;
