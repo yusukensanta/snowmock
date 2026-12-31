@@ -109,3 +109,37 @@ fn a_written_count_or_position_still_runs() {
         &["1", "2"],
     );
 }
+
+/// A view made up to v0.23.0 can have one, and is read as before: `NULLIF` too,
+/// whose integers become a `NUMBER` everywhere else (#1550).
+#[test]
+fn a_view_with_a_computed_count_or_position_is_still_read() {
+    let s = session(&[
+        "create table t (a int)",
+        "insert into t values (1), (2), (3)",
+    ]);
+    for (query, rows) in [
+        ("select a from t order by a limit nullif(2, 0)", ["1", "2"]),
+        (
+            "select a from t order by a limit nullif(2, 100)",
+            ["1", "2"],
+        ),
+        (
+            "select a from t order by a limit 9 offset nullif(1, 0)",
+            ["2", "3"],
+        ),
+        (
+            "select a from t order by a limit greatest(nullif(2, 0), 1)",
+            ["1", "2"],
+        ),
+        (
+            "select a from (select a, lag(a, nullif(1, 100)) over (order by a) b, \
+             lead(a, nullif(1, 0)) over (order by a) c, \
+             nth_value(a, nullif(2, 0)) over (order by a) d from t) where b = a - 1 and d = 2",
+            ["2", "3"],
+        ),
+    ] {
+        table(&s, &format!("create or replace view v as {query}"));
+        check(&s, "select a from v order by a", "A", &rows);
+    }
+}

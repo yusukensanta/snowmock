@@ -362,6 +362,7 @@ recorded! {
     timestamp_tz_casts
     ntile_counts
     greatest_digits
+    nullif_numbers
     try_cast_temporal
     conditional_lengths
     timestamp_tz_columns

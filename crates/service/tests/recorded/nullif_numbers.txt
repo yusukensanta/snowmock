@@ -1,0 +1,81 @@
+> CREATE TABLE ~NT (i INT, n5 NUMBER(5,0), n7 NUMBER(7,0), n102 NUMBER(10,2), s VARCHAR(10), d DATE)
+ok
+
+> INSERT INTO ~NT VALUES (1, 5, 1234567, 2.5, 'abcd', '2026-01-01')
+[{"#rows inserted":1}]
+
+> CREATE TABLE ~N1 AS SELECT NULLIF(7,0) a, NULLIF(100,7) b, NULLIF(1.5,100) c, NULLIF(-5,1.25) d, NULLIF(n5,0) e, NULLIF(n5,100000000) f, NULLIF(n102,0) g, NULLIF(0,n102) h, NULLIF(n5,n102) j, NULLIF(i,0) k, NULLIF(i,1.5) l, NULLIF(1.25,i) m, NULLIF(n5,NULL) n, NULLIF(n5,'5') o, NULLIF(n5,0::NUMBER(38,10)) p, NULLIF(0::NUMBER(38,30),i) q, NULLIF(7,NULL) r FROM ~NT
+ok
+
+> DESCRIBE TABLE ~N1
+A NUMBER(1,0) null
+B NUMBER(3,0) null
+C NUMBER(4,1) null
+D NUMBER(3,2) null
+E NUMBER(5,0) null
+F NUMBER(9,0) null
+G NUMBER(10,2) null
+H NUMBER(10,2) null
+J NUMBER(10,2) null
+K NUMBER(38,0) null
+L NUMBER(38,1) null
+M NUMBER(38,2) null
+N NUMBER(5,0) null
+O NUMBER(5,0) null
+P NUMBER(38,10) null
+Q NUMBER(38,30) null
+R NUMBER(1,0) null
+
+> CREATE TABLE ~N2 AS SELECT 1/NULLIF(n5,0) a, NULLIF(n5,0)+1 b, COALESCE(NULLIF(n5,0),1.5) c, SUM(NULLIF(n5,0)) d, NULLIF(NULLIF(n5,0),200) e, NULLIF(SUM(n5),0) f, NULLIF(ROUND(n102,1),0) g, NULLIF(YEAR(d),0) h, NULLIF(MAX(i),0) j FROM ~NT GROUP BY n5, n102, d
+ok
+
+> DESCRIBE TABLE ~N2
+A NUMBER(7,6) null
+B NUMBER(6,0) null
+C NUMBER(6,1) null
+D NUMBER(17,0) null
+E NUMBER(5,0) null
+F NUMBER(17,0) null
+G NUMBER(11,1) null
+H NUMBER(4,0) null
+J NUMBER(38,0) null
+
+> INSERT INTO ~N1 (e) VALUES (123456)
+ERR 100046 22003 DML operation to table ~N1 failed on column E with error: Number out of representable range: type FIXED[SB4](5,0){nullable}, value 123456
+
+> SELECT * FROM (SELECT NULLIF(n5,0) a, NULLIF(n7,0) b FROM ~NT) UNPIVOT(v FOR k IN (a, b))
+ERR 1090 22000 SQL compilation error:
+The type of column 'B' conflicts with the type of other columns in the UNPIVOT list.
+
+> SELECT NULLIF(5,5) a, NULLIF(5,5.0) b, NULLIF(n102,2.50) c, NULLIF(n102,3) d, NULLIF(NULL,n5) e, NULLIF(-0.5,-0.50) f FROM ~NT
+[{"A":null,"B":null,"C":null,"D":2.5,"E":null,"F":null}]
+
+> SELECT NULLIF(i,1.5) FROM (SELECT 12345678901234567890123456789012345678::NUMBER(38,0) i)
+ERR 100046 22003 Number out of representable range: type FIXED[SB16](38,1){not null}, value 12345678901234567890123456789012345678
+snowmock: ERR 100046 22003 Number out of representable range: type FIXED[SB16](38,1){nullable}, value 12345678901234567890123456789012345678
+
+> CREATE TABLE ~N3 AS SELECT NULLIF(NULL::NUMBER(5,0),7) a, NULLIF(NULL::NUMBER(5,0),1234567) b, NULLIF(LENGTH(s),0) c, NULLIF(LENGTH(s),0.5) d, NULLIF(1::INT,0) e, NULLIF(7,'5') f FROM ~NT
+ok
+
+> DESCRIBE TABLE ~N3
+A NUMBER(5,0) null
+B NUMBER(7,0) null
+C NUMBER(18,0) null
+D NUMBER(19,1) null
+E NUMBER(38,0) null
+F NUMBER(1,0) null
+snowmock: A NUMBER(5,0) null
+B NUMBER(7,0) null
+C NUMBER(38,0) null
+D NUMBER(38,1) null
+E NUMBER(38,0) null
+F NUMBER(38,0) null
+
+> SELECT * FROM (SELECT NULLIF(column1,0) a, column2 b FROM VALUES (1,2)) UNPIVOT(v FOR k IN (a, b)) ORDER BY k
+[{"K":"A","V":1},{"K":"B","V":2}]
+
+> SELECT * FROM (SELECT NULLIF(1::INT,0) a, 2::INT b) UNPIVOT(v FOR k IN (a, b)) ORDER BY k
+[{"K":"A","V":1},{"K":"B","V":2}]
+
+> SELECT * FROM (SELECT NULLIF(column1,NULL) a, column2 b FROM VALUES (1,2)) UNPIVOT(v FOR k IN (a, b)) ORDER BY k
+[{"K":"A","V":1},{"K":"B","V":2}]
