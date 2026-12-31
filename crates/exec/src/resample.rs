@@ -5,7 +5,7 @@
 //! increment)` gets
 //! each row's value of the `USING` column, those of the rows before and behind
 //! it in its partition, in order, and the ends of the partition, which the
-//! steps of a `FLOAT` are counted between. It gives a list: NULL, which stands for the row itself,
+//! steps of a `FLOAT`, and of a timestamp with a zone, are counted between. It gives a list: NULL, which stands for the row itself,
 //! and then each step of the increment that is to be added behind this row.
 //! `snowmock_resample_value` and `snowmock_resample_keep` make the columns of a
 //! row from one item of that list, and `snowmock_resample_bucket(value, item,
@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, ArrayRef, AsArray, Date32Array, Decimal128Array, Float64Array, ListArray, new_null_array,
 };
@@ -26,10 +27,10 @@ use datafusion::logical_expr::{
 };
 use snowmock_core::SfError;
 
-use crate::date_trunc::{Part, civil_from_days, days_from_civil};
+use crate::date_trunc::{Part, civil_from_days, days_from_civil, instant, local};
 use crate::instants::{self, Stamp};
-use crate::interval;
 use crate::week::sf;
+use crate::{StatementTime, interval, ltz};
 
 /// The most rows that are added for one batch of rows.
 const MOST_ADDED: usize = 1_000_000;
@@ -43,7 +44,12 @@ pub(crate) const KEEP: &str = "snowmock_resample_keep";
 /// 1969-12-29, a Monday, which weeks are counted from.
 const MONDAY: i128 = -3;
 
-pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
+const MINUTE: i128 = 60_000_000_000;
+
+/// The functions, which step a `TIMESTAMP_LTZ` or `TIMESTAMP_TZ` by the wall
+/// clock of the session's zone.
+pub(crate) fn functions(time: &StatementTime) -> impl Iterator<Item = ScalarUDF> {
+    let zone = time.time_zone.clone();
     [
         Kind::Steps,
         Kind::Value,
@@ -52,7 +58,7 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
         Kind::Anchor,
     ]
     .into_iter()
-    .map(|kind| {
+    .map(move |kind| {
         let arguments = match kind {
             Kind::Steps => 7,
             Kind::Bucket => 3,
@@ -61,6 +67,7 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
         };
         ScalarUDF::from(Resample {
             kind,
+            zone: zone.clone(),
             signature: Signature::any(arguments, Volatility::Immutable),
         })
     })
@@ -264,6 +271,110 @@ impl Floats {
     }
 }
 
+/// The step that an instant belongs to: that of its wall clock in `zone`.
+fn zoned_step_of(grid: Grid, zone: Tz, at: i128) -> Result<i128> {
+    let wall = local(at, Some(&zone)).ok_or_else(far)?;
+    instant(grid.step_of(wall), Some(&zone)).ok_or_else(far)
+}
+
+/// The points of one partition of a timestamp with a zone: `last` more behind
+/// `start`. In elapsed time and with `PARTITION BY`, they are those of the
+/// smallest value of all that lie between the partition's own steps.
+struct Series {
+    grid: Grid,
+    elapsed: Option<i128>,
+    zone: Tz,
+    /// The first point, and its place on the grid.
+    start: i128,
+    first_place: i128,
+    last: i128,
+    /// The ends of a partition of several.
+    within: Option<(i128, i128)>,
+}
+
+impl Series {
+    fn new(
+        grid: Grid,
+        elapsed: Option<i128>,
+        zone: Tz,
+        (lowest, highest): (i128, i128),
+        anchor: Option<i128>,
+    ) -> Result<Self> {
+        let low = zoned_step_of(grid, zone, lowest)?;
+        let high = zoned_step_of(grid, zone, highest)?;
+        let place = |at| local(at, Some(&zone)).map(|wall| grid.floor(wall));
+        let first_place = place(lowest).ok_or_else(far)?;
+        // Along the wall clock the steps are the same from anywhere.
+        let shared = match (elapsed, anchor) {
+            (Some(_), Some(anchor)) => Some(zoned_step_of(grid, zone, anchor)?),
+            _ => None,
+        };
+        let start = shared.unwrap_or(low);
+        let last = match elapsed {
+            // Rounded, halves up.
+            Some(step) => (high - start + step / 2) / step,
+            None => place(highest).ok_or_else(far)? - first_place,
+        };
+        Ok(Self {
+            grid,
+            elapsed,
+            zone,
+            start,
+            first_place,
+            last,
+            within: shared.map(|_| (low, high)),
+        })
+    }
+
+    fn point(&self, i: i128) -> Result<i128> {
+        match self.elapsed {
+            Some(step) => Ok(self.start.saturating_add(i.saturating_mul(step))),
+            None => instant(self.grid.at(self.first_place + i), Some(&self.zone)).ok_or_else(far),
+        }
+    }
+
+    /// As [`added`], see [`Floats::added`].
+    fn added(
+        &self,
+        v: i128,
+        first: bool,
+        next: Option<i128>,
+        most: usize,
+        out: &mut Vec<Option<i128>>,
+    ) -> Result<()> {
+        // Where to look from: behind `v`, or for the first row where its
+        // partition starts.
+        let from = match (first, self.within) {
+            (false, Some((low, _))) => v.max(low),
+            (false, None) => v,
+            (true, Some((low, _))) => low,
+            (true, None) => self.start,
+        };
+        // One or two places before the first point there.
+        let near = if let Some(step) = self.elapsed {
+            (from - self.start) / step - 1
+        } else {
+            let wall = local(from, Some(&self.zone)).ok_or_else(far)?;
+            self.grid.floor(wall) - self.first_place - 1
+        };
+        let mut i = near.max(0);
+        while i <= self.last {
+            let point = self.point(i)?;
+            if point > v && next.is_some_and(|next| point >= next) {
+                break;
+            }
+            let held = self
+                .within
+                .is_none_or(|(low, high)| point >= low && point <= high);
+            if held && (point > v || (first && point < v)) {
+                push(out, most, point)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
 fn wrong(code: &str, message: impl std::fmt::Display) -> DataFusionError {
     sf(SfError::new(
         code,
@@ -315,7 +426,10 @@ fn scaled(number: &str, scale: u32) -> Option<i128> {
 
 /// The grid for the text of an `INTERVAL` over dates (`day` is 1) or
 /// timestamps (`day` is a day of nanoseconds).
-fn time_grid(text: &str, date: bool) -> Result<Grid> {
+///
+/// With the grid: whether a part is below a day, which a zoned timestamp steps
+/// in elapsed time.
+fn time_grid(text: &str, date: bool) -> Result<(Grid, bool)> {
     // The groups of parts that don't go with each other.
     const GROUPS: [&str; 3] = [
         "Year to Month or Day to Second",
@@ -328,6 +442,7 @@ fn time_grid(text: &str, date: bool) -> Result<Grid> {
         _ => 2,
     };
     let mut first = None;
+    let mut below_day = false;
     let (mut months, mut length) = (0_i128, 0_i128);
     for (amount, part) in interval::parts(text)? {
         let name = part.canonical().to_ascii_uppercase();
@@ -349,6 +464,7 @@ fn time_grid(text: &str, date: bool) -> Result<Grid> {
                 ),
             ));
         }
+        below_day |= matches!(part, Part::Hour | Part::Minute | Part::Second);
         let first = *first.get_or_insert(group(part));
         if group(part) != first {
             return Err(wrong(
@@ -393,7 +509,7 @@ fn time_grid(text: &str, date: bool) -> Result<Grid> {
             ));
         }
     };
-    Ok(grid)
+    Ok((grid, below_day))
 }
 
 /// What the `USING` column is.
@@ -404,6 +520,8 @@ enum Column {
     Float,
     Date,
     Ntz,
+    Ltz,
+    Tz,
 }
 
 fn column_of(ty: &DataType) -> Result<Column> {
@@ -412,12 +530,11 @@ fn column_of(ty: &DataType) -> Result<Column> {
         DataType::Decimal128(precision, scale) => Column::Decimal(*precision, *scale),
         DataType::Float16 | DataType::Float32 | DataType::Float64 => Column::Float,
         DataType::Date32 => Column::Date,
-        ty if matches!(Stamp::of(ty), Some(Stamp::Ntz)) => Column::Ntz,
-        ty if Stamp::of(ty).is_some() || matches!(ty, DataType::Timestamp(..)) => {
-            return Err(sf(SfError::not_supported(
-                "RESAMPLE over a TIMESTAMP_LTZ or TIMESTAMP_TZ column",
-            )));
-        }
+        ty if let Some(stamp) = Stamp::of(ty) => match stamp {
+            Stamp::Ntz => Column::Ntz,
+            Stamp::Ltz => Column::Ltz,
+            Stamp::Tz => Column::Tz,
+        },
         _ => {
             return Err(wrong(
                 "009952",
@@ -434,16 +551,40 @@ enum Stepping {
     Whole(Grid),
     /// By this much in `FLOAT`.
     Float(f64),
+    /// Along a grid of wall clocks in `zone`, of nanoseconds; in steps of
+    /// `elapsed` time for an interval with a part below a day.
+    Zoned {
+        grid: Grid,
+        elapsed: Option<i128>,
+        zone: Tz,
+    },
 }
 
 /// The steps that `increment` (`N` and a number, or `I` and the text of an
 /// `INTERVAL`) makes for a column.
-fn stepping(column: Column, increment: &str) -> Result<Stepping> {
-    let time = matches!(column, Column::Date | Column::Ntz);
+fn stepping(column: Column, increment: &str, zone: &str) -> Result<Stepping> {
+    let time = matches!(
+        column,
+        Column::Date | Column::Ntz | Column::Ltz | Column::Tz
+    );
     // Anyone can call the function, with any text.
     let (kind, text) = increment.split_at_checked(1).unwrap_or_default();
     match (kind, time) {
-        ("I", true) => time_grid(text, matches!(column, Column::Date)).map(Stepping::Whole),
+        ("I", true) => {
+            let (grid, below_day) = time_grid(text, matches!(column, Column::Date))?;
+            if !matches!(column, Column::Ltz | Column::Tz) {
+                return Ok(Stepping::Whole(grid));
+            }
+            let elapsed = match grid {
+                Grid::Time { step, .. } if below_day => Some(step),
+                _ => None,
+            };
+            Ok(Stepping::Zoned {
+                grid,
+                elapsed,
+                zone: ltz::zone(zone)?,
+            })
+        }
         ("N", true) => Err(wrong(
             "009953",
             "RESAMPLE INCREMENT BY has to be interval type when USING parameter is date or \
@@ -497,7 +638,10 @@ fn whole(array: &ArrayRef) -> Result<Vec<Option<i128>>> {
             .iter()
             .map(|v| v.map(i128::from))
             .collect(),
-        Column::Ntz => instants::values(array)?.collect(),
+        Column::Ntz | Column::Ltz => instants::values(array)?.collect(),
+        Column::Tz => instants::zoned(array)?
+            .map(|v| v.map(|(at, _)| at))
+            .collect(),
         Column::Float => return internal_err!("a FLOAT has no whole values"),
     })
 }
@@ -508,8 +652,8 @@ fn far() -> DataFusionError {
     ))
 }
 
-/// [`whole`] the other way round.
-fn array_of(ty: &DataType, values: Vec<Option<i128>>) -> Result<ArrayRef> {
+/// [`whole`] the other way round. A `TIMESTAMP_TZ` gets the offset of `zone`.
+fn array_of(ty: &DataType, values: Vec<Option<i128>>, zone: Option<Tz>) -> Result<ArrayRef> {
     Ok(match column_of(ty)? {
         Column::Whole => {
             let wide: ArrayRef =
@@ -527,6 +671,21 @@ fn array_of(ty: &DataType, values: Vec<Option<i128>>) -> Result<ArrayRef> {
             Arc::new(Date32Array::from(days))
         }
         Column::Ntz => instants::column(false, values.into_iter().map(Ok), far)?,
+        Column::Ltz => instants::column(true, values.into_iter().map(Ok), far)?,
+        Column::Tz => {
+            let Some(zone) = zone else {
+                return internal_err!("a TIMESTAMP_TZ without a zone to step in");
+            };
+            let zoned = values.into_iter().map(|at| {
+                at.map(|at| {
+                    let wall = local(at, Some(&zone)).ok_or_else(far)?;
+                    let minutes = i16::try_from((wall - at) / MINUTE).map_err(|_| far())?;
+                    Ok((at, minutes))
+                })
+                .transpose()
+            });
+            instants::zoned_column(zoned, far)?
+        }
         Column::Float => return internal_err!("a FLOAT has no whole values"),
     })
 }
@@ -534,6 +693,8 @@ fn array_of(ty: &DataType, values: Vec<Option<i128>>) -> Result<ArrayRef> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Resample {
     kind: Kind,
+    /// The session's `TIMEZONE`.
+    zone: String,
     signature: Signature,
 }
 
@@ -561,7 +722,8 @@ impl ScalarUDFImpl for Resample {
             return internal_err!("{} without arguments", self.name());
         };
         if self.kind == Kind::Anchor {
-            return Ok(Arc::new(Field::new(self.name(), DataType::Float64, true)));
+            let ty = anchor_type(column.data_type());
+            return Ok(Arc::new(Field::new(self.name(), ty, true)));
         }
         if self.kind != Kind::Steps {
             // The column as it is, which can be NULL now.
@@ -573,7 +735,7 @@ impl ScalarUDFImpl for Resample {
             return internal_err!("a RESAMPLE without an increment");
         };
         // The errors are of the statement, so they come without any row too.
-        stepping(column_of(column.data_type())?, increment)?;
+        stepping(column_of(column.data_type())?, increment, &self.zone)?;
         let item = Field::new_list_field(column.data_type().clone(), true);
         Ok(Arc::new(Field::new(
             self.name(),
@@ -593,13 +755,7 @@ impl ScalarUDFImpl for Resample {
         };
         let value = next_array()?;
         let out = match self.kind {
-            Kind::Anchor => {
-                if value.data_type().is_floating() {
-                    Arc::new(floats(&value)?)
-                } else {
-                    new_null_array(&DataType::Float64, rows)
-                }
-            }
+            Kind::Anchor => anchor_of(&value)?,
             Kind::Value | Kind::Keep => {
                 let gap = next_array()?;
                 let added = arrow::compute::is_not_null(&gap)?;
@@ -612,7 +768,7 @@ impl ScalarUDFImpl for Resample {
             }
             Kind::Bucket => {
                 let gap = next_array()?;
-                bucket(&value, &gap, &text_of(args.next())?)?
+                bucket(&value, &gap, &text_of(args.next())?, &self.zone)?
             }
             Kind::Steps => {
                 let previous = next_array()?;
@@ -622,7 +778,7 @@ impl ScalarUDFImpl for Resample {
                 let anchor = next_array()?;
                 let increment = text_of(args.next())?;
                 let around = [&previous, &next, &lowest, &highest, &anchor];
-                steps(&value, around, &increment)?
+                steps(&value, around, &increment, &self.zone)?
             }
         };
         Ok(ColumnarValue::Array(out))
@@ -643,23 +799,63 @@ fn text_of(arg: Option<ColumnarValue>) -> Result<String> {
     }
 }
 
+/// Whether `ty` steps by the wall clock of the session's zone.
+fn has_zone(ty: &DataType) -> bool {
+    matches!(Stamp::of(ty), Some(Stamp::Ltz | Stamp::Tz))
+}
+
+/// What the smallest value of all is taken of: a `FLOAT`, or the instant of a
+/// timestamp with a zone. Other steps are the same from anywhere.
+fn anchor_type(ty: &DataType) -> DataType {
+    if has_zone(ty) {
+        DataType::Decimal128(38, 0)
+    } else {
+        DataType::Float64
+    }
+}
+
+fn anchor_of(value: &ArrayRef) -> Result<ArrayRef> {
+    let ty = value.data_type();
+    Ok(if has_zone(ty) {
+        Arc::new(Decimal128Array::from(whole(value)?).with_precision_and_scale(38, 0)?)
+    } else if ty.is_floating() {
+        Arc::new(floats(value)?)
+    } else {
+        new_null_array(&DataType::Float64, value.len())
+    })
+}
+
+fn anchor_instants(anchor: &ArrayRef) -> Result<Vec<Option<i128>>> {
+    let Some(values) = anchor.as_primitive_opt::<Decimal128Type>() else {
+        return internal_err!("an anchor of {}", anchor.data_type());
+    };
+    Ok(values.iter().collect())
+}
+
 fn floats(array: &ArrayRef) -> Result<Float64Array> {
     let array = arrow::compute::cast(array, &DataType::Float64)?;
     Ok(array.as_primitive::<Float64Type>().clone())
 }
 
 /// The step of each row, which of an added one is that of its value `gap`.
-fn bucket(value: &ArrayRef, gap: &ArrayRef, increment: &str) -> Result<ArrayRef> {
+fn bucket(value: &ArrayRef, gap: &ArrayRef, increment: &str, zone: &str) -> Result<ArrayRef> {
     let ty = value.data_type();
     let added = arrow::compute::is_not_null(gap)?;
     let filled = zip(&added, gap, value)?;
-    Ok(match stepping(column_of(ty)?, increment)? {
+    Ok(match stepping(column_of(ty)?, increment, zone)? {
+        Stepping::Zoned { grid, zone, .. } => {
+            let own = whole(&filled)?
+                .into_iter()
+                .map(|v| v.map(|v| zoned_step_of(grid, zone, v)).transpose())
+                .collect::<Result<_>>()?;
+            array_of(ty, own, Some(zone))?
+        }
         Stepping::Whole(grid) => {
             let own = whole(&filled)?
                 .into_iter()
                 .map(|v| v.map(|v| grid.step_of(v)))
                 .collect();
-            array_of(ty, own)?
+            array_of(ty, own, None)?
         }
         Stepping::Float(step) => {
             let own: Float64Array = floats(&filled)?
@@ -672,11 +868,41 @@ fn bucket(value: &ArrayRef, gap: &ArrayRef, increment: &str) -> Result<ArrayRef>
 }
 
 /// The list of each row, see the module.
-fn steps(value: &ArrayRef, around: [&ArrayRef; 5], increment: &str) -> Result<ArrayRef> {
+fn steps(
+    value: &ArrayRef,
+    around: [&ArrayRef; 5],
+    increment: &str,
+    zone: &str,
+) -> Result<ArrayRef> {
     let [previous, next, lowest, highest, anchor] = around;
     let ty = value.data_type().clone();
     let mut lengths = Vec::with_capacity(value.len());
-    let items = match stepping(column_of(&ty)?, increment)? {
+    let items = match stepping(column_of(&ty)?, increment, zone)? {
+        Stepping::Zoned {
+            grid,
+            elapsed,
+            zone,
+        } => {
+            let (value, next) = (whole(value)?, whole(next)?);
+            let (lowest, highest) = (whole(lowest)?, whole(highest)?);
+            // NULL without `PARTITION BY`.
+            let anchor = (anchor.data_type() != &DataType::Null)
+                .then(|| anchor_instants(anchor))
+                .transpose()?;
+            let mut out = Vec::new();
+            for (row, (v, next)) in value.into_iter().zip(next).enumerate() {
+                let start = out.len();
+                out.push(None);
+                if let (Some(v), Some(lowest), Some(highest)) = (v, lowest[row], highest[row]) {
+                    let anchor = anchor.as_ref().and_then(|a| a[row]);
+                    let series = Series::new(grid, elapsed, zone, (lowest, highest), anchor)?;
+                    let most = MOST_ADDED + row + 1;
+                    series.added(v, previous.is_null(row), next, most, &mut out)?;
+                }
+                lengths.push(out.len() - start);
+            }
+            array_of(&ty, out, Some(zone))?
+        }
         Stepping::Whole(grid) => {
             let (value, next) = (whole(value)?, whole(next)?);
             let mut out = Vec::new();
@@ -689,7 +915,7 @@ fn steps(value: &ArrayRef, around: [&ArrayRef; 5], increment: &str) -> Result<Ar
                 }
                 lengths.push(out.len() - start);
             }
-            array_of(&ty, out)?
+            array_of(&ty, out, None)?
         }
         Stepping::Float(step) => {
             let (value, next) = (floats(value)?, floats(next)?);

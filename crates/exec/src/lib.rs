@@ -1199,6 +1199,7 @@ fn context(
         .chain(uuid_type::functions())
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
+        .chain(resample::functions(time))
     {
         ctx.register_udf(f);
     }
@@ -1254,7 +1255,6 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([bitmap::count(), hash::function()])
         .chain(compress::functions())
         .chain([width_bucket::function(), unpivot::function()])
-        .chain(resample::functions())
         .chain([set_cells::function()])
         .chain(measures::functions())
 }
