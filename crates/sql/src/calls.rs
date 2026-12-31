@@ -397,24 +397,48 @@ impl FunctionCall {
     /// Whether an argument has a column by its place, `$1` or `t.$1`, which is one
     /// of the statement around the function.
     pub(crate) fn has_places(&self) -> bool {
-        self.args.iter().any(|(_, arg)| {
-            visit_expressions(arg, |e| {
-                let place = |id: &sqlparser::ast::Ident| crate::staged::number(&id.value).is_some();
-                let found = match e {
-                    Expr::Value(v) => matches!(&v.value, Value::Placeholder(p)
-                        if crate::staged::number(p).is_some()),
-                    Expr::Identifier(id) => place(id),
-                    Expr::CompoundIdentifier(ids) => ids.last().is_some_and(place),
-                    _ => false,
-                };
-                if found {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
+        self.args.iter().any(|(_, arg)| has_place(arg))
+    }
+
+    /// Whether the body reads, in a query with a `FROM` of its own, a parameter
+    /// whose argument has a `$n` that is still no column of the statement, and
+    /// that `FROM` may have an n-th column, which the engine would take (#1476).
+    /// `columns` gives those of the body's tables, which have their full names.
+    fn takes_a_place(&self, body: &Expr, columns: &ColumnsOf<'_>) -> bool {
+        struct Takes<'a> {
+            call: &'a FunctionCall,
+            columns: &'a ColumnsOf<'a>,
+            /// For each query around: the most columns that a `FROM` on the way
+            /// to it has, `0` for none and [`usize::MAX`] where that isn't told.
+            from: Vec<usize>,
+        }
+        impl Visitor for Takes<'_> {
+            type Break = ();
+            fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+                let around = self.from.last().copied().unwrap_or(0);
+                self.from
+                    .push(around.max(columns_read(&query.body, self.columns)));
+                ControlFlow::Continue(())
+            }
+            fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+                self.from.pop();
+                ControlFlow::Continue(())
+            }
+            fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+                let arg = argument(expr).and_then(|at| self.call.args.get(at));
+                let most = self.from.last().copied().unwrap_or(0);
+                if arg.is_some_and(|(_, a)| first_place(a).is_some_and(|n| n <= most)) {
+                    return ControlFlow::Break(());
                 }
-            })
-            .is_break()
-        })
+                ControlFlow::Continue(())
+            }
+        }
+        let mut takes = Takes {
+            call: self,
+            columns,
+            from: Vec::new(),
+        };
+        Visit::visit(body, &mut takes).is_break()
     }
 
     fn has_names(&self) -> bool {
@@ -691,6 +715,9 @@ impl FunctionCall {
                 self.written()
             )));
         }
+        if self.takes_a_place(&expr, columns) {
+            return Err(place_taken(&expr));
+        }
         let mut read = vec![0_usize; args.len()];
         let _ = visit_expressions(&expr, |e| {
             if let Some(count) = argument(e).and_then(|at| read.get_mut(at)) {
@@ -743,6 +770,79 @@ impl FunctionCall {
             no_ordinal(expr)?,
         )))))
     }
+}
+
+/// Whether `expr` has a column by its place, `$1` or `t.$1`.
+fn has_place(expr: &Expr) -> bool {
+    first_place(expr).is_some()
+}
+
+/// The lowest n of the `$n` in `expr`.
+fn first_place(expr: &Expr) -> Option<usize> {
+    let mut first: Option<usize> = None;
+    let _ = visit_expressions(expr, |e| {
+        let place = |id: &sqlparser::ast::Ident| crate::staged::number(&id.value);
+        let found = match e {
+            Expr::Value(v) => match &v.value {
+                Value::Placeholder(p) => crate::staged::number(p),
+                _ => None,
+            },
+            Expr::Identifier(id) => place(id),
+            Expr::CompoundIdentifier(ids) => ids.last().and_then(place),
+            _ => None,
+        };
+        if let Some(n) = found {
+            first = Some(first.map_or(n, |first| first.min(n)));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    first
+}
+
+/// How many columns the `FROM`s of `body` have: `0` without one, and
+/// [`usize::MAX`] where one has more than tables whose columns are told.
+fn columns_read(body: &SetExpr, columns: &ColumnsOf<'_>) -> usize {
+    match body {
+        SetExpr::Select(select) => select
+            .from
+            .iter()
+            .map(|from| {
+                let TableFactor::Table {
+                    name, args: None, ..
+                } = &from.relation
+                else {
+                    return usize::MAX;
+                };
+                let listed = columns(&parts(name)).filter(|_| from.joins.is_empty());
+                listed.map_or(usize::MAX, |listed| listed.len())
+            })
+            .fold(0, usize::saturating_add),
+        SetExpr::SetOperation { left, right, .. } => {
+            columns_read(left, columns).max(columns_read(right, columns))
+        }
+        _ => 0,
+    }
+}
+
+/// The refusal of a call that [`FunctionCall::takes_a_place`], with the codes
+/// that such a body gives over a table whose column the statement names.
+fn place_taken(body: &Expr) -> SfError {
+    let aggregates = visit_expressions(body, |e| match e {
+        Expr::Function(f) if crate::aliases::is_aggregate(f) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break();
+    if aggregates {
+        return SfError::not_supported(
+            "$n as an argument of a function whose body reads a table, beside a source whose \
+             columns aren't listed",
+        );
+    }
+    SfError::new(
+        "002031",
+        "42601",
+        "SQL compilation error:\nUnsupported subquery type cannot be evaluated at line 0, position 0",
+    )
 }
 
 /// Whether a query in `body` is a `SELECT DISTINCT`. The engine compares the columns
