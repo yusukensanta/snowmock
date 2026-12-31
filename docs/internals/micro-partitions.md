@@ -96,7 +96,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 - Each INSERT, UPDATE, DELETE, MERGE and TRUNCATE is its own version, written immediately, also inside a transaction, which only remembers how to undo it ([transactions](transactions.md)).
 - `UPDATE` and `DELETE` write every row that stays into new partitions, also the rows they don't change. Snowflake replaces only the partitions that hold changed rows. The whole table is held in memory while it is written. Their other differences are in [merge](merge.md#differences).
 - Outside a transaction `COMMIT` and `ROLLBACK` succeed and do nothing. Inside one, a `ROLLBACK` brings back what an `UPDATE`, a `DELETE` or an `INSERT OVERWRITE` changed, but not what a `TRUNCATE` removed.
-- An expression in a `VALUES` list that fails or that isn't simple is `002014` on Snowflake (`values (1 / 0)`, `values (repeat('x', 300))`). snowmock computes it, and reports what fails in it.
+- An expression in a `VALUES` list that fails or that isn't simple is `002014` on Snowflake (`values (1 / 0)`, `values (repeat('x', 300))`). snowmock computes it, and reports what fails in it, except for the calls it refuses too ([casts](casts.md)).
 - Unsupported so far, reported as `SNOWMOCK-0001`:
   - `* RENAME …` over anything but a plain table, a join with `USING` or `NATURAL` whose columns are known, or a wildcard that also has an `ILIKE` or `REPLACE` (#145);
   - Time Travel (`AT`, `BEFORE`) and `CHANGES`. Snowflake reads an old version or the changes; for a table without history it fails with `000707` or `000709`, and without change tracking with `091930` (recorded 2026-12-24, #354). snowmock refuses all of them, whatever the table.

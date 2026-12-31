@@ -115,7 +115,7 @@ fn a_values_list_takes_no_call_that_gives_new_values() {
         ("select * from values (uuid_string())", "UUID_STRING()"),
         (
             "select * from values (uuid_string('fe971b24-9572-4005-b22f-351e9c09274d', 'x'))",
-            "UUID_STRING('FE971B24-9572-4005-B22F-351E9C09274D', 'X')",
+            "UUID_STRING('fe971b24-9572-4005-b22f-351e9c09274d', 'x')",
         ),
         ("select * from values (random(5))", "RANDOM(5)"),
         (
@@ -152,6 +152,117 @@ fn a_values_list_takes_no_call_that_gives_new_values() {
     // A view is made, and reading it fails.
     ran("create view v as select * from values (random())");
     assert!(error("select * from v").starts_with("002037 "));
+}
+
+/// Statements with the call that the message of `002014` shows; empty where it shows
+/// another text than Snowflake.
+const REFUSED: &[(&str, &str)] = &[
+    ("select * from values (length('ab'))", "LENGTH('ab')"),
+    ("select * from values (1), (len('abc') + 1)", "LEN('abc')"),
+    (
+        "select * from values (upper(replace('ab', 'a', 'x')))",
+        "REPLACE('ab', 'a', 'x')",
+    ),
+    (
+        "select * from values (round(1.25, 1)), (round(2.25, 1))",
+        "ROUND(1.25, 1)",
+    ),
+    ("select * from values (sqrt(4))", "SQRT(4)"),
+    (
+        "select * from values (lpad('ab', 4, 'x'))",
+        "LPAD('ab', 4, 'x')",
+    ),
+    ("select * from values (md5_hex('ab'))", "MD5_HEX('ab')"),
+    ("select * from values (hash('ab'))", "HASH('ab')"),
+    (
+        "select * from values (array_construct(1))",
+        "ARRAY_CONSTRUCT(1)",
+    ),
+    ("select * from values ([1, 2])", "ARRAY_CONSTRUCT(1, 2)"),
+    (
+        "select * from values (object_construct('a', 1))",
+        "OBJECT_CONSTRUCT('a', 1)",
+    ),
+    (
+        "select * from values ({'a': 1})",
+        "OBJECT_CONSTRUCT('a', 1)",
+    ),
+    ("select * from values (to_variant(1))", "CAST(1 AS VARIANT)"),
+    ("select * from values (1::variant)", "CAST(1 AS VARIANT)"),
+    (
+        "select * from values ((select max(length(a)) from t))",
+        "LENGTH(a)",
+    ),
+    (
+        "select * from values ((select length('ab')))",
+        "LENGTH('ab')",
+    ),
+    (
+        "insert into t (v) values (parse_json('1')), (parse_json('2'))",
+        "PARSE_JSON('1')",
+    ),
+    (
+        "insert into t (b) values (datediff(day, '2026-01-01', '2026-01-02'))",
+        "",
+    ),
+    (
+        "insert into t (b) values (timestampdiff(day, '2026-01-01', '2026-01-02'))",
+        "",
+    ),
+    (
+        "insert into t (b) values (timediff(day, '2026-01-01', '2026-01-02'))",
+        "",
+    ),
+    ("insert into t (a, b) values (default, 1)", "MD5('x')"),
+    ("insert into t (r) values (default)", "ARRAY_CONSTRUCT()"),
+    ("insert into t (o) values (default)", "OBJECT_CONSTRUCT()"),
+];
+
+/// The other calls that Snowflake was seen to refuse in a `VALUES` list, and the other
+/// spellings of the same calls (#1585).
+#[test]
+fn a_values_list_takes_no_call_that_snowflake_refuses() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_700_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("values".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let error = |sql: &str| match svc.execute(&token, sql) {
+        Ok(_) => String::new(),
+        Err(e) => format!("{} {}", e.error.code, e.error.message),
+    };
+    let ran = |sql: &str| assert_eq!(error(sql), "", "{sql}");
+    ran("create database d");
+    ran("use schema d.public");
+    ran(
+        "create table t (a varchar default md5('x'), b int, v variant, \
+         r array default [], o object default {})",
+    );
+    for (sql, call) in REFUSED {
+        let got = error(sql);
+        assert!(got.starts_with("002014 "), "{sql}: {got}");
+        if !call.is_empty() {
+            let want = format!(
+                "002014 SQL compilation error:\nInvalid expression [{call}] in VALUES clause"
+            );
+            assert_eq!(got, want, "{sql}");
+        }
+    }
+    for sql in [
+        "select * from values (abs(-1), floor(1.5), mod(3, 2), greatest(1, 2), 6 + 1)",
+        "select * from values (upper('a'), lower('A'), substr('ab', 1), trim(' a'), concat('a', 'b'))",
+        "select * from values (coalesce(null, 1), nvl(null, 1), iff(true, 1, 2), nullif(1, 2))",
+        "select * from values (to_date('2026-01-01'), to_number('1'), to_char(1), '1'::int, \
+         try_cast('1' as int), year(current_date), date_trunc('month', current_timestamp))",
+        "insert into t (a, b, v) select default_a, 1, parse_json('1') from (select length('ab') default_a)",
+        "select * from values ((select max(b) from t))",
+    ] {
+        ran(sql);
+    }
 }
 
 /// Snowflake has no bare `VALUES` as the body of a `WITH` query; snowmock runs one, whose

@@ -315,7 +315,6 @@ snowmock: [{"ID":3,"T":"DECIMAL","V":"2.5"},{"ID":4,"T":"INTEGER","V":"1"},{"ID"
 > SELECT column1 FROM VALUES (TRUE), (LENGTH('a'))
 ERR 2014 22000 SQL compilation error:
 Invalid expression [LENGTH('a')] in VALUES clause
-snowmock: ERR SNOWMOCK-0001 0A000 a number that isn't a constant
 
 > SELECT column1 FROM VALUES (TRUE), (1::NUMBER(10,2))
 [{"COLUMN1":true},{"COLUMN1":true}]

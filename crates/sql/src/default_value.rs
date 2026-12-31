@@ -83,7 +83,7 @@ impl SqlQuery {
     /// has none.
     ///
     /// # Errors
-    /// What `default` returns; `002014` for one that calls a function that gives new values.
+    /// What `default` returns; `002014` for one that calls a function that a `VALUES` list takes not.
     pub fn with_defaults(
         &self,
         default: &dyn Fn(usize) -> SfResult<EngineExpr>,
