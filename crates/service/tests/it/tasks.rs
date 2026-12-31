@@ -793,7 +793,11 @@ fn a_query_of_a_stream_says_that_it_cant_be_read() {
         assert_eq!(error(sql).code, "002003", "{sql}");
     }
     // A function over a stream is created, as a view is, and fails when called.
-    run(&svc, &token, "create function f() returns int as 'select max(a) from s'");
+    run(
+        &svc,
+        &token,
+        "create function f() returns int as 'select max(a) from s'",
+    );
     assert_eq!(error("select f()").code, "SNOWMOCK-0001");
     // No handler of a script catches it, as with the rest that snowmock can't do.
     let script = "execute immediate $$ begin select * from s; return 'ok'; \
