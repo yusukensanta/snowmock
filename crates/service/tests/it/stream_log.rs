@@ -20,23 +20,26 @@ struct Fixture {
     svc: Service,
     catalog: Arc<dyn MetadataStore>,
     token: String,
+    clock: Arc<VirtualClock>,
     /// The data directory, for a store that has one.
     dir: Option<PathBuf>,
 }
 
 impl Fixture {
     fn over(catalog: Arc<dyn MetadataStore>, dir: Option<PathBuf>) -> Self {
-        let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_200_000_000_000));
+        let start = Timestamp::from_micros(1_798_200_000_000_000);
+        let clock = Arc::new(VirtualClock::starting_at(start));
         let files = match &dir {
             Some(dir) => PartitionStore::local(dir).unwrap(),
             None => PartitionStore::in_memory(),
         };
-        let svc = Service::with_storage(Arc::new(clock), Arc::clone(&catalog), files);
+        let svc = Service::with_storage(clock.clone(), Arc::clone(&catalog), files);
         let token = login(&svc);
         Self {
             svc,
             catalog,
             token,
+            clock,
             dir,
         }
     }
@@ -79,6 +82,8 @@ impl Fixture {
     }
 
     fn run_as(&self, token: &str, sql: &str) {
+        // A transaction knows a table by the time it was made.
+        self.clock.advance_micros(1_000);
         if let Err(e) = self.svc.execute(token, sql) {
             panic!("{sql}: {}", e.error);
         }
@@ -188,7 +193,10 @@ fn each_statement_logs_the_rows_it_adds() {
         f.run("create or replace stream m on table t append_only = true");
         assert_eq!(f.log("m"), "");
         assert_eq!(f.fails("select * from m"), "SNOWMOCK-0001");
-        assert_eq!(f.fails("insert into t select id, v from m"), "SNOWMOCK-0001");
+        assert_eq!(
+            f.fails("insert into t select id, v from m"),
+            "SNOWMOCK-0001"
+        );
     });
 }
 
@@ -270,7 +278,7 @@ fn a_rollback_undoes_what_is_out_of_sight() {
         ] {
             f.run("create schema if not exists x");
             f.run("create or replace table x.y (id int)");
-            f.run("create or replace stream sy on table d.x.y append_only = true");
+            f.run("create or replace stream d.public.sy on table d.x.y append_only = true");
             f.run("begin");
             f.run("insert into d.public.t values (2, 'b')");
             f.run("insert into d.x.y values (3)");
@@ -280,7 +288,7 @@ fn a_rollback_undoes_what_is_out_of_sight() {
             assert_eq!((f.log("s"), f.log("sy")), (String::new(), String::new()));
         }
         f.run("insert into d.x.y values (4)");
-        f.run("insert into t values (5, 'e')");
+        f.run("insert into d.public.t values (5, 'e')");
         assert_eq!((f.log("s"), f.log("sy")), ("5".into(), "4".into()));
     });
 }
@@ -314,14 +322,19 @@ fn which_streams_have_an_offset() {
     on_both(|f| {
         f.run("create view w as select * from t");
         f.run("create temporary table tmp (id int)");
-        f.run("create schema other");
         for (made, has) in [
             ("on table t append_only = true", true),
             ("on table d.public.t append_only = TRUE comment = 'c'", true),
-            ("on table t append_only = true, show_initial_rows = false", true),
+            (
+                "on table t append_only = true, show_initial_rows = false",
+                true,
+            ),
             ("on table t", false),
             ("on table t append_only = false", false),
-            ("on table t append_only = true show_initial_rows = true", false),
+            (
+                "on table t append_only = true show_initial_rows = true",
+                false,
+            ),
             ("on table t at (offset => -1) append_only = true", false),
             ("on view w append_only = true", false),
             ("on table tmp append_only = true", false),
@@ -386,7 +399,10 @@ fn no_statement_looks_like_an_older_version() {
     // The numbers of the identity column are taken before the rows are written.
     f.fails("insert into i (v) select to_varchar(1 / 0)");
     let log = f.log("si");
-    assert!(!log.contains("Unlogged") && log.split(' ').count() == 5, "{log}");
+    assert!(
+        !log.contains("Unlogged") && log.split(' ').count() == 5,
+        "{log}"
+    );
 }
 
 /// A dropped column's values must not show through one that is added later: the
