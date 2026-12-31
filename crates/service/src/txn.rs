@@ -15,9 +15,8 @@
 //! store that statements of a session write through.
 
 use std::collections::BTreeMap;
-use std::hash::{BuildHasher as _, Hasher as _, RandomState};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
@@ -157,16 +156,12 @@ struct Ids {
     last: Option<i64>,
     /// What the log of the streams knows the open one by. Two sessions can
     /// have one id, but never one mark.
-    mark: Option<i64>,
+    mark: Option<u32>,
 }
 
-/// The last mark that was given to a transaction. It begins at a random one:
-/// two servers can have one directory, and so one log.
-static MARKS: LazyLock<AtomicI64> = LazyLock::new(|| {
-    let random = RandomState::new().build_hasher().finish();
-    // Far from the end, so that adding to it doesn't overflow.
-    AtomicI64::new(i64::from_ne_bytes((random >> 2).to_ne_bytes()))
-});
+/// The last mark that was given to a transaction. The store tells the servers
+/// apart that have one directory.
+static MARKS: AtomicU32 = AtomicU32::new(0);
 
 impl Ids {
     fn next(&self, now: Timestamp) -> i64 {
@@ -236,7 +231,7 @@ impl Transaction {
     }
 
     /// The mark of the open transaction.
-    fn mark(&self) -> SfResult<Option<i64>> {
+    fn mark(&self) -> SfResult<Option<u32>> {
         Ok(self.ids.lock().map_err(|_| poisoned())?.mark)
     }
 
@@ -853,7 +848,7 @@ impl MetadataStore for Recording<'_> {
     fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
         self.at(table)?.logged_partitions(table)
     }
-    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
+    fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()> {
         commit()?;
         self.inner.settle_added(mark, undone)
     }

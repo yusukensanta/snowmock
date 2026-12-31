@@ -592,7 +592,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > select id, connect_by_root name r from ~t
 [{"ID":4,"R":"c"},{"ID":1,"R":"root"},{"ID":3,"R":"b"},{"ID":2,"R":"a"},{"ID":5,"R":"d"},{"ID":6,"R":"e"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id, level from ~t start with id = 1 connect by parent = prior id union all select id, level * 10 from ~t start with id = 2 connect by parent = prior id order by 2, 1
 [{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2},{"ID":4,"LEVEL":3},{"ID":5,"LEVEL":3},{"ID":6,"LEVEL":3},{"ID":2,"LEVEL":10},{"ID":4,"LEVEL":20},{"ID":6,"LEVEL":20}]

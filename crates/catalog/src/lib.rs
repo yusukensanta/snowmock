@@ -602,7 +602,7 @@ mod conformance {
         store: &dyn MetadataStore,
         table: (&str, &str, &str),
         paths: &[&str],
-        mark: Option<i64>,
+        mark: Option<u32>,
     ) {
         let parts: Vec<_> = paths.iter().map(|p| part(p, 1)).collect();
         let added = Added::all(&parts);

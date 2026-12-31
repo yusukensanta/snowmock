@@ -20,6 +20,7 @@ use crate::partition::{ColumnStats, PartitionMeta};
 use crate::store::{DroppedVersion, MetadataStore, TextChange};
 use crate::stream_log::{Added, StreamRows};
 
+mod server;
 mod streams;
 
 const SCHEMA_SQL: &str = "
@@ -369,6 +370,8 @@ fn sql_err(e: &rusqlite::Error) -> SfError {
 #[derive(Debug)]
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    /// This server, among those that have the data directory.
+    server: server::Server,
     /// The thread that is inside [`MetadataStore::atomically`].
     owner: Mutex<Option<ThreadId>>,
     /// Told when `owner` is `None` again.
@@ -481,7 +484,8 @@ impl SqliteStore {
     /// # Errors
     /// When the file cannot be opened or initialised.
     pub fn open(path: &Path) -> SfResult<Self> {
-        Self::init(Connection::open(path).map_err(|e| sql_err(&e))?)
+        let conn = Connection::open(path).map_err(|e| sql_err(&e))?;
+        Self::init(conn, Some(path))
     }
 
     /// A private in-memory SQLite database (for tests).
@@ -489,7 +493,8 @@ impl SqliteStore {
     /// # Errors
     /// When SQLite cannot be initialised.
     pub fn in_memory() -> SfResult<Self> {
-        Self::init(Connection::open_in_memory().map_err(|e| sql_err(&e))?)
+        let conn = Connection::open_in_memory().map_err(|e| sql_err(&e))?;
+        Self::init(conn, None)
     }
 
     /// Makes every change of a load history fail, or work again: a test cuts
@@ -537,7 +542,7 @@ impl SqliteStore {
             .map_err(|e| sql_err(&e))
     }
 
-    fn init(conn: Connection) -> SfResult<Self> {
+    fn init(conn: Connection, path: Option<&Path>) -> SfResult<Self> {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(DROPPED_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(streams::STREAMS_SQL)
@@ -571,11 +576,18 @@ impl SqliteStore {
             }
         }
         warn_of_unknown_grantees(&conn)?;
-        let tx = Transaction::begin(&conn).map_err(|e| sql_err(&e))?;
-        streams::open(&tx)?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        // The file is there by now, and has one name for each server.
+        let path = path.map(|path| {
+            path.canonicalize().unwrap_or_else(|e| {
+                tracing::warn!("{}: {e}", path.display());
+                path.to_path_buf()
+            })
+        });
+        let server = server::Server::new(path);
+        streams::open(&conn, &server)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            server,
             owner: Mutex::new(None),
             freed: Condvar::new(),
             held: Mutex::new(Vec::new()),
@@ -654,7 +666,7 @@ impl SqliteStore {
     /// ends with [`Self::commit_flushed`].
     fn begin_flushed<'c>(&self, conn: &'c Connection) -> SfResult<Transaction<'c>> {
         let tx = self.begin(conn)?;
-        streams::flush(&tx, &self.held()?)?;
+        streams::flush(&tx, &self.server, &self.held()?)?;
         Ok(tx)
     }
 
@@ -2229,7 +2241,7 @@ impl MetadataStore for SqliteStore {
             table.name.as_str(),
         ) != old;
         if renamed {
-            streams::flush(&tx, &self.held()?)?;
+            streams::flush(&tx, &self.server, &self.held()?)?;
             if !exists(
                 &tx,
                 "SELECT 1 FROM schemas WHERE database = ?1 AND name = ?2",
@@ -2415,7 +2427,7 @@ impl MetadataStore for SqliteStore {
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
         insert_partitions(&tx, table, &parts)?;
-        let held = streams::log(&tx, table, &parts, &added)?;
+        let held = streams::log(&tx, table, &parts, &added, &self.server)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         self.hold(held)
     }
@@ -2433,7 +2445,7 @@ impl MetadataStore for SqliteStore {
         if !swap_partitions(&tx, table, expected, &parts)? {
             return Ok(false);
         }
-        let held = streams::log(&tx, table, &parts, &added)?;
+        let held = streams::log(&tx, table, &parts, &added, &self.server)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         self.hold(held)?;
         Ok(true)
@@ -2452,7 +2464,7 @@ impl MetadataStore for SqliteStore {
         let held = match partitions {
             Partitions::Append { parts, added } => {
                 insert_partitions(&tx, table, &parts)?;
-                streams::log(&tx, table, &parts, &added)?
+                streams::log(&tx, table, &parts, &added, &self.server)?
             }
             Partitions::Replace {
                 expected,
@@ -2462,7 +2474,7 @@ impl MetadataStore for SqliteStore {
                 if !swap_partitions(&tx, table, expected, &parts)? {
                     return Ok(false);
                 }
-                streams::log(&tx, table, &parts, &added)?
+                streams::log(&tx, table, &parts, &added, &self.server)?
             }
         };
         let files = match history {
@@ -2509,13 +2521,17 @@ impl MetadataStore for SqliteStore {
         streams::logged(&conn, table, &*self.held()?)
     }
 
-    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
+    fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()> {
         let conn = self.conn()?;
-        let tx = self.begin(&conn)?;
         let mut held = self.held()?;
         let own: Vec<_> = held.iter().filter(|h| h.of(mark)).collect();
-        streams::settle(&tx, mark, undone, &own)?;
-        tx.commit().map_err(|e| sql_err(&e))?;
+        // Nearly every transaction has nothing in the file, and its end costs
+        // nothing then.
+        if streams::to_settle(&conn, &self.server, mark, &own)? {
+            let tx = self.begin(&conn)?;
+            streams::settle(&tx, &self.server, mark, undone, &own)?;
+            tx.commit().map_err(|e| sql_err(&e))?;
+        }
         held.retain(|h| !h.of(mark));
         Ok(())
     }

@@ -14,7 +14,7 @@ use crate::PartitionMeta;
 #[must_use]
 pub struct Added {
     paths: Vec<String>,
-    transaction: Option<i64>,
+    transaction: Option<u32>,
 }
 
 impl Added {
@@ -35,7 +35,7 @@ impl Added {
     }
 
     /// The same, written by the open transaction with this mark.
-    pub fn in_transaction(self, mark: i64) -> Self {
+    pub fn in_transaction(self, mark: u32) -> Self {
         Self {
             transaction: Some(mark),
             ..self
@@ -50,7 +50,7 @@ impl Added {
 
     /// The mark of the open transaction that writes them.
     #[must_use]
-    pub const fn transaction(&self) -> Option<i64> {
+    pub const fn transaction(&self) -> Option<u32> {
         self.transaction
     }
 
