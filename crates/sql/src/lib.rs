@@ -105,6 +105,7 @@ mod staged_source;
 mod star;
 mod stored;
 mod stream;
+pub use stream::unsupported_target as unsupported_stream_target;
 mod table_query;
 mod task;
 mod transaction;
@@ -199,7 +200,8 @@ pub use staged::{Keys, METADATA as STAGED_METADATA, StagedRead, keys_read};
 pub use star::is_own_column;
 pub use stored::{
     PolicyClauses, StreamSource, TagClause, TagClauses, TagColumns, TaskClauses, TextAlter,
-    altered_text, pipe_body, policy_clauses, stream_source, tag_clauses, tag_columns, task_clauses,
+    altered_text, pipe_body, policy_clauses, stream_source, stream_target, tag_clauses,
+    tag_columns, task_clauses,
 };
 pub use task::TaskAlter;
 pub use types::sf_type as type_of;

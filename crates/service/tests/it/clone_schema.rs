@@ -381,7 +381,7 @@ fn a_stream_on_what_stays_behind_is_refused() {
     s.run("create stream d.a.of_tmp on table d.a.tmp");
     assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
     s.run("drop stream d.a.of_tmp");
-    s.run("create stage d.a.files");
+    s.run("create stage d.a.files directory = (enable = true)");
     s.run("create stream d.a.of_files on stage d.a.files");
     assert_eq!(s.code("create schema d.b clone d.a"), "SNOWMOCK-0001");
     assert_eq!(s.cells("show schemas in database d", &["name"]).len(), 3);

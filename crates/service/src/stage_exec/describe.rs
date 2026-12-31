@@ -238,6 +238,14 @@ fn show_row(stage: &CatalogObject) -> Vec<Value> {
     ]
 }
 
+/// Whether the stage can have a directory table: not without the option, or with
+/// `ENABLE = FALSE`. An `ALTER` that sets another of its properties replaces the
+/// option here and keeps `ENABLE` on Snowflake (recorded 2026-12-31).
+pub(crate) fn may_have_directory(stage: &CatalogObject) -> bool {
+    stage.properties.contains_key("DIRECTORY")
+        && in_list(stage, "DIRECTORY", "ENABLE").is_none_or(|enabled| enabled != "FALSE")
+}
+
 /// `SHOW STAGES` of these stages.
 pub(crate) fn show_stages(stages: &[CatalogObject]) -> ShowResult {
     ShowResult {

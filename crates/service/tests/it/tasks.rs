@@ -552,3 +552,193 @@ fn a_streams_booleans_are_true_or_false() {
     let error = svc.execute(&token, &script("text")).map(|_| ());
     assert_eq!(error.unwrap_err().error.code, "001008");
 }
+
+/// The source of a stream has to exist (#1560, recorded 2026-12-31).
+#[test]
+fn a_streams_source_has_to_exist() {
+    let (svc, token) = session();
+    for sql in [
+        "create table src (a int)",
+        "create temporary table tmp (a int)",
+        "create view v as select a from src",
+        "create materialized view mv as select a from src",
+        "create dynamic table dt target_lag = '1 minute' warehouse = w as select a from src",
+        "create event table ev",
+        "create hybrid table hy (a int primary key)",
+        "create iceberg table ic (a int) external_volume = 'v' catalog = 'SNOWFLAKE' \
+         base_location = 'x'",
+        "create external table ex with location = @st file_format = (type = parquet)",
+        "create stage st directory = (enable = true)",
+        "create stream kept on table src",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let missing = |kind: &str, name: &str| {
+        format!("SQL compilation error:\n{kind} '{name}' does not exist or not authorized.")
+    };
+    let of_type = |found: &str, named: &str| {
+        format!(
+            "SQL compilation error: Object found is of type '{found}', not specified type '{named}'."
+        )
+    };
+    let refused = |sql: &str, code: &str, state: &str, message: String| {
+        let error = svc.execute(&token, sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(
+            (error.code.as_str(), error.sqlstate.as_str(), &error.message),
+            (code, state, &message),
+            "{sql}"
+        );
+    };
+    for (on, state, kind) in [
+        ("table", "42S02", "Table"),
+        ("view", "02000", "View"),
+        ("stage", "02000", "Stage"),
+        ("external table", "02000", "External table"),
+        ("dynamic table", "02000", "Dynamic table"),
+        ("event table", "02000", "Event table"),
+        ("directory table", "02000", "Directory table"),
+    ] {
+        let sql = format!("create stream x on {on} nosuch");
+        refused(&sql, "002003", state, missing(kind, "D.PUBLIC.NOSUCH"));
+    }
+    for (sql, found, named) in [
+        ("create stream x on table v", "VIEW", "TABLE"),
+        ("create stream x on view src", "TABLE", "VIEW"),
+        ("create stream x on table mv", "MATERIALIZED_VIEW", "TABLE"),
+        ("create stream x on view mv", "MATERIALIZED_VIEW", "VIEW"),
+    ] {
+        refused(sql, "002203", "02000", of_type(found, named));
+    }
+    for (sql, kind, name) in [
+        ("create stream x on table nosuch.src", "Schema", "D.NOSUCH"),
+        ("create stream x on table nodb.s.src", "Database", "NODB"),
+        // The stream's own schema comes first.
+        ("create stream nosuch.x on table nope", "Schema", "D.NOSUCH"),
+    ] {
+        refused(sql, "002003", "02000", missing(kind, name));
+    }
+    // Where the name is taken, only a plain `CREATE` fails for that.
+    refused(
+        "create stream kept on table nosuch",
+        "002002",
+        "42710",
+        "SQL compilation error:\nObject 'D.PUBLIC.KEPT' already exists.".into(),
+    );
+    for sql in [
+        "create stream if not exists kept on table nosuch",
+        "create or replace stream kept on table nosuch",
+    ] {
+        refused(sql, "002003", "42S02", missing("Table", "D.PUBLIC.NOSUCH"));
+    }
+    for (i, on) in [
+        "table src",
+        "table tmp",
+        "table d.public.src",
+        "view v",
+        "dynamic table dt",
+        "table dt",
+        "event table ev",
+        "table hy",
+        "table ic",
+        "external table ex",
+        "stage st",
+        "directory table st",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(&svc, &token, &format!("create stream ok{i} on {on}"));
+    }
+    // A stream that has lost its source, as v0.23.0 could make one, stays.
+    run(&svc, &token, "drop table src");
+    assert_eq!(run(&svc, &token, "show streams like 'kept'").len(), 1);
+    for sql in [
+        "describe stream kept",
+        "select get_ddl('stream', 'kept')",
+        "drop stream d.public.kept",
+    ] {
+        run(&svc, &token, sql);
+    }
+}
+
+/// What can't be the source of a stream (#1570, recorded 2026-12-31).
+#[test]
+fn what_cant_be_a_streams_source() {
+    let (svc, token) = session();
+    for sql in [
+        "create table src (a int)",
+        "create materialized view mv as select a from src",
+        "create stage plain",
+        "create stage off directory = (enable = false auto_refresh = true)",
+        "create stage st directory = (enable = true)",
+        "create stream s on table src",
+    ] {
+        run(&svc, &token, sql);
+    }
+    let error = |sql: &str| svc.execute(&token, sql).map(|_| ()).unwrap_err().error;
+    let unsupported = |kind: &str| {
+        format!(
+            "Stream target type \"{kind}\" unsupported. Expected one of the following: Table, View, \
+             External Table, Directory Table, Event Table, Dynamic Table, Interactive Table."
+        )
+    };
+    for (on, kind) in [
+        ("table s", "STREAM"),
+        ("view s", "STREAM"),
+        ("materialized view mv", "Materialized View"),
+    ] {
+        let found = error(&format!("create stream x on {on}"));
+        assert_eq!(
+            (found.code.as_str(), found.sqlstate.as_str(), found.message),
+            ("091063", "42601", unsupported(kind)),
+            "{on}"
+        );
+    }
+    for (clauses, code, state) in [
+        ("on stage plain", "393901", "55000"),
+        ("on stage off", "393901", "55000"),
+        ("on directory table plain", "002003", "02000"),
+        ("", "091062", "42601"),
+        ("comment = 'c'", "091062", "42601"),
+        ("copy grants", "091062", "42601"),
+        ("zzz = 1", "001420", "22023"),
+        ("garbage", "001003", "42000"),
+        ("on", "001003", "42000"),
+        ("on stream s", "001003", "42000"),
+        ("on sequence q", "001003", "42000"),
+        ("on secure view v", "001003", "42000"),
+        ("on transient table src", "001003", "42000"),
+        ("on iceberg table src", "001003", "42000"),
+        ("on hybrid table src", "001003", "42000"),
+        ("on interactive table src", "001003", "42000"),
+        ("on table", "001003", "42000"),
+        ("on table;", "001003", "42000"),
+        (
+            "copy grants with tag (g = 'v') on table src",
+            "001003",
+            "42000",
+        ),
+        ("copy grants comment = 'c' on table src", "001003", "42000"),
+    ] {
+        let sql = format!("create or replace stream x {clauses}");
+        let found = error(&sql);
+        assert_eq!(
+            (found.code.as_str(), found.sqlstate.as_str()),
+            (code, state),
+            "{sql}: {found}"
+        );
+    }
+    let message = error("create stream x on stage plain").message;
+    assert_eq!(message, "DIRECTORY not enabled for the stage PLAIN");
+    // The name is not looked at first.
+    assert_eq!(error("create stream s").code, "091062");
+    // The option that an `ALTER` of another property leaves has no `ENABLE`.
+    run(
+        &svc,
+        &token,
+        "alter stage st set directory = (auto_refresh = false)",
+    );
+    for (i, on) in ["stage st", "directory table st"].into_iter().enumerate() {
+        run(&svc, &token, &format!("create stream ok{i} on {on}"));
+    }
+}

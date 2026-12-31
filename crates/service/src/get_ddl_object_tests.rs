@@ -22,6 +22,29 @@ fn again(setup: &str, args: &str, want: &str) {
 
 #[test]
 fn streams() {
+    // As `again`, with what the streams are on.
+    let again = |setup: &str, args: &str, want: &str| {
+        let sources = || {
+            let s = session();
+            for sql in [
+                "create table t (a int)",
+                "create table \"a t\" (a int)",
+                "create view vw as select a from t",
+                "create schema d.other",
+                "create table d.other.t (a int)",
+                "use schema d.s",
+            ] {
+                run(&s, sql);
+            }
+            s
+        };
+        let s = sources();
+        run(&s, setup);
+        check(&s, args, want);
+        let copy = sources();
+        run(&copy, want);
+        check(&copy, args, want);
+    };
     again(
         "create stream st on table d.s.t append_only = true comment = 'st'",
         "'stream', 'st'",
@@ -115,6 +138,7 @@ fn a_schema_with_streams_pipes_and_tasks() {
         "create task z_root as select 1",
         "create task a_child after z_root as select 2",
         "create pipe pp as copy into u from @sg",
+        "create table t (a int)",
         "create stream st on table t",
         "create procedure pr() returns int as 'begin return 1; end'",
     ] {
@@ -140,6 +164,7 @@ fn names_mean_what_they_did_when_the_object_was_made() {
     for sql in [
         "create schema d.other",
         "use schema d.s",
+        "create table t (a int)",
         "create stream d.other.st on table t",
         "create task d.other.a as select 1",
         "use schema d.other",
@@ -193,6 +218,8 @@ fn a_stream_task_or_pipe_that_is_not_there_or_cant_be_written() {
         let err = ddl(&s, &format!("'{kind}', 'nope'")).unwrap_err();
         assert!(err.message.contains("'D.S.NOPE' does not exist"), "{err}");
     }
+    run(&s, "create stage sg directory = (enable = true)");
+    run(&s, "create table t (a int)");
     for (create, args, what) in [
         ("create stream a on stage sg", "'stream', 'a'", "STAGE"),
         (

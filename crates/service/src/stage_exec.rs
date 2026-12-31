@@ -10,6 +10,7 @@
 
 mod binds;
 mod describe;
+pub(crate) use describe::may_have_directory;
 mod external;
 mod format_name;
 mod header;

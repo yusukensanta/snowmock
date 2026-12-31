@@ -182,6 +182,42 @@ pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
     })
 }
 
+/// What a stream is on, as `TABLE`, `VIEW`, `STAGE`, `EXTERNAL TABLE` and the like,
+/// and its name, whatever stands behind it. `None` for another kind of source and for
+/// a `CREATE STREAM` without one.
+#[must_use]
+pub fn stream_target(definition: &str) -> Option<(&'static str, ObjName)> {
+    const KINDS: [&[&str]; 7] = [
+        &["TABLE"],
+        &["VIEW"],
+        &["STAGE"],
+        &["EXTERNAL", "TABLE"],
+        &["DYNAMIC", "TABLE"],
+        &["EVENT", "TABLE"],
+        &["DIRECTORY", "TABLE"],
+    ];
+    const NAMES: [&str; 7] = [
+        "TABLE",
+        "VIEW",
+        "STAGE",
+        "EXTERNAL TABLE",
+        "DYNAMIC TABLE",
+        "EVENT TABLE",
+        "DIRECTORY TABLE",
+    ];
+    with_cursor(definition, |mut c| {
+        let _ = c.eat(&["COPY", "GRANTS"]);
+        if !c.eat(&["ON"]) {
+            return Err(here(&c));
+        }
+        let at = KINDS.iter().position(|words| c.eat(words));
+        let kind = NAMES[at.ok_or_else(|| here(&c))?];
+        let name = name(&mut c, 3).map_err(|_| "ON".to_string())?;
+        Ok((kind, name))
+    })
+    .ok()
+}
+
 /// The clauses of a task: `[AFTER <task>, ...] [WHEN <condition>] AS <body>`.
 ///
 /// # Errors
