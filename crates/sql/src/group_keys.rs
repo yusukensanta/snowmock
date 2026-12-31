@@ -52,6 +52,116 @@ fn body(of: &mut SetExpr, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_
     }
 }
 
+/// Puts in the place of each position in a `ROLLUP`, `CUBE` or `GROUPING SETS`
+/// the item of the SELECT list that it names: the engine reads it as a constant.
+/// With a position of an aggregate, a window function or a subquery, past a
+/// wildcard or past the list, the statement's keys are left as they are.
+pub(crate) fn resolve_positions(query: &mut Query) {
+    let _ = VisitMut::visit(query, &mut Positions);
+}
+
+struct Positions;
+
+impl VisitorMut for Positions {
+    type Break = ();
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        positions_of(&mut query.body);
+        ControlFlow::Continue(())
+    }
+}
+
+/// The selects of `body`, as [`body`] has them.
+fn positions_of(of: &mut SetExpr) {
+    match of {
+        SetExpr::Select(select) => {
+            let items = &select.projection;
+            let GroupByExpr::Expressions(by, _) = &mut select.group_by else {
+                return;
+            };
+            let mut named = by.clone();
+            let mut all = true;
+            for expr in &mut named {
+                let (Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets)) = expr
+                else {
+                    continue;
+                };
+                for key in sets.iter_mut().flatten() {
+                    match at_position(key, items) {
+                        // In brackets, a constant item isn't taken for a
+                        // position again.
+                        Some(item @ Expr::Value(_)) => {
+                            *key = Expr::Nested(Box::new(item.clone()));
+                        }
+                        Some(item) => *key = item.clone(),
+                        None => all &= !is_number(key),
+                    }
+                }
+            }
+            // With a number that names no key, Snowflake refuses the statement.
+            if all {
+                *by = named;
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            positions_of(left);
+            positions_of(right);
+        }
+        _ => {}
+    }
+}
+
+fn is_number(key: &Expr) -> bool {
+    matches!(key, Expr::Value(v) if matches!(v.value, Value::Number(..)))
+}
+
+/// The item that `key` names by its position, if it can be a key.
+fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> Option<&'a Expr> {
+    let Expr::Value(value) = key else {
+        return None;
+    };
+    let Value::Number(number, _) = &value.value else {
+        return None;
+    };
+    let at = number.parse::<usize>().ok()?.checked_sub(1)?;
+    // Past a wildcard a position doesn't say which item it names.
+    let mut found = None;
+    for item in items.get(..=at)? {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+            return None;
+        };
+        found = Some(expr);
+    }
+    let item = found?;
+    let mut computed = OverRows(false);
+    let _ = Visit::visit(item, &mut computed);
+    (!computed.0).then_some(item)
+}
+
+/// Whether an expression reads more than its own row.
+struct OverRows(bool);
+
+impl Visitor for OverRows {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.0 = true;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Function(function) = expr {
+            // Two aggregates have a name of snowmock's own by now.
+            let renamed = ["snowmock_listagg", "snowmock_percentile_disc"];
+            let name = function.name.to_string();
+            self.0 |= function.over.is_some()
+                || renamed.contains(&name.as_str())
+                || crate::aliases::is_aggregate(function);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// The most grouping sets that Snowflake takes from one `CUBE` or `ROLLUP`.
 const MOST_SETS: usize = 128;
 
@@ -112,8 +222,7 @@ fn grouping_sets(expr: &Expr, items: &[SelectItem], taken: &Taken) -> Option<Vec
         of.len() + 1
     };
     let keys = || of.iter().flatten();
-    let position = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, Value::Number(..)));
-    if count > MOST_SETS || keys().any(position) {
+    if count > MOST_SETS || keys().any(is_number) {
         return None;
     }
     let written: Vec<&Expr> = keys().collect();
