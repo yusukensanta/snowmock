@@ -877,6 +877,33 @@ pub(crate) fn call_type(call: &ScalarFunction) -> Option<Fixed> {
     result_args(Some(precision), Some(scale)).ok()
 }
 
+/// Gives `call`, if it is a fixed-point one with an operand of 38 digits, the precision
+/// of its operands where that is higher than the planned one: a bit function of a cast
+/// to an integer name is widened after its arithmetic is planned
+/// ([`crate::bitwise::int_casts`]). The scale stays.
+pub(crate) fn widen(call: &mut ScalarFunction, schema: &DFSchema) -> bool {
+    let Some((planned, _)) = call_type(call) else {
+        return false;
+    };
+    let Some(op) = call.func.inner().downcast_ref::<Arith>().map(|a| a.op) else {
+        return false;
+    };
+    let [left, right, precision, _] = call.args.as_mut_slice() else {
+        return false;
+    };
+    let fixed = |e: &Expr| operand(e, schema).and_then(Operand::fixed);
+    let (l, r) = (fixed(left), fixed(right));
+    if ![l, r].iter().flatten().any(|f| f.0 == MAX_PRECISION) {
+        return false;
+    }
+    let (wider, _) = result_type(op, l, r);
+    if wider <= planned {
+        return false;
+    }
+    *precision = lit(i64::from(wider));
+    true
+}
+
 /// `NUMBER(precision, scale)` as the engine has it.
 pub(crate) fn decimal((precision, scale): Fixed) -> Result<DataType> {
     let scale = i8::try_from(scale).map_err(|e| DataFusionError::Internal(e.to_string()))?;
