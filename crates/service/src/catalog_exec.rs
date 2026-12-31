@@ -1438,14 +1438,17 @@ impl CatalogExec<'_> {
         };
         let key = object.key.clone();
         let granted = self.granted_by_dropped(&key)?;
-        let created = self.store.create_object(object, mode)?;
+        let created = if ty.name == "STREAM" {
+            self.create_stream(object, mode)?
+        } else {
+            self.store.create_object(object, mode)?
+        };
         if created == Created::Replaced {
             self.store.revoke(&granted)?;
             self.reassign_from_role(&key, &self.context.role)?;
         }
         if ty.name == "STREAM" && created != Created::AlreadyExisted {
             self.track_changes(&key)?;
-            self.start_stream(&key)?;
         }
         let shown = key.name;
         let kind = if ty.name == "STAGE" {

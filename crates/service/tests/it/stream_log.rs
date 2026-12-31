@@ -21,6 +21,8 @@ struct Fixture {
     catalog: Arc<dyn MetadataStore>,
     token: String,
     clock: Arc<VirtualClock>,
+    /// The same store as `catalog`, for a test that has it fail.
+    sqlite: Option<Arc<SqliteStore>>,
     /// The data directory, for a store that has one.
     dir: Option<PathBuf>,
 }
@@ -40,6 +42,7 @@ impl Fixture {
             catalog,
             token,
             clock,
+            sqlite: None,
             dir,
         }
     }
@@ -51,7 +54,10 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let catalog = SqliteStore::open(&dir.join("metadata.sqlite3")).unwrap();
-        Self::over(Arc::new(catalog), Some(dir)).with_table()
+        let catalog = Arc::new(catalog);
+        let mut this = Self::over(catalog.clone(), Some(dir));
+        this.sqlite = Some(catalog);
+        this.with_table()
     }
 
     fn in_memory() -> Self {
@@ -322,6 +328,7 @@ fn which_streams_have_an_offset() {
     on_both(|f| {
         f.run("create view w as select * from t");
         f.run("create temporary table tmp (id int)");
+        f.run("set c = 'text'");
         for (made, has) in [
             ("on table t append_only = true", true),
             ("on table d.public.t append_only = TRUE comment = 'c'", true),
@@ -329,6 +336,7 @@ fn which_streams_have_an_offset() {
                 "on table t append_only = true, show_initial_rows = false",
                 true,
             ),
+            ("on table t append_only = true comment = $c", true),
             ("on table t", false),
             ("on table t append_only = false", false),
             (
@@ -436,4 +444,63 @@ fn a_server_that_stops_in_a_transaction() {
     assert_eq!(f.log("s"), "3 2");
     f.run("insert into t values (4, 'd')");
     assert_eq!(f.log("s"), "3 2 4");
+}
+
+/// The end of a transaction that can't be written leaves it open, and it can be ended
+/// again.
+#[test]
+fn an_end_that_fails_can_be_tried_again() {
+    let f = Fixture::on_disk();
+    let sqlite = f.sqlite.clone().unwrap();
+    let refuse = |nth| {
+        let refused = || Err(snowmock_core::SfError::internal("refused"));
+        sqlite.at_change(nth, refused).unwrap();
+    };
+    f.run("begin");
+    f.run("insert into t values (2, 'b')");
+    refuse(1);
+    f.fails("commit");
+    assert_eq!(f.log("s"), "");
+    f.run("commit");
+    assert_eq!(f.log("s"), "2");
+    // The change of the table, and then that of the log.
+    for nth in [1, 2] {
+        f.run("begin");
+        f.run("insert into t values (3, 'c')");
+        refuse(nth);
+        f.fails("rollback");
+        let rows = f.svc.execute(&f.token, "select id from t").unwrap().rows;
+        assert_eq!(rows.len(), 3, "{nth}: nothing is undone");
+        f.run("rollback");
+        let rows = f.svc.execute(&f.token, "select id from t").unwrap().rows;
+        assert_eq!(rows.len(), 2, "{nth}");
+        assert_eq!(f.log("s"), "2");
+    }
+}
+
+/// Beside another server that writes, a transaction that did nothing ends at once.
+#[test]
+fn an_empty_transaction_waits_for_nobody() {
+    let f = Fixture::on_disk();
+    let file = f.dir.as_ref().unwrap().join("metadata.sqlite3");
+    let other = SqliteStore::open(&file).unwrap();
+    let writing = other.atomically(&mut || {
+        for end in ["rollback", "commit"] {
+            f.run("begin");
+            f.run(end);
+        }
+        Ok(())
+    });
+    writing.unwrap();
+}
+
+/// A stream is stored with its offset or not at all, and one that it replaces stays.
+#[test]
+fn a_stream_without_its_offset_is_not_made() {
+    let f = Fixture::on_disk();
+    f.run("insert into t values (2, 'b')");
+    let refused = || Err(snowmock_core::SfError::internal("refused"));
+    f.sqlite.as_ref().unwrap().at_change(2, refused).unwrap();
+    f.fails("create or replace stream s on table t append_only = true");
+    assert_eq!(f.log("s"), "2");
 }

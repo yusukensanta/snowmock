@@ -159,7 +159,11 @@ pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
                 (Some(Token::Eq), Some(Token::Word(w))) => w.value.to_ascii_uppercase(),
                 (
                     Some(Token::Eq),
-                    Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_)),
+                    Some(
+                        Token::SingleQuotedString(_)
+                        | Token::DollarQuotedString(_)
+                        | Token::Placeholder(_),
+                    ),
                 ) if key == "COMMENT" => String::new(),
                 _ => return Err(key),
             };

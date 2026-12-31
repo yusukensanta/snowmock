@@ -8,8 +8,8 @@
 //!
 //! The files are made, and those of others taken away, only by who has
 //! `SQLite`'s write lock, so no two servers do that at once. The file of a server
-//! that has ended stays, without a lock, until the next start. Only a store that
-//! is dropped, as in a test, takes its own away, while it still has the lock.
+//! that has ended can stay, without a lock, until the next start: a process ends
+//! without waiting for its threads to let go of the store.
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};

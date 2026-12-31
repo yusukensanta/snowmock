@@ -1622,8 +1622,9 @@ impl CatalogExec<'_> {
         Ok((now.unwrap_or(found), held))
     }
 
-    /// Writes `parts`, of which `added` hold new rows only, in place of the partitions with the paths `read`, and
-    /// with `history` what that does to the load history, in one step; false
+    /// Writes `parts`, of which `added` hold new rows only, in place of the
+    /// partitions with the paths `read`, and with `history` what that does to
+    /// the load history, in one step; false
     /// when the table has others by now, and nothing is written. On the `last`
     /// attempt rows that were added meanwhile don't count: they stay, behind
     /// `parts`, as if the statement had run before they were added. Call it

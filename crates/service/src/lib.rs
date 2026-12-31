@@ -1419,7 +1419,10 @@ impl Service {
         // A transaction that is still open ends without its changes. The session is gone
         // either way: changes that can't be undone exactly stay, and there is nobody left
         // to tell.
-        let _ = session.txn.rollback(self.catalog.as_ref());
+        if session.txn.rollback(self.catalog.as_ref()).is_err() && session.txn.is_open() {
+            // What it added stays in the tables, so the streams get it.
+            let _ = session.txn.commit(self.catalog.as_ref());
+        }
         session.temporary.end(&self.stages)
     }
 

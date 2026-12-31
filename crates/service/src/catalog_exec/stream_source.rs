@@ -1,11 +1,12 @@
 //! The source of a new stream has to exist, and be one that can have a stream
 //! (recorded on Snowflake 2026-12-31, #1560 and #1570).
 
-use snowmock_catalog::{CreateMode, ObjectKey, TableKind, does_not_exist};
+use snowmock_catalog::{CatalogObject, CreateMode, Created, ObjectKey, TableKind, does_not_exist};
 use snowmock_core::{SfError, SfResult};
 
 use super::{CatalogExec, found_type};
 use crate::stage_exec::may_have_directory;
+use crate::txn::Writes;
 
 /// What is stored beside the tables and could be named as one. Whether Snowflake
 /// takes each as `ON TABLE` isn't recorded, so none is refused.
@@ -19,11 +20,33 @@ const AS_TABLE: [&str; 6] = [
 ];
 
 impl CatalogExec<'_> {
+    /// Stores a stream with its offset, or neither.
+    pub(super) fn create_stream(
+        &self,
+        object: CatalogObject,
+        mode: CreateMode,
+    ) -> SfResult<Created> {
+        // Before the store is taken: a writer takes them in this order.
+        let _writes = Writes::hold()?;
+        let key = object.key.clone();
+        let (mut object, mut created) = (Some(object), Created::AlreadyExisted);
+        self.store.atomically(&mut || {
+            if let Some(object) = object.take() {
+                created = self.store.create_object(object, mode)?;
+            }
+            if created == Created::AlreadyExisted {
+                return Ok(());
+            }
+            self.start_stream(&key)
+        })?;
+        Ok(created)
+    }
+
     /// Gives a stream that was just made its offset (ADR 0020), if it is an
     /// append-only one on a table. The others can't be read, and neither can
     /// one on a temporary table, one with `AT` or `BEFORE`, or one that shows
     /// the initial rows.
-    pub(super) fn start_stream(&self, stream: &ObjectKey) -> SfResult<()> {
+    fn start_stream(&self, stream: &ObjectKey) -> SfResult<()> {
         let Some(object) = self.store.object(stream)? else {
             return Ok(());
         };

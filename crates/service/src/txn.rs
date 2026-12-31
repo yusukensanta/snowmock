@@ -282,25 +282,37 @@ impl Transaction {
     }
 
     /// Ends the transaction and takes its changes back out of `store`. A
-    /// table that is gone by now is left alone.
+    /// table that is gone by now is left alone. When `store` can't be
+    /// written, it stays open.
     pub(crate) fn rollback(&self, store: &dyn MetadataStore) -> SfResult<()> {
         let (mark, logged) = (self.mark()?, self.logged()?);
         let Some(changes) = self.changes.lock().map_err(|_| poisoned())?.take() else {
             return Ok(());
         };
-        self.end();
+        if changes.is_empty() {
+            self.end();
+            return Ok(());
+        }
         // No table changes while its list is worked out and put back.
         let _writes = Writes::hold()?;
         let mut kept = Vec::new();
         // With the log in one step: a server that starts takes what is still
         // marked there for rows that the tables have.
-        store.atomically(&mut || {
+        let done = store.atomically(&mut || {
+            kept.clear();
             let undone = Self::undo(store, &changes, &mut kept)?;
             match mark.filter(|_| logged) {
                 Some(mark) => store.settle_added(mark, &undone),
                 None => Ok(()),
             }
-        })?;
+        });
+        if done.is_err() && store.keeps_all_or_nothing() {
+            // Nothing was undone: the transaction is still open.
+            *self.changes.lock().map_err(|_| poisoned())? = Some(changes);
+            return done;
+        }
+        self.end();
+        done?;
         if kept.is_empty() {
             return Ok(());
         }
@@ -522,6 +534,9 @@ impl MetadataStore for Recording<'_> {
             *self.txn.changes.lock().map_err(|_| poisoned())? = before;
         }
         done
+    }
+    fn keeps_all_or_nothing(&self) -> bool {
+        self.inner.keeps_all_or_nothing()
     }
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
         commit()?;
