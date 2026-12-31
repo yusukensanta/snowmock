@@ -348,6 +348,7 @@ recorded! {
     object_construct_star
     default_last_query_id
     positional_columns
+    repeated_names
     qualified_in_subquery
     rename_column
     select_aliases
