@@ -154,6 +154,70 @@ fn a_values_list_takes_no_call_that_gives_new_values() {
     assert!(error("select * from v").starts_with("002037 "));
 }
 
+/// Statements with the call that the message of `002014` shows; empty where it shows
+/// another text than Snowflake.
+const REFUSED: &[(&str, &str)] = &[
+    ("select * from values (length('ab'))", "LENGTH('ab')"),
+    ("select * from values (1), (len('abc') + 1)", "LEN('abc')"),
+    (
+        "select * from values (upper(replace('ab', 'a', 'x')))",
+        "REPLACE('ab', 'a', 'x')",
+    ),
+    (
+        "select * from values (round(1.25, 1)), (round(2.25, 1))",
+        "ROUND(1.25, 1)",
+    ),
+    ("select * from values (sqrt(4))", "SQRT(4)"),
+    (
+        "select * from values (lpad('ab', 4, 'x'))",
+        "LPAD('ab', 4, 'x')",
+    ),
+    ("select * from values (md5_hex('ab'))", "MD5_HEX('ab')"),
+    ("select * from values (hash('ab'))", "HASH('ab')"),
+    (
+        "select * from values (array_construct(1))",
+        "ARRAY_CONSTRUCT(1)",
+    ),
+    ("select * from values ([1, 2])", "ARRAY_CONSTRUCT(1, 2)"),
+    (
+        "select * from values (object_construct('a', 1))",
+        "OBJECT_CONSTRUCT('a', 1)",
+    ),
+    (
+        "select * from values ({'a': 1})",
+        "OBJECT_CONSTRUCT('a', 1)",
+    ),
+    ("select * from values (to_variant(1))", "CAST(1 AS VARIANT)"),
+    ("select * from values (1::variant)", "CAST(1 AS VARIANT)"),
+    (
+        "select * from values ((select max(length(a)) from t))",
+        "LENGTH(a)",
+    ),
+    (
+        "select * from values ((select length('ab')))",
+        "LENGTH('ab')",
+    ),
+    (
+        "insert into t (v) values (parse_json('1')), (parse_json('2'))",
+        "PARSE_JSON('1')",
+    ),
+    (
+        "insert into t (b) values (datediff(day, '2026-01-01', '2026-01-02'))",
+        "",
+    ),
+    (
+        "insert into t (b) values (timestampdiff(day, '2026-01-01', '2026-01-02'))",
+        "",
+    ),
+    (
+        "insert into t (b) values (timediff(day, '2026-01-01', '2026-01-02'))",
+        "",
+    ),
+    ("insert into t (a, b) values (default, 1)", "MD5('x')"),
+    ("insert into t (r) values (default)", "ARRAY_CONSTRUCT()"),
+    ("insert into t (o) values (default)", "OBJECT_CONSTRUCT()"),
+];
+
 /// The other calls that Snowflake was seen to refuse in a `VALUES` list, and the other
 /// spellings of the same calls (#1585).
 #[test]
@@ -178,67 +242,7 @@ fn a_values_list_takes_no_call_that_snowflake_refuses() {
         "create table t (a varchar default md5('x'), b int, v variant, \
          r array default [], o object default {})",
     );
-    for (sql, call) in [
-        ("select * from values (length('ab'))", "LENGTH('ab')"),
-        ("select * from values (1), (len('abc') + 1)", "LEN('abc')"),
-        (
-            "select * from values (upper(replace('ab', 'a', 'x')))",
-            "REPLACE('ab', 'a', 'x')",
-        ),
-        (
-            "select * from values (round(1.25, 1)), (round(2.25, 1))",
-            "ROUND(1.25, 1)",
-        ),
-        ("select * from values (sqrt(4))", "SQRT(4)"),
-        (
-            "select * from values (lpad('ab', 4, 'x'))",
-            "LPAD('ab', 4, 'x')",
-        ),
-        ("select * from values (md5_hex('ab'))", "MD5_HEX('ab')"),
-        ("select * from values (hash('ab'))", "HASH('ab')"),
-        (
-            "select * from values (array_construct(1))",
-            "ARRAY_CONSTRUCT(1)",
-        ),
-        ("select * from values ([1, 2])", "ARRAY_CONSTRUCT(1, 2)"),
-        (
-            "select * from values (object_construct('a', 1))",
-            "OBJECT_CONSTRUCT('a', 1)",
-        ),
-        (
-            "select * from values ({'a': 1})",
-            "OBJECT_CONSTRUCT('a', 1)",
-        ),
-        ("select * from values (to_variant(1))", "CAST(1 AS VARIANT)"),
-        ("select * from values (1::variant)", "CAST(1 AS VARIANT)"),
-        (
-            "select * from values ((select max(length(a)) from t))",
-            "LENGTH(a)",
-        ),
-        (
-            "select * from values ((select length('ab')))",
-            "LENGTH('ab')",
-        ),
-        (
-            "insert into t (v) values (parse_json('1')), (parse_json('2'))",
-            "PARSE_JSON('1')",
-        ),
-        (
-            "insert into t (b) values (datediff(day, '2026-01-01', '2026-01-02'))",
-            "",
-        ),
-        (
-            "insert into t (b) values (timestampdiff(day, '2026-01-01', '2026-01-02'))",
-            "",
-        ),
-        (
-            "insert into t (b) values (timediff(day, '2026-01-01', '2026-01-02'))",
-            "",
-        ),
-        ("insert into t (a, b) values (default, 1)", "MD5('x')"),
-        ("insert into t (r) values (default)", "ARRAY_CONSTRUCT()"),
-        ("insert into t (o) values (default)", "OBJECT_CONSTRUCT()"),
-    ] {
+    for (sql, call) in REFUSED {
         let got = error(sql);
         assert!(got.starts_with("002014 "), "{sql}: {got}");
         if !call.is_empty() {
