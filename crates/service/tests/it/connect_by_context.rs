@@ -59,3 +59,31 @@ fn they_run() {
         assert_eq!(got, Ok(rows), "{condition}");
     }
 }
+
+/// The engine drops what a time function is given, so it stays refused.
+#[test]
+fn a_time_function_takes_no_values() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("context".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for setup in ["create database d", "create table h (id int, parent int)"] {
+        svc.execute(&token, setup).unwrap();
+    }
+    for condition in [
+        "current_date('x') is not null",
+        "sysdate(1) is not null",
+        "getdate(id) is not null",
+    ] {
+        let sql = format!(
+            "select id from h start with id = 1 connect by parent = prior id and {condition}"
+        );
+        let code = svc.execute(&token, &sql).err().map(|e| e.error.code);
+        assert_eq!(code.as_deref(), Some("SNOWMOCK-0001"), "{condition}");
+    }
+}

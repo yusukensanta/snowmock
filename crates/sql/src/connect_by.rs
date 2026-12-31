@@ -618,6 +618,36 @@ const FUNCTIONS: &[&str] = &[
     "ZEROIFNULL",
 ];
 
+/// Whether `args` suit `name` if that is a function of the time or the user.
+fn context_arguments(name: &ObjectNamePart, args: &FunctionArguments) -> bool {
+    let name = name.as_ident().map(canonical).unwrap_or_default();
+    let precise = matches!(
+        name.as_str(),
+        "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "SYSTIMESTAMP"
+    );
+    let context = precise
+        || matches!(
+            name.as_str(),
+            "CURRENT_ACCOUNT"
+                | "CURRENT_DATE"
+                | "CURRENT_USER"
+                | "CURRENT_WAREHOUSE"
+                | "GETDATE"
+                | "SYSDATE"
+        );
+    let FunctionArguments::List(list) = args else {
+        return true;
+    };
+    !context
+        || match list.args.as_slice() {
+            [] => true,
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))] => {
+                precise && matches!(value.value, Value::Number(..))
+            }
+            _ => false,
+        }
+}
+
 /// The values of a plain call of one of [`FUNCTIONS`].
 fn arguments(function: &mut Function) -> Option<Vec<&mut Expr>> {
     let [name] = function.name.0.as_slice() else {
@@ -632,6 +662,11 @@ fn arguments(function: &mut Function) -> Option<Vec<&mut Expr>> {
         || !function.within_group.is_empty()
         || !matches!(function.parameters, FunctionArguments::None)
     {
+        return None;
+    }
+    // The engine drops the arguments of a time function, which Snowflake
+    // refuses, so only a precision is taken.
+    if !context_arguments(name, &function.args) {
         return None;
     }
     let list = match &mut function.args {
@@ -801,6 +836,9 @@ fn child_column(expr: &Expr, table: &str) -> Option<Ident> {
         type Break = Option<Ident>;
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Option<Ident>> {
+            if matches!(expr, Expr::Identifier(id) if is_context(id)) {
+                return ControlFlow::Continue(());
+            }
             match own_column(expr, self.0) {
                 Some(column) => ControlFlow::Break(Some(column)),
                 None => ControlFlow::Continue(()),
