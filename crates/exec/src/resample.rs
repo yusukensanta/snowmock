@@ -186,13 +186,20 @@ impl Floats {
         // Beyond it not every whole number is a FLOAT.
         const EXACT: f64 = 9_007_199_254_740_992.0;
         let within = |v: f64| (v / step).abs() < EXACT;
-        if !within(lowest) || !within(highest) {
-            return Err(sf(SfError::not_supported(
+        let unsupported = || {
+            sf(SfError::not_supported(
                 "RESAMPLE over a FLOAT that is NaN, infinite or past 2^53 steps",
-            )));
+            ))
+        };
+        if !within(lowest) || !within(highest) {
+            return Err(unsupported());
         }
         let start = float_step_of(step, lowest);
         let last = ((float_step_of(step, highest) - start) / step).round();
+        // Past it, counting up to `last` would not end.
+        if last >= EXACT {
+            return Err(unsupported());
+        }
         Ok(Self { step, start, last })
     }
 
@@ -417,10 +424,14 @@ fn stepping(column: Column, increment: &str) -> Result<Stepping> {
         ("N", false) => {
             if let Column::Float = column {
                 let step: f64 = text.parse().map_err(|_| not_positive())?;
-                return if step > 0.0 {
-                    Ok(Stepping::Float(step))
-                } else {
+                return if step <= 0.0 || step.is_nan() {
                     Err(not_positive())
+                } else if step.is_infinite() {
+                    Err(sf(SfError::not_supported(
+                        "a RESAMPLE increment past the range of a FLOAT",
+                    )))
+                } else {
+                    Ok(Stepping::Float(step))
                 };
             }
             let scale = match column {

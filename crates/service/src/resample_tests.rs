@@ -450,7 +450,7 @@ fn errors_show_none_of_the_rewrite() {
             "MERGE with RESAMPLE in its source outside a subquery is not supported by snowmock yet",
         )],
     );
-    let got = message(&s, "select snowmock_resample(1, 2, 3, 'é')");
+    let got = message(&s, "select snowmock_resample(1, 2, 3, 4, 5, 'é')");
     assert!(!got.contains("panicked"), "{got}");
 }
 
@@ -644,4 +644,22 @@ fn a_long_run_of_floats_has_snowflakes_count() {
         "C|D",
         &["9997 9996"],
     );
+}
+
+#[test]
+fn floats_past_counting_are_refused() {
+    let s = session(&["create table t (f float)", "insert into t values (1), (3)"]);
+    for (sql, message) in [
+        (
+            "select count(*) from (select 1 x) where snowmock_resample(9e15::float, 0::float, \
+             null::float, -9e15::float, 9e15::float, 'N1') is not null",
+            "past 2^53 steps is not supported by snowmock yet",
+        ),
+        (
+            "select * from t resample (using f increment by 1e400)",
+            "past the range of a FLOAT is not supported by snowmock yet",
+        ),
+    ] {
+        errors(&s, &[(sql, "SNOWMOCK-0001", "0A000", message)]);
+    }
 }

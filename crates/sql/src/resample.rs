@@ -582,7 +582,8 @@ fn stepped(
          (SELECT 1, lag(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{PREVIOUS}\", \
          lead(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{NEXT}\", \
          first_value(k) OVER (ORDER BY k ASC NULLS LAST) AS \"{LOWEST}\", \
-         first_value(k) OVER (ORDER BY k DESC NULLS LAST) AS \"{HIGHEST}\" FROM t) AS a) AS b"
+         last_value(k) IGNORE NULLS OVER (ORDER BY k ASC NULLS LAST ROWS BETWEEN \
+         UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS \"{HIGHEST}\" FROM t) AS a) AS b"
     ))?;
     let value = Expr::Identifier(quoted(&columns[using]));
     let mut call = call_of("SELECT snowmock_resample(1)")?;
