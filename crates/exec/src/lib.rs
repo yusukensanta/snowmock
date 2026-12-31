@@ -33,6 +33,7 @@ mod block_function;
 mod bool_funcs;
 mod boolean_casts;
 mod boolean_numbers;
+mod boolean_operands;
 mod boolean_text;
 mod branches;
 mod by_row;
@@ -1147,6 +1148,8 @@ fn context(
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(concat::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(boolean_operands::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(decode::Planner::new(&time.time_zone)))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(iff::Planner::new(&time.time_zone)))
@@ -1182,6 +1185,7 @@ fn context(
         ])
         .chain(branches::functions())
         .chain(decode::functions())
+        .chain(boolean_operands::functions())
         .chain(format_funcs::functions())
         .chain(date_add::functions())
         .chain([interval::function()])

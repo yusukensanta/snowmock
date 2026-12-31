@@ -2,7 +2,7 @@
 
 ## How Snowflake does it
 
-`GET_DDL('<type>', '<name>'[, <full names>])` returns the statement that would make the object as it is now: not the one that made it. Types are resolved to their full forms, defaults are printed from the parsed expression, and some settings are left out ([GET_DDL](https://docs.snowflake.com/en/sql-reference/functions/get_ddl)). A view keeps the text of its query as written.
+`GET_DDL('<type>', '<name>'[, <full names>])` returns the statement that would make the object as it is now: not the one that made it. Types are resolved to their full forms, defaults are printed from the parsed expression, and some settings are left out ([GET_DDL](https://docs.snowflake.com/en/sql-reference/functions/get_ddl)). A view keeps the text of its query as written, and has the columns it was made with, also when the query no longer runs (recorded 2026-12-31, #1537).
 
 ## How snowmock does it
 

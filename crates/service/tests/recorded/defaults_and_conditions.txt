@@ -94,11 +94,9 @@ Invalid data type [VARCHAR(16777216)] for predicate [TD.V]
 
 > DELETE FROM ~td WHERE 1 AND id = 2
 [{"#rows deleted":0}]
-snowmock: ERR SNOWMOCK-0001
 
 > DELETE FROM ~td WHERE id = 1 OR 'x'
 [{"#rows deleted":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > DELETE FROM ~td WHERE d
 ERR 2034 22000 SQL compilation error:
@@ -116,11 +114,9 @@ Invalid data type [VARCHAR(4)] for predicate ['true']
 
 > DELETE FROM ~td WHERE NOT 0
 [{"#rows deleted":0}]
-snowmock: ERR SNOWMOCK-0001
 
 > SELECT COUNT(*) c FROM ~td
 [{"C":0}]
-snowmock: [{"C":1}]
 
 > CREATE OR REPLACE TABLE ~rw (i INT, n NUMBER(10,2), f FLOAT, s VARCHAR, b BOOLEAN, d DATE, t TIME, ntz TIMESTAMP_NTZ, t0 TIME(0), n3 TIMESTAMP_NTZ(3), nul INT)
 ok

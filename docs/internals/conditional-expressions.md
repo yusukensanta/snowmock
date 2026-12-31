@@ -62,6 +62,10 @@ Recorded on a trial account (#150, 2026-12-15), with `cursor.describe` for table
   - The engine evaluates all arguments of a call for every row. So after the plan is optimized, and before it becomes a physical one, `lazy::bind` replaces each of these calls with one that takes the columns they read, holds the planned arguments, and evaluates each argument only for the rows that need it. `COALESCE(a, 1 / b)` still divides only where `a` is NULL.
   - The copy of such a condition that runs below a join (`guard.rs`, [casts](casts.md)) must keep each row on which the condition fails, and only those rows. So it follows the same rule: an argument that would fail counts only where it is needed.
 
+## NOT, AND and OR
+
+Each takes a number or a string as a `BOOLEAN` (recorded 2026-12-31, #1537; `crates/service/tests/it/boolean_operands.rs`): a number is TRUE if it isn't zero, also `NaN`, and a string is one of the words of a boolean (`100037` if it is none). The engine refuses both while it plans, so the query rewrite marks each operand that may not be a `BOOLEAN` and snowmock's planner (`boolean_operands.rs`) puts the reading in its place.
+
 ## DECODE
 
 `DECODE(expr, search1, result1, …[, default])` is a conditional (#193). The query rewrite turns it into `CASE WHEN expr IS NOT DISTINCT FROM search1 THEN result1 … ELSE default END`, with `expr` or a search value in parentheses where it has `AND`, `OR`, `NOT` or `IS` (#1523) (a NULL matches a NULL, the first match wins, no default gives NULL), which is typed and evaluated as any `CASE` above. Recorded on Snowflake (2026-12-19): `DECODE(1, 1, 'a')` is `VARCHAR(134217728)` (no `ELSE`, like `CASE`), `DECODE(TRUE, TRUE, 'abc'::VARCHAR(20), 'u'::VARCHAR(5))` is `VARCHAR(20)`, `DECODE(1, 1, 1, 2, 1.5)` is `NUMBER(2,1)`, `DECODE(1, 1, NULL, 2, NULL)` is `VARCHAR(0)`, and it is nullable under the `CASE` rule. `DECODE()`, `DECODE(x)` and `DECODE(x, y)` fail with `000938` (SQLSTATE `22023`, "not enough arguments … expected 3"). The engine's own `decode(binary, format)` is replaced by a planner (`decode.rs`) that raises that error.
@@ -79,7 +83,6 @@ That `CASE` writes `expr` once for each search value, so a `DECODE` nested in it
 - Error messages show `[IFF]` where Snowflake echoes the call as written.
 - The `001790` of a date and a whole number literal names `NUMBER(38,0)` where Snowflake names the literal's own type, `NUMBER(1,0)`.
 - `DECODE` is planned as a `CASE`, so a search value compares with the engine's rules: `DECODE(1, '1', …)` matches, but a boolean beside a number (`DECODE(TRUE, 1, …)`, a match on Snowflake) fails with `SNOWMOCK-0001`. A call with fewer than three arguments fails with `000938` but names `[DECODE]` where Snowflake echoes the call as written (#193).
-- `NOT`, `AND` and `OR` over a number or a string, which Snowflake reads as booleans, fail with `000013`, also as an argument of `DECODE`.
 - Where `DECODE` evaluates a long first argument once, an argument that a later step retypes, such as a `TIMESTAMP_LTZ` in some conditionals, is refused with `SNOWMOCK-0001`.
 - `UPPER`, `||`, `GREATEST`, `LEAST` and `NULLIF` over a conditional have Snowflake's lengths ([casts](casts.md), #192). A string function without a recorded rule reports the engine's `VARCHAR(16777216)`, never narrower than the values.
 
