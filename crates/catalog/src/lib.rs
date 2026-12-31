@@ -37,7 +37,7 @@ pub use object_types::{ObjectType, Scope, Verb};
 pub use partition::{ColumnStats, PartitionMeta};
 pub use sqlite::SqliteStore;
 pub use store::{DroppedVersion, MetadataStore, TextChange};
-pub use stream_log::{Added, StreamRows};
+pub use stream_log::{Added, StreamId, StreamRead, StreamRows};
 
 /// Conformance tests every [`MetadataStore`] must pass, run against each implementation.
 #[cfg(test)]
@@ -568,10 +568,19 @@ mod conformance {
 
     /// Makes a stream on a table of `STDB`.
     fn make_stream(store: &dyn MetadataStore, key: &ObjectKey, table: (&str, &str, &str)) {
+        make_stream_at(store, key, table, 9);
+    }
+
+    fn make_stream_at(
+        store: &dyn MetadataStore,
+        key: &ObjectKey,
+        table: (&str, &str, &str),
+        at: i64,
+    ) {
         let made = CatalogObject {
             key: key.clone(),
             subtype: None,
-            created_on: Timestamp::from_micros(9),
+            created_on: Timestamp::from_micros(at),
             owner: "SYSADMIN".into(),
             comment: None,
             properties: BTreeMap::new(),
@@ -585,7 +594,7 @@ mod conformance {
 
     /// The paths that a stream has to give, or why it can't.
     fn given(store: &dyn MetadataStore, key: &ObjectKey) -> String {
-        match store.stream_rows(key, None).unwrap() {
+        match store.stream_rows(key, None, None).unwrap() {
             StreamRows::Since { parts, .. } => {
                 let paths: Vec<String> = parts.into_iter().map(|p| p.path).collect();
                 paths.join(" ")
@@ -618,6 +627,9 @@ mod conformance {
         streams_get_what_is_added(store);
         streams_follow_their_table(store);
         streams_let_entries_go(store);
+        streams_are_consumed(store);
+        streams_are_consumed_in_a_transaction(store);
+        streams_that_are_gone_or_replaced(store);
     }
 
     fn streams_get_what_is_added(store: &dyn MetadataStore) {
@@ -746,6 +758,223 @@ mod conformance {
             given(store, &stream("X", "A")),
             "l1 l2 l3 l4 l6 t1 l7 l8 l9"
         );
+    }
+
+    const CONSUMED: (&str, &str, &str) = ("STDB", "C", "T");
+
+    /// What a statement reads of the stream, to the end of the log.
+    fn read(store: &dyn MetadataStore, key: &ObjectKey, mark: Option<u32>) -> (StreamRead, String) {
+        let made = store.object(key).unwrap().unwrap().created_on;
+        let StreamRows::Since {
+            parts, from, to, ..
+        } = store.stream_rows(key, None, mark).unwrap()
+        else {
+            panic!("{} can't be read", key.name)
+        };
+        let paths: Vec<String> = parts.into_iter().map(|p| p.path).collect();
+        let stream = StreamId {
+            key: key.clone(),
+            made,
+        };
+        (StreamRead { stream, from, to }, paths.join(" "))
+    }
+
+    fn logged(store: &dyn MetadataStore) -> usize {
+        store.logged_partitions(CONSUMED).unwrap().len()
+    }
+
+    fn streams_are_consumed(store: &dyn MetadataStore) {
+        let now = Timestamp::from_micros(10);
+        let create = schema("STDB", "C");
+        store.create_schema(create, CreateMode::Fail).unwrap();
+        let create = table("STDB", "C", "T");
+        store.create_table(create, CreateMode::Fail).unwrap();
+        let (a, b) = (stream("C", "A"), stream("C", "B"));
+        make_stream_at(store, &a, CONSUMED, 101);
+        make_stream_at(store, &b, CONSUMED, 102);
+        add(store, CONSUMED, &["c1", "c2"], None);
+        let (first, paths) = read(store, &a, None);
+        assert_eq!(paths, "c1 c2");
+
+        // What comes after the read is not consumed, and the other stream has all.
+        add(store, CONSUMED, &["c3"], None);
+        assert!(store.consume_stream(&first, now, None).unwrap());
+        assert_eq!(given(store, &a), "c3");
+        assert_eq!(given(store, &b), "c1 c2 c3");
+        assert_eq!(logged(store), 3);
+
+        // Somebody else was first: nothing moves.
+        assert!(!store.consume_stream(&first, now, None).unwrap());
+        assert_eq!(given(store, &a), "c3");
+
+        // Once both have consumed them, the entries go.
+        let (all, _) = read(store, &b, None);
+        assert!(store.consume_stream(&all, now, None).unwrap());
+        assert_eq!(
+            (given(store, &a), given(store, &b)),
+            ("c3".into(), String::new())
+        );
+        assert_eq!(logged(store), 1);
+
+        // Nothing to read is consumed too, and changes nothing.
+        let (none, _) = read(store, &b, None);
+        assert!(store.consume_stream(&none, now, None).unwrap());
+        assert_eq!(given(store, &a), "c3");
+
+        // One that was renamed since is the same stream, and one that was
+        // replaced or dropped has nothing to move.
+        let mut other = stream("C", "OTHER");
+        let made = store.object(&a).unwrap().unwrap();
+        let (left, _) = read(store, &a, None);
+        let mut gone = left.clone();
+        gone.stream.made = Timestamp::from_micros(8);
+        assert!(store.consume_stream(&gone, now, None).unwrap());
+        assert_eq!(given(store, &a), "c3");
+        std::mem::swap(&mut gone.stream.key, &mut other);
+        assert!(store.consume_stream(&gone, now, None).unwrap());
+        store.drop_object(&b, now).unwrap();
+        let renamed = CatalogObject {
+            key: stream("C", "A2"),
+            created_on: Timestamp::from_micros(7),
+            ..made
+        };
+        let mut left = left;
+        left.stream.made = renamed.created_on;
+        store.update_object(&a, renamed).unwrap();
+        assert!(store.consume_stream(&left, now, None).unwrap());
+        assert_eq!(given(store, &stream("C", "A2")), "");
+        assert_eq!(logged(store), 0);
+        store.drop_object(&stream("C", "A2"), now).unwrap();
+    }
+
+    fn streams_are_consumed_in_a_transaction(store: &dyn MetadataStore) {
+        let now = Timestamp::from_micros(10);
+        let a = stream("C", "A");
+        make_stream_at(store, &a, CONSUMED, 103);
+        add(store, CONSUMED, &["d1"], None);
+        let (first, _) = read(store, &a, None);
+
+        // The stream gives the same as before, to the transaction and to the
+        // others, which can't consume it.
+        assert!(store.consume_stream(&first, now, Some(7)).unwrap());
+        assert_eq!(read(store, &a, Some(7)), (first.clone(), "d1".into()));
+        let (other, paths) = read(store, &a, Some(8));
+        assert_eq!(paths, "d1");
+        assert!(!store.consume_stream(&other, now, Some(8)).unwrap());
+        assert_eq!(logged(store), 1);
+        add(store, CONSUMED, &["d2"], None);
+        assert_eq!(read(store, &a, Some(7)).1, "d1");
+        // It moves the offset once.
+        assert!(store.consume_stream(&first, now, Some(7)).unwrap());
+        assert_eq!(given(store, &a), "d1 d2");
+
+        // Back, and what came meanwhile stays.
+        assert_eq!(store.settle_streams(8, &[]).unwrap(), []);
+        let own = [first.stream.clone()];
+        assert_eq!(store.settle_streams(7, &own).unwrap(), []);
+        assert_eq!(given(store, &a), "d1 d2");
+
+        // Kept: the entries go.
+        let (all, _) = read(store, &a, None);
+        assert!(store.consume_stream(&all, now, Some(7)).unwrap());
+        assert_eq!(store.settle_streams(7, &[]).unwrap(), []);
+        assert_eq!((given(store, &a), logged(store)), (String::new(), 0));
+
+        // It goes back under another name too, and not when somebody else has
+        // moved it since.
+        add(store, CONSUMED, &["d3"], None);
+        let (read_3, _) = read(store, &a, None);
+        assert!(store.consume_stream(&read_3, now, Some(7)).unwrap());
+        let mut renamed = store.object(&a).unwrap().unwrap();
+        renamed.key = stream("C", "A3");
+        store.update_object(&a, renamed).unwrap();
+        let a = stream("C", "A3");
+        assert_eq!(read(store, &a, Some(7)).1, "d3");
+        assert_eq!(store.settle_streams(7, &own).unwrap(), []);
+        assert_eq!(given(store, &a), "d3");
+        let (read_3, _) = read(store, &a, None);
+        assert!(store.consume_stream(&read_3, now, Some(7)).unwrap());
+        add(store, CONSUMED, &["d4"], None);
+        // As another server does, which knows nothing of the transaction.
+        let (mut read_4, _) = read(store, &a, None);
+        read_4.from = read_3.to;
+        assert!(store.consume_stream(&read_4, now, None).unwrap());
+        let own = [read_3.stream.clone()];
+        assert_eq!(store.settle_streams(7, &own).unwrap(), own);
+        assert_eq!((given(store, &a), logged(store)), (String::new(), 0));
+
+        // A stream that is gone by then has nothing to go back to, and the
+        // entries go with it.
+        add(store, CONSUMED, &["d5"], None);
+        let (read_5, _) = read(store, &a, None);
+        assert!(store.consume_stream(&read_5, now, Some(7)).unwrap());
+        make_stream_at(store, &stream("C", "Z"), CONSUMED, 104);
+        store.drop_object(&a, now).unwrap();
+        assert_eq!(store.settle_streams(7, &[read_5.stream]).unwrap(), []);
+        assert_eq!(logged(store), 0);
+        store.drop_object(&stream("C", "Z"), now).unwrap();
+    }
+
+    fn streams_that_are_gone_or_replaced(store: &dyn MetadataStore) {
+        let now = Timestamp::from_micros(10);
+        let create = |name: &str| {
+            let create = schema("STDB", name);
+            store.create_schema(create, CreateMode::Fail).unwrap();
+        };
+        create("O");
+        let a = stream("O", "A");
+        make_stream_at(store, &a, CONSUMED, 105);
+        add(store, CONSUMED, &["e1"], None);
+
+        // With its schema away the stream is still there, and its offset moves.
+        let (first, _) = read(store, &a, None);
+        let own = [first.stream.clone()];
+        assert!(store.consume_stream(&first, now, Some(7)).unwrap());
+        store.drop_schema("STDB", "O").unwrap();
+        assert_eq!(store.settle_streams(7, &own).unwrap(), []);
+        store.undrop_schema("STDB", "O").unwrap();
+        assert_eq!(given(store, &a), "e1");
+        store.drop_schema("STDB", "O").unwrap();
+        assert!(store.consume_stream(&first, now, None).unwrap());
+        store.undrop_schema("STDB", "O").unwrap();
+        assert_eq!(given(store, &a), "");
+
+        // Known by two names, and named twice: it goes back once.
+        add(store, CONSUMED, &["e2"], None);
+        let (second, _) = read(store, &a, None);
+        assert!(store.consume_stream(&second, now, Some(7)).unwrap());
+        let mut renamed = store.object(&a).unwrap().unwrap();
+        renamed.key = stream("O", "A2");
+        store.update_object(&a, renamed).unwrap();
+        let (again, paths) = read(store, &stream("O", "A2"), Some(7));
+        assert_eq!(paths, "e2");
+        assert!(store.consume_stream(&again, now, Some(7)).unwrap());
+        let back = [again.stream.clone(), second.stream, again.stream.clone()];
+        assert_eq!(store.settle_streams(7, &back).unwrap(), []);
+        assert_eq!(given(store, &stream("O", "A2")), "e2");
+        let (again, _) = read(store, &stream("O", "A2"), None);
+        assert!(store.consume_stream(&again, now, Some(7)).unwrap());
+        assert_eq!(store.settle_streams(7, &back[..1]).unwrap(), []);
+        assert_eq!(given(store, &stream("O", "A2")), "e2");
+
+        // Another one that was made at the same moment isn't taken for it, nor
+        // one that has replaced it.
+        let (y, z) = (stream("O", "Y"), stream("O", "Z"));
+        make_stream_at(store, &y, CONSUMED, 106);
+        add(store, CONSUMED, &["e3"], None);
+        make_stream_at(store, &z, CONSUMED, 106);
+        add(store, CONSUMED, &["e4"], None);
+        let (of_y, _) = read(store, &y, None);
+        assert!(store.consume_stream(&of_y, now, Some(7)).unwrap());
+        store.drop_object(&y, now).unwrap();
+        assert_eq!(read(store, &z, Some(7)).1, "e4");
+        make_stream_at(store, &y, CONSUMED, 106);
+        assert_eq!(store.settle_streams(7, &[of_y.stream]).unwrap(), []);
+        assert_eq!(
+            (given(store, &y), given(store, &z)),
+            (String::new(), "e4".into())
+        );
+        store.drop_schema("STDB", "O").unwrap();
     }
 
     fn streams_let_entries_go(store: &dyn MetadataStore) {

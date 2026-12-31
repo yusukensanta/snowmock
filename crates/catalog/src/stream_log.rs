@@ -6,7 +6,9 @@
 //! entry of an open transaction is marked with it, and no reader sees it until
 //! [`crate::MetadataStore::settle_added`] ends the transaction.
 
-use crate::PartitionMeta;
+use snowmock_core::Timestamp;
+
+use crate::{ObjectKey, PartitionMeta};
 
 /// Which partitions of a write hold only new rows. A write that changes or
 /// removes rows writes the ones that stay again, and those are not new.
@@ -80,5 +82,31 @@ pub enum StreamRows {
         table: [String; 3],
         /// The partitions that were added, in their order.
         parts: Vec<PartitionMeta>,
+        /// The offset, behind which they are.
+        from: u64,
+        /// The last position that was looked at: the offset, once they are
+        /// consumed.
+        to: u64,
     },
+}
+
+/// A stream: another one of its name is made at another time, and one that is
+/// renamed keeps its time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamId {
+    /// The name it had when it was looked at.
+    pub key: ObjectKey,
+    /// When it was made.
+    pub made: Timestamp,
+}
+
+/// What a statement has read of a stream, and consumes when it writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRead {
+    /// The stream.
+    pub stream: StreamId,
+    /// The offset from which it read ([`StreamRows::Since`]).
+    pub from: u64,
+    /// The position to which it read.
+    pub to: u64,
 }
