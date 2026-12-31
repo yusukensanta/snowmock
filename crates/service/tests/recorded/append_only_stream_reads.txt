@@ -168,4 +168,39 @@ snowmock: ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP'.
 
 > create or replace view vq as select * from sp
 ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP' in line 1 position 43.
-snowmock: ok
+snowmock: ERR 91901 01000 Base table '~P' dropped, cannot read from stream 'SP'.
+
+> create or replace table d (id int)
+ok
+
+> create or replace stream sd on table d append_only = true
+ok
+
+> insert into d values (1)
+[{"#rows inserted":1}]
+
+> truncate table d
+[{"status":"Statement executed successfully."}]
+
+> alter table d add column z int default 5
+[{"status":"Statement executed successfully."}]
+
+> select id, z from sd
+[{"ID":1,"Z":5}]
+
+> insert into d (id) values (2)
+[{"#rows inserted":1}]
+
+> alter table d alter column z drop default
+[{"status":"Statement executed successfully."}]
+
+> select id, z from sd order by id
+[{"ID":1,"Z":null},{"ID":2,"Z":5}]
+
+> create or replace view vcol as select nope from sd
+ERR 904 42000 SQL compilation error: error line 1 at position 38
+invalid identifier 'NOPE'
+
+> create or replace view vstar (a) as select * from sd
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
