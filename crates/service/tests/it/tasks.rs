@@ -487,3 +487,68 @@ fn a_streams_comment_behind_its_source_is_kept() {
         assert_eq!(error.code, code, "{sql}: {error}");
     }
 }
+
+/// The booleans of a stream are `TRUE` or `FALSE` as words (#1561, recorded
+/// 2026-12-31). The message has the key and the value as written.
+#[test]
+fn a_streams_booleans_are_true_or_false() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table src (n int)");
+    for (clauses, value, key) in [
+        ("append_only = maybe", "maybe", "append_only"),
+        ("APPEND_ONLY = 'true'", "'true'", "APPEND_ONLY"),
+        ("append_only = $$true$$", "$$true$$", "append_only"),
+        ("append_only = \"TRUE\"", "\"TRUE\"", "append_only"),
+        ("Append_Only = -1", "-1", "Append_Only"),
+        ("append_only = 1", "1", "append_only"),
+        ("show_initial_rows = maybe", "maybe", "show_initial_rows"),
+        ("insert_only = maybe", "maybe", "insert_only"),
+        // Of several, not the one written first.
+        (
+            "insert_only = a show_initial_rows = b",
+            "b",
+            "show_initial_rows",
+        ),
+        ("show_initial_rows = b, append_only = c", "c", "append_only"),
+        ("append_only = maybe comment = 'x'", "maybe", "append_only"),
+    ] {
+        let sql = format!("create stream x on table src {clauses}");
+        let error = svc.execute(&token, &sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(error.code, "001008", "{sql}: {error}");
+        let expected =
+            format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'");
+        assert_eq!(error.message, expected, "{sql}");
+    }
+    for (clauses, code) in [
+        ("append_only = maybe append_only = true", "001424"),
+        ("append_only = maybe comment = 5", "001008"),
+        ("append_only = maybe foo = 1", "001420"),
+        ("append_only = maybe garbage", "001003"),
+        ("append_only = , show_initial_rows = true", "001003"),
+        ("append_only = -", "001003"),
+        ("append_only = )", "001003"),
+    ] {
+        let sql = format!("create stream x on table src {clauses}");
+        let error = svc.execute(&token, &sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(error.code, code, "{sql}: {error}");
+    }
+    // Snowflake fails inside on `NULL`, which isn't copied.
+    for (name, clauses) in [
+        ("t", "append_only = True show_initial_rows = False"),
+        ("n", "append_only = null"),
+        ("v", "append_only = $flag"),
+    ] {
+        let sql = format!("create stream {name} on table src {clauses}");
+        run(&svc, &token, &sql);
+    }
+    // A boolean variable of a script runs, as on Snowflake; a text one doesn't.
+    let script = |ty: &str| {
+        format!(
+            "execute immediate $$ declare f {ty} default true; begin \
+             create or replace stream s on table src append_only = :f; return 'ok'; end $$"
+        )
+    };
+    run(&svc, &token, &script("boolean"));
+    let error = svc.execute(&token, &script("text")).map(|_| ());
+    assert_eq!(error.unwrap_err().error.code, "001008");
+}
