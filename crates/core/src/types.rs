@@ -4,7 +4,9 @@
 //! to what the client speaks, and `Display` prints it the way `DESCRIBE TABLE`
 //! does (`NUMBER(38,0)`, `VARCHAR(16777216)`, `TIMESTAMP_NTZ(9)`).
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 /// The largest precision a Snowflake NUMBER can have.
 pub const MAX_NUMBER_PRECISION: u8 = 38;
@@ -71,6 +73,10 @@ pub enum SfType {
     Object,
     /// `ARRAY`.
     Array,
+    /// The stored type of a column that this version doesn't know, as it is
+    /// written in the catalog ([`SfType::stored`]). It can be listed, but no
+    /// value of it can be read or written.
+    Unknown(&'static str),
 }
 
 impl SfType {
@@ -83,6 +89,26 @@ impl SfType {
     pub const TEXT: Self = Self::Varchar {
         length: MAX_VARCHAR_LENGTH,
     };
+
+    /// The type that the catalog keeps as `text`: [`SfType::Unknown`] for one
+    /// that this version can't read, which a later version wrote.
+    #[must_use]
+    pub fn stored(text: &str) -> Self {
+        text.parse().unwrap_or_else(|_| Self::Unknown(kept(text)))
+    }
+}
+
+/// `text` for as long as the process runs. Each is kept once, and there are as
+/// many as the catalog has unknown types.
+fn kept(text: &str) -> &'static str {
+    static TEXTS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = texts.get(text) {
+        return found;
+    }
+    let text: &'static str = Box::leak(text.into());
+    texts.insert(text);
+    text
 }
 
 impl fmt::Display for SfType {
@@ -101,6 +127,7 @@ impl fmt::Display for SfType {
             Self::Variant => f.write_str("VARIANT"),
             Self::Object => f.write_str("OBJECT"),
             Self::Array => f.write_str("ARRAY"),
+            Self::Unknown(text) => f.write_str(text),
         }
     }
 }
@@ -186,6 +213,17 @@ mod tests {
             assert_eq!(t.to_string().parse::<SfType>().unwrap(), t);
         }
         assert!("NOPE".parse::<SfType>().is_err());
+    }
+
+    #[test]
+    fn an_unknown_stored_type_stays_as_it_is_written() {
+        assert_eq!(SfType::stored("DATE"), SfType::Date);
+        for text in ["HOLOGRAM", "HOLOGRAM(7)", "NUMBER(many)"] {
+            let ty = SfType::stored(text);
+            assert_eq!(ty, SfType::Unknown(text));
+            assert_eq!(ty.to_string(), text);
+            assert!(text.parse::<SfType>().is_err());
+        }
     }
 
     #[test]

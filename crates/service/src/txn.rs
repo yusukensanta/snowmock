@@ -592,6 +592,16 @@ impl MetadataStore for Recording<'_> {
         self.at((database, schema, name))?
             .table(database, schema, name)
     }
+    fn listed_table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
+        if self
+            .temporary
+            .has_view(self.inner, (database, schema, name))?
+        {
+            return Ok(None);
+        }
+        self.at((database, schema, name))?
+            .listed_table(database, schema, name)
+    }
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>> {
         let found = self.inner.tables(database, schema)?;
         let tables = &self.temporary.tables;
@@ -603,7 +613,7 @@ impl MetadataStore for Recording<'_> {
     fn hidden_table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>> {
         let table = (database, schema, name);
         if self.temporary.has_view(self.inner, table)? {
-            return self.inner.table(database, schema, name);
+            return self.inner.listed_table(database, schema, name);
         }
         self.temporary.tables.hidden_table(self.inner, table)
     }

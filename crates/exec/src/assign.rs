@@ -94,6 +94,7 @@ pub(crate) fn takes(to: SfType, from: SfType) -> bool {
                 | SfType::Boolean
         ),
         SfType::Object | SfType::Array => from == to || from == SfType::Variant,
+        SfType::Unknown(_) => false,
     }
 }
 

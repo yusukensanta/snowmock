@@ -992,6 +992,7 @@ pub fn arrow_type(ty: SfType) -> SfResult<DataType> {
         SfType::Object => variant::Kind::Object.data_type(),
         SfType::Array => variant::Kind::Array.data_type(),
         SfType::TimestampTz { .. } => timestamp_tz::struct_type(),
+        SfType::Unknown(ty) => return Err(SfError::not_supported(format!("the type {ty}"))),
     })
 }
 

@@ -152,10 +152,18 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Restores the table of this name that was dropped last. Errors with
     /// 002002 if a table has the name and 090025 if none was dropped.
     fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()>;
-    /// Looks up a table.
+    /// Looks up a table, to use it.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` when it has a column of a type that this version
+    /// doesn't know ([`Table::check_types`]).
     fn table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>>;
     /// Tables in a database and/or schema (or all), ordered by database, schema, name.
+    /// They are for a list: one can have a column of an unknown type, so what
+    /// reads or copies them calls [`Table::check_types`] first.
     fn tables(&self, database: Option<&str>, schema: Option<&str>) -> SfResult<Vec<Table>>;
+    /// The table of this name as [`Self::tables`] has it.
+    fn listed_table(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Table>>;
     /// The permanent tables of `database` that temporary ones of this store
     /// hide, with their partitions: `INFORMATION_SCHEMA` shows them too.
     /// Only a store with a session's temporary tables has any.

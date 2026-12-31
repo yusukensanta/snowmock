@@ -816,7 +816,7 @@ impl CatalogExec<'_> {
     /// beside: a temporary and a permanent one can have the same name.
     pub(crate) fn has_table_of(&self, kind: TableKind, name: (&str, &str, &str)) -> SfResult<bool> {
         let (database, schema, table) = name;
-        let found = self.store.table(database, schema, table)?.is_some();
+        let found = self.store.listed_table(database, schema, table)?.is_some();
         let temporary = found && self.temporary.session(name)?.is_some();
         // A permanent one can be behind a temporary table or view.
         let hidden = || self.store.hidden_table(database, schema, table);
@@ -1684,7 +1684,7 @@ impl CatalogExec<'_> {
         if !dropped
             && key.kind == "VIEW"
             && let (Some(d), Some(s)) = (&key.database, &key.schema)
-            && self.store.table(d, s, &key.name)?.is_some()
+            && self.store.listed_table(d, s, &key.name)?.is_some()
         {
             return Err(found_type("TABLE", "VIEW"));
         }
@@ -2301,7 +2301,7 @@ impl CatalogExec<'_> {
     /// wherever their tables are, also behind a temporary one.
     fn remake_keys(&self, name: &[String; 3]) -> SfResult<()> {
         let [database, schema, table] = name;
-        let Some(mut restored) = self.store.table(database, schema, table)? else {
+        let Some(mut restored) = self.store.listed_table(database, schema, table)? else {
             return Ok(());
         };
         restored.constraints = std::mem::take(&mut restored.constraints)

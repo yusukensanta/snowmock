@@ -294,7 +294,7 @@ impl Tables {
         self.forget(inner)?;
         let mut hidden = Vec::new();
         for own in self.store.tables(Some(database), None)? {
-            if let Some(table) = inner.table(database, &own.schema, &own.name)? {
+            if let Some(table) = inner.listed_table(database, &own.schema, &own.name)? {
                 let partitions = inner.partitions(named(&table))?;
                 hidden.push((table, partitions));
             }
@@ -327,7 +327,7 @@ impl Tables {
         if self.of(inner, name)?.is_none() {
             return Ok(None);
         }
-        inner.table(name.0, name.1, name.2)
+        inner.listed_table(name.0, name.1, name.2)
     }
 
     /// Has the foreign keys here follow a renamed table or key.

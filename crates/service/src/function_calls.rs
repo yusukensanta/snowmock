@@ -50,6 +50,8 @@ enum Family {
     Object,
     Array,
     Binary,
+    /// Of a stored column only: no argument has it.
+    Unknown,
 }
 
 fn family(ty: SfType) -> Family {
@@ -67,6 +69,7 @@ fn family(ty: SfType) -> Family {
         SfType::Variant => Family::Variant,
         SfType::Object => Family::Object,
         SfType::Array => Family::Array,
+        SfType::Unknown(_) => Family::Unknown,
     }
 }
 
@@ -78,6 +81,7 @@ fn taken_for(from: Option<SfType>) -> &'static [Family] {
         Array, Binary, Boolean, Date, Float, Ltz, Ntz, Number, Object, Time, Tz, Varchar, Variant,
     };
     match from.map(family) {
+        Some(Family::Unknown) => &[],
         Some(Number) => &[Number, Float, Boolean, Variant, Varchar],
         Some(Float) => &[Float, Boolean, Variant, Varchar, Number],
         Some(Varchar) => &[Varchar, Boolean, Date, Float, Ltz, Ntz, Tz, Number, Time],
