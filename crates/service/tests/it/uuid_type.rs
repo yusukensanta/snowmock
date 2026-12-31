@@ -163,10 +163,9 @@ fn text_functions_take_a_uuid_as_its_text() {
     ]);
 }
 
-/// A conditional or a set operation of a `UUID` and text is a `UUID`, and reads the text as
-/// one (recorded 2026-12-31, #1447).
+/// A conditional of a `UUID` and text is a `UUID`, and reads the text as one (recorded 2026-12-31, #1447).
 #[test]
-fn a_uuid_beside_text_in_a_conditional_or_a_set_operation() {
+fn a_uuid_beside_text_in_a_conditional() {
     let s = Session::new();
     let upper = LOWER.to_uppercase();
     let f = "ffffffff-ffff-ffff-ffff-ffffffffffff";
@@ -212,25 +211,11 @@ fn a_uuid_beside_text_in_a_conditional_or_a_set_operation() {
     let bad = invalid("abc");
     s.all(&[
         ("select coalesce(id, 'abc') from c where n = 2", &bad),
-        ("select id from c union all select 'abc'", &bad),
         (
-            "select id from c union all select s from c order by 1",
-            &format!("{LOWER}/{LOWER}/{a}/{f}/NULL/NULL"),
+            "create view w as select coalesce(s, id) x from c",
+            "View W successfully created.",
         ),
-        (
-            "select s from c union select id from c order by 1",
-            &format!("{LOWER}/{a}/{f}/NULL"),
-        ),
-        (
-            "select s from c intersect select id from c order by 1",
-            &format!("{LOWER}/NULL"),
-        ),
-        ("select s from c except select id from c", f),
-        (
-            "create table u as select s x from c union all select id from c",
-            "Table U successfully created.",
-        ),
-        ("select distinct system$typeof(x) from u", "UUID[SB16]"),
+        ("select distinct system$typeof(x) from w", "UUID[SB16]"),
     ]);
 }
 
@@ -397,6 +382,7 @@ fn what_is_not_checked_is_refused() {
         "select hash(id) from t",
         "select hash(uuidv7())",
         "select iff(true, id, 5) from t",
+        "select id from t union all select s from t",
         "select nullif(s, id) from t",
         "select hash(to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))",
         "select hash(id::variant) from t",

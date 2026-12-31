@@ -24,7 +24,7 @@ use arrow::array::{
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, JoinType, NullEquality, ScalarValue, internal_err};
+use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::{Cast, InSubquery, Like, ScalarFunction};
 use datafusion::logical_expr::planner::{
@@ -870,7 +870,11 @@ fn pass(f: &ScalarFunction, schema: &DFSchema) -> Result<()> {
             | "greatest_ignore_nulls"
             | "least_ignore_nulls"
     );
-    if mixes && types.iter().any(is_uuid) && !one {
+    // `NVL2` returns its second or third argument.
+    let returns_mixed = f.func.name() == "nvl2"
+        && types.iter().skip(1).any(is_uuid)
+        && !types.iter().skip(1).all(|ty| is_uuid(ty) || ty.is_null());
+    if (mixes && types.iter().any(is_uuid) && !one) || returns_mixed {
         return Err(refused(format!(
             "{} of a UUID and another type",
             f.func.name()
@@ -1034,29 +1038,10 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         return Ok(plan);
     }
     let plan = plan.transform_up_with_subqueries(|node| {
-        let mut schema = input_schema(&node)?;
+        let schema = input_schema(&node)?;
         let mut node = map_named(node, |e| e.transform_up(|e| resolve(e, &schema)))?;
         if let LogicalPlan::Values(values) = &mut node.data {
             node.transformed |= listed(&mut values.values);
-        }
-        match &mut node.data {
-            LogicalPlan::Union(union) => {
-                node.transformed |= inputs_beside(&mut union.inputs)?;
-            }
-            // An `EXCEPT` and an `INTERSECT` are joins that take a NULL for a NULL.
-            LogicalPlan::Join(join)
-                if matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
-                    && join.null_equality == NullEquality::NullEqualsNull =>
-            {
-                let mut inputs = [Arc::clone(&join.left), Arc::clone(&join.right)];
-                if inputs_beside(&mut inputs)? {
-                    [join.left, join.right] = inputs;
-                    node.transformed = true;
-                    // Its keys are read by the columns as they are now.
-                    schema = input_schema(&node.data)?;
-                }
-            }
-            _ => {}
         }
         match &node.data {
             LogicalPlan::Union(union) => {
@@ -1096,41 +1081,6 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
         }
     })?;
     Ok(plan.data)
-}
-
-/// Reads the text columns of the inputs of a set operation as `UUID`s where another input
-/// has them (recorded 2026-12-31, #1447). Whether it changed.
-fn inputs_beside(inputs: &mut [Arc<LogicalPlan>]) -> Result<bool> {
-    let columns = inputs.first().map_or(0, |i| i.schema().fields().len());
-    let mut read = vec![false; columns];
-    for (at, read) in read.iter_mut().enumerate() {
-        let types = inputs.iter().map(|i| i.schema().field(at).data_type());
-        let types: Vec<&DataType> = types.filter(|ty| !ty.is_null()).collect();
-        let taken = |ty: &&DataType| is_uuid(ty) || is_text(ty);
-        *read = types.iter().any(|ty| is_uuid(ty))
-            && types.iter().any(|ty| is_text(ty))
-            && types.iter().all(taken);
-    }
-    if !read.contains(&true) {
-        return Ok(false);
-    }
-    for input in inputs {
-        let schema = Arc::clone(input.schema());
-        let exprs = schema.iter().enumerate().map(|(at, (qualifier, field))| {
-            let column = Expr::Column(Column::from((qualifier, field)));
-            if read[at] && is_text(field.data_type()) {
-                call(CAST, column).alias_qualified(qualifier.cloned(), field.name())
-            } else {
-                column
-            }
-        });
-        let exprs: Vec<Expr> = exprs.collect();
-        let plan = LogicalPlanBuilder::from(input.as_ref().clone())
-            .project(exprs)?
-            .build()?;
-        *input = Arc::new(plan);
-    }
-    Ok(true)
 }
 
 /// The values of `from` as a column of `UUID`s stores them.
