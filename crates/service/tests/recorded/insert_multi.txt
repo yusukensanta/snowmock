@@ -179,7 +179,7 @@ Invalid argument types for function 'IFF': (VARCHAR(4), NUMBER(1,0), NUMBER(1,0)
 ERR 1044 42P13 SQL compilation error: error line 0 at position -1
 Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
 snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
-Invalid argument types for function 'IFF': (NUMBER(38,0), NUMBER(1,0), NUMBER(1,0))
+Invalid argument types for function 'IFF': (NUMBER(1,0), NUMBER(1,0), NUMBER(1,0))
 
 > INSERT ALL WHEN NULL THEN INTO ~k1 VALUES (1, 'when') ELSE INTO ~k1 VALUES (1, 'else') SELECT 1 AS x
 [{"#rows inserted":1}]

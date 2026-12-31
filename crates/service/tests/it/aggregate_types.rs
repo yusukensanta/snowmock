@@ -158,12 +158,12 @@ fn medians_and_percentiles() {
              percentile_cont(0.1666666) within group (order by x), \
              percentile_cont(0.3333333) within group (order by -x) from values (1), (2) as v (x)",
             // Snowflake types a column of `VALUES` by its values, so it has (4,3).
-            "1.667 NUMBER(38,3), 1.167 NUMBER(38,3), -1.667 NUMBER(38,3)",
+            "1.667 NUMBER(4,3), 1.167 NUMBER(4,3), -1.667 NUMBER(4,3)",
         ),
         (
             "select percentile_cont(0.1234567890123) within group (order by x) \
              from values (0), (1000000000000) as v (x)",
-            "123456789012.300 NUMBER(38,3)",
+            "123456789012.300 NUMBER(16,3)",
         ),
         (
             "select percentile_cont(2) within group (order by x) from (select 1 x) where false",

@@ -60,4 +60,4 @@ snowmock: [{"T":"NUMBER(38,0)"}]
 
 > SELECT SYSTEM$TYPEOF(GREATEST(1,column1)) T FROM VALUES (7) GROUP BY column1
 [{"T":"NUMBER(1,0)[SB1]"}]
-snowmock: [{"T":"NUMBER(38,0)"}]
+snowmock: [{"T":"NUMBER(1,0)"}]

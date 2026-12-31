@@ -1000,7 +1000,7 @@ mod tests {
     #[test]
     fn a_view_is_read_in_subqueries_and_ctes_but_a_cte_of_its_name_is_not_the_view() {
         let views = [("DB.S.V", "as select 1 a")];
-        let sub = "(SELECT 1 AS \"A\") AS \"V\"";
+        let sub = "(SELECT snowmock_digits(1, 1) AS \"A\") AS \"V\"";
         assert_eq!(
             expanded(
                 "with c as (select a from v) select (select max(a) from v) from c",
@@ -1013,7 +1013,7 @@ mod tests {
         );
         assert_eq!(
             expanded("with v as (select 2 a) select a from v", &views),
-            "WITH \"V\" AS (SELECT 2 AS \"A\") SELECT \"A\" AS \"A\" FROM \"V\""
+            "WITH \"V\" AS (SELECT snowmock_digits(2, 1) AS \"A\") SELECT \"A\" AS \"A\" FROM \"V\""
         );
     }
 
@@ -1022,11 +1022,11 @@ mod tests {
         let views = [("DB.S.V", "(x, y) as select 1, 2")];
         assert_eq!(
             expanded("select x from v", &views),
-            "SELECT \"X\" AS \"X\" FROM (SELECT 1 AS \"1\", 2 AS \"2\") AS \"V\" (\"X\", \"Y\")"
+            "SELECT \"X\" AS \"X\" FROM (SELECT snowmock_digits(1, 1) AS \"1\", snowmock_digits(2, 1) AS \"2\") AS \"V\" (\"X\", \"Y\")"
         );
         assert_eq!(
             expanded("select p from v as w (p, q)", &views),
-            "SELECT \"P\" AS \"P\" FROM (SELECT 1 AS \"1\", 2 AS \"2\") AS \"W\" (\"P\", \"Q\")"
+            "SELECT \"P\" AS \"P\" FROM (SELECT snowmock_digits(1, 1) AS \"1\", snowmock_digits(2, 1) AS \"2\") AS \"W\" (\"P\", \"Q\")"
         );
     }
 
@@ -1044,7 +1044,7 @@ mod tests {
         );
         assert_eq!(
             out.render(&|name| name.clone()),
-            "SELECT \"V\".\"A\" AS \"A\" FROM (WITH \"VIEW_CTE_1\" AS (SELECT 1 AS \"A\") \
+            "SELECT \"V\".\"A\" AS \"A\" FROM (WITH \"VIEW_CTE_1\" AS (SELECT snowmock_digits(1, 1) AS \"A\") \
              SELECT \"A\" AS \"A\" FROM \"VIEW_CTE_1\" AS \"C\") AS \"V\" JOIN \
              \"DB\".\"S\".\"C\" ON \"C\".\"A\" = \"V\".\"A\""
         );
@@ -1059,7 +1059,7 @@ mod tests {
         )];
         let inner = |c: &str, d: &str| {
             format!(
-                "(WITH \"{c}\" AS (SELECT 1 AS \"A\"), \"{d}\" (\"B\") AS (SELECT \"A\" AS \"A\" \
+                "(WITH \"{c}\" AS (SELECT snowmock_digits(1, 1) AS \"A\"), \"{d}\" (\"B\") AS (SELECT \"A\" AS \"A\" \
                  FROM \"{c}\" AS \"C\") SELECT \"C\".\"A\" AS \"A\", \"X\".\"B\" AS \"B\" FROM \
                  \"{c}\" AS \"C\", \"{d}\" \"X\")"
             )
@@ -1071,7 +1071,7 @@ mod tests {
                 &views
             ),
             format!(
-                "WITH \"C\" AS (SELECT 2 AS \"Z\"), \"VIEW_CTE_1\" AS (SELECT 3 AS \"Y\") SELECT * \
+                "WITH \"C\" AS (SELECT snowmock_digits(2, 1) AS \"Z\"), \"VIEW_CTE_1\" AS (SELECT snowmock_digits(3, 1) AS \"Y\") SELECT * \
                  FROM {} AS \"V\", {} \"W\", \"C\", \"VIEW_CTE_1\"",
                 inner("VIEW_CTE_2", "VIEW_CTE_3"),
                 inner("VIEW_CTE_4", "VIEW_CTE_5")

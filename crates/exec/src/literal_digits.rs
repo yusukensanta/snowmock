@@ -17,7 +17,7 @@ use datafusion::error::Result;
 use datafusion::logical_expr::expr::{Cast, WindowFunction};
 use datafusion::logical_expr::{Expr, ExprSchemable as _, Limit, LogicalPlan, Window, cast};
 
-use crate::arith::{Operand, operand};
+use crate::arith::{MAX_PRECISION, Operand, operand};
 
 /// The integer literal that `expr` is, maybe negated, and its digits.
 fn digits(expr: &Expr) -> Option<u8> {
@@ -34,15 +34,30 @@ fn digits(expr: &Expr) -> Option<u8> {
 
 /// The integer literals in `args` as the `NUMBER` of their digits.
 ///
-/// Not beside an integer of the engine's own (an integer column, `1::INT`, a
-/// count): it says nothing of its digits, and a literal of one digit beside it
-/// would make the engine take `NUMBER(20,0)` for the two, which is neither
-/// Snowflake's type nor the one they had.
+/// Not beside an integer of the engine's own (`1::INT`, a length) alone: it says
+/// nothing of its digits, and a literal of one digit beside it would make the
+/// engine take `NUMBER(20,0)` for the two, which is neither Snowflake's type nor
+/// the one they had. With a decimal among them, that integer has 38 digits.
 pub(crate) fn counted(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
-    for arg in args.iter() {
-        if digits(arg).is_none() && arg.get_type(schema)?.is_integer() {
-            return Ok(());
+    let mut integers = Vec::new();
+    let mut decimals = false;
+    for (at, arg) in args.iter().enumerate() {
+        let ty = arg.get_type(schema)?;
+        decimals |= matches!(ty, DataType::Decimal128(..));
+        if digits(arg).is_none() && ty.is_integer() {
+            integers.push(at);
         }
+    }
+    if !decimals && !integers.is_empty() {
+        return Ok(());
+    }
+    // Beside a decimal the engine would count them as 20 digits or fewer, where
+    // `5::INT` has 38 (recorded 2026-12-31, #1550).
+    for at in integers {
+        args[at] = cast(
+            std::mem::take(&mut args[at]),
+            DataType::Decimal128(MAX_PRECISION, 0),
+        );
     }
     for arg in args {
         if let Some(precision) = digits(arg) {

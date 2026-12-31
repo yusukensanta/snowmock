@@ -25,7 +25,6 @@ X14 NUMBER(18,5) null
 
 > select lag(i,1,'7.5') over (order by k) a from ~m order by k
 [{"A":7.5},{"A":7}]
-snowmock: ERR SNOWMOCK-0001
 
 > select lag(i,1,'1e2') over (order by k) a from ~m order by k
 [{"A":100},{"A":7}]
@@ -37,11 +36,9 @@ snowmock: ERR SNOWMOCK-0001
 
 > select lag(n,1,'7.125') over (order by k) a from ~m order by k
 [{"A":7.125},{"A":5}]
-snowmock: ERR SNOWMOCK-0001
 
 > select lag(i,2,'3.25') over (order by k) a from ~m order by k
 [{"A":3.25},{"A":3.25}]
-snowmock: ERR SNOWMOCK-0001
 
 > select lag(i,1,'x') over (order by k) a from ~m
 ERR 100038 22018 Numeric value 'x' is not recognized

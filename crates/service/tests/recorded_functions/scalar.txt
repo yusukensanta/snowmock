@@ -443,7 +443,6 @@ select b, a from (select 1 a, 9 b union all select 2, 5) order by f_id(1), a
 => [[9,1],[5,2]] NUMBER(1,0), NUMBER(1,0)
 select 7 as k, count(*) from u group by f_id(1)
 => [[7,2]] NUMBER(1,0), NUMBER(18,0)
-snowmock: [[7,2]] NUMBER(38,0), NUMBER(18,0)
 create function f_from(a int) returns int as 'select a'
 => ok
 select f_from(a) from t order by 1

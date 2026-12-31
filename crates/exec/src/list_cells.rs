@@ -663,7 +663,9 @@ fn column(cells: &[Seen]) -> Result<Column> {
         // The engine makes one type of numbers, but a decimal of a decimal and
         // a `FLOAT` (#934).
         Some((Type::Number(_), true)) if !has_text(cells) => None,
-        Some((ty, true)) => Some(ty),
+        // The engine counts the digits of a whole number as those of its own integer
+        // (recorded 2026-12-31, #1550).
+        Some((ty, true) | (ty @ Type::Number(_), false)) => Some(ty),
         _ => None,
     };
     let width = if let Some(ty) = to {

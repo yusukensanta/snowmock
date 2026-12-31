@@ -67,6 +67,7 @@ mod key_options;
 mod lexical;
 mod like_any;
 mod limits;
+mod literal_columns;
 mod literals;
 mod marked;
 mod merge;
@@ -156,6 +157,7 @@ pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
 pub use limits::{is_large, stack_size};
+pub use literal_columns::DIGITS;
 pub use marked::mark_arguments;
 pub use merge::{ByName, MERGE_VALUE, Merge, MergeClause, MergeStatement, ROW_NUMBER, TARGET};
 pub use names::ObjName;
@@ -2838,7 +2840,7 @@ mod tests {
             ),
             (
                 "create table t as with c (x) as (select 1) select x + 1 as y from c",
-                "WITH \"C\" (\"X\") AS (SELECT 1 AS \"1\") SELECT \"X\" + 1 AS \"Y\" FROM \"C\"",
+                "WITH \"C\" (\"X\") AS (SELECT snowmock_digits(1, 1) AS \"1\") SELECT \"X\" + 1 AS \"Y\" FROM \"C\"",
             ),
             (
                 "create table if not exists db.s.t comment = 'c' as (select (a) as b from u)",

@@ -29,7 +29,6 @@ execute immediate (select 'select 8 as v')
 => [["select 8 as v"]] VARCHAR(13)
 execute immediate (with a as (select 1 as x) select x from a)
 => [[1]] NUMBER(1,0)
-snowmock: [[1]] NUMBER(38,0)
 execute immediate (select nosuch)
 => ERR 904 42000 SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOSUCH'
 execute immediate (select 1) union (select 2)

@@ -95,6 +95,7 @@ mod like_escape;
 mod limits;
 mod list_cells;
 mod literal;
+mod literal_columns;
 mod literal_digits;
 pub mod load;
 mod long;
@@ -1109,7 +1110,8 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
 #[derive(Default)]
 struct Copies(Arc<AtomicBool>);
 
-/// The settings of a session, and its first planner of all, which shares [`Copies`] with them.
+/// The settings of a session, and its first planners of all, one of which shares [`Copies`]
+/// with them.
 fn configured<T: Send + Sync + 'static>(
     planners: &mut Vec<Arc<dyn ExprPlanner>>,
     arguments: Arc<T>,
@@ -1119,6 +1121,7 @@ fn configured<T: Send + Sync + 'static>(
         copies: Arc::clone(&copies.0),
     };
     planners.insert(0, Arc::new(planner));
+    planners.insert(0, Arc::new(literal_columns::Planner));
     parser_config()
         .with_extension(arguments)
         .with_extension(Arc::new(copies))
@@ -1279,7 +1282,7 @@ fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
         .chain([bitmap::count(), hash::function()])
         .chain(compress::functions())
         .chain([width_bucket::function(), unpivot::function()])
-        .chain([set_cells::function()])
+        .chain([set_cells::function(), literal_columns::function()])
         .chain(measures::functions())
 }
 
@@ -1586,10 +1589,27 @@ async fn plan_marking(
         {
             continue;
         }
+        // What fails only for the digits of a literal, and not for an integer.
+        if let Err(error) = &parsed
+            && literal_columns::fails_for_digits(error)
+            && literal_columns::give_up(ctx, &retyped.text).map_err(|e| engine_error(&e))?
+        {
+            failed = None;
+            continue;
+        }
         let (state, plan) =
             parsed.map_err(|e| failed.take().unwrap_or_else(|| engine_error(&e)))?;
         let (plan, columns) =
             list_cells::typed(ctx, plan, columns).map_err(|e| engine_error(&e))?;
+        // Before the columns are marked for their types, which are those of this text.
+        if set_cells::mixes_decimals(&plan).map_err(|e| engine_error(&e))?
+            && literal_columns::give_up(ctx, &retyped.text).map_err(|e| engine_error(&e))?
+        {
+            set_cells::forget(ctx).map_err(|e| engine_error(&e))?;
+            marked = None;
+            given_up = used.is_none();
+            continue;
+        }
         // Some widths are only seen in the plan.
         if first && list_cells::set(ctx, columns).map_err(|e| engine_error(&e))? {
             first = false;
