@@ -59,7 +59,8 @@ impl ParquetOptions {
     /// How columns are read that go to their targets as text:
     /// `BINARY_AS_TEXT` and `USE_LOGICAL_TYPE`.
     fn of_texts(self) -> (bool, bool, ParquetFormat) {
-        (self.binary_as_text, self.logical(), self.of_columns())
+        let columns = self.of_columns();
+        (columns.binary_as_text, self.logical(), columns)
     }
 
     /// Whether the newer logical types count: the vectorized scanner knows
