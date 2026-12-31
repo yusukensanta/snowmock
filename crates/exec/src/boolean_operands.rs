@@ -18,6 +18,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::{boolean_numbers, to_boolean};
+use datafusion::logical_expr::expr::Cast;
 
 /// The engine name of the mark.
 const MARK: &str = "snowmock_condition";
@@ -58,6 +59,11 @@ fn read(mut value: Expr, schema: &DFSchema) -> Result<Expr> {
         return Ok(to_boolean::words(value, false));
     }
     boolean_numbers::read(&mut value, &ty);
+    // A `NUMBER` is read by comparing it with 0, which is no comparison of the
+    // statement's: the cast tells them apart ([`crate::typed_texts`]).
+    if matches!(ty, DataType::Decimal128(..)) {
+        value = Expr::Cast(Cast::new(Box::new(value), DataType::Boolean));
+    }
     Ok(value)
 }
 

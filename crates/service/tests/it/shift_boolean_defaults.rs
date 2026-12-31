@@ -51,6 +51,9 @@ fn a_predicate_is_refused() {
             "b and i = 1",
             "n <> 0",
             "not (n != 0)",
+            "n <> 0.0",
+            "i != 0.00",
+            "b and f <> .0",
         ] {
             for function in ["lag", "lead"] {
                 let sql =
