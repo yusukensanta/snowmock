@@ -1,0 +1,766 @@
+> create or replace table ~t (id int, v varchar)
+ok
+
+> insert into ~t values (1,'before')
+[{"#rows inserted":1}]
+
+> create or replace stream ~s on table ~t append_only = true
+ok
+
+> select * from ~s
+[]
+
+> select system$stream_has_data('~s')
+[{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
+
+> insert into ~t values (2,'b'),(3,'c')
+[{"#rows inserted":2}]
+
+> insert into ~t values (4,'d')
+[{"#rows inserted":1}]
+
+> select * from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"d"}]
+
+> select * from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"d"}]
+
+> select id, v, metadata$action, metadata$isupdate, length(metadata$row_id) from ~s order by id
+[{"ID":2,"LENGTH(METADATA$ROW_ID)":40,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"LENGTH(METADATA$ROW_ID)":40,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"c"},{"ID":4,"LENGTH(METADATA$ROW_ID)":40,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"d"}]
+
+> select system$stream_has_data('~s')
+[{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
+
+> select count(*) from ~s
+[{"COUNT(*)":3}]
+
+> update ~t set v = 'B' where id = 2
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"d"}]
+
+> delete from ~t where id = 3
+[{"#rows deleted":1}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"d"}]
+
+> update ~t set v = 'BEFORE' where id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"d"}]
+
+> insert into ~t values (5,'e')
+[{"#rows inserted":1}]
+
+> truncate table ~t
+[{"status":"Statement executed successfully."}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"d"},{"ID":5,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"e"}]
+
+> select system$stream_has_data('~s')
+[{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
+
+> insert into ~t values (6,'f')
+[{"#rows inserted":1}]
+
+> insert overwrite into ~t values (7,'g'),(8,'h')
+[{"#rows inserted":2}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"d"},{"ID":5,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"e"},{"ID":6,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"f"},{"ID":7,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"g"},{"ID":8,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"h"}]
+
+> insert overwrite into ~t select * from ~t
+[{"#rows inserted":2}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"c"},{"ID":4,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"d"},{"ID":5,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"e"},{"ID":6,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"f"},{"ID":7,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"g"},{"ID":7,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"g"},{"ID":8,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"h"},{"ID":8,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"h"}]
+
+> create or replace table ~sink (id int, v varchar)
+ok
+
+> insert into ~sink select id, v from ~s
+[{"#rows inserted":9}]
+
+> select id, v from ~sink order by id
+[{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":7,"V":"g"},{"ID":7,"V":"g"},{"ID":8,"V":"h"},{"ID":8,"V":"h"}]
+
+> select id, v from ~s order by id
+[]
+
+> select system$stream_has_data('~s')
+[{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
+
+> select id, v from ~t order by id
+[{"ID":7,"V":"g"},{"ID":8,"V":"h"}]
+
+> delete from ~t
+[{"#rows deleted":2}]
+
+> select id, v from ~s order by id
+[]
+
+> select system$stream_has_data('~s')
+[{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
+
+> create or replace table ~t2 (id int, v varchar)
+ok
+
+> create or replace stream ~a on table ~t2 append_only = true
+ok
+
+> create or replace stream ~b on table ~t2 append_only = true
+ok
+
+> create or replace table ~sink2 (id int, v varchar)
+ok
+
+> insert into ~t2 values (1,'a'),(2,'b')
+[{"#rows inserted":2}]
+
+> insert into ~sink2 select id, v from ~a
+[{"#rows inserted":2}]
+
+> select count(*) from ~a
+[{"COUNT(*)":0}]
+
+> select count(*) from ~b
+[{"COUNT(*)":2}]
+
+> create or replace table ~ctas as select id, v from ~b
+ok
+
+> select count(*) from ~b
+[{"COUNT(*)":0}]
+
+> insert into ~t2 values (3,'c')
+[{"#rows inserted":1}]
+
+> insert into ~sink2 select id, v from ~a where id = 99
+[{"#rows inserted":0}]
+
+> select count(*) from ~a
+[{"COUNT(*)":0}]
+
+> insert into ~t2 values (4,'d')
+[{"#rows inserted":1}]
+
+> insert into ~sink2 select 1/0, v from ~a
+ERR 100051 22012 DML operation to table ~SINK2 failed on column ID with error: Division by zero
+
+> select count(*) from ~a
+[{"COUNT(*)":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~sink2 select id, v from ~a
+[{"#rows inserted":1}]
+
+> select count(*) from ~a
+[{"COUNT(*)":1}]
+
+> select system$stream_has_data('~a')
+[{"SYSTEM$STREAM_HAS_DATA('~A')":true}]
+
+> insert into ~t2 values (5,'e')
+[{"#rows inserted":1}]
+
+> select count(*) from ~a
+[{"COUNT(*)":1}]
+
+> insert into ~sink2 select id, v from ~a
+[{"#rows inserted":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from ~a order by id
+[{"ID":4}]
+
+> select id from ~t2 order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~sink2 select id, v from ~a
+[{"#rows inserted":1}]
+
+> select id from ~a order by id
+[{"ID":4}]
+
+> insert into ~t2 values (6,'f')
+[{"#rows inserted":1}]
+
+> select id from ~a order by id
+[{"ID":4}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select id from ~a order by id
+[{"ID":6}]
+
+> select id from ~b order by id
+[{"ID":3},{"ID":4},{"ID":6}]
+
+> select id from ~sink2 order by id
+[{"ID":1},{"ID":2},{"ID":4}]
+
+> update ~sink2 set v = 'x' where id in (select id from ~a)
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> select id from ~a order by id
+[]
+
+> insert into ~t2 values (7,'g')
+[{"#rows inserted":1}]
+
+> delete from ~sink2 where id in (select id from ~a)
+[{"#rows deleted":0}]
+
+> select id from ~a order by id
+[]
+
+> insert into ~t2 values (8,'h')
+[{"#rows inserted":1}]
+
+> merge into ~sink2 k using ~a on k.id = ~a.id when not matched then insert values (a.id, a.v)
+[{"#rows inserted":1}]
+
+> merge into ~sink2 k using ~a x on k.id = x.id when not matched then insert values (x.id, x.v)
+[{"#rows inserted":0}]
+
+> select id from ~a order by id
+[]
+
+> select id from ~sink2 order by id
+[{"ID":1},{"ID":2},{"ID":4},{"ID":8}]
+
+> create or replace table ~t3 (id int not null, v varchar(10) default 'z')
+ok
+
+> create or replace stream ~s3 on table ~t3 append_only = true comment = 'c'
+ok
+
+> create or replace stream ~std on table ~t3
+ok
+
+> create or replace view ~vw as select * from ~t3
+ok
+
+> create or replace stream ~sv on view ~vw append_only = true
+ok
+
+> show streams in schema REC_DB.REC_SCHEMA
+[{"base_tables":"~T2","comment":"","created_on":"2026-12-31 02:22:47.280","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"A","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:22:57.111","table_name":"~T2","type":"DELTA"},{"base_tables":"~T2","comment":"","created_on":"2026-12-31 02:22:47.593","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"B","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:22:48.041","table_name":"~T2","type":"DELTA"},{"base_tables":"~T","comment":"","created_on":"2026-12-31 02:22:38.803","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:22:45.434","table_name":"~T","type":"DELTA"},{"base_tables":"~T3","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3","type":"DELTA"},{"base_tables":"~T3","comment":"","created_on":"2026-12-31 02:23:01.150","database_name":"REC_DB","invalid_reason":"N/A","mode":"DEFAULT","name":"STD","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:01.150","table_name":"~T3","type":"DELTA"},{"base_tables":"~T3","comment":"","created_on":"2026-12-31 02:23:01.490","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"SV","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"View","stale":false,"stale_after":"2027-01-14 02:23:01.490","table_name":"~VW","type":"DELTA"}]
+
+> describe stream ~s3
+[{"base_tables":"~T3","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3","type":"DELTA"}]
+
+> describe table ~s3
+ERR 2030 42601 SQL compilation error:
+Invalid object type: 'TABLE'
+
+> insert into ~t3 values (1,'a')
+[{"#rows inserted":1}]
+
+> show streams like 'S3' in schema REC_DB.REC_SCHEMA
+[{"base_tables":"~T3","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3","type":"DELTA"}]
+
+> alter table ~t3 add column w int default 5
+[{"status":"Statement executed successfully."}]
+
+> insert into ~t3 values (2,'b',6)
+[{"#rows inserted":1}]
+
+> select * from ~s3 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"a","W":5},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"b","W":6}]
+
+> alter table ~t3 rename column v to vv
+[{"status":"Statement executed successfully."}]
+
+> select * from ~s3 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","VV":"a","W":5},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","VV":"b","W":6}]
+
+> alter table ~t3 drop column vv
+[{"status":"Statement executed successfully."}]
+
+> select * from ~s3 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","W":5},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","W":6}]
+
+> alter table ~t3 rename to ~t3b
+[{"status":"Statement executed successfully."}]
+
+> select * from ~s3 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","W":5},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","W":6}]
+
+> show streams like 'S3' in schema REC_DB.REC_SCHEMA
+[{"base_tables":"~T3B","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3B","type":"DELTA"}]
+
+> drop table ~t3b
+[{"status":"T3B successfully dropped."}]
+
+> select * from ~s3
+ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line 1 position 14.
+
+> select system$stream_has_data('~s3')
+ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line {3} position {4}.
+
+> show streams like 'S3' in schema REC_DB.REC_SCHEMA
+[{"base_tables":"No privilege or table dropped","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":true,"stale_after":null,"table_name":"No privilege or table dropped","type":"DELTA"}]
+
+> undrop table ~t3b
+[{"status":"Table T3B successfully restored."}]
+
+> select * from ~s3 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","W":5},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","W":6}]
+
+> create or replace table ~t3b (id int)
+ok
+
+> select * from ~s3
+ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line 1 position 14.
+
+> select system$stream_has_data('~s3')
+ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line {3} position {4}.
+
+> show streams like 'S3' in schema REC_DB.REC_SCHEMA
+[{"base_tables":"No privilege or table dropped","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":true,"stale_after":null,"table_name":"No privilege or table dropped","type":"DELTA"}]
+
+> select system$stream_has_data('~nope')
+ERR 1046 22023 SQL compilation error:
+Invalid value ['~nope'] for function 'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name
+
+> select system$stream_has_data('~t3b')
+ERR 1046 22023 SQL compilation error:
+Invalid value ['~t3b'] for function 'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name
+
+> create or replace table ~t4 (id int, v varchar)
+ok
+
+> insert into ~t4 values (1,'a')
+[{"#rows inserted":1}]
+
+> create or replace stream ~s4 on table ~t4 append_only = true
+ok
+
+> create or replace table ~k4 (id int, v varchar)
+ok
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~t4 values (2,'b')
+[{"#rows inserted":1}]
+
+> select id from ~s4 order by id
+[]
+
+> select system$stream_has_data('~s4')
+[{"SYSTEM$STREAM_HAS_DATA('~S4')":false}]
+
+> insert into ~k4 select id, v from ~s4
+[{"#rows inserted":0}]
+
+> select id from ~s4 order by id
+[]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select id from ~s4 order by id
+[{"ID":2}]
+
+> select id from ~k4 order by id
+[]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> select id from ~s4 order by id
+[{"ID":2}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select id from ~s4 order by id
+[{"ID":2}]
+
+> merge into ~t4 t using (select 1 id, 'm' v union all select 3, 'n') u on t.id = u.id when matched then update set v = u.v when not matched then insert values (u.id, u.v)
+[{"#rows inserted":1,"#rows updated":1}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s4 order by id
+[{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"n"}]
+
+> select id, v from ~t4 order by id
+[{"ID":1,"V":"m"},{"ID":2,"V":"b"},{"ID":3,"V":"n"}]
+
+> insert into ~k4 select id, v from ~s4 limit 1
+[{"#rows inserted":1}]
+
+> select id from ~s4 order by id
+[]
+
+> insert into ~t4 values (4,'d')
+[{"#rows inserted":1}]
+
+> insert into ~t4 select id + 10, v from ~s4
+[{"#rows inserted":1}]
+
+> select id from ~s4 order by id
+[{"ID":14}]
+
+> create or replace view ~v4 as select id, v from ~s4
+ok
+
+> select id from ~v4 order by id
+[{"ID":14}]
+
+> insert into ~k4 select id, v from ~v4
+[{"#rows inserted":1}]
+
+> select id from ~s4 order by id
+[]
+
+> insert into ~t4 values (5,'e')
+[{"#rows inserted":1}]
+
+> insert into ~k4 with c as (select * from ~s4) select c.id, c.v from c join ~s4 x on c.id = x.id
+[{"#rows inserted":1}]
+
+> select id from ~s4 order by id
+[]
+
+> insert into ~t4 values (6,'f')
+[{"#rows inserted":1}]
+
+> insert all when id = 0 then into ~k4 values (id, v) select id, v from ~s4
+[{"#rows inserted":0}]
+
+> select id from ~s4 order by id
+[]
+
+> insert into ~t4 values (7,'g')
+[{"#rows inserted":1}]
+
+> create table if not exists ~k4 as select id, v from ~s4
+ok
+
+> select id from ~s4 order by id
+[{"ID":7}]
+
+> create table ~k4 as select id, v from ~s4
+ERR 2002 42710 SQL compilation error:
+Object '~K4' already exists.
+
+> select id from ~s4 order by id
+[{"ID":7}]
+
+> create or replace table ~bad as select 1/0 x from ~s4
+ERR 100051 22012 DML operation to table <account>.~BAD failed on column X with error: Division by zero
+
+> select id from ~s4 order by id
+[{"ID":7}]
+
+> create stream if not exists ~s4 on table ~t4 append_only = true
+ok
+
+> select id from ~s4 order by id
+[{"ID":7}]
+
+> create or replace stream ~s4c clone ~s4
+ok
+
+> select id from ~s4c order by id
+[{"ID":7}]
+
+> create or replace stream ~s4 on table ~t4 append_only = true
+ok
+
+> select id from ~s4 order by id
+[]
+
+> select id from ~s4c order by id
+[{"ID":7}]
+
+> create or replace table ~t5 (id int, v varchar)
+ok
+
+> create or replace stream ~s5 on table ~t5 append_only = true
+ok
+
+> create or replace stream ~d5 on table ~t5
+ok
+
+> create or replace stage ~g5
+ok
+
+> create or replace table ~src5 (id int, v varchar) as select 1, 'x' union all select 2, 'y'
+ok
+
+> copy into @~g5/in from ~src5 file_format = (type = csv) single = true overwrite = true
+[{"input_bytes":8,"output_bytes":28,"rows_unloaded":2}]
+
+> copy into ~t5 from @~g5/in file_format = (type = csv)
+[{"error_limit":1,"errors_seen":0,"file":"g5/in","first_error":null,"first_error_character":null,"first_error_column_name":null,"first_error_line":null,"rows_loaded":2,"rows_parsed":2,"status":"LOADED"}]
+
+> select id, v, metadata$action from ~s5 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","V":"x"},{"ID":2,"METADATA$ACTION":"INSERT","V":"y"}]
+
+> select a.id, a.metadata$row_id = d.metadata$row_id from ~s5 a join ~d5 d on a.id = d.id order by 1
+[{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":1},{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":2}]
+
+> update ~t5 set v = 'z' where id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> select id, v, metadata$action, metadata$isupdate from ~d5 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"z"},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"y"}]
+
+> select a.id, a.v, d.v, a.metadata$row_id = d.metadata$row_id from ~s5 a join ~d5 d on a.id = d.id order by 1
+[{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":1,"V":"x","V":"z"},{"A.METADATA$ROW_ID = D.METADATA$ROW_ID":true,"ID":2,"V":"y","V":"y"}]
+
+> copy into @~g5/out from (select id, v from ~s5) file_format = (type = csv) single = true overwrite = true
+[{"input_bytes":8,"output_bytes":28,"rows_unloaded":2}]
+
+> select id from ~s5 order by id
+[]
+
+> insert into ~t5 values (3,'w')
+[{"#rows inserted":1}]
+
+> select * from ~s5
+[{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"w"}]
+
+> describe result last_query_id()
+[{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"ID","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"NUMBER(38,0)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"V","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(16777216)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ACTION","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(134217728)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ISUPDATE","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"BOOLEAN","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ROW_ID","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(134217728)","unique key":"N","write default":null}]
+
+> select s.* exclude (metadata$row_id) from ~s5 s
+[{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"w"}]
+
+> select s5.id from ~s5
+[{"ID":3}]
+
+> create or replace temporary table ~tt5 (id int)
+ok
+
+> create or replace stream ~st5 on table ~tt5 append_only = true
+ok
+
+> insert into ~tt5 values (1)
+[{"#rows inserted":1}]
+
+> select id from ~st5
+[{"ID":1}]
+
+> create or replace transient table ~tr5 (id int)
+ok
+
+> create or replace stream ~str5 on table ~tr5 append_only = true
+ok
+
+> insert into ~tr5 values (1)
+[{"#rows inserted":1}]
+
+> select id from ~str5
+[{"ID":1}]
+
+> create or replace table ~c5 clone ~t5
+ok
+
+> insert into ~c5 values (9,'c')
+[{"#rows inserted":1}]
+
+> select id from ~s5 order by id
+[{"ID":3}]
+
+> insert into ~s5 values (1,'a')
+ERR 1759 42601 SQL compilation error:
+INSERT statement's target must be a table
+
+> delete from ~s5
+ERR 1759 42601 SQL compilation error:
+DELETE statement's target must be a table
+
+> insert into ~t5 select 1, 'q' where exists (select 1 from ~s5 where false)
+[{"#rows inserted":0}]
+
+> select id from ~s5 order by id
+[]
+
+> create or replace stream ~i5 on table ~t5 append_only = true show_initial_rows = true
+ok
+
+> select id, metadata$action from ~i5 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT"},{"ID":2,"METADATA$ACTION":"INSERT"},{"ID":3,"METADATA$ACTION":"INSERT"}]
+
+> alter table ~t5 swap with ~c5
+[{"status":"Statement executed successfully."}]
+
+> select id from ~s5 order by id
+[]
+
+> show tables like 'T5' in schema REC_DB.REC_SCHEMA
+[{"automatic_clustering":"OFF","bytes":"1536","change_tracking":"ON","cluster_by":"","comment":"","created_on":"2026-12-31 02:24:52.358","database_name":"REC_DB","enable_schema_evolution":"N","error_logging":"OFF","is_cluster_by_auto":"N","is_dynamic":"N","is_event":"N","is_external":"N","is_hybrid":"N","is_iceberg":"N","is_immutable":"N","is_interactive":"N","kind":"TABLE","name":"T5","owner":"OWNER_ROLE","owner_role_type":"ROLE","retention_time":"1","row_timestamp":"OFF","rows":"4","schema_name":"REC_SCHEMA","search_optimization":"OFF","search_optimization_bytes":null,"search_optimization_progress":null}]
+
+> drop stream ~s5
+[{"status":"S5 successfully dropped."}]
+
+> undrop stream ~s5
+ERR 2 0A000 Unsupported feature 'UNDROP not supported for objects of type STREAM'.
+
+> alter stream ~i5 rename to ~i5b
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 6 unexpected 'stream'.
+syntax error line 1 at position 13 unexpected 'REC_DB'.
+
+> create or replace table ~t6 (id int, v varchar)
+ok
+
+> create or replace stream ~s6 on table ~t6 append_only = true
+ok
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~t6 values (1,'a'),(2,'b')
+[{"#rows inserted":2}]
+
+> update ~t6 set v = 'A' where id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> delete from ~t6 where id = 2
+[{"#rows deleted":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select id, v, metadata$action, metadata$isupdate from ~s6 order by id
+[{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"a"},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"b"}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~t6 values (3,'c')
+[{"#rows inserted":1}]
+
+> insert overwrite into ~t6 values (4,'d')
+[{"#rows inserted":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id, v from ~s6 order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~t6 values (5,'e')
+[{"#rows inserted":1}]
+
+> insert overwrite into ~t6 values (6,'f')
+[{"#rows inserted":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select id, v from ~s6 order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"},{"ID":5,"V":"e"},{"ID":6,"V":"f"}]
+
+> create or replace table ~u6 (id int, v varchar)
+ok
+
+> alter table ~t6 swap with ~u6
+[{"status":"Statement executed successfully."}]
+
+> insert into ~t6 values (7,'in the new t6')
+[{"#rows inserted":1}]
+
+> insert into ~u6 values (8,'in the new u6')
+[{"#rows inserted":1}]
+
+> select id, v from ~s6 order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"},{"ID":5,"V":"e"},{"ID":6,"V":"f"},{"ID":8,"V":"in the new u6"}]
+
+> create or replace table ~k6 (id int, v varchar)
+ok
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~k6 select id, v from ~s6
+[{"#rows inserted":5}]
+
+> create or replace table ~x6 (id int)
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from ~s6
+[{"COUNT(*)":0}]
+
+> create or replace table ~t7 (id int, v varchar)
+ok
+
+> create or replace stream ~s7 on table ~t7 append_only = true
+ok
+
+> insert into ~t7 values (1,'old')
+[{"#rows inserted":1}]
+
+> alter table ~t7 drop column v
+[{"status":"Statement executed successfully."}]
+
+> truncate table ~t7
+[{"status":"Statement executed successfully."}]
+
+> alter table ~t7 add column v varchar
+[{"status":"Statement executed successfully."}]
+
+> select id, v from ~s7
+[{"ID":1,"V":null}]
+
+> delete from ~t7
+[{"#rows deleted":0}]
+
+> insert into ~t7 select 1, 'x' where 1 = 0
+[{"#rows inserted":0}]
+
+> update ~t7 set id = 1
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> insert into ~k6 select id, v from ~s7
+[{"#rows inserted":1}]
+
+> show streams like 'S7' in schema REC_DB.REC_SCHEMA
+[{"base_tables":"~T7","comment":"","created_on":"2026-12-31 02:26:02.359","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S7","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:26:04.405","table_name":"~T7","type":"DELTA"}]
+
+> create or replace stream ~s7 on table ~t7 append_only = false
+ok
+
+> show streams like 'S7' in schema REC_DB.REC_SCHEMA
+[{"base_tables":"~T7","comment":"","created_on":"2026-12-31 02:26:05.425","database_name":"REC_DB","invalid_reason":"N/A","mode":"DEFAULT","name":"S7","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:26:04.405","table_name":"~T7","type":"DELTA"}]
+
+> create or replace table ~t8 (id int, v varchar)
+ok
+
+> create or replace stream ~a8 on table ~t8 append_only = true
+ok
+
+> create or replace stream ~b8 on table ~t8 append_only = true
+ok
+
+> insert into ~t8 values (1,'a'),(2,'b')
+[{"#rows inserted":2}]
+
+> update ~t8 set v = 'B' where id = 2
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> select a.id, a.metadata$row_id = b.metadata$row_id from ~a8 a join ~b8 b on a.id = b.id order by 1
+[{"A.METADATA$ROW_ID = B.METADATA$ROW_ID":true,"ID":1},{"A.METADATA$ROW_ID = B.METADATA$ROW_ID":true,"ID":2}]
