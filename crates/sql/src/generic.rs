@@ -1097,6 +1097,10 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
             ty.name
         )));
     }
+    // The syntax comes before what a property is.
+    if ty.name == "TAG" {
+        crate::tag_words::check(c.clone(), ty)?;
+    }
     check_properties(ty, &c.written_text())
 }
 
