@@ -281,10 +281,34 @@ pub(crate) fn rename(expr: &mut Expr) {
     }
 }
 
+/// `000939` for `TO_CHAR` or `TO_VARCHAR` of a written `NULL` with a format: the
+/// untyped `NULL` takes none (recorded 2026-12-31).
+fn check_format_of_null(name: &Ident, f: &Function) -> SfResult<()> {
+    let shown = name.value.to_ascii_uppercase();
+    let FunctionArguments::List(list) = &f.args else {
+        return Ok(());
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), format] = list.args.as_slice() else {
+        return Ok(());
+    };
+    let mut value = value;
+    while let Expr::Nested(inner) = value {
+        value = inner;
+    }
+    let null = matches!(value, Expr::Value(v) if v.value == Value::Null);
+    if !null || !matches!(shown.as_str(), "TO_CHAR" | "TO_VARCHAR") {
+        return Ok(());
+    }
+    let what =
+        format!("too many arguments for function [{shown}(NULL, {format})] expected 1, got 2");
+    Err(at("000939", "22023", name.span.start, &what))
+}
+
 fn check_call(f: &Function) -> SfResult<()> {
     let Some(name) = name_of(f) else {
         return Ok(());
     };
+    check_format_of_null(name, f)?;
     let Some(rules) = ALL.iter().find(|r| name.value.eq_ignore_ascii_case(r.name)) else {
         return Ok(());
     };
