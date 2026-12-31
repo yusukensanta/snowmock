@@ -10,8 +10,8 @@ use std::ops::ControlFlow;
 
 use snowmock_core::SfError;
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, InTarget, ObjectName, ObjectNamePart, UnaryOperator, Value, Visitor,
+    BinaryOperator, CeilFloorKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, UnaryOperator, Value, Visitor,
 };
 
 use crate::walk::Visit;
@@ -32,17 +32,122 @@ const GENERATORS: &[&str] = &[
 ];
 
 /// Refused also when an argument is `NULL`.
-const WITH_NULL_TOO: &[&str] = &["HASH", "MD5", "MD5_HEX", "REPLACE"];
+const WITH_NULL_TOO: &[&str] = &[
+    "BOOLAND",
+    "BOOLNOT",
+    "BOOLOR",
+    "BOOLXOR",
+    "CHARINDEX",
+    "DATEFROMPARTS",
+    "DATE_FROM_PARTS",
+    "HASH",
+    "MD5",
+    "MD5_BINARY",
+    "MD5_HEX",
+    "MD5_NUMBER_LOWER64",
+    "MD5_NUMBER_UPPER64",
+    "POSITION",
+    "REGEXP_COUNT",
+    "REGEXP_INSTR",
+    "REGEXP_LIKE",
+    "REGEXP_REPLACE",
+    "REGEXP_SUBSTR",
+    "REPLACE",
+    "RLIKE",
+    "RPAD",
+    "SHA1",
+    "SHA1_BINARY",
+    "SHA1_HEX",
+    "SHA2",
+    "SHA2_BINARY",
+    "SHA2_HEX",
+    "TIMEFROMPARTS",
+    "TIMESTAMPFROMPARTS",
+    "TIMESTAMPLTZFROMPARTS",
+    "TIMESTAMPNTZFROMPARTS",
+    "TIMESTAMPTZFROMPARTS",
+    "TIMESTAMP_FROM_PARTS",
+    "TIMESTAMP_LTZ_FROM_PARTS",
+    "TIMESTAMP_NTZ_FROM_PARTS",
+    "TIMESTAMP_TZ_FROM_PARTS",
+    "TIME_FROM_PARTS",
+];
 
 /// Refused unless an argument is `NULL`, when the call is folded to `NULL`.
 const UNLESS_NULL: &[&str] = &[
+    "ACOS",
+    "ACOSH",
+    "ASCII",
+    "ASIN",
+    "ASINH",
+    "ATAN",
+    "ATAN2",
+    "ATANH",
+    "BASE64_DECODE_BINARY",
+    "BASE64_DECODE_STRING",
+    "BASE64_ENCODE",
+    "BITAND",
+    "BITNOT",
+    "BITSHIFTLEFT",
+    "BITSHIFTRIGHT",
+    "BITXOR",
+    "BIT_AND",
+    "BIT_LENGTH",
+    "BIT_NOT",
+    "BIT_SHIFTLEFT",
+    "BIT_SHIFTRIGHT",
+    "BIT_XOR",
+    "CBRT",
+    "CHAR",
+    "CHR",
+    "COMPRESS",
+    "COS",
+    "COSH",
+    "COT",
     "DATEDIFF",
+    "DAYNAME",
+    "EDITDISTANCE",
+    "EXP",
+    "FACTORIAL",
+    "HAVERSINE",
+    "HEX_DECODE_BINARY",
+    "HEX_DECODE_STRING",
+    "HEX_ENCODE",
+    "JAROWINKLER_SIMILARITY",
     "LEN",
     "LENGTH",
+    "LN",
+    "LOG",
     "LPAD",
+    "MONTHNAME",
+    "MONTHS_BETWEEN",
+    "NEXT_DAY",
+    "OCTET_LENGTH",
+    "POW",
+    "POWER",
+    "PREVIOUS_DAY",
+    "QUARTER",
+    "REPEAT",
+    "REVERSE",
+    "SIGN",
+    "SIN",
+    "SINH",
+    "SOUNDEX",
+    "SPACE",
     "SQRT",
+    "SQUARE",
+    "TAN",
+    "TANH",
     "TIMEDIFF",
     "TIMESTAMPDIFF",
+    "TRANSLATE",
+    "TRY_BASE64_DECODE_BINARY",
+    "TRY_BASE64_DECODE_STRING",
+    "TRY_HEX_DECODE_BINARY",
+    "TRY_HEX_DECODE_STRING",
+    "TRY_TO_BOOLEAN",
+    "UNICODE",
+    "WIDTH_BUCKET",
 ];
 
 /// `002014` for what a `VALUES` list takes not, in `values`, which are in one.
@@ -115,7 +220,11 @@ fn may_be_null(expr: &Expr) -> bool {
     let found = crate::walk::visit_expressions(expr, |e| {
         let null = match e {
             Expr::Value(v) => v.value == Value::Null,
-            Expr::Function(f) => name_of(f).as_deref() == Some("NULLIF"),
+            Expr::Case { else_result, .. } => else_result.is_none(),
+            Expr::Function(f) => name_of(f).is_some_and(|name| {
+                matches!(name.as_str(), "DECODE" | "NULLIF" | "NULLIFZERO")
+                    || name.starts_with("TRY_")
+            }),
             _ => false,
         };
         if null {
@@ -125,6 +234,24 @@ fn may_be_null(expr: &Expr) -> bool {
         }
     });
     found.is_break()
+}
+
+/// Whether a function with this argument may be folded to `NULL` with all it holds. Not for
+/// a call that is refused with a `NULL` of its own.
+fn folds_a_call(arg: &Expr) -> bool {
+    let refused = crate::walk::visit_expressions(arg, |e| match e {
+        Expr::Function(f)
+            if name_of(f).is_some_and(|name| WITH_NULL_TOO.contains(&name.as_str())) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    may_be_null(arg) && !refused.is_break()
+}
+
+fn is_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(v) if v.value != Value::Null)
 }
 
 fn is_written_null(expr: &Expr) -> bool {
@@ -190,7 +317,7 @@ fn maybe_folded(expr: &Expr) -> Vec<&Expr> {
             expr,
             target: InTarget::List(list),
             ..
-        } if may_be_null(expr) || list.iter().any(is_written_null) => {
+        } if may_be_null(expr) || list.iter().all(is_written_null) => {
             std::iter::once(&**expr).chain(list).collect()
         }
         Expr::Function(f) => {
@@ -201,17 +328,22 @@ fn maybe_folded(expr: &Expr) -> Vec<&Expr> {
                     Some(false) => args.into_iter().skip(1).take(1).collect(),
                     None => args.into_iter().skip(1).collect(),
                 },
-                Some("NVL2" | "DECODE") => args.into_iter().skip(1).collect(),
+                Some("NVL2") => match args.first().copied() {
+                    Some(value) if is_written_null(value) => {
+                        args.into_iter().skip(1).take(1).collect()
+                    }
+                    Some(value) if is_literal(value) => args.into_iter().skip(2).collect(),
+                    _ => args.into_iter().skip(1).collect(),
+                },
+                Some("DECODE") => args.into_iter().skip(1).collect(),
                 // Only what follows a written `NULL` is sure to be looked at.
                 Some("COALESCE" | "NVL" | "IFNULL") => {
                     let looked = args.iter().take_while(|a| is_written_null(a)).count() + 1;
                     args.into_iter().skip(looked).collect()
                 }
-                Some("CONCAT" | "GREATEST" | "LEAST" | "NULLIF" | "SUBSTR" | "SUBSTRING")
-                    if args.iter().any(|a| is_written_null(a)) =>
-                {
-                    args
-                }
+                // These look at a `NULL` themselves.
+                Some("EQUAL_NULL") => Vec::new(),
+                _ if args.iter().any(|a| folds_a_call(a)) => args,
                 _ => Vec::new(),
             }
         }
@@ -223,7 +355,7 @@ fn maybe_folded(expr: &Expr) -> Vec<&Expr> {
             ..
         } => {
             let args = [Some(expr), substring_from.as_ref(), substring_for.as_ref()];
-            if args.iter().flatten().any(|a| is_written_null(a)) {
+            if args.iter().flatten().any(|a| folds_a_call(a)) {
                 args.into_iter().flatten().map(|a| &**a).collect()
             } else {
                 Vec::new()
@@ -233,7 +365,8 @@ fn maybe_folded(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
-/// Whether `ROUND` of `value` alone stays a call: of a whole number it is the number itself.
+/// Whether `ROUND`, `CEIL` or `TRUNC` of `value` alone stays a call: of a whole number it is
+/// the number itself.
 fn has_fraction(value: &Expr) -> bool {
     match value {
         Expr::Nested(e)
@@ -256,11 +389,17 @@ fn has_fraction(value: &Expr) -> bool {
     }
 }
 
-/// Whether `ROUND` of these arguments is refused.
-fn rounds(args: &[&Expr]) -> bool {
+/// Whether `ROUND`, `CEIL`, `FLOOR` or `TRUNC` of these arguments is refused. `FLOOR` of one
+/// runs, and a text as the second is a part of a date for `TRUNC`.
+fn rounds(floor: bool, args: &[&Expr]) -> bool {
     match args {
-        [value] => !may_be_null(value) && has_fraction(value),
-        [value, scale, ..] => !may_be_null(value) && !may_be_null(scale),
+        [value] => !floor && !may_be_null(value) && has_fraction(value),
+        [value, scale, ..] => {
+            let part = matches!(scale, Expr::Identifier(_))
+                || matches!(scale, Expr::Value(v)
+                    if matches!(v.value, Value::SingleQuotedString(_)));
+            !part && !may_be_null(value) && !may_be_null(scale)
+        }
         [] => false,
     }
 }
@@ -275,7 +414,7 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
             _ if folded => false,
             name if WITH_NULL_TOO.contains(&name) => true,
             name if UNLESS_NULL.contains(&name) => !args.iter().any(|a| may_be_null(a)),
-            "ROUND" => rounds(&args),
+            "ROUND" | "TRUNC" | "TRUNCATE" => rounds(false, &args),
             _ => false,
         };
         return no.then(|| {
@@ -285,5 +424,26 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
             shown.to_string()
         });
     }
-    None
+    if folded {
+        return None;
+    }
+    let no = match expr {
+        Expr::Ceil { expr: value, field } => match field {
+            CeilFloorKind::Scale(scale) => scale.value != Value::Null && !may_be_null(value),
+            CeilFloorKind::DateTimeField(_) => rounds(false, &[value]),
+        },
+        Expr::Floor {
+            expr: value,
+            field: CeilFloorKind::Scale(scale),
+        } => scale.value != Value::Null && !may_be_null(value),
+        Expr::Position { .. } | Expr::RLike { .. } => true,
+        Expr::ILike {
+            expr: value,
+            pattern,
+            any: false,
+            ..
+        } => !may_be_null(value) && !may_be_null(pattern),
+        _ => false,
+    };
+    no.then(|| expr.to_string())
 }

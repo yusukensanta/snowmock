@@ -126,7 +126,6 @@ ok
 > INSERT INTO ~w VALUES (REVERSE(x'3132'))
 ERR 2014 22000 SQL compilation error:
 Invalid expression [REVERSE(X'3132')] in VALUES clause
-snowmock: [{"#rows inserted":1}]
 
 > INSERT INTO ~w VALUES (SUBSTR(x'313233', 2))
 [{"#rows inserted":1}]
@@ -139,7 +138,6 @@ ERR 100145 22000 DML operation to table ~W failed on column X with error: Binary
 
 > SELECT x::VARCHAR r FROM ~w ORDER BY x
 [{"R":"02"},{"R":"3233"},{"R":"34"}]
-snowmock: [{"R":"02"},{"R":"3231"},{"R":"3233"},{"R":"34"}]
 
 > SELECT COUNT(*)::VARCHAR r FROM (SELECT LEFT(b, 1) y FROM ~k) WHERE y = x'01'
 [{"R":"1"}]

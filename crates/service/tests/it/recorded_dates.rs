@@ -598,7 +598,8 @@ fn a_far_date_in_values() {
     for sql in [
         "create database d",
         "create table t (d date)",
-        "insert into t (d) values (date_from_parts(12345, 1, 1)), ('2024-01-01')",
+        // Snowflake refuses `DATE_FROM_PARTS` in the list (recorded 2026-12-31).
+        "insert into t (d) values (dateadd(year, 10319, '2026-01-01'::date)), ('2024-01-01')",
     ] {
         column(&svc, &token, sql);
     }

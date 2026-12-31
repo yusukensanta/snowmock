@@ -142,22 +142,20 @@ fn arithmetic_over_a_widened_bit_function() {
     let summed =
         of("select system$typeof(sum(bitxor(a, 3) + 1)) from (select '7'::int a) group by a");
     assert_eq!(summed, Value::text("NUMBER(38,0)"));
+    // `BITOR`, as the list takes no `BITXOR`.
     // A `VALUES` list takes the wider type too.
     for (sql, want) in [
-        ("select * from values (bitxor('7'::int, 3) + 1)", "5"),
+        ("select * from values (bitor('7'::int, 3) + 1)", "8"),
         (
-            "select column1 + 1 from values (bitxor('7'::int, 3) + 1, 2)",
-            "6",
+            "select column1 + 1 from values (bitor('7'::int, 3) + 1, 2)",
+            "9",
         ),
         (
-            "select sum(column1) from values (-bitxor('7'::int, 3) * 2)",
-            "-8",
+            "select sum(column1) from values (-bitor('7'::int, 3) * 2)",
+            "-14",
         ),
-        ("select * from values (bitxor('7'::int, 3))", "4"),
-        (
-            "select * from values (bitxor('7'::int, 3) + 1), (null)",
-            "5",
-        ),
+        ("select * from values (bitor('7'::int, 3))", "7"),
+        ("select * from values (bitor('7'::int, 3) + 1), (null)", "8"),
     ] {
         let value = of(&format!("select x::varchar from ({sql}) v(x) limit 1"));
         assert_eq!(value, Value::text(want), "{sql}");
