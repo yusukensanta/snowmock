@@ -655,6 +655,30 @@ fn bytes_in_a_file_are_no_number() {
     }
 }
 
+/// `USE_VECTORIZED_SCANNER = TRUE` reads bytes as bytes whatever `BINARY_AS_TEXT` says, for a
+/// column that goes to its target as it is too (recorded 2026-12-31, #1587).
+#[test]
+fn the_vectorized_scanner_reads_no_text_from_bytes() {
+    let f = Fixture::new();
+    f.run("create stage p file_format = (type = parquet)");
+    let column = Arc::new(BinaryArray::from_iter([Some(b"12".as_slice()), None])) as ArrayRef;
+    f.put_bytes(
+        "PUT file:///u @p/types",
+        "t.parquet",
+        file(vec![("u", column)]),
+    );
+    for options in ["", "binary_as_text = true", "binary_as_text = false"] {
+        let options = format!("use_vectorized_scanner = true {options}");
+        let want = "100071 Failed to cast variant value \"3132\" to FIXED";
+        assert_eq!(loaded(&f, "u", "number", &options), want, "{options}");
+        for ty in ["varchar", "binary"] {
+            assert_eq!(loaded(&f, "u", ty, &options), "3132", "{options} {ty}");
+        }
+    }
+    // Without it the bytes are text.
+    assert_eq!(loaded(&f, "u", "number", ""), "12");
+}
+
 /// How Snowflake reads 16 bytes in a struct isn't recorded, so they are text as other bytes are.
 #[test]
 fn sixteen_bytes_in_a_struct_stay_text() {
