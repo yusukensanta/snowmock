@@ -1,14 +1,16 @@
 //! Waiting without a thread.
 //!
 //! A request waits for up to four things before it runs: its session, which runs one
-//! statement at a time; if it changes rows, a place among [`WRITER_THREADS`], with a thread
-//! of its own; if it is large, a thread of its own among [`LARGE_THREADS`]; and its turn
-//! ([`crate::gate`]). The server has a few hundred threads that statements share, so it
-//! waits here for all of them and takes a thread only then (#389).
+//! statement at a time; if it changes rows or runs statements, a place among
+//! [`WRITER_THREADS`] or `SCRIPT_THREADS`, with a thread of its own; if it is large, a
+//! thread of its own among [`LARGE_THREADS`]; and its turn ([`crate::gate`]). The server
+//! has a few hundred threads that statements share, so it waits here for all of them and
+//! takes a thread only then (#389).
 //!
 //! A statement that changes rows can wait in the middle for another one that changes the
-//! same table ([`crate::table_writes`]), which its thread waits for with it. On a thread of
-//! its own it takes none of the shared ones meanwhile (#1220).
+//! same table ([`crate::table_writes`]), which its thread waits for with it, and so can a
+//! block, a call or an `EXECUTE`. On a thread of its own it takes none of the shared ones
+//! meanwhile (#1220).
 //!
 //! The order in which they are taken is the order above, and no running statement waits for
 //! a session, a place or a thread. A large statement takes its turn last: one that has a
@@ -33,6 +35,20 @@ const LARGE_THREADS: usize = 256;
 /// thread of its own.
 pub(crate) const WRITER_THREADS: usize = 256;
 
+/// The blocks, calls and `EXECUTE`s that run at once, each on a thread of its own. They
+/// have places apart, so that long ones hold up no change of rows.
+const SCRIPT_THREADS: usize = 256;
+
+/// The places that a request which may wait for a table takes one of
+/// ([`Service::places_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Places {
+    /// For a statement that changes rows.
+    Writers,
+    /// For a block, a call or an `EXECUTE`, whatever it runs.
+    Scripts,
+}
+
 /// The most requests that wait at once, and the most bytes that their texts and binds may
 /// have together. Only one that has to wait is counted, so nothing else is refused. A client that gives a request up doesn't take it out of the queue, since
 /// its statement still runs, so this is what bounds the queue.
@@ -52,7 +68,8 @@ pub(crate) struct Queue {
     count: Arc<Count>,
     threads: Arc<Semaphore>,
     writers: Arc<Semaphore>,
-    /// The requests that wait for a writer's place. They aren't among those that
+    scripts: Arc<Semaphore>,
+    /// The requests that wait for one of those [`Places`]. They aren't among those that
     /// [`MOST_WAITING`] bounds: before #1220 none of them was refused.
     for_writer: AtomicUsize,
 }
@@ -63,6 +80,7 @@ impl Default for Queue {
             count: Arc::default(),
             threads: Arc::new(Semaphore::new(LARGE_THREADS)),
             writers: Arc::new(Semaphore::new(WRITER_THREADS)),
+            scripts: Arc::new(Semaphore::new(SCRIPT_THREADS)),
             for_writer: AtomicUsize::new(0),
         }
     }
@@ -196,8 +214,8 @@ impl Service {
     /// Waits for what a request of the session `token` needs before it can run, which
     /// [`Service::execute_queued`] then does. `bytes` is the size of its text and binds,
     /// `large` what [`Service::is_large_request`] says of it, and `writes` is set, to the
-    /// parameters of the request, for one that changes rows
-    /// ([`Service::is_write_request`]).
+    /// parameters of the request, for one that may wait for a table
+    /// ([`Service::places_for`]).
     ///
     /// The request takes its place behind the earlier ones of its session when this is
     /// first polled.
@@ -212,22 +230,26 @@ impl Service {
         token: String,
         bytes: usize,
         large: bool,
-        writes: Option<&[(String, String)]>,
+        writes: Option<(Places, &[(String, String)])>,
     ) -> Result<Queued, QueryError> {
         let cancel = admitted.cancel.clone();
         let got = or_cancelled(&cancel, self.session_place(&token, bytes)).await;
         // Only a cancelled request is a statement that failed, with its id.
         let (mut session, mut waiting) = got.map_err(|error| admitted.failed(error))??;
         let (mut held, mut waited) = (None, 0);
-        if let Some(parameters) = writes {
-            if let Ok(place) = Arc::clone(&self.queue.writers).try_acquire_owned() {
+        if let Some((kind, parameters)) = writes {
+            let places = match kind {
+                Places::Writers => &self.queue.writers,
+                Places::Scripts => &self.queue.scripts,
+            };
+            if let Ok(place) = Arc::clone(places).try_acquire_owned() {
                 held = Some(place);
             } else {
                 let counted = waiting.take().is_some();
                 let since = self.clock.now();
                 let timed = self.time_the_wait(&mut session, parameters, &cancel);
                 let in_line = ForWriter::new(&self.queue.for_writer);
-                let place = Arc::clone(&self.queue.writers).acquire_owned();
+                let place = Arc::clone(places).acquire_owned();
                 match or_cancelled(&cancel, place).await {
                     Ok(place) => {
                         held = Some(place.map_err(|_| SfError::internal("no more threads"))?);
@@ -304,7 +326,7 @@ impl Service {
         Ok((Some(turn), Some(thread)))
     }
 
-    /// How many requests wait for a writer's place.
+    /// How many requests wait for one of the [`Places`].
     #[must_use]
     pub fn waiting_for_writer(&self) -> usize {
         self.queue.for_writer.load(Ordering::SeqCst)

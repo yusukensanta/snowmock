@@ -13,7 +13,7 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use snowmock_catalog::{MemoryStore, MetadataStore, SqliteStore};
 use snowmock_core::{Timestamp, VirtualClock};
-use snowmock_service::{QueryError, Queued, Service};
+use snowmock_service::{Places, QueryError, Queued, Service};
 use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 
@@ -359,13 +359,144 @@ fn statements_that_wait_for_a_table_take_no_shared_thread() {
     });
 }
 
+/// Also those that change rows inside a block, a procedure or `EXECUTE IMMEDIATE`.
+#[test]
+fn statements_in_blocks_that_wait_for_a_table_take_no_shared_thread() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        let procedure = "create procedure d.public.p() returns int language sql \
+                         as 'begin update d.public.t set n = n + 1; return 1; end'";
+        server.sql(&token, procedure).await;
+        let slow = "update d.public.t set n = n + 1 where system$wait(3) is not null";
+        let mut sent = vec![server.send(&token, slow)];
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for sql in [
+            "begin update d.public.t set n = n + 1; return 1; end",
+            "declare x int; begin update d.public.t set n = n + 1; return 1; end",
+            "call d.public.p()",
+            "execute immediate 'update d.public.t set n = n + 1'",
+        ] {
+            let token = server.login().await;
+            sent.push(server.send(&token, sql));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let other = server.login().await;
+        assert_eq!(server.sql(&other, "select 1").await, json!([["1"]]));
+        assert!(!sent[0].is_finished(), "the select waited for the writers");
+        for statement in sent {
+            statement.await.unwrap();
+        }
+        let rows = server.sql(&other, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["5"]]));
+    });
+}
+
+const BLOCK: &str = "begin update d.public.t set n = n + 1; return 1; end";
+
+/// Long blocks hold up nothing else: with all their places taken, a change of rows, a
+/// query and the cancel of a block that waits all run. So does a block that changes rows
+/// when all the places of those statements are taken.
+#[test]
+fn the_places_of_blocks_and_of_changes_of_rows_are_apart() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        let held = all_places(&server, Places::Scripts).await;
+        let blocked = server.login().await;
+        let session = server.sql(&blocked, "select current_session()").await;
+        let session = session[0][0].as_str().unwrap().to_string();
+        let sent = server.start(&blocked, QUERY, json!({ "sqlText": BLOCK }));
+        server.waiting_for_writer(1).await;
+        server.sql(&token, UPDATE).await;
+        assert_eq!(server.sql(&token, "select 1").await, json!([["1"]]));
+        let cancel = format!("select system$cancel_all_queries({session})");
+        assert_eq!(server.sql(&token, &cancel).await, json!([["1 cancelled."]]));
+        assert_eq!(sent.await.unwrap()["code"], "000604");
+        drop(held);
+
+        let held = all_writer_places(&server).await;
+        let answer = server
+            .post(QUERY, &token, json!({ "sqlText": BLOCK }))
+            .await;
+        assert_eq!(answer["success"], true, "{answer}");
+        drop(held);
+        let rows = server.sql(&token, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["2"]]));
+    });
+}
+
+/// Every place comes back, and only once: none is left, and none is one too many.
+#[test]
+fn a_thousand_blocks_that_wait_give_their_places_back() {
+    run(async {
+        let server = Server::new();
+        let (token, _) = server.with_table().await;
+        let held = all_places(&server, Places::Scripts).await;
+        let mut sent = Vec::new();
+        for _ in 0..1000 {
+            let token = server.login().await;
+            sent.push(server.send(&token, BLOCK));
+        }
+        server.waiting_for_writer(1000).await;
+        drop(held);
+        for statement in sent {
+            statement.await.unwrap();
+        }
+        let rows = server.sql(&token, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["1000"]]));
+        let held = all_places(&server, Places::Scripts).await;
+        let sent = server.start(&token, QUERY, json!({ "sqlText": BLOCK }));
+        server.waiting_for_writer(1).await;
+        drop(held);
+        sent.await.unwrap();
+    });
+}
+
+/// A block that waits for a place ends as an `UPDATE` does: by its timeout, and it
+/// runs when its client is gone.
+#[test]
+fn a_block_that_waits_for_a_place_times_out_and_outlives_its_client() {
+    run(async {
+        let server = Server::new();
+        let (_, _) = server.with_table().await;
+        let held = all_places(&server, Places::Scripts).await;
+        let timed = server.login().await;
+        let body = json!({
+            "sqlText": BLOCK,
+            "parameters": { "STATEMENT_TIMEOUT_IN_SECONDS": 5 },
+        });
+        let sent = server.start(&timed, QUERY, body);
+        server.waiting_for_writer(1).await;
+        server.clock.advance_micros(6_000_000);
+        server.service.expire_statements();
+        let answer = sent.await.unwrap();
+        assert_eq!(answer["code"], "000630", "{answer}");
+
+        let gone = server.login().await;
+        let sent = server.start(&gone, QUERY, json!({ "sqlText": BLOCK }));
+        server.waiting_for_writer(1).await;
+        sent.abort();
+        drop(held);
+        // The next statement of its session waits for it.
+        let rows = server.sql(&gone, "select n from d.public.t").await;
+        assert_eq!(rows, json!([["1"]]));
+        drop(all_places(&server, Places::Scripts).await);
+    });
+}
+
 /// Takes all the places of the statements that change rows, each with a session.
 async fn all_writer_places(server: &Server) -> Vec<Queued> {
+    all_places(server, Places::Writers).await
+}
+
+/// Takes all the places of one kind, each with a session.
+async fn all_places(server: &Server, kind: Places) -> Vec<Queued> {
     let mut held = Vec::new();
     for _ in 0..WRITER_PLACES {
         let token = server.login().await;
         let admitted = server.service.admit(&token, None).unwrap();
-        let queue = Arc::clone(&server.service).queue(admitted, token, 0, false, Some(&[]));
+        let queue = Arc::clone(&server.service).queue(admitted, token, 0, false, Some((kind, &[])));
         held.push(queue.await.unwrap());
     }
     held

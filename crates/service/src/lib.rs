@@ -128,7 +128,7 @@ use snowmock_sql::{
 };
 
 use gate::{Lane, Turn};
-pub use queue::Queued;
+pub use queue::{Places, Queued};
 pub use running::Admitted;
 
 pub use snowmock_exec::ScanStats;
@@ -1024,6 +1024,15 @@ fn past_the_chain(links: &[snowmock_sql::script::Link]) -> Option<SfError> {
     ))
 }
 
+/// Whether `sql` is a block, a procedure call or `EXECUTE`, by its first words.
+fn runs_statements(sql: &str) -> bool {
+    matches!(
+        snowmock_sql::first_word(sql).as_deref(),
+        Some("CALL" | "EXECUTE")
+    ) || snowmock_sql::script::is_block(sql)
+        || snowmock_sql::script::is_with_call(sql)
+}
+
 impl Service {
     /// Creates a service that reads time from `clock` and keeps metadata in memory.
     #[must_use]
@@ -1887,20 +1896,21 @@ impl Service {
     ) -> bool {
         // A block, a procedure and `EXECUTE IMMEDIATE` take no turn of their own: what
         // they run does.
-        let takes_none = matches!(
-            snowmock_sql::first_word(sql).as_deref(),
-            Some("CALL" | "EXECUTE")
-        ) || snowmock_sql::script::is_block(sql)
-            || snowmock_sql::script::is_with_call(sql);
+        let takes_none = runs_statements(sql);
         staged_at.is_some() || !takes_none && (is_large_bound(binds) || is_large(sql))
     }
 
-    /// Whether a request changes rows of a table that is there, by its first words, so
-    /// that it may wait for another such statement in the middle. It only picks the thread
-    /// that the statement runs on ([`Self::queue`]), never what it answers.
+    /// The places that a request takes one of, by its first words, where it may wait in
+    /// the middle for another statement that changes a table: it changes rows itself, or
+    /// it runs statements, whatever they are. They only pick the thread that the
+    /// statement runs on ([`Self::queue`]), never what it answers.
     #[must_use]
-    pub fn is_write_request(&self, sql: &str) -> bool {
-        snowmock_sql::changes_rows_of_a_table(sql)
+    pub fn places_for(&self, sql: &str) -> Option<Places> {
+        if runs_statements(sql) {
+            Some(Places::Scripts)
+        } else {
+            snowmock_sql::changes_rows_of_a_table(sql).then_some(Places::Writers)
+        }
     }
 
     /// `sql` without the secrets of stages (ADR 0017).
