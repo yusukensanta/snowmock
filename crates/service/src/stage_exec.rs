@@ -3677,7 +3677,9 @@ pub(crate) fn transaction(
                 if txn.is_open() {
                     snowmock_core::cancel::commit()?;
                 }
+                let end = txn.log_end()?;
                 txn.commit(exec.store)?;
+                exec.streams.after_commit_of(end);
             }
             Ok(None)
         }

@@ -247,7 +247,7 @@ impl Transaction {
     }
 
     /// Where the log of the streams ends for the open transaction.
-    fn log_end(&self) -> SfResult<Option<u64>> {
+    pub(crate) fn log_end(&self) -> SfResult<Option<u64>> {
         Ok(self.ids.lock().map_err(|_| poisoned())?.log_end)
     }
 

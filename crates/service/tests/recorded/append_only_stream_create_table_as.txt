@@ -1,0 +1,146 @@
+> create or replace table t (id int)
+ok
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace stream s2 on table t append_only = true
+ok
+
+> create or replace view w as select id from s
+ok
+
+> insert into t values (1)
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (2)
+[{"#rows inserted":1}]
+
+> create or replace table f as select id from s
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from f order by id
+[{"ID":1}]
+
+> select id from s order by id
+[{"ID":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (3)
+[{"#rows inserted":1}]
+
+> create or replace table f as select id from w
+ok
+
+> create or replace table g as select id from s
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from f order by id
+[{"ID":2}]
+
+> select id from g order by id
+[{"ID":3}]
+
+> select id from s order by id
+[]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (4)
+[{"#rows inserted":1}]
+
+> create or replace table f as select id from t
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from f order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (5)
+[{"#rows inserted":1}]
+
+> create or replace table f as select s.id from s join t on s.id = t.id
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from f order by id
+[{"ID":4}]
+
+> select id from s order by id
+[{"ID":5}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (6)
+[{"#rows inserted":1}]
+
+> create or replace view w3 as select id from s
+ok
+
+> create or replace table f as select id from s
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from f order by id
+[{"ID":5},{"ID":6}]
+
+> select id from s order by id
+[]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (7)
+[{"#rows inserted":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> create or replace table f as select id from s
+ok
+
+> select id from f order by id
+[{"ID":7}]
+
+> select id from s2 order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into t values (8)
+[{"#rows inserted":1}]
+
+> create or replace temporary table f2 as select id from s2
+ok
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select id from f2 order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6},{"ID":7}]
+
+> select id from s2 order by id
+[{"ID":8}]

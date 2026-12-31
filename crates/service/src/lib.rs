@@ -2350,7 +2350,7 @@ impl Service {
     ) -> SfResult<(catalog_exec::Output, Option<stage_exec::Transfer>)> {
         let (sql, query_id) = written;
         let mut next = Some(compiled);
-        let (mut turn, mut turns) = (turn, Vec::new());
+        let (mut turn, mut again) = (turn, consuming::Again::default());
         loop {
             let (other, (copy_grants, table_options)) = match next.take() {
                 Some(first) => first,
@@ -2378,7 +2378,7 @@ impl Service {
                 staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 copy_grants,
                 table_options,
-                streams: consuming::Use::with(reads, std::mem::take(&mut turns)),
+                streams: consuming::Use::with(reads, std::mem::take(&mut again)),
             };
             let around = (session.user.as_str(), &self.stages, &session.txn);
             let ran = match other {
@@ -2393,11 +2393,14 @@ impl Service {
             };
             // Another statement consumes a stream that this one read.
             let waits_for = ran.is_err().then(|| exec.streams.start_over()).flatten();
-            let Some(streams) = waits_for else { return ran };
+            let Some((streams, along)) = waits_for else {
+                return ran;
+            };
             // That one can need a turn as a large one.
             let had_turn = exec.turn.take().map(drop).is_some();
             drop(exec);
-            turns = stream_turns::StreamTurn::wait_for(streams)?;
+            again = along;
+            again.turns = stream_turns::StreamTurn::wait_for(streams)?;
             turn = if had_turn {
                 Some(self.large.enter()?)
             } else {

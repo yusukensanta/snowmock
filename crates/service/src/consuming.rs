@@ -25,35 +25,59 @@ pub(crate) struct Use {
     read: RefCell<Vec<StreamRead>>,
     /// The streams that it has to wait for before it starts over.
     busy: RefCell<BTreeSet<Key>>,
+    /// Where every stream ends for a statement that has committed the open
+    /// transaction: where that began.
+    end: Cell<Option<u64>>,
+}
+
+/// What a statement takes along when it starts over.
+#[derive(Debug, Default)]
+pub(crate) struct Again {
+    /// The streams it has waited for.
+    pub turns: Vec<StreamTurn>,
+    end: Option<u64>,
 }
 
 impl From<Reads> for Use {
     fn from(reads: Reads) -> Self {
-        Self::with(reads, Vec::new())
+        Self::with(reads, Again::default())
     }
 }
 
 impl Use {
-    /// For a statement that has waited for the streams of `turns`.
-    pub(crate) const fn with(reads: Reads, turns: Vec<StreamTurn>) -> Self {
+    /// For a statement that starts, or starts over.
+    pub(crate) fn with(reads: Reads, Again { turns, end }: Again) -> Self {
         Self {
             reads: Cell::new(reads),
             lacks_bind: Cell::new(false),
             turns: RefCell::new(turns),
             read: RefCell::new(Vec::new()),
             busy: RefCell::new(BTreeSet::new()),
+            end: Cell::new(end),
         }
     }
 
-    /// The streams to wait for, if the statement has failed because somebody
-    /// else had one of them: then it starts over. It has none any more.
-    pub(crate) fn start_over(&self) -> Option<BTreeSet<Key>> {
+    /// The statement has committed a transaction, in which a stream ended at
+    /// `end`. Snowflake compiles it before that (recorded 2026-12-31).
+    pub(crate) fn after_commit_of(&self, end: Option<u64>) {
+        // Nothing is open any more when it starts over.
+        self.end.set(self.end.get().or(end));
+    }
+
+    /// The streams to wait for, and what the statement takes along, if it has
+    /// failed because somebody else had one of them: then it starts over. It
+    /// has none any more.
+    pub(crate) fn start_over(&self) -> Option<(BTreeSet<Key>, Again)> {
         let mut keys = self.busy.take();
         if keys.is_empty() {
             return None;
         }
         keys.extend(self.turns.take().iter().map(|turn| *turn.key()));
-        Some(keys)
+        let again = Again {
+            turns: Vec::new(),
+            end: self.end.get(),
+        };
+        Some((keys, again))
     }
 
     /// Has the statement start over once `key` is free. The error is never
@@ -63,11 +87,12 @@ impl Use {
         SfError::internal("a stream is consumed by another statement")
     }
 
-    /// Up to where the statement has read the stream before: it reads the same
-    /// when it plans or tries again.
+    /// Up to where the statement reads the stream, if not to the end: as it has
+    /// before when it plans or tries again.
     pub(crate) fn read_to(&self, stream: &StreamId) -> Option<u64> {
         let read = self.read.borrow();
-        read.iter().find(|r| r.stream == *stream).map(|r| r.to)
+        let before = read.iter().find(|r| r.stream == *stream).map(|r| r.to);
+        before.or(self.end.get())
     }
 
     /// Notes what the statement reads of a stream. It consumes that once it
