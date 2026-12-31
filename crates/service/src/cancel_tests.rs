@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use snowmock_catalog::{MemoryStore, MetadataStore, ObjectKey, SqliteStore, StreamRows};
 use snowmock_core::{Timestamp, Value, VirtualClock};
 
 use crate::{Credentials, QueryError, QueryOutcome, RequestedContext, Service};
@@ -426,4 +427,61 @@ fn a_long_statement_is_read_for_a_cancel_on_a_small_stack() {
         });
         read.unwrap().join().unwrap();
     });
+}
+
+/// A `ROLLBACK` that is cancelled has undone nothing, also of a temporary table, and the
+/// transaction is still there to be ended.
+#[test]
+fn a_cancelled_rollback_leaves_the_transaction_open() {
+    let stores: [fn() -> Arc<dyn MetadataStore>; 2] = [
+        || Arc::new(MemoryStore::new()),
+        || Arc::new(SqliteStore::in_memory().unwrap()),
+    ];
+    for store in stores {
+        for permanent in [true, false] {
+            for end in ["rollback", "commit"] {
+                let catalog = store();
+                let clock = Arc::new(clock());
+                let service = Service::with_catalog(clock, Arc::clone(&catalog));
+                let token = login(&service);
+                for sql in [
+                    "create database d",
+                    "create temporary table a (id int)",
+                    "create table p (id int)",
+                    "create stream s on table p append_only = true",
+                    "begin",
+                    "insert into a values (1)",
+                ] {
+                    run(&service, &token, sql);
+                }
+                if permanent {
+                    run(&service, &token, "insert into p values (1)");
+                }
+                let case = format!("{catalog:?}")[..6].to_string() + end;
+                let error = cancelled(&service, &token, "rollback", false).unwrap_err();
+                assert_eq!(error.error.code, "000604", "{case}");
+                let count = |table: &str| {
+                    let sql = format!("select id from {table}");
+                    run(&service, &token, &sql).rows.len()
+                };
+                let written = usize::from(permanent);
+                assert_eq!((count("a"), count("p")), (1, written), "{case}");
+                run(&service, &token, end);
+                let kept = usize::from(end == "commit");
+                let now = (count("a"), count("p"));
+                assert_eq!(now, (kept, kept * written), "{case}");
+                let stream = ObjectKey {
+                    kind: "STREAM".into(),
+                    database: Some("D".into()),
+                    schema: Some("PUBLIC".into()),
+                    name: "S".into(),
+                    signature: String::new(),
+                };
+                let StreamRows::Since(rows) = catalog.stream_rows(&stream).unwrap() else {
+                    panic!("{case}: no offset");
+                };
+                assert_eq!(rows.len(), kept * written, "{case}");
+            }
+        }
+    }
 }

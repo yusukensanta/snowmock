@@ -1176,6 +1176,39 @@ mod tests {
         }
     }
 
+    /// Also when the other table has the name by then: it tells nothing.
+    #[test]
+    fn held_entries_and_a_table_made_at_once_that_takes_the_name() {
+        for dropped in [false, true] {
+            let file = File::new(&format!("twin-{dropped}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            store.create_table(table("U"), CreateMode::Fail).unwrap();
+            insert(&store, "a", Some(7));
+            let rename = |from: &str, to: &str| {
+                let mut table = store.table("D", "S", from).unwrap().unwrap();
+                table.name = to.into();
+                store.update_table(("D", "S", from), table).unwrap();
+            };
+            if dropped {
+                store.drop_table("D", "S", "T", at).unwrap();
+            } else {
+                rename("T", "AWAY");
+            }
+            rename("U", "T");
+            stream(&store, "TWIN");
+            if !dropped {
+                stream_on(&store, "OWN", ("D", "S", "AWAY"));
+            }
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "TWIN"), "", "{dropped}");
+            if !dropped {
+                assert_eq!(given(&store, "OWN"), "a", "none is lost either");
+            }
+        }
+    }
+
     /// A stream of the other server whose table is dropped at the commit.
     #[test]
     fn held_entries_reach_a_dropped_table() {

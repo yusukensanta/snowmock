@@ -504,7 +504,7 @@ fn a_rollback_that_fails_leaves_temporary_tables() {
 fn a_block_whose_rollback_fails_leaves_no_transaction() {
     let f = Fixture::on_disk();
     f.run("create table plain (id int)");
-    // The first change is the INSERT's, the second its note of the time.
+    // The first change is the INSERT's, the second the ROLLBACK's at the end.
     let refused = || Err(snowmock_core::SfError::internal("refused"));
     f.sqlite.as_ref().unwrap().at_change(2, refused).unwrap();
     f.fails("begin begin transaction; insert into plain values (1); end");
@@ -514,15 +514,20 @@ fn a_block_whose_rollback_fails_leaves_no_transaction() {
     assert_eq!(rows.rows.len(), 2);
 }
 
-/// Beside another server that writes, a transaction that did nothing ends at once.
+/// Beside another server that writes, a transaction that did nothing there ends at once.
 #[test]
-fn an_empty_transaction_waits_for_nobody() {
+fn a_transaction_that_changed_no_file_waits_for_nobody() {
     let f = Fixture::on_disk();
+    f.run("create temporary table tmp (id int)");
     let file = f.dir.as_ref().unwrap().join("metadata.sqlite3");
     let other = SqliteStore::open(&file).unwrap();
     let writing = other.atomically(&mut || {
         for end in ["rollback", "commit"] {
             f.run("begin");
+            f.run(end);
+            // Nor does one that changed only what is in memory.
+            f.run("begin");
+            f.run("insert into tmp values (1)");
             f.run(end);
         }
         Ok(())
