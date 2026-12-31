@@ -594,18 +594,33 @@ mod conformance {
         }
     }
 
+    const LOGGED: (&str, &str, &str) = ("STDB", "S", "T");
+    const RENAMED: (&str, &str, &str) = ("STDB", "S", "T2");
+
+    /// Adds a partition for each path, with new rows only.
+    fn add(
+        store: &dyn MetadataStore,
+        table: (&str, &str, &str),
+        paths: &[&str],
+        mark: Option<i64>,
+    ) {
+        let parts: Vec<_> = paths.iter().map(|p| part(p, 1)).collect();
+        let added = Added::all(&parts);
+        let added = match mark {
+            Some(mark) => added.in_transaction(mark),
+            None => added,
+        };
+        store.add_partitions(table, parts, added).unwrap();
+    }
+
     /// The log of the rows that were added (ADR 0020).
     fn streams(store: &dyn MetadataStore) {
-        let t = ("STDB", "S", "T");
-        let add = |table, paths: &[&str], mark: Option<i64>| {
-            let parts: Vec<_> = paths.iter().map(|p| part(p, 1)).collect();
-            let added = Added::all(&parts);
-            let added = match mark {
-                Some(mark) => added.in_transaction(mark),
-                None => added,
-            };
-            store.add_partitions(table, parts, added).unwrap();
-        };
+        streams_get_what_is_added(store);
+        streams_follow_their_table(store);
+        streams_let_entries_go(store);
+    }
+
+    fn streams_get_what_is_added(store: &dyn MetadataStore) {
         store.create_database(db("STDB"), CreateMode::Fail).unwrap();
         for name in ["S", "X"] {
             store
@@ -614,17 +629,17 @@ mod conformance {
         }
         let mut kept = table("STDB", "S", "T");
         kept.settings.retention_days = Some(1);
-        store.create_table(kept.clone(), CreateMode::Fail).unwrap();
+        store.create_table(kept, CreateMode::Fail).unwrap();
         let (a, b) = (stream("X", "A"), stream("X", "B"));
 
         // Nothing is logged without a stream.
-        add(t, &["old"], None);
-        assert_eq!(store.logged_partitions(t).unwrap(), []);
-        make_stream(store, &a, t);
+        add(store, LOGGED, &["old"], None);
+        assert_eq!(store.logged_partitions(LOGGED).unwrap(), []);
+        make_stream(store, &a, LOGGED);
         assert_eq!(given(store, &a), "");
-        add(t, &["l1", "l2"], None);
-        make_stream(store, &b, t);
-        add(t, &["l3"], None);
+        add(store, LOGGED, &["l1", "l2"], None);
+        make_stream(store, &b, LOGGED);
+        add(store, LOGGED, &["l3"], None);
         assert_eq!(given(store, &a), "l1 l2 l3");
         assert_eq!(given(store, &b), "l3");
         assert_eq!(given(store, &stream("X", "NONE")), "NoOffset");
@@ -632,7 +647,7 @@ mod conformance {
         // A rewrite adds only what it says, and what it removes stays.
         let new = vec![part("again", 3), part("l4", 1)];
         let added = Added::all(&new[1..]);
-        assert!(store.replace_partitions(t, None, new, added).unwrap());
+        assert!(store.replace_partitions(LOGGED, None, new, added).unwrap());
         assert_eq!(given(store, &b), "l3 l4");
         let parts = vec![part("l5", 1)];
         let (expected, added) = (Some(&["other".to_string()][..]), Added::all(&parts));
@@ -642,24 +657,24 @@ mod conformance {
             added,
         };
         let none = || History::Add(Vec::new());
-        assert!(!store.write_table(t, stale, none()).unwrap());
+        assert!(!store.write_table(LOGGED, stale, none()).unwrap());
         assert_eq!(given(store, &b), "l3 l4");
         let empty = Partitions::Replace {
             expected: None,
             parts: Vec::new(),
             added: Added::none(),
         };
-        assert!(store.write_table(t, empty, none()).unwrap());
+        assert!(store.write_table(LOGGED, empty, none()).unwrap());
         assert_eq!(given(store, &b), "l3 l4");
 
         // Two transactions: nobody sees an entry before its own ends, and then
         // it is behind those that came meanwhile.
-        add(t, &["t1", "t2"], Some(1));
-        add(t, &["u1"], Some(2));
-        add(t, &["l6"], None);
+        add(store, LOGGED, &["t1", "t2"], Some(1));
+        add(store, LOGGED, &["u1"], Some(2));
+        add(store, LOGGED, &["l6"], None);
         assert_eq!(given(store, &b), "l3 l4 l6");
-        assert_eq!(store.logged_partitions(t).unwrap().len(), 8);
-        make_stream(store, &stream("X", "LATE"), t);
+        assert_eq!(store.logged_partitions(LOGGED).unwrap().len(), 8);
+        make_stream(store, &stream("X", "LATE"), LOGGED);
         store.settle_added(1, &["t2".to_string()]).unwrap();
         assert_eq!(given(store, &b), "l3 l4 l6 t1");
         assert_eq!(given(store, &stream("X", "LATE")), "t1");
@@ -669,7 +684,10 @@ mod conformance {
         store
             .drop_object(&stream("X", "LATE"), Timestamp::from_micros(9))
             .unwrap();
+    }
 
+    fn streams_follow_their_table(store: &dyn MetadataStore) {
+        let b = stream("X", "B");
         // The offset stays through an ALTER, also with another name.
         let mut altered = store.object(&b).unwrap().unwrap();
         altered.comment = Some("changed".into());
@@ -681,22 +699,22 @@ mod conformance {
         // The table keeps its log under another name.
         let mut renamed = store.table("STDB", "S", "T").unwrap().unwrap();
         renamed.name = "T2".into();
-        store.update_table(t, renamed).unwrap();
-        let t2 = ("STDB", "S", "T2");
+        store.update_table(LOGGED, renamed).unwrap();
         store
             .create_table(table("STDB", "S", "T"), CreateMode::Fail)
             .unwrap();
-        add(t, &["another table's"], None);
-        add(t2, &["l7"], None);
+        add(store, LOGGED, &["another table's"], None);
+        add(store, RENAMED, &["l7"], None);
         assert_eq!(given(store, &b), "l3 l4 l6 t1 l7");
 
         // Dropped and back, also as the second of two of its name.
         let at = Timestamp::from_micros(10);
         assert!(store.drop_table("STDB", "S", "T2", at).unwrap());
         assert_eq!(given(store, &b), "Gone");
-        kept.name = "T2".into();
+        let mut kept = table("STDB", "S", "T2");
+        kept.settings.retention_days = Some(1);
         store.create_table(kept, CreateMode::Fail).unwrap();
-        add(t2, &["of the new one"], None);
+        add(store, RENAMED, &["of the new one"], None);
         assert_eq!(given(store, &b), "Gone");
         assert!(store.drop_table("STDB", "S", "T2", at).unwrap());
         store.undrop_table("STDB", "S", "T2").unwrap();
@@ -707,10 +725,10 @@ mod conformance {
         assert_eq!(given(store, &b), "Gone");
         let mut away = store.table("STDB", "S", "T2").unwrap().unwrap();
         away.name = "AWAY".into();
-        store.update_table(t2, away).unwrap();
+        store.update_table(RENAMED, away).unwrap();
         store.undrop_table("STDB", "S", "T2").unwrap();
         assert_eq!(given(store, &b), "l3 l4 l6 t1 l7");
-        add(t2, &["l8"], None);
+        add(store, RENAMED, &["l8"], None);
         assert_eq!(given(store, &b), "l3 l4 l6 t1 l7 l8");
 
         // With its schema, and with its database, and the stream with those.
@@ -719,28 +737,35 @@ mod conformance {
         store.undrop_schema("STDB", "S").unwrap();
         store.drop_schema("STDB", "X").unwrap();
         assert_eq!(given(store, &b), "NoOffset");
-        add(t2, &["l9"], None);
+        add(store, RENAMED, &["l9"], None);
         store.undrop_schema("STDB", "X").unwrap();
         store.drop_database("STDB").unwrap();
         store.undrop_database("STDB").unwrap();
         assert_eq!(given(store, &b), "l3 l4 l6 t1 l7 l8 l9");
-        assert_eq!(given(store, &a), "l1 l2 l3 l4 l6 t1 l7 l8 l9");
+        assert_eq!(
+            given(store, &stream("X", "A")),
+            "l1 l2 l3 l4 l6 t1 l7 l8 l9"
+        );
+    }
 
+    fn streams_let_entries_go(store: &dyn MetadataStore) {
+        let (a, b) = (stream("X", "A"), stream("X", "B2"));
+        let at = Timestamp::from_micros(10);
         // An entry goes with the last stream that needs it.
-        let count = || store.logged_partitions(t2).unwrap().len();
+        let count = || store.logged_partitions(RENAMED).unwrap().len();
         assert_eq!(count(), 9);
         store.drop_object(&a, at).unwrap();
         assert_eq!(given(store, &a), "NoOffset");
         assert_eq!(count(), 7);
-        make_stream(store, &b, t2);
+        make_stream(store, &b, RENAMED);
         assert_eq!(given(store, &b), "");
         assert_eq!(count(), 0);
-        add(t2, &["l10"], None);
+        add(store, RENAMED, &["l10"], None);
         // A transaction logs each table, and what no stream needs goes.
-        add(t, &["w1"], Some(4));
-        assert_eq!(store.logged_partitions(t).unwrap().len(), 1);
+        add(store, LOGGED, &["w1"], Some(4));
+        assert_eq!(store.logged_partitions(LOGGED).unwrap().len(), 1);
         store.settle_added(4, &[]).unwrap();
-        assert_eq!(store.logged_partitions(t).unwrap(), []);
+        assert_eq!(store.logged_partitions(LOGGED).unwrap(), []);
         assert_eq!(given(store, &b), "l10");
 
         // Replaced: another table.
