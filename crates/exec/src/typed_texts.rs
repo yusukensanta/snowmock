@@ -18,7 +18,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Cast;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, lit};
+use datafusion::logical_expr::{
+    BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, lit,
+};
 use std::sync::Arc;
 
 use snowmock_core::SfError;
@@ -136,7 +138,7 @@ fn is_predicate(expr: &Expr) -> bool {
             Operator::And | Operator::Or => {
                 is_predicate(&binary.left) || is_predicate(&binary.right)
             }
-            op => is_comparison(op),
+            op => is_comparison(op) && !is_read_number(binary),
         },
         Expr::Not(inner) => is_predicate(inner),
         Expr::IsNull(_)
@@ -157,6 +159,17 @@ fn is_predicate(expr: &Expr) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether `binary` is how a number under `NOT`, `AND` or `OR` is read
+/// ([`boolean_numbers::read`]), and no comparison of the statement's: a `NUMBER` is compared
+/// with a zero of its own type, where a written `0` is still an integer here.
+fn is_read_number(binary: &BinaryExpr) -> bool {
+    binary.op == Operator::NotEq
+        && matches!(
+            binary.right.as_ref(),
+            Expr::Literal(ScalarValue::Decimal128(Some(0), ..), _)
+        )
 }
 
 /// Reads the value of `LAG` or `LEAD` beside a `BOOLEAN` default of another type: a

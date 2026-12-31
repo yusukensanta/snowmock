@@ -49,6 +49,8 @@ fn a_predicate_is_refused() {
             "i between 1 and 2",
             "not (i = 1)",
             "b and i = 1",
+            "n <> 0",
+            "not (n != 0)",
         ] {
             for function in ["lag", "lead"] {
                 let sql =
@@ -71,6 +73,11 @@ fn another_boolean_makes_the_number_one() {
         ("b", &f),
         ("not b", &t),
         ("b and b", &f),
+        ("not i", &f),
+        ("not n", &f),
+        ("b and i", &f),
+        ("i and b", &f),
+        ("b or i", &t),
         ("b or false", &f),
         ("not true", &f),
         ("null::boolean", &null),
