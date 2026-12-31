@@ -302,6 +302,7 @@ impl Views<'_> {
         // The search path is the view's too, unlike that of a function.
         let query = self.expand(&query, &full, open)?;
         let query = at_home(self.store, query, [&database, &schema], true)?;
+        let query = query.with_stream_checks_at([&database, &schema]);
         Ok(ViewDefinition {
             query,
             ..definition

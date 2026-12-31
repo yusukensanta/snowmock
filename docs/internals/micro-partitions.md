@@ -68,6 +68,7 @@ An append-only stream gives each row as it was added, also when the row was chan
 
 - **Reading** (`streams.rs` in the service, recorded 2026-12-31): a stream is the partitions behind its offset, read as a table is, with the columns that the table has now. Behind them stand `METADATA$ACTION` (`INSERT`), `METADATA$ISUPDATE` (false) and `METADATA$ROW_ID`, which the scan makes (`stream_columns.rs`): the SHA-1 of the partition's path and the row's place in it, so a row has one id in every stream and at every read. `WHERE` prunes the partitions as those of a table.
 - **What reads one**: a `SELECT`, also through a view, a SQL function, a cursor or a variable's value, and its `EXPLAIN`. None of them moves the offset. Any other statement that reads one is `SNOWMOCK-0001`, whatever it would do with the rows, because Snowflake moves the offset then and the rows would come twice here.
+- **`SYSTEM$STREAM_HAS_DATA('<stream>')`** (`stream_checks.rs`, recorded 2026-12-31) is whether a `SELECT` would give a row. It is a constant that is settled when the statement is compiled, also where nothing asks for its value, so a name that no stream has always fails (`001046`). It consumes nothing, and a statement that writes can call it. In a view the name is looked up in the view's schema, whoever reads it; in a SQL function and in a column's `DEFAULT`, which asks when it is used, in the session's.
 - **Errors**: `091901` when the table was dropped or replaced, with the name it had when the stream was made (`002037` around it through a view); `002025` when the table has a column with the name of one of the three; `095212` for a `SAMPLE` of a stream. A `SAMPLE` of a subquery, a view or a named query that reads one is `SNOWMOCK-0001`, and so is one of any named query when another one in the statement reads a stream; Snowflake fails with an internal error (`000603`).
 
 Transactions: see [there](transactions.md#how-snowmock-does-it), step 7.
@@ -79,7 +80,8 @@ Transactions: see [there](transactions.md#how-snowmock-does-it), step 7.
 - A column whose type was narrowed can't be read while the stream has an older value that doesn't fit (`100046`). Snowflake gives the value as it was, and `000603` with an `ORDER BY`.
 - `CREATE VIEW` over a stream isn't checked: one whose table is gone, with a `SAMPLE`, or with a column that the stream doesn't have, is made and fails when it is read.
 - `091901` and `095212` have the place of the stream only in a query, and not in an `EXPLAIN`, a `SET`, a statement that writes or a view.
-- `METADATA$ISUPDATE` is reported as nullable, as every `BOOLEAN` column is here.
+- `METADATA$ISUPDATE` and `SYSTEM$STREAM_HAS_DATA` are reported as nullable, as every `BOOLEAN` column is here.
+- `SYSTEM$STREAM_HAS_DATA` of a stream that can't be read here is `SNOWMOCK-0001`. Its argument can be any constant text, but not one that a SQL function gives (`001015`; Snowflake's answer isn't recorded). Snowflake refuses a cast of a constant (`001015`), which is taken here. For a column, that error has its name in quotes, and not with its table.
 
 ## Statements that change one table at once
 

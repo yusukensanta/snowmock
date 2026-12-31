@@ -12,8 +12,6 @@ ok
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~t values (2,'b'),(3,'c')
 [{"#rows inserted":2}]
@@ -32,8 +30,6 @@ Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > select count(*) from ~s
 [{"COUNT(*)":3}]
@@ -67,8 +63,6 @@ Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~t values (6,'f')
 [{"#rows inserted":1}]
@@ -102,8 +96,7 @@ snowmock: [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
+snowmock: [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
 
 > select id, v from ~t order by id
 [{"ID":7,"V":"g"},{"ID":8,"V":"h"}]
@@ -117,8 +110,7 @@ snowmock: [{"ID":2,"V":"b"},{"ID":3,"V":"c"},{"ID":4,"V":"d"},{"ID":5,"V":"e"},{
 
 > select system$stream_has_data('~s')
 [{"SYSTEM$STREAM_HAS_DATA('~S')":false}]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
+snowmock: [{"SYSTEM$STREAM_HAS_DATA('~S')":true}]
 
 > create or replace table ~t2 (id int, v varchar)
 ok
@@ -189,8 +181,6 @@ snowmock: [{"COUNT(*)":4}]
 
 > select system$stream_has_data('~a')
 [{"SYSTEM$STREAM_HAS_DATA('~A')":true}]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~t2 values (5,'e')
 [{"#rows inserted":1}]
@@ -362,8 +352,6 @@ ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line 1
 
 > select system$stream_has_data('~s3')
 ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line {3} position {4}.
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > show streams like 'S3' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"No privilege or table dropped","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":true,"stale_after":null,"table_name":"No privilege or table dropped","type":"DELTA"}]
@@ -384,8 +372,6 @@ ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line 1
 
 > select system$stream_has_data('~s3')
 ERR 91901 01000 Base table '~T3' dropped, cannot read from stream 'S3' in line {3} position {4}.
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > show streams like 'S3' in schema REC_DB.REC_SCHEMA
 [{"base_tables":"No privilege or table dropped","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":true,"stale_after":null,"table_name":"No privilege or table dropped","type":"DELTA"}]
@@ -395,14 +381,10 @@ Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 > select system$stream_has_data('~nope')
 ERR 1046 22023 SQL compilation error:
 Invalid value ['~nope'] for function 'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > select system$stream_has_data('~t3b')
 ERR 1046 22023 SQL compilation error:
 Invalid value ['~t3b'] for function 'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > create or replace table ~t4 (id int, v varchar)
 ok
@@ -427,8 +409,6 @@ ok
 
 > select system$stream_has_data('~s4')
 [{"SYSTEM$STREAM_HAS_DATA('~S4')":false}]
-snowmock: ERR 2139 02000 SQL compilation error:
-Unknown function SYSTEM$STREAM_HAS_DATA.
 
 > insert into ~k4 select id, v from ~s4
 [{"#rows inserted":0}]

@@ -600,7 +600,7 @@ impl CatalogExec<'_> {
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
         let statement = query;
-        let answered = self.with_session(query, 0)?;
+        let answered = self.with_answers(query, 0)?;
         let query = answered.as_ref().unwrap_or(query);
         let per_row = self.with_getnextval(query)?;
         let query = per_row.as_ref().unwrap_or(query);
@@ -625,7 +625,7 @@ impl CatalogExec<'_> {
         let query = called.as_ref().and_then(Expanded::query).unwrap_or(query);
         // Those that views and functions brought; the statement's own are answered.
         let brought = if expanded.is_some() || called.is_some() {
-            self.with_session(query, depth)?
+            self.with_answers(query, depth)?
         } else {
             None
         };
@@ -715,7 +715,7 @@ impl CatalogExec<'_> {
         action: &str,
         sampled: bool,
     ) -> Option<RelationPlace> {
-        if self.reads_streams != streams::Reads::Yes {
+        if self.streams.reads != streams::Reads::Yes {
             return None;
         }
         let is = |name: &ObjName| {
@@ -745,7 +745,7 @@ impl CatalogExec<'_> {
         };
         let place = self.place_in(statement, std::slice::from_ref(full), action, false);
         let input = streams::input(self.store, full.clone(), &stream, place)?;
-        if self.reads_streams == streams::Reads::No {
+        if self.streams.reads == streams::Reads::No {
             return Err(SfError::not_supported(format!(
                 "reading stream {} in a statement that writes",
                 full.join(".")
@@ -888,6 +888,13 @@ impl CatalogExec<'_> {
         };
         let (values, roles) = self.answers(&calls)?;
         on_stack(depth, || query.with_session(&values, Some(&roles)))?.map(Some)
+    }
+
+    /// [`Self::with_session`] and [`Self::with_stream_checks`].
+    fn with_answers(&self, query: &SqlQuery, depth: usize) -> SfResult<Option<SqlQuery>> {
+        let answered = self.with_session(query, depth)?;
+        let checked = self.with_stream_checks(answered.as_ref().unwrap_or(query), depth)?;
+        Ok(checked.or(answered))
     }
 
     /// The query with `$name` and `GETVARIABLE('name')` replaced by the
@@ -1148,9 +1155,12 @@ impl CatalogExec<'_> {
     pub(crate) fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
         let in_values = query.is_values();
-        let bound = query.bind(&|pos, _| match self.binds.get(&pos) {
-            Some(bind) => cell_literal(bind, bind.array.as_ref().map(|_| 0), in_values),
-            None => Ok(BindLiteral::Null),
+        let bound = query.bind(&|pos, _| {
+            if let Some(bind) = self.binds.get(&pos) {
+                return cell_literal(bind, bind.array.as_ref().map(|_| 0), in_values);
+            }
+            self.streams.lacks_bind.set(true);
+            Ok(BindLiteral::Null)
         })?;
         self.with_results(bound)
     }
@@ -1835,7 +1845,10 @@ impl CatalogExec<'_> {
         } else {
             None
         };
+        let depth = called.as_ref().map_or(0, |_| stack::STATEMENT);
         let bound = called.as_ref().and_then(Expanded::query).unwrap_or(&source);
+        let checked = self.with_stream_checks(bound, depth)?;
+        let bound = checked.as_ref().unwrap_or(bound);
         let (mut sql, tables) = self.prepare(bound, "INSERT", Some(input))?;
         // The version that the source reads, if it reads the table.
         let read = (how.replace() && tables.iter().any(|t| t.name == input.name))
@@ -1850,11 +1863,6 @@ impl CatalogExec<'_> {
             .collect();
         // Snowflake converts each value of a VALUES list on its own.
         let name = written_table(input).table;
-        let depth = if called.is_some() {
-            stack::STATEMENT
-        } else {
-            0
-        };
         let rows = |as_text| {
             on_stack(depth, || {
                 bound.values_for_columns(&semi_structured, &name, as_text)
