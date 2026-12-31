@@ -725,7 +725,17 @@ impl VisitorMut for Expand<'_, '_> {
                 .query
                 .ctes
                 .iter()
-                .map(|old| (old.clone(), self.fresh_name()))
+                .map(|old| {
+                    let new = self.fresh_name();
+                    // The recursion of a hierarchy is still told by its name,
+                    // which `unnamed.rs` reads the hidden names of `WHERE` by.
+                    let new = if crate::connect_by::is_any_recursion(old) {
+                        format!("{old}_{new}")
+                    } else {
+                        new
+                    };
+                    (old.clone(), new)
+                })
                 .collect();
             let _ = VisitMut::visit(&mut *subquery, &mut RenameCtes { names: &names });
             self.ctes.extend(names.into_values());
