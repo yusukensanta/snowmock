@@ -33,14 +33,14 @@ use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 
 use sqlparser::ast::{
-    CaseWhen, CastKind, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr, Fetch,
-    Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr,
-    Ident, InTarget, JoinConstraint, JoinOperator, LambdaFunction, LimitClause, ObjectName,
-    ObjectNamePart, Offset, OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind, Query,
-    RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
-    SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, Top,
-    TopQuantity, Values, Visitor, VisitorMut, WildcardAdditionalOptions, WindowFrameBound,
-    WindowSpec, WindowType,
+    CaseWhen, CastKind, Cte, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
+    Fetch, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
+    GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, LambdaFunction, LimitClause,
+    ObjectName, ObjectNamePart, Offset, OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind,
+    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
+    TimezoneInfo, Top, TopQuantity, Values, Visitor, VisitorMut, WildcardAdditionalOptions,
+    WindowFrameBound, WindowSpec, WindowType,
 };
 
 use crate::names::ObjName;
@@ -2369,34 +2369,52 @@ pub(crate) fn known_columns(body: &SetExpr) -> Option<Vec<String>> {
 /// The most columns that [`wildcard_columns`] lists.
 const WIDEST_WILDCARD: usize = 10_000;
 
-/// [`known_columns`], also for a SELECT with a plain `*` over one subquery
-/// whose columns are known. A repeated name is numbered, as the expansion of
-/// the `*` numbers it.
-fn wildcard_columns(body: &SetExpr) -> Option<Vec<String>> {
+/// The columns of the CTE that a name means, when they are known.
+type CteColumns<'a> = dyn Fn(&str) -> Option<Vec<String>> + 'a;
+
+/// [`wildcard_columns`] of a query. Under a `WITH` of its own the names mean
+/// other CTEs than `cte` knows, so it is not asked there.
+fn query_columns(query: &Query, cte: &CteColumns<'_>) -> Option<Vec<String>> {
+    match query.with {
+        None => wildcard_columns(&query.body, cte),
+        Some(_) => wildcard_columns(&query.body, &|_| None),
+    }
+}
+
+/// [`known_columns`], also for a SELECT with a plain `*` over one subquery or
+/// CTE whose columns are known. A repeated name is numbered, as the expansion
+/// of the `*` numbers it.
+fn wildcard_columns(body: &SetExpr, cte: &CteColumns<'_>) -> Option<Vec<String>> {
     if let Some(columns) = known_columns(body) {
         return Some(columns);
     }
     let select = match body {
         SetExpr::Select(select) => select,
-        SetExpr::Query(q) => return wildcard_columns(&q.body),
+        SetExpr::Query(q) => return query_columns(q, cte),
         _ => return None,
     };
     let [from] = select.from.as_slice() else {
         return None;
     };
-    let TableFactor::Derived {
-        lateral: false,
-        subquery,
-        alias,
-        ..
-    } = &from.relation
-    else {
-        return None;
-    };
     if !from.joins.is_empty() {
         return None;
     }
-    let source = listed(alias.as_ref(), wildcard_columns(&subquery.body)?)?;
+    let source = match &from.relation {
+        TableFactor::Derived {
+            lateral: false,
+            subquery,
+            alias,
+            ..
+        } => listed(alias.as_ref(), query_columns(subquery, cte)?)?,
+        // Snowflake ignores a list after a reference to a CTE.
+        TableFactor::Table {
+            name, args: None, ..
+        } => match name.0.as_slice() {
+            [ObjectNamePart::Identifier(id)] => cte(&id.value)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut columns = Vec::new();
     for item in &select.projection {
@@ -2761,8 +2779,9 @@ impl QualifyWildcards<'_> {
                 alias,
                 ..
             } => {
+                let cte = |name: &str| self.ctes.get(name).cloned().flatten();
                 let columns =
-                    wildcard_columns(&subquery.body).or_else(|| values_columns(&subquery.body))?;
+                    query_columns(subquery, &cte).or_else(|| values_columns(&subquery.body))?;
                 Some((
                     alias.as_ref().map(|a| a.name.value.clone()),
                     listed(alias.as_ref(), columns)?,
@@ -3174,20 +3193,40 @@ impl QualifyWildcards<'_> {
     }
 }
 
+impl QualifyWildcards<'_> {
+    /// The name and columns of each CTE of the `WITH` of `query`, each of which
+    /// can read those before it.
+    fn cte_columns(&self, query: &Query) -> Vec<(*const Cte, String, Option<Vec<String>>)> {
+        let mut defined: Vec<(*const Cte, String, Option<Vec<String>>)> = Vec::new();
+        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+            let visible = |name: &str| match defined.iter().rev().find(|d| d.1 == name) {
+                Some(earlier) => earlier.2.clone(),
+                None => self.ctes.get(name).cloned().flatten(),
+            };
+            let mut columns = query_columns(&cte.query, &visible);
+            let list = &cte.alias.columns;
+            // A list names all of them: another number of names is an error.
+            if !list.is_empty() {
+                columns = columns
+                    .filter(|columns| columns.len() == list.len())
+                    .map(|_| list.iter().map(|c| c.name.value.clone()).collect());
+            }
+            let name = cte.alias.name.value.clone();
+            defined.push((std::ptr::from_ref(cte), name, columns));
+        }
+        defined
+    }
+}
+
 impl VisitorMut for QualifyWildcards<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        let defined = self.cte_columns(query);
         self.ctes.enter(query, |cte| {
-            let columns = wildcard_columns(&cte.query.body);
-            let list = &cte.alias.columns;
-            if list.is_empty() {
-                return columns;
-            }
-            // A list names all of them: another number of names is an error.
-            columns
-                .filter(|columns| columns.len() == list.len())
-                .map(|_| list.iter().map(|c| c.name.value.clone()).collect())
+            let at = std::ptr::from_ref(cte);
+            let mut found = defined.iter();
+            found.find(|(of, ..)| *of == at).and_then(|d| d.2.clone())
         });
         self.qualify(&mut query.body);
         ControlFlow::Continue(())

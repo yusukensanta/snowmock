@@ -1,0 +1,14 @@
+> with c as (select 1 a, 2 b), e as (select * from c) select *, a from e
+[{"A":1,"A":1,"B":2}]
+
+> with c as (select 1 a, 2 b), e as (select *, 3 a from c), f as (select * from e) select *, b from f
+[{"A":1,"A":3,"B":2,"B":2}]
+
+> with c as (select 1 a, 2 b) select *, b from (select * from c)
+[{"A":1,"B":2,"B":2}]
+
+> with c(x, y) as (select 1, 2), e as (select * from c) select *, y from e
+[{"X":1,"Y":2,"Y":2}]
+
+> with c as (select 1 a), e as (select * from c) select * from (with c as (select 9 z) select *, a from e)
+[{"A":1,"A":1}]
