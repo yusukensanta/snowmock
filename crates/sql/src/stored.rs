@@ -155,9 +155,10 @@ pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
             let key = here(&c);
             let value = match (c.peek_at(1), c.peek_at(2)) {
                 (Some(Token::Eq), Some(Token::Word(w))) => w.value.to_ascii_uppercase(),
-                (Some(Token::Eq), Some(Token::SingleQuotedString(_))) if key == "COMMENT" => {
-                    String::new()
-                }
+                (
+                    Some(Token::Eq),
+                    Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_)),
+                ) if key == "COMMENT" => String::new(),
                 _ => return Err(key),
             };
             match (key.as_str(), value.as_str()) {
@@ -169,6 +170,9 @@ pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
                 _ => return Err(key),
             }
             c.pos += 3;
+            if c.peek() == Some(&Token::Comma) {
+                c.next();
+            }
         }
         Ok(StreamSource {
             kind,

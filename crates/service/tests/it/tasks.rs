@@ -421,3 +421,69 @@ fn properties_behind_a_tag_are_kept() {
         assert_eq!(error.code, code, "{sql}: {error}");
     }
 }
+
+/// A stream's comment stands behind its source (#1545), and what Snowflake refuses
+/// there is refused (recorded 2026-12-31).
+#[test]
+fn a_streams_comment_behind_its_source_is_kept() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table src (n int)");
+    let comment = |name: &str| {
+        let out = svc
+            .execute(&token, &format!("show streams like '{name}'"))
+            .unwrap();
+        let at = out
+            .columns
+            .iter()
+            .position(|c| c.name == "comment")
+            .unwrap();
+        out.rows[0][at].clone()
+    };
+    for (name, clauses, expected) in [
+        ("s0", "comment = 'sc'", "sc"),
+        ("s1", "append_only = true, comment = 'it''s'", "it's"),
+        ("s2", "comment = $$x$$ append_only = true", "x"),
+        (
+            "s3",
+            "at (offset => 0) show_initial_rows = true comment = abc",
+            "ABC",
+        ),
+        ("s4", "comment = null", ""),
+    ] {
+        run(
+            &svc,
+            &token,
+            &format!("create stream {name} on table src {clauses}"),
+        );
+        assert_eq!(comment(name), Value::Text(expected.into()), "{name}");
+        let ddl = format!("select get_ddl('stream', '{name}')");
+        assert!(svc.execute(&token, &ddl).is_ok() || name == "s3", "{name}");
+    }
+    let copied = "create or replace stream g copy grants on table src comment = 'c'";
+    run(&svc, &token, copied);
+    assert_eq!(comment("g"), Value::Text("c".into()));
+    for (sql, code) in [
+        ("create stream x comment = 'c' on table src", "001003"),
+        ("create stream x append_only = true on table src", "001003"),
+        ("create stream x on table src garbage", "001003"),
+        ("create stream x on table src comment 'c'", "001003"),
+        ("create stream x on table src, comment = 'c'", "001003"),
+        (
+            "create or replace stream x on table src copy grants",
+            "001003",
+        ),
+        ("create stream x on table src at", "001003"),
+        ("create stream x on table src before )", "001003"),
+        ("create stream x on table src at (", "001003"),
+        ("create stream x on table src with tag (g = 'v')", "001003"),
+        ("create stream x on table src comment = 5", "001008"),
+        ("create stream x on table src foo = 1", "001420"),
+        (
+            "create stream x on table src comment = 'a' comment = 'b'",
+            "001424",
+        ),
+    ] {
+        let error = svc.execute(&token, sql).map(|_| ()).unwrap_err().error;
+        assert_eq!(error.code, code, "{sql}: {error}");
+    }
+}

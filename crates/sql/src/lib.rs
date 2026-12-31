@@ -104,6 +104,7 @@ mod staged;
 mod staged_source;
 mod star;
 mod stored;
+mod stream;
 mod table_query;
 mod task;
 mod transaction;

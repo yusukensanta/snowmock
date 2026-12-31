@@ -266,6 +266,9 @@ impl<'a> Cursor<'a> {
 
     /// The text of a balanced `( ... )` group starting here, consumed.
     pub(crate) fn group_text(&mut self) -> SfResult<String> {
+        if self.peek() != Some(&Token::LParen) {
+            return Err(self.unexpected());
+        }
         let start = self.idx[self.pos];
         let mut depth = 0usize;
         while let Some(t) = self.next() {
@@ -1141,13 +1144,14 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             }));
         }
         let (mut properties, tag) = properties_and_tag(c, ty)?;
+        let behind = crate::stream::comment(ty.name, c.clone(), &properties)?;
         if PROPERTIES_ONLY.contains(&ty.name) {
             properties.extend(tags_and_properties(c.clone())?);
         }
         if !modifiers.is_empty() {
             properties.insert("MODIFIERS".to_string(), modifiers.join(" "));
         }
-        let mut comment = properties.remove("COMMENT");
+        let mut comment = properties.remove("COMMENT").or(behind);
         if ty.signature {
             let (details, written) = checked_facts(c.clone())?;
             let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
