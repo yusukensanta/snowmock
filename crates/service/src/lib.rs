@@ -74,6 +74,9 @@ mod pipe_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pivot_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod position_tests;
 mod queue;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -4446,9 +4449,10 @@ mod tests {
             assert!(!nullable("5"), "{f}(5)");
             assert!(!nullable("-5"), "{f}(-5)");
         }
-        // Not a rewrite of LIMIT and OFFSET counts.
-        let out = run(&svc, &token, "select a from t limit 1 offset +0");
-        assert_eq!(out.rows.len(), 1);
+        // Not a rewrite of LIMIT and OFFSET counts: a sign there is a syntax
+        // error, as on Snowflake (recorded 2026-12-30, #1487).
+        let error = svc.execute(&token, "select a from t limit 1 offset +0");
+        assert_eq!(error.unwrap_err().error.code, "001003");
     }
 
     #[test]
