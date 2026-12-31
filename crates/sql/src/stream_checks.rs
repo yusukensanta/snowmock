@@ -159,7 +159,6 @@ fn argument(f: &Function, args: &[FunctionArg]) -> SfResult<StreamArgument> {
         Expr::Value(v) => match &v.value {
             Value::SingleQuotedString(name) => Ok(StreamArgument::Name(name.clone())),
             Value::Number(number, _) => Err(no_stream_name(number)),
-            Value::Null => Err(stream_name_not_constant("null")),
             Value::Boolean(b) => {
                 let cast = format!("CAST({b} AS VARCHAR(134217728))").to_uppercase();
                 Err(stream_name_not_constant(&cast))
@@ -175,7 +174,7 @@ impl SqlQuery {
     ///
     /// # Errors
     /// `000938` and `000939` for another number of arguments than one,
-    /// `001046` for a number, `001015` for `NULL` and a boolean, `001014` with
+    /// `001046` for a number, `001015` for a boolean, `001014` with
     /// `DISTINCT` and `002060` with `OVER`.
     pub fn stream_checks(&self) -> SfResult<Vec<StreamCheck>> {
         let mut found: Vec<StreamCheck> = Vec::new();
@@ -199,26 +198,6 @@ impl SqlQuery {
         let mut out = self.clone();
         answer(&mut *out.query, answers);
         out
-    }
-
-    /// The query with `FALSE` for each call that is given `NULL`: what it is
-    /// for a describe request that has no value for a bind.
-    #[must_use]
-    pub fn without_null_stream_checks(mut self) -> Self {
-        let _ = visit_expressions_mut(&mut *self.query, |e| {
-            let of_null = call(e).is_some_and(|f| {
-                matches!(&f.args, FunctionArguments::List(list) if matches!(
-                    list.args.as_slice(),
-                    [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))]
-                        if v.value == Value::Null
-                ))
-            });
-            if of_null {
-                *e = Expr::value(Value::Boolean(false));
-            }
-            ControlFlow::<()>::Continue(())
-        });
-        self
     }
 
     /// The query of a view, whose calls look their names up in the view's

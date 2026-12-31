@@ -81,7 +81,7 @@ Transactions: see [there](transactions.md#how-snowmock-does-it), step 7.
 - `CREATE VIEW` over a stream isn't checked: one whose table is gone, with a `SAMPLE`, or with a column that the stream doesn't have, is made and fails when it is read.
 - `091901` and `095212` have the place of the stream only in a query, and not in an `EXPLAIN`, a `SET`, a statement that writes or a view.
 - `METADATA$ISUPDATE` and `SYSTEM$STREAM_HAS_DATA` are reported as nullable, as every `BOOLEAN` column is here.
-- `SYSTEM$STREAM_HAS_DATA` of a stream that can't be read here is `SNOWMOCK-0001`. Its argument can be any constant text; Snowflake refuses a cast of one (`001015`). For a column, that error has its name in quotes, and not with its table.
+- `SYSTEM$STREAM_HAS_DATA` of a stream that can't be read here is `SNOWMOCK-0001`. Its argument can be any constant text, but not one that a SQL function gives (`001015`; Snowflake's answer isn't recorded). Snowflake refuses a cast of a constant (`001015`), which is taken here. For a column, that error has its name in quotes, and not with its table.
 
 ## Statements that change one table at once
 

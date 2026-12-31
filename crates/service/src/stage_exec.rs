@@ -3462,7 +3462,7 @@ impl CatalogExec<'_> {
             staging: self.staging,
             copy_grants: self.copy_grants,
             table_options: self.table_options.clone(),
-            reads_streams: crate::streams::Reads::No,
+            streams: crate::streams::Reads::No.into(),
         }
     }
 

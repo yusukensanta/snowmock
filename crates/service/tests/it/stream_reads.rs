@@ -698,8 +698,22 @@ fn a_check_behind_functions_binds_and_defaults() {
     let asked = "select system$stream_has_data(?)";
     let mut binds = std::collections::BTreeMap::new();
     // A driver describes a statement before it has the values.
-    let described = f.svc.describe(&f.token, asked, &binds).unwrap();
-    assert_eq!(described.columns[0].ty, SfType::Boolean);
+    f.run("create function f3(n varchar) returns boolean as 'system$stream_has_data(n)'");
+    for asked in [
+        asked,
+        "select system$stream_has_data(? || '')",
+        "select system$stream_has_data('d.public.' || ?)",
+        "select system$stream_has_data(upper(?))",
+        "select system$stream_has_data((?))",
+        "select f3(?)",
+    ] {
+        let described = f.svc.describe(&f.token, asked, &binds).unwrap();
+        assert_eq!(described.columns[0].ty, SfType::Boolean, "{asked}");
+    }
+    let null = f
+        .svc
+        .describe(&f.token, "select system$stream_has_data(null)", &binds);
+    assert_eq!(null.unwrap_err().error.code, "001015");
     binds.insert(1, snowmock_service::Bind::new("TEXT", Some("s")));
     let answer = f.svc.execute_with_binds(&f.token, asked, &binds).unwrap();
     assert_eq!(answer.rows, [[Value::Boolean(true)]]);

@@ -6,6 +6,8 @@
 //! moves the offset on Snowflake, and reading without that would give the rows
 //! twice.
 
+use std::cell::Cell;
+
 use snowmock_catalog::{CatalogObject, MetadataStore, ObjectKey, PartitionMeta, StreamRows, Table};
 use snowmock_core::Value;
 use snowmock_core::stack::on_stack;
@@ -45,6 +47,22 @@ impl Reads {
                 Self::Within
             }
             _ => Self::No,
+        }
+    }
+}
+
+/// What a statement may do with streams.
+pub(crate) struct Use {
+    pub reads: Reads,
+    /// Whether it is described without the value of a bind.
+    pub lacks_bind: Cell<bool>,
+}
+
+impl From<Reads> for Use {
+    fn from(reads: Reads) -> Self {
+        Self {
+            reads,
+            lacks_bind: Cell::new(false),
         }
     }
 }
@@ -176,7 +194,8 @@ impl CatalogExec<'_> {
             let name = match &check.argument {
                 StreamArgument::Name(name) => name.clone(),
                 StreamArgument::Expression(sql) => {
-                    let not_constant = || stream_name_not_constant(sql);
+                    let found = if sql == "NULL" { "null" } else { sql };
+                    let not_constant = || stream_name_not_constant(found);
                     let time = self.statement_time();
                     let result = self
                         .engine
@@ -184,6 +203,11 @@ impl CatalogExec<'_> {
                         .map_err(|_| not_constant())?;
                     match result.rows.first().and_then(|row| row.first()) {
                         Some(Value::Text(name)) => name.clone(),
+                        // Only the shape of the result is asked for.
+                        Some(Value::Null) if self.streams.lacks_bind.get() => {
+                            answers.push((check, false));
+                            continue;
+                        }
                         _ => return Err(not_constant()),
                     }
                 }

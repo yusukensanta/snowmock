@@ -715,7 +715,7 @@ impl CatalogExec<'_> {
         action: &str,
         sampled: bool,
     ) -> Option<RelationPlace> {
-        if self.reads_streams != streams::Reads::Yes {
+        if self.streams.reads != streams::Reads::Yes {
             return None;
         }
         let is = |name: &ObjName| {
@@ -745,7 +745,7 @@ impl CatalogExec<'_> {
         };
         let place = self.place_in(statement, std::slice::from_ref(full), action, false);
         let input = streams::input(self.store, full.clone(), &stream, place)?;
-        if self.reads_streams == streams::Reads::No {
+        if self.streams.reads == streams::Reads::No {
             return Err(SfError::not_supported(format!(
                 "reading stream {} in a statement that writes",
                 full.join(".")
@@ -1155,11 +1155,14 @@ impl CatalogExec<'_> {
     pub(crate) fn described(&self, query: &SqlQuery) -> SfResult<SqlQuery> {
         let query = &self.with_variables(query)?;
         let in_values = query.is_values();
-        let bound = query.bind(&|pos, _| match self.binds.get(&pos) {
-            Some(bind) => cell_literal(bind, bind.array.as_ref().map(|_| 0), in_values),
-            None => Ok(BindLiteral::Null),
+        let bound = query.bind(&|pos, _| {
+            if let Some(bind) = self.binds.get(&pos) {
+                return cell_literal(bind, bind.array.as_ref().map(|_| 0), in_values);
+            }
+            self.streams.lacks_bind.set(true);
+            Ok(BindLiteral::Null)
         })?;
-        self.with_results(bound.without_null_stream_checks())
+        self.with_results(bound)
     }
 
     /// When and where the statement runs, for the engine's current-time
