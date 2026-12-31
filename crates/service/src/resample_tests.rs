@@ -1,37 +1,433 @@
-//! `RESAMPLE` is refused by name (#1463): Snowflake runs it, so it is no syntax
-//! error.
+//! `FROM … RESAMPLE` (#1463). The answers are those of Snowflake (2026-12-30
+//! and 2026-12-31).
 
-use crate::pivot_tests::{check, errors, message, session, table};
+use crate::pivot_tests::{check, errors, message, session, table, types};
 
 #[test]
-fn resample_is_refused_by_name() {
-    let s = session(&["create table t (a int)", "insert into t values (1), (3)"]);
-    for sql in [
-        "select * from t resample (using a increment by 1)",
-        "select * from t as x RESAMPLE(USING a INCREMENT BY 1) as y order by a",
+fn each_missing_step_of_a_number_is_a_row() {
+    let s = session(&[
+        "create table t (a int, s varchar(3))",
+        "insert into t values (1,'x'), (4,'y'), (5,'z'), (null,'n')",
+    ]);
+    check(
+        &s,
+        "select * from t resample (using a increment by 1) order by a",
+        "A|S",
+        &["1 x", "2 -", "3 -", "4 y", "5 z", "- n"],
+    );
+    // A step that only a row beside it is in still gets one.
+    check(
+        &s,
+        "select * from t as x RESAMPLE(USING a INCREMENT BY 3) as y order by y.a",
+        "A|S",
+        &["0 -", "1 x", "3 -", "4 y", "5 z", "- n"],
+    );
+    // Numbers are cut toward zero.
+    for (values, by, rows) in [
+        ("(-5)", "3", &["-5", "-3"][..]),
+        ("(-5), (-4)", "3", &["-5", "-4", "-3"]),
+        ("(-0.5)", "1", &["-0.5", "0.0"]),
+        ("(1), (1), (3)", "1", &["1", "1", "2", "3"]),
     ] {
-        errors(
+        check(
             &s,
-            &[(
-                sql,
-                "SNOWMOCK-0001",
-                "0A000",
-                "RESAMPLE is not supported by snowmock yet",
-            )],
+            &format!(
+                "select a::varchar from (select * from (select column1 a from (values {values})) \
+                 resample (using a increment by {by})) as r order by r.a"
+            ),
+            "A::VARCHAR",
+            rows,
         );
     }
-    // A view is made, as of any query that can't run here, and says why when read.
-    table(
+    // The increment is of the column's type.
+    check(
         &s,
-        "create view v as select * from t resample (using a increment by 1)",
+        "select a from t resample (using a increment by 1.5) order by a",
+        "A",
+        &["0", "1", "2", "4", "5", "-"],
     );
-    let why = message(&s, "select * from v");
-    assert!(why.contains("RESAMPLE is not supported"), "{why}");
-    // The word alone is a name.
+}
+
+#[test]
+fn dates_and_timestamps_step_from_1970() {
+    let s = session(&[]);
+    for (values, by, rows) in [
+        (
+            "('2024-01-01'::date), ('2024-01-03'::date)",
+            "'1 day'",
+            &["2024-01-01", "2024-01-02", "2024-01-03"][..],
+        ),
+        (
+            // Weeks start on a Monday.
+            "('2024-01-03'::date), ('2024-01-16'::date)",
+            "'1 week'",
+            &[
+                "2024-01-01",
+                "2024-01-03",
+                "2024-01-08",
+                "2024-01-15",
+                "2024-01-16",
+            ],
+        ),
+        (
+            "('2025-11-15'::date), ('2026-05-02'::date)",
+            "'5 month'",
+            &["2025-11-01", "2025-11-15", "2026-04-01", "2026-05-02"],
+        ),
+        (
+            "('1969-12-31 23:50'::timestamp_ntz), ('1969-12-31 23:52'::timestamp_ntz)",
+            "'7 minute'",
+            &[
+                "1969-12-31 23:46:00.000",
+                "1969-12-31 23:50:00.000",
+                "1969-12-31 23:52:00.000",
+            ],
+        ),
+        (
+            // A fraction of a part is cut off.
+            "('2024-01-01 00:00:01'::timestamp_ntz), ('2024-01-01 00:00:03'::timestamp_ntz)",
+            "'2.7 second'",
+            &[
+                "2024-01-01 00:00:00.000",
+                "2024-01-01 00:00:01.000",
+                "2024-01-01 00:00:02.000",
+                "2024-01-01 00:00:03.000",
+            ],
+        ),
+    ] {
+        check(
+            &s,
+            &format!(
+                "select d::varchar d from (select column1 d from (values {values})) \
+                 resample (using d increment by interval {by}) order by d"
+            ),
+            "D",
+            rows,
+        );
+    }
+}
+
+#[test]
+fn an_interval_longer_than_the_calendar() {
+    let s = session(&[]);
+    check(
+        &s,
+        "select year(d) y from (select '1969-01-01'::date d) \
+         resample (using d increment by interval '1000000 year') order by d",
+        "Y",
+        &["-998030", "1969"],
+    );
+    errors(
+        &s,
+        &[(
+            "select * from (select '2024-01-01'::date d) \
+             resample (using d increment by interval '1000000000 day')",
+            "SNOWMOCK-0001",
+            "0A000",
+            "an INTERVAL part of a billion or more in RESAMPLE is not supported by snowmock yet",
+        )],
+    );
+}
+
+#[test]
+fn a_column_is_named_after_the_text_as_written() {
+    let s = session(&["create table t (a int)", "insert into t values (1)"]);
+    let (names, _) = table(
+        &s,
+        "select exists(select * from t resample (using a increment by 1))",
+    );
+    assert_eq!(
+        names,
+        "EXISTS(SELECT * FROM T RESAMPLE (USING A INCREMENT BY 1))"
+    );
+}
+
+#[test]
+fn partitions_are_filled_apart() {
+    let s = session(&[
+        "create table t (a int, k varchar(2), b int)",
+        "insert into t values (1,'p',1), (3,'p',1), (7,null,1), (9,null,1), (20,'q',1)",
+    ]);
+    check(
+        &s,
+        "select * from t resample (using a increment by 1 partition by k) order by a",
+        "A|K|B",
+        &[
+            "1 p 1", "2 p -", "3 p 1", "7 - 1", "8 - -", "9 - 1", "20 q 1",
+        ],
+    );
+    // An expression divides the rows, and an added row has no value for it.
+    check(
+        &s,
+        "select a, b from (select a, 1 b from t where a < 5) \
+         resample (using a increment by 1 partition by b + 1) order by a",
+        "A|B",
+        &["1 1", "2 -", "3 1"],
+    );
+    check(
+        &s,
+        "select a, b from (select a, 1 b from t where a < 5) \
+         resample (using a increment by 1 partition by (b)) order by a",
+        "A|B",
+        &["1 1", "2 1", "3 1"],
+    );
+    check(
+        &s,
+        "with w as (select a from t where a < 5), e as (select a from t where a < 0) \
+         select * from w resample (using a increment by 1) as r(n) \
+         union all select * from e resample (using a increment by 1) order by 1",
+        "N",
+        &["1", "2", "3"],
+    );
+}
+
+#[test]
+fn errors_are_snowflakes() {
+    let s = session(&[
+        "create table t (a int, d date, ts timestamp_ntz, v varchar(3), n number(10,2))",
+    ]);
+    let numeric = "RESAMPLE USING parameter only supports numeric, date, timestamp type.";
+    let interval = "RESAMPLE INCREMENT BY has to be interval type when USING parameter is date or \
+                    timestamp.";
+    let not_numeric =
+        "RESAMPLE INCREMENT BY has to be numeric type when USING parameter is numeric.";
+    let positive = "RESAMPLE INCREMENT BY has to be positive.";
+    let range = "RESAMPLE INCREMENT BY input out of representable range.";
+    // On no rows: they are errors of the statement.
+    let cases = [
+        ("v increment by 1", "009952", numeric),
+        ("ts increment by 1", "009953", interval),
+        ("a increment by interval '1 day'", "009954", not_numeric),
+        (
+            "ts increment by interval '1 day, 1 week'",
+            "009955",
+            "value cannot have WEEK mixed with Year to Month or Day to Second.",
+        ),
+        (
+            "ts increment by interval '1 week, 1 month'",
+            "009955",
+            "value cannot have MONTH mixed with Week or Day to Second.",
+        ),
+        (
+            "ts increment by interval '1 year, 1 day'",
+            "009955",
+            "value cannot have DAY mixed with Week or Year to Month.",
+        ),
+        (
+            "ts increment by interval '1 microsecond'",
+            "009956",
+            "value cannot support MICROSECOND.",
+        ),
+        (
+            "d increment by interval '1 week, 1 hour'",
+            "009957",
+            "interval cannot contain HOUR when USING parameter is date.",
+        ),
+        (
+            "d increment by interval '1'",
+            "009957",
+            "interval cannot contain SECOND when USING parameter is date.",
+        ),
+        (
+            "ts increment by interval '1 second, -1 second'",
+            "009958",
+            range,
+        ),
+        ("ts increment by interval '0.5 second'", "009958", range),
+        ("a increment by 0", "009959", positive),
+        ("a increment by -1", "009959", positive),
+        ("a increment by 0.4", "009959", positive),
+        ("n increment by 0.001", "009959", positive),
+    ];
+    for (clause, code, message) in cases {
+        let sql = format!("select * from t resample (using {clause})");
+        errors(&s, &[(&sql, code, "42601", message)]);
+    }
+}
+
+#[test]
+fn columns_and_text_are_checked() {
+    let s = session(&["create table t (a int, v varchar(3))"]);
+    for (sql, code, state, message) in [
+        (
+            "x.a increment by 1",
+            "000904",
+            "42000",
+            "invalid identifier 'X.A'",
+        ),
+        (
+            "nope increment by 1",
+            "000904",
+            "42000",
+            "invalid identifier 'NOPE'",
+        ),
+        (
+            "a increment by 1 partition by nope",
+            "000904",
+            "42000",
+            "invalid identifier 'NOPE'",
+        ),
+        (
+            "a increment by 1 partition by t.v",
+            "000904",
+            "42000",
+            "invalid identifier 'T.V'",
+        ),
+        ("a increment by +1", "001003", "42000", "unexpected '+'."),
+        (
+            "a increment by 1 partition by $1",
+            "SNOWMOCK-0001",
+            "0A000",
+            "$n in PARTITION BY of RESAMPLE is not supported by snowmock yet",
+        ),
+        ("a increment by '3'", "001003", "42000", "unexpected ''3''."),
+        ("a increment by 1 + 2", "001003", "42000", "unexpected '+'."),
+    ] {
+        let sql = format!("select * from t resample (using {sql})");
+        errors(&s, &[(&sql, code, state, message)]);
+    }
+    errors(
+        &s,
+        &[
+            (
+                "select * from t where a > 0 resample (using a increment by 1)",
+                "001003",
+                "42000",
+                "unexpected 'RESAMPLE'.",
+            ),
+            (
+                "select * from t where a in (1) resample (using a increment by 1)",
+                "001003",
+                "42000",
+                "unexpected 'RESAMPLE'.",
+            ),
+            (
+                "select * from (t) resample (using a increment by 1)",
+                "SNOWMOCK-0001",
+                "0A000",
+                "RESAMPLE behind these brackets is not supported by snowmock yet",
+            ),
+        ],
+    );
+    // Neither the source's name nor the alias before the clause reads it.
+    for (sql, name) in [
+        (
+            "select t.a from t resample (using a increment by 1)",
+            "'T.A'",
+        ),
+        (
+            "select x.a from t x resample (using a increment by 1)",
+            "'X.A'",
+        ),
+    ] {
+        let got = message(&s, sql);
+        assert!(got.ends_with(name), "{sql}: {got}");
+    }
+    errors(
+        &s,
+        &[
+            (
+                "select * from (select 1 a, 2 b, 3 b) resample (using a increment by 1)",
+                "002028",
+                "42601",
+                "ambiguous column name 'B'",
+            ),
+            (
+                "select * from (select 1 a union all select 100000000) \
+                 resample (using a increment by 1)",
+                "SNOWMOCK-0002",
+                "54000",
+                "a RESAMPLE that adds more than 1000000 rows at once",
+            ),
+            (
+                "select * from t resample (using a increment by 1 \
+                 metadata_columns is_generated())",
+                "SNOWMOCK-0001",
+                "0A000",
+                "METADATA_COLUMNS of RESAMPLE is not supported by snowmock yet",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_view_reads_it_and_the_word_alone_is_a_name() {
+    let s = session(&[
+        "create table t (a int)",
+        "insert into t values (1), (3)",
+        "create view v as select * from t resample (using a increment by 1)",
+    ]);
+    check(&s, "select * from v order by a", "A", &["1", "2", "3"]);
     for sql in [
         "select a from t resample order by a",
         "select a from (select a from t) as resample order by a",
     ] {
         check(&s, sql, "A", &["1", "3"]);
     }
+}
+
+#[test]
+fn the_columns_keep_their_types() {
+    let s = session(&[
+        "create table t (a int, n number(10,2), d date, ts timestamp_ntz(3), \
+         tz timestamp_tz, b boolean, c varchar(5), v variant, r array, \
+         x binary, f float, tm time)",
+        "insert into t select 1, 1.5, '2024-01-01', '2024-01-01', '2024-01-01 00:00:00 +0100'::timestamp_tz, true, \
+         'X', 1::variant, [1], to_binary('AB'), 2, '10:00' \
+         union all select 3, 3.5, '2024-01-03', '2024-01-03', null, null, null, null, null, \
+         null, null, null",
+    ]);
+    for (using, by, rows) in [
+        ("a", "1", 3),
+        ("n", "1", 5),
+        ("d", "interval '1 day'", 3),
+        ("ts", "interval '1 day'", 3),
+    ] {
+        let sql = format!("select * from t resample (using {using} increment by {by})");
+        let given: Vec<_> = types(&s, "select * from t")
+            .into_iter()
+            .map(|(ty, _)| (ty, true))
+            .collect();
+        assert_eq!(types(&s, &sql), given, "{sql}");
+        assert_eq!(table(&s, &sql).1.len(), rows, "{sql}");
+        // And through a table made of it, after a join, and filtered.
+        table(&s, &format!("create or replace table u as {sql}"));
+        table(
+            &s,
+            &format!("select * from ({sql}) x join u on x.a = u.a where x.c = 'X'"),
+        );
+    }
+    check(
+        &s,
+        "select count(*) c, count(b) b from (select * from t where a > 9) \
+         resample (using a increment by 1)",
+        "C|B",
+        &["0 0"],
+    );
+    check(
+        &s,
+        "select count(*) c from t, t resample (using a increment by 1) as y",
+        "C",
+        &["6"],
+    );
+    errors(
+        &s,
+        &[(
+            "select * from t resample (using f increment by 1)",
+            "SNOWMOCK-0001",
+            "0A000",
+            "RESAMPLE over a FLOAT column is not supported by snowmock yet",
+        )],
+    );
+    let ltz = "select * from (select '2024-01-01'::timestamp_ltz l) \
+               resample (using l increment by interval '1 day')";
+    errors(
+        &s,
+        &[(
+            ltz,
+            "SNOWMOCK-0001",
+            "0A000",
+            "RESAMPLE over a TIMESTAMP_LTZ or TIMESTAMP_TZ column is not supported by snowmock yet",
+        )],
+    );
 }

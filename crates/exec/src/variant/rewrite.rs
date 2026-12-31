@@ -66,7 +66,7 @@ use crate::{block_function, collecting, events, literal, mixed_bytes, sized};
 
 /// Engine functions that hand a value on as it is: the INSERT's wrapper of a
 /// cell, and the marks of a length, a scale or nullability on a conditional.
-const PASS: [&str; 8] = [
+const PASS: [&str; 10] = [
     CELL,
     "snowmock_width",
     "snowmock_nullable",
@@ -74,6 +74,8 @@ const PASS: [&str; 8] = [
     crate::decode::LET,
     crate::decode::SUBJECT,
     snowmock_sql::UNPIVOT,
+    crate::resample::VALUE,
+    crate::resample::KEEP,
     // These read the type alone.
     crate::type_of::NAME,
     crate::collation::NAME,

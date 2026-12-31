@@ -58,6 +58,14 @@
   crate: snowmock-sql
   internals_note: docs/internals/sample.md
 
+- id: sql.resample
+  kind: command
+  name: RESAMPLE
+  docs: https://docs.snowflake.com/en/sql-reference/constructs/resample
+  level: L2
+  crate: snowmock-sql
+  internals_note: docs/internals/resample.md
+
 - id: sql.drop_database
   kind: command
   docs: https://docs.snowflake.com/en/sql-reference/sql/drop-database

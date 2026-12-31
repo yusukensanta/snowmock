@@ -104,6 +104,18 @@ fn too_many() -> DataFusionError {
     )))
 }
 
+/// The amounts and parts of the text of an `INTERVAL` without a unit outside of it.
+pub(crate) fn parts(text: &str) -> Result<Vec<(f64, Part)>> {
+    let steps = Reader { text, at: 0 }.steps()?;
+    steps
+        .into_iter()
+        .map(|(amount, part)| match amount {
+            ScalarValue::Float64(Some(amount)) => Ok((amount, part)),
+            other => internal_err!("an amount of an INTERVAL that is {other}"),
+        })
+        .collect()
+}
+
 /// Reads the text of an `INTERVAL` without a unit outside of it.
 struct Reader<'a> {
     text: &'a str,

@@ -1464,6 +1464,7 @@ impl<'a> Rewriter<'a> {
     /// A `PIVOT` or `UNPIVOT` becomes a subquery over the columns of its source
     /// (`pivot.rs`, `unpivot.rs`).
     fn pivot(&mut self, factor: &mut TableFactor, prior: &mut Vec<Vec<Entry>>) -> SfResult<Source> {
+        let resample = crate::resample::is_resample(factor);
         let unpivot = matches!(factor, TableFactor::Unpivot { .. });
         let (TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. }) = factor else {
             return Err(SfError::internal("no PIVOT"));
@@ -1483,13 +1484,16 @@ impl<'a> Rewriter<'a> {
                     columns.extend(parts.into_iter().map(|part| part.column));
                 }
                 _ => {
-                    return Err(SfError::not_supported(
-                        "PIVOT over a source whose columns aren't known",
-                    ));
+                    let clause = if resample { "RESAMPLE" } else { "PIVOT" };
+                    return Err(SfError::not_supported(format!(
+                        "{clause} over a source whose columns aren't known"
+                    )));
                 }
             }
         }
-        let columns = if unpivot {
+        let columns = if resample {
+            crate::resample::rewrite(factor, &columns)?
+        } else if unpivot {
             crate::unpivot::rewrite(factor, &columns)?
         } else {
             crate::pivot::rewrite(factor, &columns)?
