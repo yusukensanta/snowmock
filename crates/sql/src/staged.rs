@@ -27,8 +27,8 @@ use sqlparser::tokenizer::Span;
 use crate::ctes::Ctes;
 use crate::names::{ObjName, canon};
 use crate::query::{
-    ColumnsOf, SqlQuery, column_ref, engine_tree, known_columns, names_of_both, number_repeats,
-    parts,
+    ColumnsOf, REPEAT, SqlQuery, column_ref, engine_tree, known_columns, names_of_both,
+    number_repeats, parts, repeat_name,
 };
 use crate::stage::MAX_FIELD;
 use crate::stage::source::{StagedSource, is_staged, staged_source};
@@ -445,6 +445,57 @@ struct Shown {
     /// A key of one side of an outer join, which `*` leaves out: only its
     /// source reads it.
     hidden: bool,
+}
+
+/// Added to the line of an identifier that a place wrote for the first of
+/// repeated columns: the check for ambiguous names passes it over. The mark is
+/// not in the name, so it can't be taken for one that someone wrote.
+const BY_PLACE: u64 = 1 << 63;
+
+/// Whether [`Resolver::column`] wrote `id` for a place among repeated columns.
+pub(crate) fn is_by_place(id: &Ident) -> bool {
+    id.span.start.line & BY_PLACE != 0
+}
+
+/// The identifier that reads `column` of `source` in place of one at `span`.
+fn read_by(source: &Source, mut span: Span, column: String, by_place: bool) -> Vec<Ident> {
+    if by_place {
+        span.start.line |= BY_PLACE;
+    }
+    let mut ids: Vec<Ident> = source.name.iter().cloned().collect();
+    ids.push(Ident::with_quote_and_span('"', span, column));
+    ids
+}
+
+/// The engine name that `$n`, written `name`, reads of a source with `names`,
+/// and whether it is the first of a name the source has more than once; `None`
+/// where a column has the name `$n`, or there is no `n`th one. Where a name is
+/// repeated, the place says which column is meant, so the reference is not
+/// ambiguous (recorded 2026-12-30, #743): a repeat is read by its engine name,
+/// and the first one by its own name, marked [`BY_PLACE`].
+fn nth_of(names: &[String], n: usize, name: &String) -> Option<(String, bool)> {
+    if names.contains(name) {
+        return None;
+    }
+    let nth = names.get(n.checked_sub(1)?)?;
+    let shown = unnumbered(nth);
+    let same = |name: &&String| unnumbered(name) == shown;
+    if names.iter().filter(same).count() < 2 {
+        return Some((nth.clone(), false));
+    }
+    Some(match names.iter().take(n).filter(same).count() {
+        1 => (nth.clone(), true),
+        count => (repeat_name(shown.to_string(), count), false),
+    })
+}
+
+/// `name` without the number of a repeat ([`repeat_name`]). Unlike
+/// [`column_name`] it keeps a control character that someone wrote.
+fn unnumbered(name: &str) -> &str {
+    match name.rsplit_once(REPEAT) {
+        Some((base, count)) if count.parse::<usize>().is_ok() => base,
+        _ => name,
+    }
 }
 
 /// The columns that `$n` counts over the joins of `tables`, whose sources are
@@ -1318,7 +1369,7 @@ impl Resolver<'_> {
                 }
             };
             self.check_reachable(at, source, &written())?;
-            let column = match &source.columns {
+            let (column, by_place) = match &source.columns {
                 Columns::Staged(_) if field.is_some_and(|n| n > MAX_FIELD) => {
                     return Err(no_such_field(field, &name.value, &written(), start));
                 }
@@ -1331,17 +1382,16 @@ impl Resolver<'_> {
                     read.metadata
                         .extend(METADATA.iter().filter(|m| **m == name.value));
                     // `$01` is `$1`, unless a source has a column of that name.
-                    field.map_or_else(|| name.value.clone(), |n| format!("${n}"))
+                    let written = field.map_or_else(|| name.value.clone(), |n| format!("${n}"));
+                    (written, false)
                 }
-                Columns::Known(names) => match field.and_then(|n| names.get(n.checked_sub(1)?)) {
-                    Some(nth) if !names.contains(&name.value) => nth.clone(),
-                    _ => return Ok(None),
+                Columns::Known(names) => match field.and_then(|n| nth_of(names, n, &name.value)) {
+                    Some(nth) => nth,
+                    None => return Ok(None),
                 },
                 Columns::Unknown => return Ok(None),
             };
-            let mut ids: Vec<Ident> = source.name.iter().cloned().collect();
-            ids.push(Ident::with_quote_and_span('"', name.span, column));
-            return Ok(Some(ids));
+            return Ok(Some(read_by(source, name.span, column, by_place)));
         }
         // The `ORDER BY` of a set operation has no sources.
         if lacking || any && field.is_some() {
