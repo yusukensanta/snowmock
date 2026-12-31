@@ -109,6 +109,7 @@ mod stored;
 mod stream;
 pub use stream::unsupported_target as unsupported_stream_target;
 mod table_query;
+mod tag_words;
 mod task;
 mod transaction;
 mod types;
