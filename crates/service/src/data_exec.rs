@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 
 use snowmock_catalog::show;
 use snowmock_catalog::{
-    CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, History, LoadedFile, PartitionMeta,
-    Partitions, Table, already_exists, model::does_not_exist, sequence, typed,
+    Added, CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, History, LoadedFile,
+    PartitionMeta, Partitions, Table, already_exists, model::does_not_exist, sequence, typed,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -1622,7 +1622,7 @@ impl CatalogExec<'_> {
         Ok((now.unwrap_or(found), held))
     }
 
-    /// Writes `parts` in place of the partitions with the paths `read`, and
+    /// Writes `parts`, of which `added` hold new rows only, in place of the partitions with the paths `read`, and
     /// with `history` what that does to the load history, in one step; false
     /// when the table has others by now, and nothing is written. On the `last`
     /// attempt rows that were added meanwhile don't count: they stay, behind
@@ -1632,12 +1632,16 @@ impl CatalogExec<'_> {
         &self,
         name: (&str, &str, &str),
         read: Option<&[String]>,
-        mut parts: Vec<PartitionMeta>,
+        (mut parts, added): (Vec<PartitionMeta>, Added),
         last: bool,
         history: History,
     ) -> SfResult<bool> {
         let write = |expected, parts| {
-            let partitions = Partitions::Replace { expected, parts };
+            let partitions = Partitions::Replace {
+                expected,
+                parts,
+                added,
+            };
             self.store.write_table(name, partitions, history)
         };
         let Some(read) = read.filter(|_| last) else {
@@ -1826,6 +1830,7 @@ impl CatalogExec<'_> {
         }
         let inserted = self.engine_insert(input, positions, (&sql, typed.as_deref()), tables)?;
         let parts = self.catalog_partitions(inserted.partitions);
+        let added = Added::all(&parts);
         let written = self.if_still_there(target, |name| {
             match how {
                 Rows::Replace => {
@@ -1835,7 +1840,7 @@ impl CatalogExec<'_> {
                     // names its files is emptied below.
                     let last = last && self.store.loads(name)?.is_empty();
                     let empty = History::Replace(Vec::new());
-                    if !self.replace_read(name, read, parts, last, empty)? {
+                    if !self.replace_read(name, read, (parts, added), last, empty)? {
                         return Ok(false);
                     }
                 }
@@ -1848,8 +1853,8 @@ impl CatalogExec<'_> {
                     }
                     self.keep_numbers();
                     let history = History::Add(loads.clone());
-                    self.store
-                        .write_table(name, Partitions::Append(parts), history)?;
+                    let partitions = Partitions::Append { parts, added };
+                    self.store.write_table(name, partitions, history)?;
                 }
             }
             self.store.touch_table(name, self.now)?;
@@ -1996,6 +2001,7 @@ impl CatalogExec<'_> {
             let none = Partitions::Replace {
                 expected: None,
                 parts: Vec::new(),
+                added: Added::none(),
             };
             self.store
                 .write_table(name, none, History::Replace(Vec::new()))?;

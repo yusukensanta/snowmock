@@ -1,6 +1,6 @@
 # ADR 0020: An append-only stream reads a log of the rows that were added
 
-Status: proposed (2026-12-31)
+Status: accepted (2026-12-31)
 
 ## Context
 

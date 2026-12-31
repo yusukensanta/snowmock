@@ -7,13 +7,18 @@
 
 use snowmock_core::Timestamp;
 
-use crate::PartitionMeta;
+use crate::{Added, PartitionMeta};
 
 /// What a change of a table's partitions does with them.
 #[derive(Debug)]
 pub enum Partitions<'a> {
     /// Appends these.
-    Append(Vec<PartitionMeta>),
+    Append {
+        /// The partitions.
+        parts: Vec<PartitionMeta>,
+        /// Those of them with new rows only.
+        added: Added,
+    },
     /// Puts `parts` in the place of all of them. With `expected`, only when
     /// the table has exactly these paths in this order.
     Replace {
@@ -21,6 +26,8 @@ pub enum Partitions<'a> {
         expected: Option<&'a [String]>,
         /// The partitions that the table has then.
         parts: Vec<PartitionMeta>,
+        /// Those of them with new rows only.
+        added: Added,
     },
 }
 

@@ -1445,6 +1445,7 @@ impl CatalogExec<'_> {
         }
         if ty.name == "STREAM" && created != Created::AlreadyExisted {
             self.track_changes(&key)?;
+            self.start_stream(&key)?;
         }
         let shown = key.name;
         let kind = if ty.name == "STAGE" {
@@ -2339,6 +2340,7 @@ impl CatalogExec<'_> {
         &self,
         table: &Table,
         partitions: &[PartitionMeta],
+        logged: &[PartitionMeta],
         column: &mut ColumnDef,
     ) -> SfResult<()> {
         if table.columns.iter().any(|c| c.name == column.name) {
@@ -2390,7 +2392,8 @@ impl CatalogExec<'_> {
             ));
         }
         // A fresh id, also unused by any partition: a dropped
-        // column's data must not show through this one.
+        // column's data must not show through this one, nor in a stream that
+        // still has rows from before.
         column.id = table
             .columns
             .iter()
@@ -2398,6 +2401,7 @@ impl CatalogExec<'_> {
             .chain(
                 partitions
                     .iter()
+                    .chain(logged)
                     .flat_map(|p| p.columns.iter().map(|c| c.id)),
             )
             .max()
@@ -2476,6 +2480,7 @@ impl CatalogExec<'_> {
         };
         constraint::drop_dead(self.store, &mut table)?;
         let partitions = self.store.partitions((&d, &s, &t))?;
+        let logged = self.store.logged_partitions((&d, &s, &t))?;
         // A constraint's old name and its new one.
         let mut renamed: Option<(String, String)> = None;
         // A column's old name and its new one.
@@ -2499,7 +2504,7 @@ impl CatalogExec<'_> {
                     if table.columns.iter().any(|c| c.name == column.name) && if_not_exists {
                         continue;
                     }
-                    self.check_added(&table, &partitions, &mut column)?;
+                    self.check_added(&table, &partitions, &logged, &mut column)?;
                     table.columns.push(column);
                     for key in keys {
                         self.add_constraint(&mut table, key)?;

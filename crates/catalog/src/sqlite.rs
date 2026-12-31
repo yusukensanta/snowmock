@@ -18,6 +18,9 @@ use crate::model::{
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::{ColumnStats, PartitionMeta};
 use crate::store::{DroppedVersion, MetadataStore, TextChange};
+use crate::stream_log::{Added, StreamRows};
+
+mod streams;
 
 const SCHEMA_SQL: &str = "
 PRAGMA foreign_keys = ON;
@@ -520,6 +523,17 @@ impl SqliteStore {
         self.conn()?.execute_batch(sql).map_err(|e| sql_err(&e))
     }
 
+    /// Whether the log of the streams (ADR 0020) has neither an entry nor a
+    /// source.
+    ///
+    /// # Errors
+    /// When SQLite refuses.
+    #[cfg(feature = "test-util")]
+    pub fn log_is_empty(&self) -> SfResult<bool> {
+        let any = "SELECT 1 FROM stream_rows UNION ALL SELECT 1 FROM stream_sources";
+        exists(&*self.conn()?, any, &[]).map(|found| !found)
+    }
+
     /// Leaves no object with properties that can be read.
     ///
     /// # Errors
@@ -534,6 +548,8 @@ impl SqliteStore {
     fn init(conn: Connection) -> SfResult<Self> {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(DROPPED_SQL).map_err(|e| sql_err(&e))?;
+        conn.execute_batch(streams::STREAMS_SQL)
+            .map_err(|e| sql_err(&e))?;
         create_twin_tables(&conn)?;
         // A file of an older version.
         for table in ["databases", "schemas"] {
@@ -563,6 +579,10 @@ impl SqliteStore {
             }
         }
         warn_of_unknown_grantees(&conn)?;
+        // What a server that was stopped left open.
+        let tx = Transaction::begin(&conn).map_err(|e| sql_err(&e))?;
+        streams::settle(&tx, None, &[])?;
+        tx.commit().map_err(|e| sql_err(&e))?;
         Ok(Self {
             conn: Mutex::new(conn),
             owner: Mutex::new(None),
@@ -1222,6 +1242,7 @@ fn drop_live(tx: &Transaction<'_>, key: &ObjectKey, at: Timestamp) -> SfResult<b
         [id, at.as_micros()],
     )
     .map_err(|e| sql_err(&e))?;
+    streams::end(tx, id)?;
     let kept = change_grants(tx, |g| grant::set_aside(g, key))?;
     write_grants(tx, &kept, Some(Kept::Object(id)))?;
     grantee_changed(tx, key, None)?;
@@ -1283,6 +1304,7 @@ fn set_aside_table(tx: &Transaction<'_>, name: [&str; 3], at: Timestamp) -> SfRe
             .map_err(|e| sql_err(&e))?;
         }
         write_grants(tx, &kept, Some(Kept::Table(id)))?;
+        streams::set_aside(tx, (database, schema, table), id)?;
     }
     tx.execute(&format!("DELETE FROM tables WHERE {place}"), name)
         .map_err(|e| sql_err(&e))?;
@@ -1579,16 +1601,18 @@ fn amend_hidden(
         loads: read_loads(tx, &format!("FROM loads WHERE {of}"), at)?,
     };
     amend(&mut version);
+    let count = streams::Count::of(tx, (&database, &schema, &name))?;
     tx.execute(
         &format!("UPDATE tables SET columns = ?4 WHERE {place}"),
         params![database, schema, name, columns_json(&version.table)?],
     )
     .map_err(|e| sql_err(&e))?;
+    count.put_back(tx)?;
     for table in ["partitions", "loads"] {
         tx.execute(&format!("DELETE FROM {table} WHERE {of}"), at)
             .map_err(|e| sql_err(&e))?;
     }
-    insert_partitions(tx, (&database, &schema, &name), version.partitions)?;
+    insert_partitions(tx, (&database, &schema, &name), &version.partitions)?;
     insert_loads(tx, (&database, &schema, &name), version.loads)?;
     Ok(true)
 }
@@ -2042,6 +2066,7 @@ impl MetadataStore for SqliteStore {
         change_grants(&tx, |g| {
             grant::restored(g, &grant::table_key(database, schema, name), kept);
         })?;
+        streams::restore(&tx, (database, schema, name), id)?;
         tx.execute("DELETE FROM dropped_tables WHERE id = ?1", [id])
             .map_err(|e| sql_err(&e))?;
         tx.commit().map_err(|e| sql_err(&e))
@@ -2109,11 +2134,14 @@ impl MetadataStore for SqliteStore {
                     }
                 }
                 if changed {
+                    let name = (&*table.database, &*table.schema, &*table.name);
+                    let count = streams::Count::of(&tx, name)?;
                     tx.execute(
                         &format!("UPDATE {from} SET columns = ?1 WHERE rowid = ?2"),
                         params![columns_json(&table)?, row],
                     )
                     .map_err(|e| sql_err(&e))?;
+                    count.put_back(&tx)?;
                 }
             }
         }
@@ -2194,6 +2222,7 @@ impl MetadataStore for SqliteStore {
                 return Err(already_exists(&table.name));
             }
         }
+        let count = streams::Count::of(&tx, old)?;
         // UPDATE (not delete + insert) so the partitions' foreign key follows
         // the table instead of cascading a delete.
         tx.execute(
@@ -2220,6 +2249,7 @@ impl MetadataStore for SqliteStore {
             ],
         )
         .map_err(|e| sql_err(&e))?;
+        count.put_back(&tx)?;
         if renamed {
             change_grants(&tx, |g| {
                 let new = grant::table_key(&table.database, &table.schema, &table.name);
@@ -2316,9 +2346,19 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
         check_parent(&tx, &object.key)?;
-        if live_object(&tx, old)?.is_none() {
+        let row: Option<i64> = tx
+            .query_row(
+                &format!("SELECT id FROM objects WHERE {OBJECT_KEY_MATCH} AND dropped_on IS NULL"),
+                key_params(old).as_slice(),
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?;
+        let Some(row) = row else {
             return Err(does_not_exist("Object", &old.qualified()));
-        }
+        };
+        // A stream's offset goes with the row, which is written anew.
+        let offset = streams::Kept::of(&tx, row)?;
         if &object.key != old && live_object(&tx, &object.key)?.is_some() {
             return Err(already_exists(&object.key.qualified()));
         }
@@ -2328,6 +2368,7 @@ impl MetadataStore for SqliteStore {
         )
         .map_err(|e| sql_err(&e))?;
         insert_object(&tx, &object)?;
+        offset.give_to(&tx, tx.last_insert_rowid())?;
         if &object.key != old {
             change_grants(&tx, |g| grant::renamed(g, old, &object.key))?;
             grantee_changed(&tx, old, Some(&object.key))?;
@@ -2335,11 +2376,17 @@ impl MetadataStore for SqliteStore {
         tx.commit().map_err(|e| sql_err(&e))
     }
 
-    fn add_partitions(&self, table: (&str, &str, &str), parts: Vec<PartitionMeta>) -> SfResult<()> {
+    fn add_partitions(
+        &self,
+        table: (&str, &str, &str),
+        parts: Vec<PartitionMeta>,
+        added: Added,
+    ) -> SfResult<()> {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
-        insert_partitions(&tx, table, parts)?;
+        insert_partitions(&tx, table, &parts)?;
+        streams::log(&tx, table, &parts, &added)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -2348,13 +2395,15 @@ impl MetadataStore for SqliteStore {
         table: (&str, &str, &str),
         expected: Option<&[String]>,
         parts: Vec<PartitionMeta>,
+        added: Added,
     ) -> SfResult<bool> {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
-        if !swap_partitions(&tx, table, expected, parts)? {
+        if !swap_partitions(&tx, table, expected, &parts)? {
             return Ok(false);
         }
+        streams::log(&tx, table, &parts, &added)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(true)
     }
@@ -2370,11 +2419,19 @@ impl MetadataStore for SqliteStore {
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
         match partitions {
-            Partitions::Append(parts) => insert_partitions(&tx, table, parts)?,
-            Partitions::Replace { expected, parts } => {
-                if !swap_partitions(&tx, table, expected, parts)? {
+            Partitions::Append { parts, added } => {
+                insert_partitions(&tx, table, &parts)?;
+                streams::log(&tx, table, &parts, &added)?;
+            }
+            Partitions::Replace {
+                expected,
+                parts,
+                added,
+            } => {
+                if !swap_partitions(&tx, table, expected, &parts)? {
                     return Ok(false);
                 }
+                streams::log(&tx, table, &parts, &added)?;
             }
         }
         let files = match history {
@@ -2396,6 +2453,34 @@ impl MetadataStore for SqliteStore {
             "FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
             params![db, sc, name],
         )
+    }
+
+    fn start_stream(
+        &self,
+        stream: &ObjectKey,
+        table: (&str, &str, &str),
+        at: Timestamp,
+    ) -> SfResult<()> {
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
+        require_table(&tx, table)?;
+        streams::start(&tx, stream_name(stream), table, at)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn stream_rows(&self, stream: &ObjectKey) -> SfResult<StreamRows> {
+        streams::rows(&*self.conn()?, stream_name(stream))
+    }
+
+    fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
+        streams::logged(&*self.conn()?, table)
+    }
+
+    fn settle_added(&self, mark: i64, undone: &[String]) -> SfResult<()> {
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
+        streams::settle(&tx, Some(mark), undone)?;
+        tx.commit().map_err(|e| sql_err(&e))
     }
 
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
@@ -2507,7 +2592,7 @@ fn swap_partitions(
     tx: &Transaction<'_>,
     table: (&str, &str, &str),
     expected: Option<&[String]>,
-    parts: Vec<PartitionMeta>,
+    parts: &[PartitionMeta],
 ) -> SfResult<bool> {
     let (db, sc, name) = table;
     if let Some(expected) = expected {
@@ -2573,9 +2658,10 @@ fn insert_loads(
 fn insert_partitions(
     tx: &Transaction<'_>,
     table: (&str, &str, &str),
-    parts: Vec<PartitionMeta>,
+    parts: &[PartitionMeta],
 ) -> SfResult<()> {
     let (db, sc, name) = table;
+    let count = streams::Count::of(tx, table)?;
     for p in parts {
         let columns =
             serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
@@ -2595,7 +2681,16 @@ fn insert_partitions(
         )
         .map_err(|e| sql_err(&e))?;
     }
-    Ok(())
+    count.put_back(tx)
+}
+
+/// The database, the schema and the name of a stream.
+fn stream_name(key: &ObjectKey) -> [&str; 3] {
+    [
+        key.database.as_deref().unwrap_or_default(),
+        key.schema.as_deref().unwrap_or_default(),
+        &key.name,
+    ]
 }
 
 #[cfg(test)]

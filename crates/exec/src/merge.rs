@@ -74,6 +74,9 @@ pub struct Merged {
     /// The partitions of the table's new version, for the catalog. Empty
     /// when no row changed (the version stays) and when no row is left.
     pub partitions: Vec<PartitionInfo>,
+    /// How many of [`Self::partitions`], counted from the last, hold the new
+    /// rows and nothing else.
+    pub of_new_rows: usize,
     /// Partitions the source query considered and read.
     pub scan: ScanStats,
 }
@@ -187,7 +190,16 @@ impl Engine {
                     )));
                 }
                 if let Some(batch) = batch {
-                    merged.partitions = storage.write_as(&batch, &crate::wide_files::Form).await?;
+                    // The new rows come last. They get partitions of their own,
+                    // which the log of a stream takes (ADR 0020).
+                    let new = usize::try_from(merged.inserted).unwrap_or(usize::MAX);
+                    let old = batch.num_rows().saturating_sub(new);
+                    let new = batch.slice(old, batch.num_rows() - old);
+                    let form = &crate::wide_files::Form;
+                    merged.partitions = storage.write_as(&batch.slice(0, old), form).await?;
+                    let added = storage.write_as(&new, form).await?;
+                    merged.of_new_rows = added.len();
+                    merged.partitions.extend(added);
                 }
                 merged.scan = counter.stats();
                 Ok(merged)
@@ -296,6 +308,7 @@ fn merged(
         multi_joined: 0,
         target_rows: u64::try_from(targets.len()).unwrap_or(u64::MAX),
         partitions: Vec::new(),
+        of_new_rows: 0,
         scan: ScanStats::default(),
     };
     // The rows of the next version, and for each clause the joined rows it writes.
