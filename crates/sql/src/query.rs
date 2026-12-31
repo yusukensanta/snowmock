@@ -2750,13 +2750,15 @@ impl VisitorMut for AliasItself<'_> {
 /// Wraps each column of a recursive CTE's anchor (the left side of its
 /// `UNION`) in `snowmock_widen`, which types a number as `NUMBER(38,s)`, as
 /// Snowflake types the CTE's column. A column that every step only copies keeps
-/// the anchor's type (recorded 2026-12-27, #231). The columns are aliased first,
-/// so their names are those of the expressions as written.
+/// the anchor's type (recorded 2026-12-27, #231), and so does one that every step
+/// writes as a number or a `NULL` ([`crate::recursive_literals`]). The columns are
+/// aliased first, so their names are those of the expressions as written.
 fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: &OnDemand) {
     let SetExpr::SetOperation { left, right, .. } = body else {
         return;
     };
     alias_projection(left, source);
+    alias_projection(right, source);
     let columns: Vec<String> = if cte.columns.is_empty() {
         output_names(left)
     } else {
@@ -2768,6 +2770,11 @@ fn widen_anchor(body: &mut SetExpr, cte: &TableAlias, source: &OnDemand) {
     copies(right, true, &cte.name, &columns, &mut copied, &mut steps);
     if steps == 0 {
         copied.clear();
+    }
+    let kept = crate::recursive_literals::settle(left, right, columns.len());
+    copied.resize(columns.len(), false);
+    for (copied, kept) in copied.iter_mut().zip(kept) {
+        *copied |= kept;
     }
     widen_selects(left, &copied);
 }

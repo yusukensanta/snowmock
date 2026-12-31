@@ -82,6 +82,7 @@ mod positions;
 mod print;
 mod prior_brackets;
 mod qualify;
+mod recursive_literals;
 pub use qualify::name_window_in_qualify;
 mod query;
 mod recursion_types;

@@ -364,6 +364,7 @@ recorded! {
     greatest_digits
     nullif_numbers
     literal_columns
+    recursive_literals
     try_cast_temporal
     conditional_lengths
     timestamp_tz_columns

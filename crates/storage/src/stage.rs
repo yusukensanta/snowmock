@@ -23,6 +23,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::basic::{ConvertedType, LogicalType, Repetition, TimeUnit};
@@ -625,7 +626,41 @@ pub fn is_plain_uuid(field: &Field) -> bool {
     field.metadata().contains_key(PLAIN_UUID)
 }
 
-/// `schema`, that of the file of `builder`, with a mark on each field that [`is_plain_uuid`].
+/// In the metadata of a field that the file has as Parquet's `ENUM`, which the reader
+/// gives as bytes.
+const PARQUET_ENUM: &str = "snowmock_parquet_enum";
+
+/// `batches` of [`read_parquet`] with each `ENUM` column as text. How the vectorized scanner
+/// of Snowflake reads one isn't recorded, so it stays text there (#1587). One that is no
+/// UTF-8 stays bytes.
+#[must_use]
+pub fn enums_as_text(batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+    batches.into_iter().map(with_enum_text).collect()
+}
+
+fn with_enum_text(batch: RecordBatch) -> RecordBatch {
+    let schema = batch.schema();
+    let mut fields = schema.fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    for (field, column) in fields.iter_mut().zip(&mut columns) {
+        if !field.metadata().contains_key(PARQUET_ENUM) {
+            continue;
+        }
+        let options = CastOptions {
+            safe: false,
+            ..CastOptions::default()
+        };
+        if let Ok(text) = cast_with_options(column, &DataType::Utf8, &options) {
+            *field = Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8));
+            *column = text;
+        }
+    }
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns).unwrap_or(batch)
+}
+
+/// `schema`, that of the file of `builder`, with a mark on each field that [`is_plain_uuid`]
+/// or is an `ENUM`.
 /// One in a list, a struct or a map gets none: how Snowflake reads that isn't recorded.
 fn marked(schema: &Schema, builder: &ParquetRecordBatchReaderBuilder<bytes::Bytes>) -> SchemaRef {
     let written = builder.parquet_schema().root_schema().get_fields();
@@ -634,11 +669,17 @@ fn marked(schema: &Schema, builder: &ParquetRecordBatchReaderBuilder<bytes::Byte
         let plain = *field.data_type() == DataType::FixedSizeBinary(16)
             && info.logical_type_ref().is_none()
             && info.converted_type() == ConvertedType::NONE;
-        if !plain {
-            return field.clone();
-        }
+        let an_enum = written.is_primitive()
+            && info.repetition() != Repetition::REPEATED
+            && (info.logical_type_ref() == Some(&LogicalType::Enum)
+                || info.converted_type() == ConvertedType::ENUM);
+        let mark = match (plain, an_enum) {
+            (true, _) => PLAIN_UUID,
+            (_, true) => PARQUET_ENUM,
+            _ => return field.clone(),
+        };
         let mut metadata = field.metadata().clone();
-        metadata.insert(PLAIN_UUID.to_string(), String::new());
+        metadata.insert(mark.to_string(), String::new());
         Arc::new(field.as_ref().clone().with_metadata(metadata))
     });
     let fields = fields.collect::<Vec<_>>();
@@ -767,6 +808,37 @@ mod tests {
         }
         let (read, _) = read_parquet_values(bytes, u64::MAX).unwrap();
         assert_eq!(plain(&read[0]), want);
+    }
+
+    /// How the vectorized scanner reads an `ENUM` isn't recorded: it stays text (#1587).
+    #[test]
+    fn an_enum_stays_text() {
+        use parquet::data_type::ByteArray;
+        use parquet::file::writer::SerializedFileWriter;
+        let message = "message m { optional binary e (ENUM); optional binary free; }";
+        let schema = parquet::schema::parser::parse_message_type(message).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut bytes, Arc::new(schema), Arc::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        while let Some(mut column) = group.next_column().unwrap() {
+            let parquet::column::writer::ColumnWriter::ByteArrayColumnWriter(w) = column.untyped()
+            else {
+                unreachable!()
+            };
+            w.write_batch(&[ByteArray::from("RED")], Some(&[1]), None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let read = enums_as_text(read_parquet(bytes, true, u64::MAX).unwrap());
+        let types: Vec<_> = read[0]
+            .columns()
+            .iter()
+            .map(|c| c.data_type().clone())
+            .collect();
+        assert_eq!(types, [DataType::Utf8, DataType::Binary]);
     }
 
     #[test]

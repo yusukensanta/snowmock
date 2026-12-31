@@ -41,7 +41,7 @@ use snowmock_sql::{
     Compiled, Given, Named, ObjName, ObjectAlter, TableChange, resolve_identifiers,
 };
 use snowmock_storage::stage::{StageStore, StagedFile};
-use snowmock_storage::stage::{parquet_schema, read_parquet, read_parquet_values};
+use snowmock_storage::stage::{enums_as_text, parquet_schema, read_parquet, read_parquet_values};
 
 pub(crate) use self::describe::{describe_stage, options as kept_options, show_stages};
 pub(crate) use self::external::check_stage_change;
@@ -1209,8 +1209,12 @@ fn parquet_rows(
     texts: &dyn Fn(usize) -> bool,
 ) -> SfResult<u64> {
     let names = into.columns;
-    let batches = read_parquet(bytes.clone(), logical_types, into.limit)
+    let mut batches = read_parquet(bytes.clone(), logical_types, into.limit)
         .map_err(|why| unread(file, into.limit, why))?;
+    // Only the vectorized scanner reads nothing nested.
+    if !nested.nested {
+        batches = enums_as_text(batches);
+    }
     // Whether the target column at `index` takes the file's column `n`.
     let takes = |index: usize, n: &str| match plan {
         Plan::Items(sources) => matches!(&sources[index], Source::Element(e) if e == n),
