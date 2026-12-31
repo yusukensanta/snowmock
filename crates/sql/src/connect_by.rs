@@ -571,6 +571,12 @@ const FUNCTIONS: &[&str] = &[
     "CONCAT",
     "CONCAT_WS",
     "CONTAINS",
+    "CURRENT_ACCOUNT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "CURRENT_WAREHOUSE",
     "DAY",
     "DAYOFWEEK",
     "DECODE",
@@ -581,6 +587,7 @@ const FUNCTIONS: &[&str] = &[
     "EQUAL_NULL",
     "EXP",
     "FLOOR",
+    "GETDATE",
     "GREATEST",
     "HEX_ENCODE",
     "IFF",
@@ -592,6 +599,8 @@ const FUNCTIONS: &[&str] = &[
     "LEN",
     "LENGTH",
     "LN",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
     "LOG",
     "LOWER",
     "LPAD",
@@ -630,6 +639,8 @@ const FUNCTIONS: &[&str] = &[
     "STRTOK",
     "SUBSTR",
     "SUBSTRING",
+    "SYSDATE",
+    "SYSTIMESTAMP",
     "TO_CHAR",
     "TO_DATE",
     "TO_DECIMAL",
@@ -651,6 +662,39 @@ const FUNCTIONS: &[&str] = &[
     "ZEROIFNULL",
 ];
 
+/// Whether `args` suit `name` if that is a function of the time or the user.
+fn context_arguments(name: &ObjectNamePart, args: &FunctionArguments) -> bool {
+    let name = name.as_ident().map(canonical).unwrap_or_default();
+    let precise = matches!(
+        name.as_str(),
+        "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
+    );
+    let context = precise
+        || matches!(
+            name.as_str(),
+            "CURRENT_ACCOUNT"
+                | "CURRENT_DATE"
+                | "CURRENT_USER"
+                | "CURRENT_WAREHOUSE"
+                | "GETDATE"
+                | "SYSDATE"
+                | "SYSTIMESTAMP"
+        );
+    let FunctionArguments::List(list) = args else {
+        return true;
+    };
+    !context
+        || match list.args.as_slice() {
+            [] => true,
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))] => {
+                precise
+                    && matches!(&value.value, Value::Number(n, _)
+                        if n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+            }
+            _ => false,
+        }
+}
+
 /// The values of a plain call of one of [`FUNCTIONS`].
 fn arguments(function: &mut Function) -> Option<Vec<&mut Expr>> {
     let [name] = function.name.0.as_slice() else {
@@ -667,8 +711,16 @@ fn arguments(function: &mut Function) -> Option<Vec<&mut Expr>> {
     {
         return None;
     }
-    let FunctionArguments::List(list) = &mut function.args else {
+    // The engine drops the arguments of a time function, which Snowflake
+    // refuses, so only a precision is taken.
+    if !context_arguments(name, &function.args) {
         return None;
+    }
+    let list = match &mut function.args {
+        FunctionArguments::List(list) => list,
+        // `CURRENT_TIMESTAMP` and its like without brackets.
+        FunctionArguments::None => return Some(Vec::new()),
+        FunctionArguments::Subquery(_) => return None,
     };
     if !list.clauses.is_empty() || list.duplicate_treatment.is_some() {
         return None;
@@ -711,6 +763,8 @@ impl<'a> Qualify<'a> {
     fn expr(&mut self, expr: &mut Expr) -> SfResult<()> {
         let other = || unsupported("with this condition");
         match expr {
+            // One value for the whole statement.
+            Expr::Identifier(id) if is_context(id) => {}
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 let column = own_column(expr, self.table).ok_or_else(other)?;
                 *expr = Expr::CompoundIdentifier(vec![quoted(self.table), column]);
@@ -829,6 +883,9 @@ fn child_column(expr: &Expr, table: &str) -> Option<Ident> {
         type Break = Option<Ident>;
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Option<Ident>> {
+            if matches!(expr, Expr::Identifier(id) if is_context(id)) {
+                return ControlFlow::Continue(());
+            }
             match own_column(expr, self.0) {
                 Some(column) => ControlFlow::Break(Some(column)),
                 None => ControlFlow::Continue(()),
@@ -1591,6 +1648,11 @@ fn slice_part(function: &Function) -> Option<&Expr> {
         }
         _ => None,
     }
+}
+
+/// A time or the user, written without brackets.
+fn is_context(id: &Ident) -> bool {
+    id.quote_style.is_none() && (is_niladic(id) || canonical(id).starts_with("LOCALTIME"))
 }
 
 /// `CURRENT_USER` and its like, which parse as names and are no columns.
