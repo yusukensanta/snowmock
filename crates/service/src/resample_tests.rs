@@ -424,17 +424,6 @@ fn the_columns_keep_their_types() {
              snowmock yet",
         )],
     );
-    let ltz = "select * from (select '2024-01-01'::timestamp_ltz l) \
-               resample (using l increment by interval '1 day')";
-    errors(
-        &s,
-        &[(
-            ltz,
-            "SNOWMOCK-0001",
-            "0A000",
-            "RESAMPLE over a TIMESTAMP_LTZ or TIMESTAMP_TZ column is not supported by snowmock yet",
-        )],
-    );
 }
 
 #[test]
@@ -787,4 +776,436 @@ fn a_direct_call_with_any_value_ends() {
             "past 2^53 steps is not supported by snowmock yet",
         )],
     );
+}
+
+/// The type, the values, the increment and the rows of
+/// [`timestamps_with_a_zone_step_as_snowflakes_do`].
+type Zoned = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// Recorded with the session in `America/Los_Angeles`.
+const ZONED: &[Zoned] = &[
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-11-03 00:00:00 -0700'), ('2024-11-03 03:00:00 -0800')",
+        "1 hour",
+        &[
+            "11-03 00:00 -0700",
+            "11-03 01:00 -0700+",
+            "11-03 01:00 -0800+",
+            "11-03 02:00 -0800+",
+            "11-03 03:00 -0800",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-03-10 00:00:00 -0800'), ('2024-03-10 04:00:00 -0700')",
+        "1 hour",
+        &[
+            "03-10 00:00 -0800",
+            "03-10 01:00 -0800+",
+            "03-10 03:00 -0700+",
+            "03-10 04:00 -0700",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-11-03 01:00:00 -0800'), ('2024-11-03 04:00:00 -0800')",
+        "1 hour",
+        &[
+            "11-03 01:00 -0700+",
+            "11-03 01:00 -0800",
+            "11-03 02:00 -0800+",
+            "11-03 03:00 -0800+",
+            "11-03 04:00 -0800",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-03-09 00:00:00 -0800'), ('2024-03-11 00:00:00 -0700')",
+        "12 hour",
+        &[
+            "03-09 00:00 -0800",
+            "03-09 12:00 -0800+",
+            "03-10 00:00 -0800+",
+            "03-10 13:00 -0700+",
+            "03-11 00:00 -0700",
+            "03-11 01:00 -0700+",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-11-03 00:00:00 -0700'), ('2024-11-03 04:00:00 -0800')",
+        "2 hour",
+        &[
+            "11-03 00:00 -0700",
+            "11-03 01:00 -0800+",
+            "11-03 03:00 -0800+",
+            "11-03 04:00 -0800",
+            "11-03 05:00 -0800+",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-03-10 03:30:00 -0700'), ('2024-03-10 07:00:00 -0700')",
+        "2 hour",
+        &[
+            "03-10 03:00 -0700+",
+            "03-10 03:30 -0700",
+            "03-10 05:00 -0700+",
+            "03-10 07:00 -0700",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-03-10 00:00:00 -0800'), ('2024-03-10 06:00:00 -0700')",
+        "2 hour",
+        &[
+            "03-10 00:00 -0800",
+            "03-10 03:00 -0700+",
+            "03-10 05:00 -0700+",
+            "03-10 06:00 -0700",
+            "03-10 07:00 -0700+",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-03-09 00:00:00 -0800'), ('2024-03-12 00:00:00 -0700')",
+        "1 day, 1 hour",
+        &[
+            "03-08 15:00 -0800+",
+            "03-09 00:00 -0800",
+            "03-09 16:00 -0800+",
+            "03-10 18:00 -0700+",
+            "03-11 19:00 -0700+",
+            "03-12 00:00 -0700",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-03-09 00:00:00 -0800'), ('2024-03-12 00:00:00 -0700')",
+        "1 day",
+        &[
+            "03-09 00:00 -0800",
+            "03-10 00:00 -0800+",
+            "03-11 00:00 -0700+",
+            "03-12 00:00 -0700",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-03-09 00:00:00 -0800'), ('2024-03-12 00:00:00 -0700')",
+        "1 week",
+        &[
+            "03-04 00:00 -0800+",
+            "03-09 00:00 -0800",
+            "03-11 00:00 -0700+",
+            "03-12 00:00 -0700",
+        ],
+    ),
+    (
+        "::timestamp_tz::timestamp_ltz",
+        "('2024-02-15 00:00:00 -0800'), ('2024-05-20 00:00:00 -0700')",
+        "1 month",
+        &[
+            "02-01 00:00 -0800+",
+            "02-15 00:00 -0800",
+            "03-01 00:00 -0800+",
+            "04-01 00:00 -0700+",
+            "05-01 00:00 -0700+",
+            "05-20 00:00 -0700",
+        ],
+    ),
+    (
+        "::timestamp_tz",
+        "('2024-07-01 00:30:00 +0900'), ('2024-07-01 02:15:00 +0530')",
+        "1 hour",
+        &[
+            "06-30 08:00 -0700+",
+            "07-01 00:30 +0900",
+            "06-30 09:00 -0700+",
+            "06-30 10:00 -0700+",
+            "06-30 11:00 -0700+",
+            "06-30 12:00 -0700+",
+            "06-30 13:00 -0700+",
+            "07-01 02:15 +0530",
+        ],
+    ),
+    (
+        "::timestamp_tz",
+        "('2024-07-01 00:00:00 +0900'), ('2024-07-01 00:00:00 -0700')",
+        "1 day",
+        &[
+            "06-30 00:00 -0700+",
+            "07-01 00:00 +0900",
+            "07-01 00:00 -0700",
+        ],
+    ),
+];
+
+#[test]
+fn timestamps_with_a_zone_step_as_snowflakes_do() {
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    for &(ty, values, by, rows) in ZONED {
+        check(
+            &s,
+            &format!(
+                "select to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', '') r \
+                 from (select column1{ty} t from values {values}) \
+                 resample (using t increment by interval '{by}' \
+                 metadata_columns is_generated() g) as x order by x.t"
+            ),
+            "R",
+            rows,
+        );
+    }
+    // Each row's own step on the wall clock, in the session's zone.
+    check(
+        &s,
+        "select to_varchar(b, 'MM-DD HH24:MI TZHTZM') s from (select \
+         column1::timestamp_tz::timestamp_ltz t from values ('2024-03-09 01:00:00 -0800'), \
+         ('2024-03-11 00:00:00 -0700')) resample (using t increment by interval '12 hour' \
+         metadata_columns bucket_start() b) as x order by x.t",
+        "S",
+        &[
+            "03-09 00:00 -0800",
+            "03-09 00:00 -0800",
+            "03-09 12:00 -0800",
+            "03-10 00:00 -0800",
+            "03-10 12:00 -0700",
+            "03-11 00:00 -0700",
+            "03-11 00:00 -0700",
+        ],
+    );
+}
+
+/// Compared with Snowflake after the rules were written down.
+#[test]
+fn timestamps_with_a_zone_that_no_rule_was_made_from() {
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    check(
+        &s,
+        "select to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', '') r from (select column1::timestamp_tz::timestamp_ltz t, column2 k from values \
+         ('2024-11-02 22:40:00 -0700', 1), ('2024-11-03 01:20:00 -0700', 1), ('2024-11-03 05:10:00 -0800', 1)) resample (using t increment by interval '90 minute' \
+         metadata_columns is_generated() g) as x order by x.t",
+        "R",
+        &[
+            "11-02 22:30 -0700+",
+            "11-02 22:40 -0700",
+            "11-03 00:00 -0700+",
+            "11-03 01:20 -0700",
+            "11-03 01:30 -0700+",
+            "11-03 02:00 -0800+",
+            "11-03 03:30 -0800+",
+            "11-03 05:00 -0800+",
+            "11-03 05:10 -0800",
+        ],
+    );
+    check(
+        &s,
+        "select to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', '') r from (select column1::timestamp_tz t, column2 k from values \
+         ('2024-03-09 20:00:00 +0000', 1), ('2024-03-10 20:00:00 +0200', 1)) resample (using t increment by interval '5 hour' \
+         metadata_columns is_generated() g) as x order by x.t",
+        "R",
+        &[
+            "03-09 11:00 -0800+",
+            "03-09 20:00 Z",
+            "03-09 16:00 -0800+",
+            "03-09 21:00 -0800+",
+            "03-10 03:00 -0700+",
+            "03-10 08:00 -0700+",
+            "03-10 20:00 +0200",
+        ],
+    );
+    check(
+        &s,
+        "select to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', '') r from (select column1::timestamp_tz::timestamp_ltz t, column2 k from values \
+         ('2024-03-05 13:00:00 -0800', 1), ('2024-03-20 09:00:00 -0700', 1)) resample (using t increment by interval '3 day' \
+         metadata_columns is_generated() g) as x order by x.t",
+        "R",
+        &[
+            "03-03 00:00 -0800+",
+            "03-05 13:00 -0800",
+            "03-06 00:00 -0800+",
+            "03-09 00:00 -0800+",
+            "03-12 00:00 -0700+",
+            "03-15 00:00 -0700+",
+            "03-18 00:00 -0700+",
+            "03-20 09:00 -0700",
+        ],
+    );
+    check(
+        &s,
+        "select k || ' ' || nvl(to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', ''), '') r from (select column1::timestamp_tz::timestamp_ltz t, column2 k from values \
+         ('2024-11-03 00:15:00 -0700', 1), ('2024-11-03 02:45:00 -0800', 1), \
+         ('2024-03-10 01:15:00 -0800', 2), ('2024-03-10 04:45:00 -0700', 2), (null, 1)) resample (using t increment by interval '45 minute' partition by k \
+         metadata_columns is_generated() g) as x order by x.k, x.t nulls last",
+        "R",
+        &[
+            "1 11-03 00:15 -0700",
+            "1 11-03 01:00 -0700+",
+            "1 11-03 01:45 -0700+",
+            "1 11-03 01:30 -0800+",
+            "1 11-03 02:15 -0800+",
+            "1 11-03 02:45 -0800",
+            "1 ",
+            "2 03-10 00:45 -0800+",
+            "2 03-10 01:15 -0800",
+            "2 03-10 01:30 -0800+",
+            "2 03-10 03:15 -0700+",
+            "2 03-10 04:00 -0700+",
+            "2 03-10 04:45 -0700",
+        ],
+    );
+}
+
+/// A second zone, and sub-day steps of partitions across a change of the clock.
+#[test]
+fn timestamps_in_another_zone_and_partitions() {
+    let london = session(&["alter session set timezone = 'Europe/London'"]);
+    check(
+        &london,
+        "select to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', '') r from (select \
+         column1::timestamp_tz t from values ('2024-03-30 14:00:00 +0900'), \
+         ('2024-03-31 16:00:00 +0100')) resample (using t increment by interval '5 hour' \
+         metadata_columns is_generated() g) as x order by x.t",
+        "R",
+        &[
+            "03-30 02:00 Z+",
+            "03-30 14:00 +0900",
+            "03-30 07:00 Z+",
+            "03-30 12:00 Z+",
+            "03-30 17:00 Z+",
+            "03-30 22:00 Z+",
+            "03-31 04:00 +0100+",
+            "03-31 09:00 +0100+",
+            "03-31 14:00 +0100+",
+            "03-31 16:00 +0100",
+        ],
+    );
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    for (values, by, rows) in [
+        (
+            "('2024-03-09 00:00:00 -0800', 2), ('2024-03-11 01:00:00 -0700', 1), \
+             ('2024-03-11 23:00:00 -0700', 1)",
+            "5 hour",
+            &[
+                "1 03-10 23:00 -0700+",
+                "1 03-11 01:00 -0700",
+                "1 03-11 04:00 -0700+",
+                "1 03-11 09:00 -0700+",
+                "1 03-11 14:00 -0700+",
+                "1 03-11 19:00 -0700+",
+                "1 03-11 23:00 -0700",
+                "2 03-08 20:00 -0800+",
+                "2 03-09 00:00 -0800",
+            ][..],
+        ),
+        (
+            "('2024-03-09 00:00:00 -0800', 2), ('2024-03-11 01:00:00 -0700', 1), \
+             ('2024-03-11 23:00:00 -0700', 1)",
+            "1 day",
+            &[
+                "1 03-11 00:00 -0700+",
+                "1 03-11 01:00 -0700",
+                "1 03-11 23:00 -0700",
+                "2 03-09 00:00 -0800",
+            ],
+        ),
+        (
+            "('2024-03-09 02:00:00 -0800', 2), ('2024-03-12 03:30:00 -0700', 1), \
+             ('2024-03-12 08:00:00 -0700', 1)",
+            "3 hour",
+            &[
+                "1 03-12 03:30 -0700",
+                "1 03-12 04:00 -0700+",
+                "1 03-12 08:00 -0700",
+                "2 03-09 00:00 -0800+",
+                "2 03-09 02:00 -0800",
+            ],
+        ),
+    ] {
+        check(
+            &s,
+            &format!(
+                "select k || ' ' || to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', '') r \
+                 from (select column1::timestamp_tz::timestamp_ltz t, column2 k from values \
+                 {values}) resample (using t increment by interval '{by}' partition by k \
+                 metadata_columns is_generated() g) as x order by x.k, x.t"
+            ),
+            "R",
+            rows,
+        );
+    }
+}
+
+/// A midnight that the zone skips, and a single partition, which has no point
+/// past the step of its largest value.
+#[test]
+fn timestamps_at_a_skipped_midnight_and_in_one_partition() {
+    let santiago = session(&["alter session set timezone = 'America/Santiago'"]);
+    check(
+        &santiago,
+        "select to_varchar(t, 'MM-DD HH24:MI TZHTZM') || ' ' || to_varchar(b, 'DD HH24:MI') || \
+         iff(g, '+', '') r from (select column1::timestamp_tz::timestamp_ltz t from values \
+         ('2024-09-07 12:00:00 -0400'), ('2024-09-10 12:00:00 -0300')) resample (using t \
+         increment by interval '1 day' metadata_columns bucket_start() b, is_generated() g) \
+         as x order by x.t",
+        "R",
+        &[
+            "09-07 00:00 -0400 07 00:00+",
+            "09-07 12:00 -0400 07 00:00",
+            "09-08 01:00 -0300 08 01:00+",
+            "09-09 00:00 -0300 09 00:00+",
+            "09-10 00:00 -0300 10 00:00+",
+            "09-10 12:00 -0300 10 00:00",
+        ],
+    );
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    check(
+        &s,
+        "select to_varchar(t, 'MM-DD HH24:MI TZHTZM') || iff(g, '+', '') r from (select \
+         column1::timestamp_tz::timestamp_ltz t, 1 k from values ('2024-11-02 22:40:00 -0700'), \
+         ('2024-11-03 01:20:00 -0700'), ('2024-11-03 05:10:00 -0800')) resample (using t \
+         increment by interval '90 minute' partition by k metadata_columns is_generated() g) \
+         as x order by x.t",
+        "R",
+        &[
+            "11-02 22:30 -0700+",
+            "11-02 22:40 -0700",
+            "11-03 00:00 -0700+",
+            "11-03 01:20 -0700",
+            "11-03 01:30 -0700+",
+            "11-03 02:00 -0800+",
+            "11-03 03:30 -0800+",
+            "11-03 05:10 -0800",
+        ],
+    );
+}
+
+/// The hour that the clock repeats can put the step of the largest value before
+/// that of the smallest, and nothing is added then.
+#[test]
+fn timestamps_whose_last_step_is_before_the_first() {
+    let s = session(&["alter session set timezone = 'America/Los_Angeles'"]);
+    for (first, last, by) in [
+        ("01:58", "01:10", "90 minute"),
+        ("01:58", "01:10", "45 minute"),
+        ("01:45", "01:05", "30 minute"),
+    ] {
+        check(
+            &s,
+            &format!(
+                "select count(*) c from (select column1::timestamp_tz::timestamp_ltz t from \
+                 values ('2024-11-03 {first}:00 -0700'), ('2024-11-03 {last}:00 -0800')) \
+                 resample (using t increment by interval '{by}')"
+            ),
+            "C",
+            &["2"],
+        );
+    }
 }
