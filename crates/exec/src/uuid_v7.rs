@@ -1,0 +1,193 @@
+//! `UUIDV7()`: a `UUID` of version 7 ([RFC 9562](https://www.rfc-editor.org/rfc/rfc9562),
+//! section 5.7), a new one for each call and row.
+//!
+//! The first 48 bits are the milliseconds since 1970 of the statement's start, from the
+//! service's clock: on Snowflake, too, all rows of a statement have one time (recorded
+//! 2026-12-31). Behind the version and the variant the next 26 bits count, so that the values
+//! of a millisecond are in the order they are made in, also with a clock that stands still
+//! (section 6.2, method 1). The count starts at a random number whose first bit is 0, which
+//! leaves 2^25 values at least; when it is full, the time goes on by a millisecond. The last
+//! 48 bits are random.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use arrow::array::FixedSizeBinaryBuilder;
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::common::internal_err;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
+};
+use snowmock_core::Timestamp;
+use uuid::Uuid;
+
+use crate::{args, uuid_type};
+
+pub(crate) const NAME: &str = "uuidv7";
+
+const COUNT_BITS: u32 = 26;
+
+/// The time and the count of the value that was made last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Last {
+    /// The statement's time, which `millis` can be ahead of.
+    asked: u64,
+    millis: u64,
+    count: u32,
+}
+
+impl Last {
+    /// The one after `last` at `now`, with `random` for the start of a count.
+    fn next(last: Option<Self>, now: u64, random: u32) -> Self {
+        let start = random >> (u32::BITS - COUNT_BITS + 1);
+        match last {
+            Some(last) if last.asked == now => {
+                if last.count + 1 < 1 << COUNT_BITS {
+                    let count = last.count + 1;
+                    return Self { count, ..last };
+                }
+                Self {
+                    asked: now,
+                    millis: last.millis + 1,
+                    count: start,
+                }
+            }
+            _ => Self {
+                asked: now,
+                millis: now,
+                count: start,
+            },
+        }
+    }
+
+    /// The value, whose last bytes are those of `random`.
+    fn bytes(self, random: [u8; 16]) -> [u8; 16] {
+        let mut bytes = random;
+        bytes[..6].copy_from_slice(&self.millis.to_be_bytes()[2..]);
+        // 12 bits of the count behind the version, 14 behind the variant.
+        let marked = 0x7000_8000 | (self.count >> 14) << 16 | (self.count & 0x3FFF);
+        bytes[6..10].copy_from_slice(&marked.to_be_bytes());
+        bytes
+    }
+}
+
+/// One count for all statements: those of one millisecond are in order too.
+static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
+/// The milliseconds of a version 7 value; `None` for another one.
+pub(crate) fn millis(bytes: [u8; 16]) -> Option<i64> {
+    let is_7 = bytes[6] >> 4 == 7 && bytes[8] >> 6 == 2;
+    let mut time = [0; 8];
+    time[2..].copy_from_slice(&bytes[..6]);
+    is_7.then(|| i64::from_be_bytes(time))
+}
+
+/// The function for a statement that started at `start`.
+pub(crate) fn function(start: Timestamp) -> ScalarUDF {
+    let millis = u64::try_from(start.as_micros().div_euclid(1000)).unwrap_or(0);
+    ScalarUDF::from(UuidV7 {
+        millis,
+        signature: Signature::user_defined(Volatility::Volatile),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct UuidV7 {
+    millis: u64,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for UuidV7 {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(types.to_vec())
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args is used instead")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        if !args.arg_fields.is_empty() {
+            let error = args::arity("UUIDV7", 0, args.arg_fields.len());
+            return Err(DataFusionError::External(Box::new(error)));
+        }
+        Ok(Arc::new(Field::new(NAME, uuid_type::struct_type(), false)))
+    }
+
+    fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let mut values = FixedSizeBinaryBuilder::with_capacity(call.number_rows, 16);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..call.number_rows {
+            let random = Uuid::new_v4().into_bytes();
+            let start = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
+            let next = Last::next(*last, self.millis, start);
+            *last = Some(next);
+            values.append_value(next.bytes(random))?;
+        }
+        Ok(ColumnarValue::Array(uuid_type::column(values.finish())?))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_of_one_time_are_in_order() {
+        let mut last = Last::next(None, 1_722_076_527_390, u32::MAX);
+        assert_eq!(last.count, (1 << (COUNT_BITS - 1)) - 1);
+        let mut before = last.bytes([0xFF; 16]);
+        for i in 0..100_000_u32 {
+            last = Last::next(Some(last), 1_722_076_527_390, i);
+            // The random part doesn't decide.
+            let value = last.bytes([0; 16]);
+            assert!(value > before);
+            assert_eq!(millis(value), Some(1_722_076_527_390));
+            before = value;
+        }
+    }
+
+    #[test]
+    fn a_full_count_goes_on_with_the_time() {
+        let full = Last {
+            asked: 5,
+            millis: 5,
+            count: (1 << COUNT_BITS) - 1,
+        };
+        assert_eq!(full.bytes([0; 16])[6..10], [0x7F, 0xFF, 0xBF, 0xFF]);
+        let next = Last::next(Some(full), 5, 0);
+        assert_eq!((next.millis, next.count), (6, 0));
+        assert!(next.bytes([0; 16]) > full.bytes([0xFF; 16]));
+        assert_eq!(Last::next(Some(next), 5, 9).millis, 6);
+        // A clock that is set back is followed.
+        assert_eq!(Last::next(Some(next), 3, 0).millis, 3);
+    }
+
+    #[test]
+    fn only_version_7_has_a_time() {
+        let of = |text: &str| millis(Uuid::try_parse(text).unwrap().into_bytes());
+        // Recorded 2026-12-30 and 2026-12-31.
+        assert_eq!(
+            of("0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f"),
+            Some(1_722_076_527_390)
+        );
+        assert_eq!(of("00000000-0000-7000-8000-000000000000"), Some(0));
+        assert_eq!(
+            of("ffffffff-ffff-7fff-bfff-ffffffffffff"),
+            Some(281_474_976_710_655)
+        );
+        assert_eq!(of("0190f3c2-7b1e-1a3c-8f2d-1a2b3c4d5e6f"), None);
+        assert_eq!(of("0190f3c2-7b1e-7a3c-0f2d-1a2b3c4d5e6f"), None);
+        assert_eq!(of("0190f3c2-7b1e-7a3c-cf2d-1a2b3c4d5e6f"), None);
+    }
+}

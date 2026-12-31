@@ -100,6 +100,7 @@ const NO_KEY: &[&str] = &[
     "MIN",
     "RANDOM",
     "SUM",
+    "UUIDV7",
     "UUID_STRING",
 ];
 

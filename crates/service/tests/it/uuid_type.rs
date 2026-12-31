@@ -226,6 +226,9 @@ fn what_is_not_checked_is_refused() {
     // Snowflake takes most of these, so the error is snowmock's own.
     for sql in [
         "select hash(id) from t",
+        "select hash(uuidv7())",
+        "select upper(uuidv7())",
+        "select hash(to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))",
         "select hash(id::variant) from t",
         "select hash_agg(id::variant) from t",
         "select hash([id]) from t",
@@ -252,7 +255,6 @@ fn what_is_not_checked_is_refused() {
         "select id from t union all select s from t",
         "select id + 1 from t",
         "select -id from t",
-        "select extract(year from id) from t",
         "select any_value(id) from t",
         "select approx_count_distinct(id) from t",
         "copy into @~/x from (select id from t) file_format = (type = parquet)",
@@ -263,8 +265,6 @@ fn what_is_not_checked_is_refused() {
         "select startswith(id, 'a') from t",
         "select strtok(id, '-', 1) from t",
         "select editdistance(id, 'a') from t",
-        "select extract(epoch_millisecond from id) from t",
-        "select date_part(epoch_millisecond, id) from t",
     ] {
         let got = s.shown(sql);
         assert!(got.starts_with("SNOWMOCK-0001"), "{sql}: {got}");
@@ -557,4 +557,100 @@ fn a_variant_loses_it_on_the_way() {
         ("select v, id from x", &format!("\"{LOWER}\"|{LOWER}")),
         ("select typeof(v), system$typeof(id) from table(result_scan(last_query_id()))", "VARCHAR|UUID[SB16]"),
     ]);
+}
+
+#[test]
+fn to_uuid_and_try_to_uuid_convert_as_the_casts() {
+    let s = Session::new();
+    let bad = invalid("abc");
+    let no = |shown: &str| {
+        format!(
+            "001007 22023 SQL compilation error:\ninvalid type [{shown}] for parameter 'TO_UUID'"
+        )
+    };
+    let not_tried = |from: &str| {
+        format!(
+            "001065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types {from} and UUID"
+        )
+    };
+    s.shown("create table x as select $U id, $U::variant v, object_construct() o");
+    s.all(&[
+        ("select to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'), system$typeof(to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))", &format!("{LOWER}|UUID[SB16]")),
+        ("select try_to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'), try_to_uuid('abc'), try_to_uuid('{0190f3c2-7b1e-7a3c-8f2d-1a2b3c4d5e6f}'), try_to_uuid('')", &format!("{LOWER}|NULL|NULL|NULL")),
+        ("select to_uuid('abc')", &bad),
+        ("select to_uuid(''), to_uuid(null), to_uuid(null::varchar), try_to_uuid(null::varchar)", "NULL|NULL|NULL|NULL"),
+        ("select to_uuid(id), try_to_uuid(id), to_uuid(v) from x", &format!("{LOWER}|{LOWER}|{LOWER}")),
+        ("select to_uuid(1)", &no("TO_UUID(1)")),
+        ("select try_to_uuid(1)", &no("TRY_TO_UUID(1)")),
+        ("select try_to_uuid(null)", &not_tried("NULL")),
+        ("select try_to_uuid(v) from x", &not_tried("VARIANT")),
+        ("select id from x where id = to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F')", LOWER),
+        // A function of the user's own is another one.
+        ("create function to_uuid(x varchar) returns varchar as '''own ''||x'", "Function TO_UUID successfully created."),
+        ("select d.public.to_uuid('q')", "own q"),
+    ]);
+    for (sql, code) in [
+        ("select to_uuid(true)", "001007 22023"),
+        ("select try_to_uuid(true)", "001007 22023"),
+        ("select to_uuid(to_binary('00'))", "001007 22023"),
+        ("select to_uuid(o) from x", "001007 22023"),
+        ("select to_uuid()", "000938 22023"),
+        ("select try_to_uuid()", "000938 22023"),
+        ("select to_uuid('a', 1)", "000939 22023"),
+        ("select uuidv7(1)", "000939 22023"),
+    ] {
+        let got = s.shown(sql);
+        assert!(got.starts_with(code), "{sql}: {got}");
+    }
+}
+
+/// The clock of these tests stands still at 1798200000000 ms.
+#[test]
+fn uuidv7_counts_up() {
+    let s = Session::new();
+    let part = |part: &str| {
+        format!(
+            "001008 22023 SQL compilation error:\ninvalid value [{part}] for parameter 'EXTRACT date/time part'"
+        )
+    };
+    s.all(&[
+        ("select system$typeof(uuidv7()), length(uuidv7()::varchar), uuidv7() = uuidv7()", "UUID[SB16]|36|false"),
+        ("create table g (id uuid default uuidv7(), n int)", "Table G successfully created."),
+        ("insert into g (n) values (1), (2), (3)", "3"),
+        ("insert into g (n) select 4", "1"),
+        ("insert into g select uuidv7(), seq4() + 5 from table(generator(rowcount => 3000))", "3000"),
+        ("select count(distinct id), count(distinct substr(id::varchar, 15, 1)), max(substr(id::varchar, 15, 1)) from g", "3004|1|7"),
+        ("select count(*) from (select id, lag(id) over (order by n) b from g) where id <= b", "0"),
+        ("select distinct extract(epoch_millisecond from id), date_part('EPOCH_MILLISECONDS', id), date_part(epoch_millisecond, id) from g", "1798200000000|1798200000000|1798200000000"),
+        ("select system$typeof(extract(epoch_millisecond from $U)), extract(epoch_millisecond from $U)", "NUMBER(38,0)|1722076527390"),
+        ("select extract(epoch_millisecond from uuid_string()::uuid), extract(epoch_millisecond from null::uuid)", "NULL|NULL"),
+        ("select extract(epoch_second from $U)", &part("epoch_second")),
+        ("select date_part('epoch', $U)", &part("epoch")),
+        ("insert into g values (null, 9000)", "1"),
+        ("select id from g where n = 9000", "NULL"),
+        ("with c as (select uuidv7() u) select a.u = b.u from c a, c b", "true"),
+        ("select count(distinct u) from (select uuidv7() u from table(generator(rowcount => 5)))", "5"),
+        ("select typeof(uuidv7()::variant), typeof([uuidv7()][0]), uuidv7() > $U", "UUID|UUID|true"),
+        ("select get_ddl('table', 'g')", "create or replace TABLE G (\n\tID UUID DEFAULT UUIDV7(),\n\tN NUMBER(38,0)\n);"),
+        ("create table g2 (n int, id uuid default uuid_string(), s varchar default uuidv7()::varchar, f uuid default to_uuid('0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'))", "Table G2 successfully created."),
+        ("insert into g2 (n) values (1)", "1"),
+        ("select count(id), max(length(s)), max(f::varchar) from g2", &format!("1|36|{LOWER}")),
+        ("create table g3 (s varchar default uuidv7())", "002262 22000 SQL compilation error:\nDefault value data type does not match data type for column S"),
+        ("alter table g2 add column w uuid default '0190F3C2-7B1E-7A3C-8F2D-1A2B3C4D5E6F'", "002023 22000 SQL compilation error:\nExpression type does not match column data type, expecting UUID but got VARCHAR(36) for column W"),
+        ("create table g4 (id uuid default 'abc', n int)", "Table G4 successfully created."),
+        ("merge into g2 using (select 7 n) s on g2.n = s.n when not matched then insert (n) values (s.n)", "1"),
+        ("select count(distinct id), count(distinct s) from g2", "2|2"),
+        ("update g set id = uuidv7()", "3005|0"),
+        ("select count(distinct id) from g", "3005"),
+    ]);
+    for (sql, code) in [
+        (
+            "alter table g2 add column v uuid default uuidv7()",
+            "002263 22000",
+        ),
+        ("insert into g4 (n) values (1)", "260024 22018"),
+    ] {
+        let got = s.shown(sql);
+        assert!(got.starts_with(code), "{sql}: {got}");
+    }
 }

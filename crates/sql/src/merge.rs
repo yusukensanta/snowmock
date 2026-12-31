@@ -374,12 +374,13 @@ pub(crate) fn has_query(expr: &Expr) -> bool {
 }
 
 /// Functions that can give another value each time they are computed.
-pub(crate) const VOLATILE: [&str; 12] = [
+pub(crate) const VOLATILE: [&str; 13] = [
     "RANDOM",
     "RANDSTR",
     "UNIFORM",
     "NORMAL",
     "ZIPF",
+    "UUIDV7",
     "UUID_STRING",
     "SEQ1",
     "SEQ2",
@@ -405,6 +406,7 @@ pub(crate) fn repeats_in_a_row(tree: &impl Visit) -> bool {
             "RANDOM",
             "RAND",
             "UUID",
+            "UUIDV7",
             "UUID_STRING",
             "SNOWMOCK_CHANGING_BLOCK_FUNCTION",
         ],

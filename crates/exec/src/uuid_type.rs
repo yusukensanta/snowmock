@@ -16,7 +16,10 @@
 
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, ArrayRef, AsArray, FixedSizeBinaryBuilder, StringArray, StructArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Decimal128Array, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
+    StringArray, StructArray,
+};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -35,6 +38,7 @@ use crate::ltz::{input_schema, is_text, map_named};
 use crate::mixed_bytes::written;
 use crate::sized;
 use crate::typing::TypeOf as _;
+use crate::uuid_v7;
 use crate::variant::{self, Kind};
 
 /// The field of the struct.
@@ -48,7 +52,12 @@ const TEXT: &str = "snowmock_uuid_text";
 /// [`CAST`] of a text beside a `UUID` in a `VALUES` list, where an empty text
 /// fails too (recorded 2026-12-31).
 const LISTED: &str = "snowmock_uuid_cell";
-const ALL: [&str; 4] = [CAST, TRY_CAST, TEXT, LISTED];
+/// The functions of a statement, which convert as the casts do.
+const TO: &str = "to_uuid";
+const TRY_TO: &str = "try_to_uuid";
+/// The milliseconds of a version 7 value, for `EXTRACT`.
+const MILLIS: &str = "snowmock_uuid_millis";
+const ALL: [&str; 7] = [CAST, TRY_CAST, TEXT, LISTED, TO, TRY_TO, MILLIS];
 
 /// Made once: the type of each cell of a result is compared with them.
 static FIELDS: LazyLock<Fields> =
@@ -117,6 +126,12 @@ pub(crate) fn from_texts(texts: &ArrayRef, bad: Bad) -> Result<ArrayRef> {
     Ok(Arc::new(column))
 }
 
+/// The column of `bytes`, none of which is NULL, as `UUID`s.
+pub(crate) fn column(bytes: FixedSizeBinaryArray) -> Result<ArrayRef> {
+    let column = StructArray::try_new(FIELDS.clone(), vec![Arc::new(bytes)], None)?;
+    Ok(Arc::new(column))
+}
+
 /// The texts of a column of `UUID`s.
 pub(crate) fn texts(values: &ArrayRef) -> ArrayRef {
     let texts = (0..values.len()).map(|row| text_at(values, row));
@@ -160,7 +175,7 @@ pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
 fn function(name: &'static str) -> ScalarUDF {
     ScalarUDF::from(Convert {
         name,
-        signature: Signature::any(1, Volatility::Immutable),
+        signature: Signature::user_defined(Volatility::Immutable),
     })
 }
 
@@ -206,8 +221,17 @@ impl ScalarUDFImpl for Convert {
         internal_err!("return_field_from_args is used instead")
     }
 
-    fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(types.to_vec())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        if args.arg_fields.len() != 1 {
+            let name = self.name.to_ascii_uppercase();
+            return Err(sf(crate::args::arity(&name, 1, args.arg_fields.len())));
+        }
         Ok(Arc::new(match self.name {
+            MILLIS => Field::new(self.name, DataType::Decimal128(38, 0), true),
             TEXT => sized::longest(Field::new(self.name, DataType::Utf8, true)),
             _ => Field::new(self.name, struct_type(), true),
         }))
@@ -220,10 +244,24 @@ impl ScalarUDFImpl for Convert {
         let array = value.to_array(1)?;
         let result: ArrayRef = match (self.name, array.data_type()) {
             (TEXT, ty) if is_uuid(ty) => texts(&array),
-            (CAST | TRY_CAST | LISTED, ty) if is_uuid(ty) => array,
+            (MILLIS, ty) if is_uuid(ty) => {
+                let millis = (0..array.len()).map(|row| {
+                    bytes_at(&array, row)
+                        .and_then(uuid_v7::millis)
+                        .map(i128::from)
+                });
+                Arc::new(
+                    millis
+                        .collect::<Decimal128Array>()
+                        .with_precision_and_scale(38, 0)?,
+                )
+            }
+            (CAST | TRY_CAST | LISTED | TO | TRY_TO, ty) if is_uuid(ty) => array,
             (LISTED, ty) if is_text(ty) || ty.is_null() => from_texts(&array, Bad::FailsEmpty)?,
-            (CAST, ty) if is_text(ty) || ty.is_null() => from_texts(&array, Bad::Fails)?,
-            (TRY_CAST, ty) if is_text(ty) || ty.is_null() => from_texts(&array, Bad::Null)?,
+            (CAST | TO, ty) if is_text(ty) || ty.is_null() => from_texts(&array, Bad::Fails)?,
+            (TRY_CAST | TRY_TO, ty) if is_text(ty) || ty.is_null() => {
+                from_texts(&array, Bad::Null)?
+            }
             (_, ty) => return Err(refused(format!("{} of {ty}", self.name))),
         };
         Ok(match value {
@@ -236,7 +274,7 @@ impl ScalarUDFImpl for Convert {
 }
 
 fn call(name: &'static str, value: Expr) -> Expr {
-    static CALLS: LazyLock<[Arc<ScalarUDF>; 4]> =
+    static CALLS: LazyLock<[Arc<ScalarUDF>; 7]> =
         LazyLock::new(|| ALL.map(|name| Arc::new(function(name))));
     let at = ALL.iter().position(|n| *n == name);
     let function = Arc::clone(&CALLS[at.unwrap_or_default()]);
@@ -295,6 +333,31 @@ fn meet(values: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
 #[derive(Debug)]
 pub(crate) struct Planner;
 
+/// The part of a `DATE_PART`, a word or a string, as it is written.
+fn part_name(part: &Expr) -> Option<String> {
+    match part {
+        Expr::Column(c) => Some(c.name.clone()),
+        Expr::Literal(value, _) => value.try_as_str().flatten().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// `EXTRACT(part FROM value)` of a `UUID`, which has the milliseconds alone:
+/// `001008` for another part (recorded 2026-12-31).
+fn time_of(part: &str, value: &Expr) -> Result<Expr> {
+    let known = ["epoch_millisecond", "epoch_milliseconds"];
+    if known.iter().any(|k| part.eq_ignore_ascii_case(k)) {
+        return Ok(call(MILLIS, value.clone()));
+    }
+    Err(sf(SfError::new(
+        "001008",
+        "22023",
+        format!(
+            "SQL compilation error:\ninvalid value [{part}] for parameter 'EXTRACT date/time part'"
+        ),
+    )))
+}
+
 /// Whether Snowflake takes a `UUID` for the scalar function `name`, or this
 /// module or the function itself says what is wrong with one.
 fn takes(name: &str) -> bool {
@@ -319,6 +382,7 @@ fn takes(name: &str) -> bool {
 
 impl ExprPlanner for Planner {
     /// Other functions have errors of their own for the engine's type.
+    /// `EXTRACT` is a call of `DATE_PART` here.
     fn plan_scalar(
         &self,
         expr: RawScalarExpr,
@@ -326,6 +390,12 @@ impl ExprPlanner for Planner {
     ) -> Result<PlannerResult<RawScalarExpr>> {
         let name = expr.func.name();
         let is_one = |e: &Expr| e.type_of(schema).is_ok_and(|ty| is_uuid(&ty));
+        if let ("date_part", [part, value]) = (name, expr.args.as_slice())
+            && is_one(value)
+            && let Some(part) = part_name(part)
+        {
+            return Ok(PlannerResult::Planned(time_of(&part, value)?));
+        }
         let any = expr.args.iter().any(is_one);
         if any && !takes(name) {
             return Err(refused(format!("{} of a UUID", name.to_ascii_uppercase())));
@@ -386,7 +456,7 @@ fn mentions(plan: &LogicalPlan) -> Result<bool> {
         node.apply_expressions(|expr| {
             found |= expr.exists(|e| {
                 Ok(matches!(e, Expr::ScalarFunction(f)
-                    if ALL.contains(&f.func.name())))
+                    if ALL.contains(&f.func.name()) || f.func.name() == uuid_v7::NAME))
             })?;
             Ok(TreeNodeRecursion::Continue)
         })?;
@@ -451,23 +521,29 @@ fn in_subquery(e: &mut InSubquery, schema: &DFSchema) -> Result<bool> {
 fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let of = |e: &Expr| e.type_of(schema).map(|ty| is_uuid(&ty));
     let changed = match &mut expr {
-        Expr::ScalarFunction(f) if [CAST, TRY_CAST].contains(&f.func.name()) => {
+        Expr::ScalarFunction(f) if [CAST, TRY_CAST, TO, TRY_TO].contains(&f.func.name()) => {
+            let name = f.func.name().to_string();
             if let [value] = f.args.as_mut_slice() {
                 let ty = value.type_of(schema)?;
+                // The function takes no `NULL` without a type, but `TRY_CAST` does.
+                if name == TRY_TO && ty.is_null() {
+                    return Err(no_try_cast("NULL", "UUID"));
+                }
                 if Kind::of(&ty) == Some(Kind::Variant) {
-                    if f.func.name() == TRY_CAST {
+                    if [TRY_CAST, TRY_TO].contains(&&*name) {
                         return Err(no_try_cast("VARIANT", "UUID"));
                     }
                     *value = variant::scalar_call(std::mem::take(value), "UUID");
                     return Ok(Transformed::yes(expr));
                 }
                 if !(is_text(&ty) || ty.is_null() || is_uuid(&ty)) {
-                    return Err(match f.func.name() {
-                        CAST => {
-                            invalid_type(&format!("CAST({} AS UUID)", written(value)), "TO_UUID")
-                        }
-                        _ => invalid_type(&format!("TRY_CAST({})", written(value)), "TO_UUID"),
-                    });
+                    let value = written(value);
+                    let shown = match name.as_str() {
+                        CAST => format!("CAST({value} AS UUID)"),
+                        TRY_CAST => format!("TRY_CAST({value})"),
+                        _ => format!("{}({value})", name.to_ascii_uppercase()),
+                    };
+                    return Err(invalid_type(&shown, "TO_UUID"));
                 }
             }
             false
@@ -538,8 +614,11 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// Functions that give one of their arguments back, or only ask for NULL.
-const PASS: [&str; 11] = [
+const PASS: [&str; 14] = [
     CAST,
+    TO,
+    TRY_TO,
+    MILLIS,
     LISTED,
     TRY_CAST,
     TEXT,

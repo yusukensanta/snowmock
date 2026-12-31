@@ -175,6 +175,7 @@ pub mod unload;
 mod unpivot;
 mod uuid_string;
 mod uuid_type;
+mod uuid_v7;
 mod value_windows;
 mod variance;
 pub mod variant;
@@ -1197,6 +1198,7 @@ fn context(
         .chain(text_funcs::functions())
         .chain(own_scalars())
         .chain(uuid_type::functions())
+        .chain([uuid_v7::function(time.start)])
         .chain(ltz::functions(&time.time_zone))
         .chain(week::functions(time))
     {
