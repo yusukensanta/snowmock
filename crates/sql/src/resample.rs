@@ -13,12 +13,17 @@ use sqlparser::ast::{
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
+use crate::generic::RESERVED_WORDS;
 use crate::pivot::{call_of, empty_table, item, number_outputs, rename, set_arguments, template};
 use crate::query::{canon_ident, column_name};
 use crate::using::quoted;
 
 /// The value of the `UNPIVOT` that stands for the clause.
 const MARK: &str = "__SNOWMOCK_RESAMPLE";
+
+/// What stands for the metadata functions in the `IN` of the `UNPIVOT`.
+const BUCKET_START: &str = "__SNOWMOCK_BUCKET_START";
+const IS_GENERATED: &str = "__SNOWMOCK_IS_GENERATED";
 
 /// The name of the added value in the subquery, NULL in a row of the source.
 const GAP: &str = "__SNOWMOCK_GAP";
@@ -157,6 +162,72 @@ fn using_column(reader: &mut Reader<'_>) -> SfResult<TokenWithSpan> {
     Ok(reader.tokens[at].clone())
 }
 
+/// `value` as a name in double quotes.
+fn quoted_word(value: &str) -> Token {
+    Token::Word(sqlparser::tokenizer::Word {
+        value: value.to_string(),
+        quote_style: Some('"'),
+        keyword: sqlparser::keywords::Keyword::NoKeyword,
+    })
+}
+
+/// The list behind `METADATA_COLUMNS`: what each function is written as, and
+/// the name of its column.
+fn metadata_columns(reader: &mut Reader<'_>) -> SfResult<Vec<(&'static str, TokenWithSpan)>> {
+    let mut found = Vec::new();
+    loop {
+        let at = reader.peek().0;
+        let written = reader.next();
+        let Token::Word(name) = written else {
+            return Err(syntax(written));
+        };
+        if reader.peek().1 != &Token::LParen {
+            return Err(syntax(&name.value));
+        }
+        reader.next();
+        let upper = name.value.to_ascii_uppercase();
+        let (mark, default) = match upper.as_str() {
+            "BUCKET_START" => (BUCKET_START, "BUCKET_START"),
+            "IS_GENERATED" => (IS_GENERATED, "IS_GENERATED"),
+            _ => {
+                return Err(SfError::new(
+                    "001002",
+                    "42000",
+                    format!("SQL compilation error:\nsyntax error unexpected '{upper}'."),
+                ));
+            }
+        };
+        // Snowflake takes some, and what they do there isn't known.
+        if reader.peek().1 != &Token::RParen {
+            return Err(SfError::not_supported(format!(
+                "an argument of {upper} in METADATA_COLUMNS of RESAMPLE"
+            )));
+        }
+        reader.next();
+        let named = reader.eat("as");
+        let alias = match reader.peek() {
+            (place, Token::Word(word))
+                if word.quote_style.is_some()
+                    || !RESERVED_WORDS.contains(&word.value.to_ascii_uppercase().as_str()) =>
+            {
+                reader.next();
+                reader.tokens[place].clone()
+            }
+            (_, other @ Token::Word(_)) => return Err(syntax(other)),
+            (_, other) if named => return Err(syntax(other)),
+            _ => TokenWithSpan {
+                token: quoted_word(default),
+                span: reader.tokens[at].span,
+            },
+        };
+        found.push((mark, alias));
+        if reader.peek().1 != &Token::Comma {
+            return Ok(found);
+        }
+        reader.next();
+    }
+}
+
 /// The clause that starts with the word at `at`, as the tokens that stand for
 /// it, and where it ends.
 fn clause(tokens: &[TokenWithSpan], at: usize) -> SfResult<(Vec<TokenWithSpan>, usize)> {
@@ -187,9 +258,11 @@ fn clause(tokens: &[TokenWithSpan], at: usize) -> SfResult<(Vec<TokenWithSpan>, 
             reader.next();
         }
     }
-    if is_word(reader.peek().1, "metadata_columns") {
-        return Err(SfError::not_supported("METADATA_COLUMNS of RESAMPLE"));
-    }
+    let metadata = if reader.eat("metadata_columns") {
+        metadata_columns(&mut reader)?
+    } else {
+        Vec::new()
+    };
     match reader.next() {
         Token::RParen => {}
         other => return Err(syntax(other)),
@@ -205,11 +278,7 @@ fn clause(tokens: &[TokenWithSpan], at: usize) -> SfResult<(Vec<TokenWithSpan>, 
             .into_iter()
             .map(move |token| TokenWithSpan { token, span })
     };
-    let spec = Token::Word(sqlparser::tokenizer::Word {
-        value: increment,
-        quote_style: Some('"'),
-        keyword: sqlparser::keywords::Keyword::NoKeyword,
-    });
+    let spec = quoted_word(&increment);
     let mut out: Vec<TokenWithSpan> =
         placed(words(&format!("UNPIVOT (\"{MARK}\" FOR "))?).collect();
     out.push(TokenWithSpan { token: spec, span });
@@ -218,6 +287,11 @@ fn clause(tokens: &[TokenWithSpan], at: usize) -> SfResult<(Vec<TokenWithSpan>, 
     for partition in partitions {
         out.extend(placed(vec![Token::Comma]));
         out.extend_from_slice(partition);
+    }
+    for (mark, alias) in metadata {
+        out.extend(placed(vec![Token::Comma, quoted_word(mark)]));
+        out.extend(placed(words(" AS ")?));
+        out.push(alias);
     }
     out.extend(placed(words("))")?));
     Ok((out, reader.at))
@@ -311,6 +385,16 @@ enum Role {
     Other,
 }
 
+/// The metadata function that an item of the list stands for.
+fn metadata_of(item: &ExprWithAlias) -> Option<&'static str> {
+    let Expr::Identifier(ident) = &item.expr else {
+        return None;
+    };
+    [BUCKET_START, IS_GENERATED]
+        .into_iter()
+        .find(|mark| ident.value == *mark)
+}
+
 /// The column of `USING`, what the rows are partitioned by, and what each column
 /// of the source is. `list` is what [`take`] wrote into the `IN` of the `UNPIVOT`.
 fn roles(columns: &[String], list: &[ExprWithAlias]) -> SfResult<(usize, Vec<Expr>, Vec<Role>)> {
@@ -396,7 +480,20 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
             ));
         }
     }
+    let first_of_them = list
+        .iter()
+        .position(|item| metadata_of(item).is_some())
+        .unwrap_or(list.len());
+    let (list, metadata) = list.split_at(first_of_them);
     let (using, partitions, roles) = roles(columns, list)?;
+    for item in metadata {
+        let mut alias = item
+            .alias
+            .clone()
+            .ok_or_else(|| SfError::internal("a metadata column without a name"))?;
+        canon_ident(&mut alias);
+        output.push(alias.value);
+    }
     // Snowflake gives the result no name of the source.
     let mut alias = alias.clone();
     if let Some(alias) = &mut alias {
@@ -409,7 +506,7 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
         columns,
         using,
         &partitions,
-        increment,
+        increment.clone(),
     )?;
     let SetExpr::Select(select) = query.body.as_mut() else {
         return Err(SfError::internal("a RESAMPLE template that is no SELECT"));
@@ -430,6 +527,20 @@ pub(crate) fn rewrite(factor: &mut TableFactor, columns: &[String]) -> SfResult<
             Ok(item(Expr::Function(call), name))
         })
         .collect::<SfResult<_>>()?;
+    for (at, asked) in metadata.iter().enumerate() {
+        let name = &output[columns.len() + at];
+        let gap = Expr::Identifier(quoted(GAP));
+        let value = if metadata_of(asked) == Some(IS_GENERATED) {
+            Expr::IsNotNull(Box::new(gap))
+        } else {
+            let mut call = call_of("SELECT snowmock_resample_bucket(1)")?;
+            let column = Expr::Identifier(quoted(&columns[using]));
+            let increment = Expr::value(Value::SingleQuotedString(increment.clone()));
+            set_arguments(&mut call, vec![column, gap, increment]);
+            Expr::Function(call)
+        };
+        select.projection.push(item(value, name));
+    }
     *factor = TableFactor::Derived {
         lateral: false,
         subquery: Box::new(query),

@@ -1777,7 +1777,7 @@ fn rename_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
 
 /// The words that can't be the new name of a column unless quoted: of the words
 /// tried on 2026-12-26, those that Snowflake refused.
-const RESERVED_WORDS: &[&str] = &[
+pub(crate) const RESERVED_WORDS: &[&str] = &[
     "ALL",
     "ALTER",
     "AND",

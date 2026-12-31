@@ -6,7 +6,8 @@
 //! partition, in order. It gives a list: NULL, which stands for the row itself,
 //! and then each step of the increment that is to be added behind this row.
 //! `snowmock_resample_value` and `snowmock_resample_keep` make the columns of a
-//! row from one item of that list.
+//! row from one item of that list, and `snowmock_resample_bucket(value, item,
+//! increment)` the `BUCKET_START` of the row.
 
 use std::sync::Arc;
 
@@ -41,10 +42,14 @@ pub(crate) const KEEP: &str = "snowmock_resample_keep";
 const MONDAY: i128 = -3;
 
 pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
-    [Kind::Steps, Kind::Value, Kind::Keep]
+    [Kind::Steps, Kind::Value, Kind::Keep, Kind::Bucket]
         .into_iter()
         .map(|kind| {
-            let arguments = if kind == Kind::Steps { 4 } else { 2 };
+            let arguments = match kind {
+                Kind::Steps => 4,
+                Kind::Bucket => 3,
+                Kind::Value | Kind::Keep => 2,
+            };
             ScalarUDF::from(Resample {
                 kind,
                 signature: Signature::any(arguments, Volatility::Immutable),
@@ -60,6 +65,8 @@ enum Kind {
     Value,
     /// Any other column: NULL in an added row.
     Keep,
+    /// The step that the row belongs to.
+    Bucket,
 }
 
 /// The points that an increment makes, at the places `k`.
@@ -425,6 +432,7 @@ impl ScalarUDFImpl for Resample {
             Kind::Steps => "snowmock_resample",
             Kind::Value => VALUE,
             Kind::Keep => KEEP,
+            Kind::Bucket => "snowmock_resample_bucket",
         }
     }
 
@@ -480,21 +488,39 @@ impl ScalarUDFImpl for Resample {
                 };
                 zip(&added, &other, &value)?
             }
+            Kind::Bucket => {
+                let gap = next_array()?;
+                let increment = text_of(args.next())?;
+                let grid = grid(column_of(value.data_type())?, &increment)?;
+                let own = whole(&value)?
+                    .into_iter()
+                    .map(|v| v.map(|v| grid.step_of(v)))
+                    .collect();
+                let added = arrow::compute::is_not_null(&gap)?;
+                zip(&added, &gap, &array_of(value.data_type(), own)?)?
+            }
             Kind::Steps => {
                 let previous = next_array()?;
                 let next = next_array()?;
-                let Some(ColumnarValue::Scalar(
-                    ScalarValue::Utf8(Some(increment))
-                    | ScalarValue::Utf8View(Some(increment))
-                    | ScalarValue::LargeUtf8(Some(increment)),
-                )) = args.next()
-                else {
-                    return internal_err!("a RESAMPLE without an increment");
-                };
+                let increment = text_of(args.next())?;
                 steps(&value, &previous, &next, &increment)?
             }
         };
         Ok(ColumnarValue::Array(out))
+    }
+}
+
+/// The increment, which is written into the call.
+fn text_of(arg: Option<ColumnarValue>) -> Result<String> {
+    if let Some(ColumnarValue::Scalar(
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::Utf8View(Some(text))
+        | ScalarValue::LargeUtf8(Some(text)),
+    )) = arg
+    {
+        Ok(text)
+    } else {
+        internal_err!("a RESAMPLE without an increment")
     }
 }
 
