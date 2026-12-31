@@ -1248,3 +1248,36 @@ ok
 
 > select id, iff(level > 1, 'x', 'y') k, level from ~lvl where level = 3 or k = 'y' start with id = 1 connect by parent = prior id order by 1
 [{"ID":1,"K":"y","LEVEL":1},{"ID":4,"K":"x","LEVEL":3},{"ID":5,"K":"x","LEVEL":3}]
+
+> CREATE OR REPLACE TABLE ~hv_t AS SELECT column1::int id, column2::int mgr, column3::varchar name FROM VALUES (1,NULL,'a'),(2,1,'b'),(3,1,'c'),(4,2,'d'),(5,NULL,'e'),(6,5,'f')
+ok
+
+> CREATE OR REPLACE VIEW ~hv AS select id, level lv from ~hv_t where lv < 3 start with id = 1 connect by prior id = mgr
+ok
+
+> SELECT * FROM ~hv ORDER BY 1
+[{"ID":1,"LV":1},{"ID":2,"LV":2},{"ID":3,"LV":2}]
+
+> CREATE OR REPLACE VIEW ~hv AS select id, name n from ~hv_t where n <> 'b' start with id = 1 connect by prior id = mgr
+ok
+
+> SELECT * FROM ~hv ORDER BY 1
+[{"ID":1,"N":"a"},{"ID":3,"N":"c"},{"ID":4,"N":"d"}]
+
+> CREATE OR REPLACE VIEW ~hv AS select id, level from ~hv_t where level < 3 start with id = 1 connect by prior id = mgr
+ok
+
+> SELECT * FROM ~hv ORDER BY 1
+[{"ID":1,"LEVEL":1},{"ID":2,"LEVEL":2},{"ID":3,"LEVEL":2}]
+
+> CREATE OR REPLACE VIEW ~hv AS with c as (select id k from ~hv_t where k < 3 start with id = 1 connect by prior id = mgr) select * from c
+ok
+
+> SELECT * FROM ~hv ORDER BY 1
+[{"K":1},{"K":2}]
+
+> CREATE OR REPLACE VIEW ~hv AS select id, mgr + 1 m from ~hv_t where m > 1 start with id = 1 connect by prior id = mgr
+ok
+
+> SELECT * FROM ~hv ORDER BY 1
+[{"ID":2,"M":2},{"ID":3,"M":2},{"ID":4,"M":3}]
