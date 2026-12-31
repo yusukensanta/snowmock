@@ -623,7 +623,7 @@ fn context_arguments(name: &ObjectNamePart, args: &FunctionArguments) -> bool {
     let name = name.as_ident().map(canonical).unwrap_or_default();
     let precise = matches!(
         name.as_str(),
-        "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "SYSTIMESTAMP"
+        "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
     );
     let context = precise
         || matches!(
@@ -634,6 +634,7 @@ fn context_arguments(name: &ObjectNamePart, args: &FunctionArguments) -> bool {
                 | "CURRENT_WAREHOUSE"
                 | "GETDATE"
                 | "SYSDATE"
+                | "SYSTIMESTAMP"
         );
     let FunctionArguments::List(list) = args else {
         return true;
@@ -642,7 +643,9 @@ fn context_arguments(name: &ObjectNamePart, args: &FunctionArguments) -> bool {
         || match list.args.as_slice() {
             [] => true,
             [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))] => {
-                precise && matches!(value.value, Value::Number(..))
+                precise
+                    && matches!(&value.value, Value::Number(n, _)
+                        if n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
             }
             _ => false,
         }

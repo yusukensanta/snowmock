@@ -79,6 +79,9 @@ fn a_time_function_takes_no_values() {
         "current_date('x') is not null",
         "sysdate(1) is not null",
         "getdate(id) is not null",
+        "systimestamp(3) is not null",
+        "current_timestamp(10) is not null",
+        "localtime(3.5) is not null",
     ] {
         let sql = format!(
             "select id from h start with id = 1 connect by parent = prior id and {condition}"
