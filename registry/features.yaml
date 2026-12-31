@@ -1559,7 +1559,7 @@
 - { id: 'fn.to_query', kind: function, name: 'TO_QUERY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_query', level: L0, crate: null }
 - { id: 'fn.to_time', kind: function, name: 'TO_TIME , TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.to_timestamp', kind: function, name: 'TO_TIMESTAMP / TO_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.to_uuid', kind: function, name: 'TO_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_uuid', level: L0, crate: null }
+- { id: 'fn.to_uuid', kind: function, name: 'TO_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_uuid', level: L2, crate: snowmock-exec, internals_note: docs/internals/uuid.md }
 - { id: 'fn.to_variant', kind: function, name: 'TO_VARIANT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_variant', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_xml', kind: function, name: 'TO_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_xml', level: L0, crate: null }
 - { id: 'fn.transform', kind: function, name: 'TRANSFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/transform', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
@@ -1589,12 +1589,13 @@
 - { id: 'fn.try_to_ipaddress', kind: function, name: 'TRY_TO_IPADDRESS', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_ipaddress', level: L0, crate: null }
 - { id: 'fn.try_to_time', kind: function, name: 'TRY_TO_TIME', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_time', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.try_to_timestamp', kind: function, name: 'TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
-- { id: 'fn.try_to_uuid', kind: function, name: 'TRY_TO_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid', level: L0, crate: null }
+- { id: 'fn.try_to_uuid', kind: function, name: 'TRY_TO_UUID', docs: 'https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid', level: L2, crate: snowmock-exec, internals_note: docs/internals/uuid.md }
 - { id: 'fn.typeof', kind: function, name: 'TYPEOF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/typeof', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.unicode', kind: function, name: 'UNICODE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/unicode', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.uniform', kind: function, name: 'UNIFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uniform', level: L2, crate: snowmock-exec, internals_note: docs/internals/generated-data.md }
 - { id: 'fn.upper', kind: function, name: 'UPPER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/upper', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
 - { id: 'fn.uuid_string', kind: function, name: 'UUID_STRING', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uuid_string', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
+- { id: 'fn.uuidv7', kind: function, name: 'UUIDV7', docs: 'https://docs.snowflake.com/en/sql-reference/functions/uuidv7', level: L2, crate: snowmock-exec, internals_note: docs/internals/uuid.md }
 - { id: 'fn.validate', kind: function, name: 'VALIDATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/validate', level: L0, crate: null }
 - { id: 'fn.validate_pipe_load', kind: function, name: 'VALIDATE_PIPE_LOAD', docs: 'https://docs.snowflake.com/en/sql-reference/functions/validate_pipe_load', level: L0, crate: null }
 - { id: 'fn.var_pop', kind: function, name: 'VAR_POP', docs: 'https://docs.snowflake.com/en/sql-reference/functions/var_pop', level: L2, crate: snowmock-exec, internals_note: docs/internals/arithmetic.md }

@@ -81,7 +81,8 @@ fn refuses_type(column: SfType, default: SfType) -> bool {
     match column {
         SfType::Variant | SfType::Boolean => number,
         SfType::Number { .. } | SfType::Float => matches!(default, SfType::Varchar { .. }),
-        SfType::Varchar { .. } => number || temporal(default),
+        // A `UUID` too (recorded 2026-12-31).
+        SfType::Varchar { .. } => number || temporal(default) || default == SfType::Uuid,
         _ => temporal(column) && !takes_type(column, default),
     }
 }

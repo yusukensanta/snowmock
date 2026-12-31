@@ -2122,7 +2122,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_QUERY`](https://docs.snowflake.com/en/sql-reference/functions/to_query) | Not supported |
 | [`TO_TIME , TIME`](https://docs.snowflake.com/en/sql-reference/functions/to_time) | Emulated |
 | [`TO_TIMESTAMP / TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/to_timestamp) | Emulated |
-| [`TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/to_uuid) | Not supported |
+| [`TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/to_uuid) | Emulated |
 | [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
 | [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Emulated |
@@ -2154,7 +2154,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TRY_TO_IPADDRESS`](https://docs.snowflake.com/en/sql-reference/functions/try_to_ipaddress) | Not supported |
 | [`TRY_TO_TIME`](https://docs.snowflake.com/en/sql-reference/functions/try_to_time) | Emulated |
 | [`TRY_TO_TIMESTAMP / TRY_TO_TIMESTAMP_`](https://docs.snowflake.com/en/sql-reference/functions/try_to_timestamp) | Emulated |
-| [`TRY_TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid) | Not supported |
+| [`TRY_TO_UUID`](https://docs.snowflake.com/en/sql-reference/functions/try_to_uuid) | Emulated |
 | [`TYPEOF`](https://docs.snowflake.com/en/sql-reference/functions/typeof) | Emulated |
 | [`UNICODE`](https://docs.snowflake.com/en/sql-reference/functions/unicode) | Emulated |
 | [`UNIFORM`](https://docs.snowflake.com/en/sql-reference/functions/uniform) | Emulated |
@@ -2173,6 +2173,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`UNTRIMMED_STRING_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_untrimmed_string_count) | Not supported |
 | [`UNTRIMMED_STRING_PERCENT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_untrimmed_string_percent) | Not supported |
 | [`UPPER`](https://docs.snowflake.com/en/sql-reference/functions/upper) | Emulated |
+| [`UUIDV7`](https://docs.snowflake.com/en/sql-reference/functions/uuidv7) | Emulated |
 | [`UUID_STRING`](https://docs.snowflake.com/en/sql-reference/functions/uuid_string) | Emulated |
 | [`VALIDATE`](https://docs.snowflake.com/en/sql-reference/functions/validate) | Not supported |
 | [`VALIDATE_PIPE_LOAD`](https://docs.snowflake.com/en/sql-reference/functions/validate_pipe_load) | Not supported |

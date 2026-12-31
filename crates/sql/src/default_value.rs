@@ -10,10 +10,13 @@
 //! The keyword anywhere else (`1 + DEFAULT`, `SELECT DEFAULT`) stays a column
 //! that doesn't exist, `000904`, as on Snowflake (recorded 2026-12-25).
 
+use std::ops::ControlFlow;
+
 use snowmock_core::SfResult;
 use sqlparser::ast::{Expr, Ident, Query, SetExpr};
 
 use crate::SqlQuery;
+use crate::aggregates::check_values;
 use crate::query::{cell_value, set_cell_value};
 
 /// What a marker is: this and the place (from 0) of the value in its row.
@@ -80,7 +83,7 @@ impl SqlQuery {
     /// has none.
     ///
     /// # Errors
-    /// What `default` returns.
+    /// What `default` returns; `002014` for one that calls `UUIDV7`.
     pub fn with_defaults(
         &self,
         default: &dyn Fn(usize) -> SfResult<EngineExpr>,
@@ -98,7 +101,11 @@ impl SqlQuery {
         if let SetExpr::Values(values) = out.query_mut().body.as_mut() {
             for cell in values.rows.iter_mut().flat_map(|row| &mut row.content) {
                 if let Some(at) = marked(cell_value(cell)) {
-                    set_cell_value(cell, default(at)?.0);
+                    let value = default(at)?.0;
+                    if let ControlFlow::Break(e) = check_values(&value, &["UUIDV7"]) {
+                        return Err(e);
+                    }
+                    set_cell_value(cell, value);
                 }
             }
         }

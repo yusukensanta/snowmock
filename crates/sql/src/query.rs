@@ -420,13 +420,14 @@ impl VisitorMut for Normalize<'_> {
 
 /// Whether `expr` reads a sequence or a random number.
 fn changes_each_time(expr: &Expr) -> bool {
-    const RANDOM: [&str; 10] = [
+    const RANDOM: [&str; 11] = [
         "random",
         "uniform",
         "zipf",
         "randstr",
         "normal",
         "uuid_string",
+        "uuidv7",
         "seq1",
         "seq2",
         "seq4",
@@ -1920,6 +1921,7 @@ pub(crate) const NEW_VALUES: &[&str] = &[
     "RANDSTR",
     "UNIFORM",
     "UUID",
+    "UUIDV7",
     "UUID_STRING",
     "ZIPF",
     "SNOWMOCK_CHANGING_BLOCK_FUNCTION",

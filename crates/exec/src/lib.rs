@@ -175,6 +175,7 @@ pub mod unload;
 mod unpivot;
 mod uuid_string;
 mod uuid_type;
+mod uuid_v7;
 mod value_windows;
 mod variance;
 pub mod variant;
@@ -1214,6 +1215,8 @@ fn context(
     null_args::wrap_all(&ctx);
     // After the wrapping, which would hide that it is async.
     ctx.register_udf(system_wait::function());
+    // It is looked for by its type.
+    ctx.register_udf(uuid_v7::function(time.start));
     register_aliased(&ctx)?;
     variant::register(&ctx);
     for table in tables {
