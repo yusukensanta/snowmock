@@ -257,7 +257,6 @@ fn what_is_not_checked_is_refused() {
         "select -id from t",
         "select any_value(id) from t",
         "select approx_count_distinct(id) from t",
-        "copy into @~/x from (select id from t) file_format = (type = parquet)",
         "select $U::varchar(10)",
         "select $U::char(5)",
         "select object_agg(id, 1) from t",
@@ -689,4 +688,85 @@ fn each_written_uuidv7_is_another() {
     ]);
     let got = s.shown("insert into t (s) values (default)");
     assert!(got.starts_with("002014 22000"), "{got}");
+}
+
+/// Recorded 2026-12-31. Snowflake writes the 16 bytes and doesn't say what they are.
+#[test]
+fn a_parquet_file_has_the_bytes() {
+    const HEX: &str = "0190F3C27B1E7A3C8F2D1A2B3C4D5E6F";
+    let s = Session::new();
+    let bad =
+        |value: &str| format!("100071 22000 Failed to cast variant value \"{value}\" to UUID");
+    for sql in [
+        "create stage st",
+        "create file format pq type = parquet",
+        "create table t (id uuid, n int)",
+        "insert into t values ($U, 1), (null, 2)",
+        "copy into @st/a/ from t file_format = (type = parquet) header = true",
+        "copy into @st/i/x.parquet from (select id from t) file_format = (type = parquet) header = true single = true",
+        "copy into @st/v/ from (select id::variant v, object_construct('k', id) o from t where n = 1) file_format = (type = parquet) header = true",
+        "copy into @st/hex/ from (select '0190F3C27B1E7A3C8F2D1A2B3C4D5E6F' id) file_format = (type = parquet) header = true",
+        "copy into @st/empty/ from (select '' id) file_format = (type = parquet) header = true",
+        "copy into @st/short/ from (select to_binary('0190F3') id) file_format = (type = parquet) header = true",
+        "create table u (id uuid, n int)",
+    ] {
+        let got = s.shown(sql);
+        assert!(
+            !got.contains("SQL compilation") && !got.contains("SNOWMOCK"),
+            "{sql}: {got}"
+        );
+    }
+    s.all(&[
+("select * from table(infer_schema(location => '@st/i', file_format => 'pq'))", "ID|BINARY|true|$1:ID::BINARY|i/x.parquet|0"),
+        ("select typeof($1:ID), $1:ID::varchar, $1:ID::uuid from @st/a (file_format => 'pq') where $1:N = 1", &format!("BINARY|{HEX}|{LOWER}")),
+        ("select $1:V::varchar, $1:O::varchar from @st/v (file_format => 'pq')", &format!("{LOWER}|{{\"k\":\"{LOWER}\"}}")),
+        ("select to_binary('0190F3C27B1E7A3C8F2D1A2B3C4D5E6F')::variant::uuid, to_uuid(to_binary('0190F3C27B1E7A3C8F2D1A2B3C4D5E6F')::variant)", &format!("{LOWER}|{LOWER}")),
+        ("select to_binary('0190F3C27B1E7A3C8F2D1A2B3C4D5E6F')::variant = $U", "false"),
+    ]);
+    for (ty, want) in [
+        ("uuid", LOWER),
+        ("varchar", HEX),
+        ("binary", HEX),
+        ("variant", HEX),
+    ] {
+        s.shown(&format!("create or replace table back (id {ty}, n int)"));
+        let copy = "copy into back from @st/a file_format = (type = parquet) match_by_column_name = case_insensitive";
+        for option in ["", " use_logical_type = true"] {
+            s.shown("truncate table back");
+            let got = s.shown(&copy.replace("parquet)", &format!("parquet{option})")));
+            assert!(got.contains("LOADED"), "{ty}{option}: {got}");
+            let read = "select count(*), max(id::varchar) from back";
+            assert_eq!(s.shown(read), format!("2|{want}"), "{ty}{option}");
+        }
+    }
+    for item in ["$1:ID", "$1:ID::uuid"] {
+        s.shown(&format!("copy into u from (select {item}, $1:N from @st/a) file_format = (type = parquet) force = true"));
+    }
+    s.all(&[
+        ("select count(*), count(id), max(id::varchar) from u", &format!("4|2|{LOWER}")),
+        ("copy into u from @st/hex file_format = (type = parquet) match_by_column_name = case_insensitive", &bad(HEX)),
+        ("copy into u from @st/empty file_format = (type = parquet) match_by_column_name = case_insensitive", &bad("")),
+    ]);
+    s.shown("copy into @st/k/ from (select 5 i, 1.5 d, true b, '2020-01-01'::date a, '2020-01-01'::timestamp_ntz t, 'abcdefghijklmnop' s) file_format = (type = parquet) header = true");
+    for (column, shown) in [
+        ("I", "5"),
+        ("D", "1.5"),
+        ("B", "true"),
+        ("A", "\"2020-01-01\""),
+        ("T", "\"2020-01-01 00:00:00.000\""),
+        ("S", "\"abcdefghijklmnop\""),
+    ] {
+        let sql = format!(
+            "copy into u (id) from (select $1:{column} from @st/k) file_format = (type = parquet use_logical_type = true)"
+        );
+        let want = format!("100071 22000 Failed to cast variant value {shown} to UUID");
+        assert_eq!(s.shown(&sql), want, "{column}");
+    }
+    for sql in [
+        "copy into u from @st/short file_format = (type = parquet binary_as_text = false) match_by_column_name = case_insensitive",
+        "select to_binary('0190F3')::variant::uuid",
+    ] {
+        let got = s.shown(sql);
+        assert!(got.starts_with("SNOWMOCK-0001"), "{sql}: {got}");
+    }
 }

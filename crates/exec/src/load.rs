@@ -1061,6 +1061,12 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
     })
 }
 
+/// Whether bytes of the type `ty` are text for a file format with this `BINARY_AS_TEXT`. Those
+/// that a `UUID` is unloaded as never are (recorded 2026-12-31).
+fn reads_text(ty: &DataType, binary_as_text: bool) -> bool {
+    binary_as_text && *ty != DataType::FixedSizeBinary(16)
+}
+
 /// One Arrow column as text values. `binary_as_text` reads bytes without a
 /// string type as UTF-8 text; otherwise they become hexadecimal.
 fn column_text(
@@ -1074,6 +1080,7 @@ fn column_text(
             "COPY of the Parquet column '{name}' of type {ty} ('{file}')"
         ))
     };
+    let binary_as_text = reads_text(column.data_type(), binary_as_text);
     let (column, tz) = one_type(file, name, column)?;
     let rows = 0..column.len();
     let each = |text: &dyn Fn(usize) -> SfResult<String>| -> SfResult<Vec<Option<String>>> {
@@ -1213,7 +1220,7 @@ pub fn parquet(
         .map(|f| {
             // In a file, bytes of a fixed size are no timestamp.
             let fixed = matches!(f.data_type(), DataType::FixedSizeBinary(_));
-            (fixed || f.data_type().is_bytes()) && !binary_as_text
+            (fixed || f.data_type().is_bytes()) && !reads_text(f.data_type(), binary_as_text)
         })
         .collect();
     let types = schema

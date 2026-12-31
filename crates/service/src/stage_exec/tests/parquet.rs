@@ -587,6 +587,10 @@ fn a_uuid_in_a_file_is_no_timestamp() {
         let hex = "80".repeat(size);
         for ty in ["binary", "varchar"] {
             assert_eq!(loaded(&f, "u", ty, "binary_as_text = false"), hex, "{ty}");
+            // 16 of them are no text: a `UUID` is unloaded so (recorded 2026-12-31).
+            if size == 16 {
+                assert_eq!(loaded(&f, "u", ty, ""), hex, "{ty}");
+            }
         }
         for ty in [
             "date",

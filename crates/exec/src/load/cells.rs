@@ -11,7 +11,8 @@ use super::{Columns, one_type};
 use crate::instants::{self, is_ntz_or_ltz, is_temporal, ntz_type};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::sized::Encoding;
-use crate::{as_text, detect, format_funcs, ltz};
+use crate::typing::IsBytes;
+use crate::{as_text, detect, format_funcs, ltz, uuid_type};
 
 /// How `COPY` converts the values of a Parquet file.
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +135,9 @@ impl Columns {
             }
             return Ok(texts);
         }
+        if to == SfType::Uuid {
+            return self.uuids(at, values);
+        }
         let timestamp = matches!(
             to,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -190,6 +194,32 @@ impl Columns {
             return Ok(own_texts(values.clone(), reads));
         }
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
+    }
+
+    /// `values`, those of the column at `at`, for a `UUID` column (recorded 2026-12-31).
+    fn uuids(&self, at: usize, values: &[Option<String>]) -> SfResult<Vec<Option<String>>> {
+        let from = &self.types[at];
+        if self.bytes[at] {
+            // Another size is an internal error on Snowflake.
+            let uuid = |hex: &String| {
+                uuid_type::of_hex(hex).ok_or_else(|| {
+                    SfError::not_supported(format!(
+                        "bytes that are not 16 as a UUID, in the Parquet column '{}'",
+                        self.names[at]
+                    ))
+                })
+            };
+            let uuids = values.iter().map(|v| v.as_ref().map(uuid).transpose());
+            return uuids.collect();
+        }
+        if !(from.is_string() || matches!(from, DataType::Dictionary(..)) || from.is_bytes()) {
+            return Ok(refused(from, values, "UUID"));
+        }
+        let checked = |text: &String| match uuid_type::parse(text) {
+            Some(_) => text.clone(),
+            None => format!("{REFUSED}\"{text}\"\u{2}UUID\u{2}"),
+        };
+        Ok(values.iter().map(|v| v.as_ref().map(checked)).collect())
     }
 
     /// The timestamps at `at` for a `TIMESTAMP_TZ` or `TIMESTAMP_LTZ` column, as `texts`

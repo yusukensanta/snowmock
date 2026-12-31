@@ -105,6 +105,12 @@ pub(crate) enum Bad {
     Null,
 }
 
+/// The text of the 16 bytes that are written as `hex`; `None` for another number of them.
+pub(crate) fn of_hex(hex: &str) -> Option<String> {
+    let bytes = (hex.len() == 32).then(|| Uuid::try_parse(hex).ok())??;
+    Some(bytes.hyphenated().to_string())
+}
+
 /// The column of `texts`, of any string type, as `UUID`s.
 pub(crate) fn from_texts(texts: &ArrayRef, bad: Bad) -> Result<ArrayRef> {
     let texts = arrow::compute::cast(texts, &DataType::Utf8)?;

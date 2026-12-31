@@ -17,7 +17,7 @@ use arrow::datatypes::{
 };
 use snowmock_core::{SfError, SfResult, civil};
 
-use super::one_type;
+use super::{one_type, reads_text};
 use crate::instants::{self, Stamp};
 use crate::ltz;
 use crate::session_formats::SessionFormats;
@@ -207,6 +207,7 @@ impl Reader<'_> {
 
     /// The values of a column that isn't nested.
     fn leaf(&mut self, name: &str, column: &ArrayRef) -> SfResult<Vec<Json>> {
+        let as_text = reads_text(column.data_type(), self.format.binary_as_text);
         let is_number = self.numbers.next().copied().unwrap_or(false);
         let (column, in_utc) = if is_number && !self.format.logical_types {
             (as_stored(name, column)?, false)
@@ -260,7 +261,7 @@ impl Reader<'_> {
             }
             DataType::Binary => each(&|i| {
                 let bytes = column.as_binary::<i32>().value(i);
-                if !self.format.binary_as_text {
+                if !as_text {
                     return Ok(Json::Typed(Typed::Binary(bytes.to_vec())));
                 }
                 String::from_utf8(bytes.to_vec())
