@@ -73,3 +73,55 @@ ERR 979 42601 SQL compilation error:
 [Q.$2] is not a valid group by expression
 snowmock: ERR 979 42601 SQL compilation error:
 [Q.V] is not a valid group by expression
+
+> SELECT "$1" FROM ~d, ~q
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT "$1" FROM ~q a JOIN ~d b ON b.x = a.v
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT "$1" FROM ~q a, ~q b
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT "$2" FROM ~d, ~q
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$2'
+
+> SELECT 5 AS "$1", "$1" + 1 AS b FROM ~d, ~q
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT x FROM ~d, ~q WHERE "$1" = 1
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT COUNT(*) FROM ~d, ~q GROUP BY "$1"
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT x FROM ~d, ~q ORDER BY "$1"
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT a."$1", b."$1" AS n FROM ~d a, ~q b WHERE a.x = 11
+[{"$1":1,"N":"a"}]
+
+> SELECT COUNT(*) AS n FROM (SELECT * FROM ~d, ~q ORDER BY "$1") s
+[{"N":3}]
+
+> SELECT COUNT(*) AS n FROM (SELECT d.* FROM ~d d, ~q q ORDER BY "$1") s
+[{"N":3}]
+
+> SELECT q.* FROM ~d d, ~q q ORDER BY "$1"
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
+
+> SELECT q.v AS "$1" FROM ~q q, ~q r ORDER BY "$1"
+[{"$1":7}]
+
+> SELECT q.v AS "$1" FROM ~q q, ~q r WHERE "$1" = 7
+ERR 2028 42601 SQL compilation error:
+ambiguous column name '$1'
