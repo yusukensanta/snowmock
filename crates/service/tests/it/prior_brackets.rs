@@ -75,5 +75,15 @@ fn prior_in_brackets() {
         }
     }
     assert_eq!(answer("select * from w order by id"), "1:1,2:2,4:3");
+    // A column named `prior` is one, also after the clause.
+    let tree = "select id, prior from h start with id = 1 connect by parent = prior id";
+    for sql in [
+        format!("{tree} order by cast(prior as int), id"),
+        format!("{tree} and (cast(prior as int) = 7) order by id"),
+        format!("{tree} and (cast(h.prior as int) = 7) order by id"),
+        format!("{tree} and (case when id > 0 then prior else 0 end) = 7 order by id"),
+    ] {
+        assert_eq!(answer(&sql), "1:7,2:7,3:7,4:7", "{sql}");
+    }
     assert!(wrong.is_empty(), "{wrong}");
 }
