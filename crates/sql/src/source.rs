@@ -79,6 +79,7 @@ impl<'a> Source<'a> {
         crate::table_query::rewrite(&mut tokens);
         crate::nth_from::rewrite(&mut tokens);
         crate::star::braced(&mut tokens);
+        crate::prior_brackets::take(&mut tokens);
         let line_starts = std::iter::once(0)
             .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
             .collect();

@@ -239,12 +239,21 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     crate::from_values::wrap(&mut tokens);
     crate::table_query::rewrite(&mut tokens);
     crate::star::braced(&mut tokens);
+    let priors = crate::prior_brackets::take(&mut tokens);
     let mut statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()
-        .map_err(|e| shape.error(&e))?;
+        .map_err(|e| {
+            let mut error = shape.error(&e);
+            error.message = error.message.replace(crate::prior_brackets::CALL, "PRIOR");
+            error
+        })?;
     for statement in &mut statements {
         settle(statement)?;
+        // After `settle`, which bounds how deep a walk goes.
+        if priors {
+            crate::prior_brackets::restore(statement);
+        }
         like_any::expand(statement)?;
     }
     Ok((statements, keys))
@@ -255,6 +264,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
 pub(crate) fn parse_item(parser: &mut Parser<'_>) -> Option<SelectItem> {
     let mut item = parser.parse_select_item().ok()?;
     settle(&mut item).ok()?;
+    crate::prior_brackets::restore(&mut item);
     like_any::expand(&mut item).ok()?;
     Some(item)
 }

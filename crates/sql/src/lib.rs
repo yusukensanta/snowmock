@@ -79,6 +79,7 @@ mod pivot_values;
 mod placeholder;
 mod positions;
 mod print;
+mod prior_brackets;
 mod qualify;
 pub use qualify::name_window_in_qualify;
 mod query;
