@@ -10,6 +10,7 @@ use snowmock_core::{SfError, SfResult};
 use snowmock_sql::{Compiled, ObjName, SqlQuery, ViewDefinition};
 
 use super::CatalogExec;
+use crate::streams;
 use crate::temporary::is_temporary;
 use crate::views::{self, Full};
 
@@ -289,6 +290,10 @@ impl CatalogExec<'_> {
             {
                 Err(e)
             }
+            // A stream whose table is gone, also through a view, and a `SAMPLE` of a
+            // stream (recorded 2026-12-31).
+            Err(e) if ["091901", "095212"].contains(&e.code.as_str()) => Err(e),
+            Err(e) if e.code == "002037" && e.message.contains(streams::GONE) => Err(e),
             Err(_) => Ok(()),
         }
     }
@@ -309,7 +314,6 @@ impl CatalogExec<'_> {
             "HYBRID TABLE",
             "ICEBERG TABLE",
             "MATERIALIZED VIEW",
-            "STREAM",
         ] {
             let key = ObjectKey {
                 kind: kind.to_string(),
@@ -322,7 +326,14 @@ impl CatalogExec<'_> {
                 return Ok(true);
             }
         }
-        Ok(false)
+        // Whether a stream can be read is told by planning the query, but for one
+        // whose table is gone: that is Snowflake's error too.
+        let name = [database.clone(), schema.clone(), name.clone()];
+        let stream = streams::find(self.store, &name)?;
+        Ok(stream.is_some_and(|stream| {
+            let failed = streams::given(self.store, &stream, None).err();
+            failed.is_some_and(|e| e.code != "091901")
+        }))
     }
 }
 

@@ -90,6 +90,33 @@ pub(crate) fn given(
     stream: &CatalogObject,
     place: Option<RelationPlace>,
 ) -> SfResult<(Table, Vec<PartitionMeta>)> {
+    // The table and its rows are two reads, and another statement can change or
+    // rename the table in between: they have to belong together. What only rows
+    // change of a table doesn't count.
+    for _ in 0..100 {
+        // Nothing is behind the start of the log, so this is cheap.
+        let (before, _) = given_until(store, stream, Some(0), place)?;
+        let (after, parts) = given_until(store, stream, None, place)?;
+        if let (Some(before), Some(after)) = (before, after)
+            && before.created_on == after.created_on
+            && spec(&before) == spec(&after)
+        {
+            return Ok((after, parts));
+        }
+    }
+    Err(SfError::internal(
+        "the table of a stream changes all the time",
+    ))
+}
+
+/// The table of a stream as it is now, and what the stream gives up to the
+/// position `until` of the log.
+fn given_until(
+    store: &dyn MetadataStore,
+    stream: &CatalogObject,
+    until: Option<u64>,
+    place: Option<RelationPlace>,
+) -> SfResult<(Option<Table>, Vec<PartitionMeta>)> {
     let name = || {
         let key = &stream.key;
         let parts = [key.database.as_deref(), key.schema.as_deref()];
@@ -97,52 +124,34 @@ pub(crate) fn given(
         parts.collect::<Vec<_>>().join(".")
     };
     let refused = |why: String| Err(SfError::new("SNOWMOCK-0001", "0A000", why));
-    // The table and its rows are two reads, and another statement can change or
-    // rename the table in between: they have to belong together.
-    let mut before: Option<Table> = None;
-    for _ in 0..100 {
-        match store.stream_rows(&stream.key, None)? {
-            StreamRows::Gone => return Err(gone(stream, place)?),
-            StreamRows::NoOffset => {
-                return refused(if is_readable(stream) {
-                    format!(
-                        "stream {} has no place in the changes of its table: v0.24.0 or an \
-                         earlier version made or altered it, or it is on a temporary table or a \
-                         clone. On a permanent table, create it again",
-                        name()
-                    )
-                } else {
-                    format!(
-                        "snowmock keeps the definition of stream {} and can't read it: it reads \
-                         append-only streams on tables, without SHOW_INITIAL_ROWS, AT or BEFORE",
-                        name()
-                    )
-                });
-            }
-            StreamRows::Unlogged => {
-                return refused(format!(
-                    "v0.24.0 or an earlier version changed the table of stream {}, and didn't \
-                     note which rows it added. Create the stream again",
-                    name()
-                ));
-            }
-            StreamRows::Since { table, parts } => {
-                // The source is the permanent table, also behind a temporary one.
-                let [d, s, t] = &table;
-                let now = match store.hidden_table(d, s, t)? {
-                    None => store.table(d, s, t)?,
-                    hidden => hidden,
-                };
-                match (now, before.take()) {
-                    (Some(now), Some(was)) if now == was => return Ok((now, parts)),
-                    (now, _) => before = now,
-                }
-            }
+    match store.stream_rows(&stream.key, until)? {
+        StreamRows::Gone => Err(gone(stream, place)?),
+        StreamRows::NoOffset if is_readable(stream) => refused(format!(
+            "stream {} has no place in the changes of its table. If v0.24.0 or an earlier version \
+             made or altered it, create it again. A clone, and a stream on anything but a \
+             permanent or transient table, can't be read",
+            name()
+        )),
+        StreamRows::NoOffset => refused(format!(
+            "snowmock keeps the definition of stream {} and can't read it: it reads append-only \
+             streams on tables, without SHOW_INITIAL_ROWS, AT or BEFORE",
+            name()
+        )),
+        StreamRows::Unlogged => refused(format!(
+            "v0.24.0 or an earlier version changed the table of stream {}, and didn't note which \
+             rows it added. Create the stream again",
+            name()
+        )),
+        StreamRows::Since { table, parts } => {
+            // The source is the permanent table, also behind a temporary one.
+            let [d, s, t] = &table;
+            let now = match store.hidden_table(d, s, t)? {
+                None => store.table(d, s, t)?,
+                hidden => hidden,
+            };
+            Ok((now, parts))
         }
     }
-    Err(SfError::internal(
-        "the table of a stream changes all the time",
-    ))
 }
 
 /// The names of the columns that a stream gives, if it can be read.
@@ -260,6 +269,9 @@ fn is_readable(stream: &CatalogObject) -> bool {
         .is_some_and(|s| s.kind == "table" && s.append_only && !s.initial_rows)
 }
 
+/// What only the message of [`gone`] has.
+pub(crate) const GONE: &str = "dropped, cannot read from stream";
+
 /// `091901`, with the name that the table had when the stream was made.
 fn gone(stream: &CatalogObject, place: Option<RelationPlace>) -> SfResult<SfError> {
     let table = referred(stream)?.first().map(|name| name.join("."));
@@ -270,7 +282,7 @@ fn gone(stream: &CatalogObject, place: Option<RelationPlace>) -> SfResult<SfErro
         "091901",
         "01000",
         format!(
-            "Base table '{}' dropped, cannot read from stream '{}'{at}.",
+            "Base table '{}' {GONE} '{}'{at}.",
             table.unwrap_or_default(),
             stream.key.name
         ),
