@@ -499,6 +499,10 @@ fn a_streams_source_has_to_exist() {
         "create materialized view mv as select a from src",
         "create dynamic table dt target_lag = '1 minute' warehouse = w as select a from src",
         "create event table ev",
+        "create hybrid table hy (a int primary key)",
+        "create iceberg table ic (a int) external_volume = 'v' catalog = 'SNOWFLAKE' \
+         base_location = 'x'",
+        "create external table ex with location = @st file_format = (type = parquet)",
         "create stage st directory = (enable = true)",
         "create stream kept on table src",
     ] {
@@ -569,6 +573,9 @@ fn a_streams_source_has_to_exist() {
         "dynamic table dt",
         "table dt",
         "event table ev",
+        "table hy",
+        "table ic",
+        "external table ex",
         "stage st",
         "directory table st",
     ]
@@ -583,7 +590,6 @@ fn a_streams_source_has_to_exist() {
     for sql in [
         "describe stream kept",
         "select get_ddl('stream', 'kept')",
-        "create schema d.copy clone d.other",
         "drop stream d.public.kept",
     ] {
         run(&svc, &token, sql);

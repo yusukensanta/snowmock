@@ -5,6 +5,17 @@ use snowmock_core::{SfError, SfResult};
 
 use super::{CatalogExec, found_type};
 
+/// What is stored beside the tables and could be named as one. Whether Snowflake
+/// takes each as `ON TABLE` isn't recorded, so none is refused.
+const AS_TABLE: [&str; 6] = [
+    "DYNAMIC TABLE",
+    "EVENT TABLE",
+    "EXTERNAL TABLE",
+    "HYBRID TABLE",
+    "ICEBERG TABLE",
+    "INTERACTIVE TABLE",
+];
+
 impl CatalogExec<'_> {
     /// Fails for a `CREATE STREAM` whose source isn't there or is of another type.
     /// Only a stream that is created is looked at: one that is stored stays when its
@@ -42,13 +53,15 @@ impl CatalogExec<'_> {
         };
         let table = || Ok::<_, SfError>(self.store.table(&database, &schema, &name)?.is_some());
         let found = match kind {
-            // Whether Snowflake takes a dynamic or event table as `TABLE` isn't
-            // recorded.
-            "TABLE" => table()? || is("DYNAMIC TABLE")? || is("EVENT TABLE")?,
+            "TABLE" => {
+                let mut found = table()?;
+                for other in AS_TABLE {
+                    found = found || is(other)?;
+                }
+                found
+            }
             "VIEW" => is("VIEW")?,
             "STAGE" | "DIRECTORY TABLE" => is("STAGE")?,
-            // None can be made here.
-            "EXTERNAL TABLE" => false,
             other => is(other)?,
         };
         if found {
