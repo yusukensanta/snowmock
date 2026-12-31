@@ -65,7 +65,7 @@ A **newer version** has nothing to convert, as no data directory has a column of
 ## Not in scope
 
 - `HASH` and `HASH_AGG` of a `UUID`: their values can never change once they are out ([ADR 0018](0018-hash-values-are-snowmocks-own.md)), so the form is chosen there. Refused until then, and so is `HASH` of a `VARIANT`, an `OBJECT` or an `ARRAY` with a `UUID` in it. That needs a check of its own: `hash.rs` takes any typed word as it is stored, and would fix `@u…` as the form by accident.
-- `COPY` between a `UUID` column and Snowflake's own form in a Parquet file, 16 plain bytes. It is a later part of #1447; until then it is refused. Text in CSV and Parquet files is read and written as recorded.
+- `COPY` between a `UUID` column and Snowflake's own form in a Parquet file, 16 plain bytes. It came as a later part of #1447 ([UUID](../internals/uuid.md)). Text in CSV and Parquet files is read and written as recorded.
 - Skipping partitions by a filter on a `UUID`.
 - `UUID_STRING()`, which stays text, as on Snowflake.
 - `UUID` in the columns of external, dynamic and Iceberg tables, whose definitions snowmock only keeps.

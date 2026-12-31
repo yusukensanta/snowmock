@@ -11,7 +11,9 @@ use super::{Columns, one_type};
 use crate::instants::{self, is_ntz_or_ltz, is_temporal, ntz_type};
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::sized::Encoding;
-use crate::{as_text, detect, format_funcs, ltz};
+use crate::typing::IsBytes;
+use crate::variant::json::Json;
+use crate::{as_text, detect, format_funcs, ltz, uuid_type};
 
 /// How `COPY` converts the values of a Parquet file.
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +136,12 @@ impl Columns {
             }
             return Ok(texts);
         }
+        if to == SfType::Uuid {
+            return self.uuids(at, values);
+        }
+        if let Some(texts) = self.refused_uuids(at, to) {
+            return Ok(texts);
+        }
         let timestamp = matches!(
             to,
             SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
@@ -190,6 +198,45 @@ impl Columns {
             return Ok(own_texts(values.clone(), reads));
         }
         self.written(at, &typed, local.then_some(zone), (in_utc, values, formats))
+    }
+
+    /// The texts that a column of type `to` refuses, if the column at `at` has the bytes that a
+    /// `UUID` is unloaded as: their hexadecimal digits are no number (recorded 2026-12-31).
+    fn refused_uuids(&self, at: usize, to: SfType) -> Option<Vec<Option<String>>> {
+        let target = match to {
+            SfType::Binary { .. } => return None,
+            SfType::Number { .. } => "FIXED",
+            SfType::Float => "REAL",
+            to => variant_target(to)?,
+        };
+        let text = |v: &Option<String>| v.as_deref().map(|v| refused_text(v, target));
+        self.plain_uuids[at].then(|| self.values[at].iter().map(text).collect())
+    }
+
+    /// `values`, those of the column at `at`, for a `UUID` column (recorded 2026-12-31).
+    fn uuids(&self, at: usize, values: &[Option<String>]) -> SfResult<Vec<Option<String>>> {
+        let from = &self.types[at];
+        if self.bytes[at] {
+            // Another size is an internal error on Snowflake.
+            let uuid = |hex: &String| {
+                uuid_type::of_hex(hex).ok_or_else(|| {
+                    SfError::not_supported(format!(
+                        "bytes that are not 16 as a UUID, in the Parquet column '{}'",
+                        self.names[at]
+                    ))
+                })
+            };
+            let uuids = values.iter().map(|v| v.as_ref().map(uuid).transpose());
+            return uuids.collect();
+        }
+        if !(from.is_string() || matches!(from, DataType::Dictionary(..)) || from.is_bytes()) {
+            return Ok(refused(from, values, "UUID"));
+        }
+        let checked = |text: &String| match uuid_type::parse(text) {
+            Some(_) => text.clone(),
+            None => refused_text(text, "UUID"),
+        };
+        Ok(values.iter().map(|v| v.as_ref().map(checked)).collect())
     }
 
     /// The timestamps at `at` for a `TIMESTAMP_TZ` or `TIMESTAMP_LTZ` column, as `texts`
@@ -395,6 +442,12 @@ fn refused(from: &DataType, values: &[Option<String>], target: &str) -> Vec<Opti
         format!("{REFUSED}{quote}{text}{quote}\u{2}{target}\u{2}")
     };
     values.iter().map(|v| v.as_ref().map(shown)).collect()
+}
+
+/// As [`refused`], for a string.
+fn refused_text(text: &str, target: &str) -> String {
+    let shown = Json::String(text.to_string()).compact();
+    format!("{REFUSED}{shown}\u{2}{target}\u{2}")
 }
 
 /// A decimal's text without the zeros at its end.
