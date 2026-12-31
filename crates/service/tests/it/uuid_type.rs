@@ -156,6 +156,10 @@ fn text_functions_take_a_uuid_as_its_text() {
             &LOWER.to_uppercase(),
         ),
         ("select length(uuidv7())", "36"),
+        // Beside a `VARIANT` too.
+        ("select id like to_variant('019%'), to_variant('019%') like id from w where id is not null", "true|false"),
+        ("select id || to_variant('a') from w where id is not null", &format!("{LOWER}a")),
+        ("select concat(id, to_variant('x')), contains(id, to_variant('7b')) from w where id is not null", &format!("{LOWER}x|true")),
     ]);
 }
 
