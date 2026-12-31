@@ -371,13 +371,43 @@ fn stages(store: &dyn MetadataStore, database: &str) -> SfResult<Vec<Row>> {
             // NULL for a stage that was created without the option.
             match o.properties.get("DIRECTORY") {
                 Some(option) => {
-                    let enabled = option.to_ascii_uppercase().contains("TRUE");
+                    // `ENABLE = TRUE`: `AUTO_REFRESH` can be `TRUE` beside
+                    // `ENABLE = FALSE`.
+                    let option = without_comments(option).to_ascii_uppercase();
+                    let words: Vec<&str> = option
+                        .split(|c: char| c.is_whitespace() || "()=,'".contains(c))
+                        .filter(|word| !word.is_empty())
+                        .collect();
+                    let enabled = words.windows(2).any(|pair| pair == ["ENABLE", "TRUE"]);
                     row.set("DIRECTORY_ENABLED", Value::Boolean(enabled))
                 }
                 None => row,
             }
         })
         .collect())
+}
+
+/// `text` with a blank in the place of each comment.
+fn without_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let skipped = if let Some(body) = rest.strip_prefix("/*") {
+            Some(body.find("*/").map_or("", |end| &body[end + 2..]))
+        } else if rest.starts_with("--") || rest.starts_with("//") {
+            Some(rest.find('\n').map_or("", |end| &rest[end..]))
+        } else {
+            None
+        };
+        if let Some(after) = skipped {
+            out.push(' ');
+            rest = after;
+        } else {
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// The options of a file format that have a column of their name, with what

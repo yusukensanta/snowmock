@@ -290,3 +290,90 @@ fn a_stage_with_keys_says_so_and_no_more() {
         "s3://snowmock-example-bucket/|Y|Y||null|EXTERNAL|AWS|null|null|null|N"
     );
 }
+
+/// `ALTER STAGE … SET DIRECTORY` changes the properties that it names and keeps
+/// the others (#1574, recorded 2026-12-31).
+#[test]
+fn setting_a_property_of_the_directory_table_keeps_the_others() {
+    let (svc, token) = session();
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error))
+    };
+    run("create table t (a int)");
+    for (statement, enable, auto_refresh) in [
+        (
+            "create stage s directory = (enable = true)",
+            "true",
+            "false",
+        ),
+        (
+            "alter stage s set directory = (auto_refresh = false)",
+            "true",
+            "false",
+        ),
+        (
+            "alter stage s set directory = (enable = false)",
+            "false",
+            "false",
+        ),
+        (
+            "alter stage s set directory = (auto_refresh = true)",
+            "false",
+            "true",
+        ),
+        ("create or replace stage s", "false", "false"),
+        (
+            "alter stage s set directory = (auto_refresh = false)",
+            "false",
+            "false",
+        ),
+        (
+            "alter stage s set directory = (enable = true)",
+            "true",
+            "false",
+        ),
+        ("alter stage s set comment = 'c'", "true", "false"),
+    ] {
+        run(statement);
+        let rows = describe(&svc, &token, "s");
+        let shown: Vec<&str> = rows
+            .iter()
+            .filter(|row| row[0] == "DIRECTORY")
+            .map(|row| row[3].as_str())
+            .collect();
+        assert_eq!(shown, [enable, auto_refresh], "{statement}");
+        let flag = if enable == "true" { "Y" } else { "N" };
+        let show = run("show stages like 's'");
+        let at = show
+            .columns
+            .iter()
+            .position(|c| c.name == "directory_enabled")
+            .unwrap();
+        assert_eq!(show.rows[0][at], Value::Text(flag.into()), "{statement}");
+        let listed = run("select directory_enabled from information_schema.stages \
+             where stage_name = 'S'");
+        // NULL for a stage that was created without the option.
+        let want = if statement == "create or replace stage s" {
+            Value::Null
+        } else {
+            Value::Boolean(enable == "true")
+        };
+        assert_eq!(listed.rows[0][0], want, "{statement}");
+    }
+    // A quoted value is kept as one, and a comment doesn't hide `ENABLE`.
+    run(
+        "create or replace stage s directory = (enable = /* on */ true -- c\n \
+         auto_refresh = true notification_integration = 'N')",
+    );
+    let enabled = "select directory_enabled from information_schema.stages \
+                   where stage_name = 'S'";
+    assert_eq!(run(enabled).rows[0][0], Value::Boolean(true));
+    run("alter stage s set directory = (auto_refresh = 'false')");
+    assert_eq!(run(enabled).rows[0][0], Value::Boolean(true));
+    // A stage that only had another property set has no directory table.
+    run("create or replace stage s");
+    run("alter stage s set directory = (auto_refresh = true)");
+    let error = svc.execute(&token, "create stream x on stage s");
+    assert_eq!(error.map(|_| ()).unwrap_err().error.code, "393901");
+}

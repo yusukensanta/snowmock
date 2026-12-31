@@ -1767,6 +1767,13 @@ impl CatalogExec<'_> {
         if let Some(comment) = props.remove("COMMENT") {
             object.comment = Some(comment);
         }
+        if object.key.kind == "STAGE"
+            && let Some(new) = props.get_mut("DIRECTORY")
+            && let old = object.properties.get("DIRECTORY").map(String::as_str)
+            && let Some(merged) = crate::stage_exec::merged_directory(old, new)
+        {
+            *new = merged;
+        }
         object.properties.append(&mut props);
         Ok(())
     }
