@@ -2189,6 +2189,19 @@ mod tests {
             "alter compute pool p suspend garbage",
             "alter service s resume garbage",
             "alter external table t refresh garbage",
+            // Recorded 2026-12-31.
+            "alter warehouse w unset comment garbage",
+            "alter warehouse w unset comment auto_suspend",
+            "alter warehouse w unset comment,",
+            "alter warehouse w unset",
+            "alter stage s unset comment, tag t",
+            "alter stage s unset tag t garbage",
+            "alter stage s set tag t = 'v' garbage",
+            "alter stage s set tag t = 'v' u = 'w'",
+            "alter stage s set tag t = 'v',",
+            "alter view v unset comment garbage",
+            "alter sequence q unset tag t",
+            "alter password policy p unset password_min_length password_max_length",
         ] {
             assert_eq!(compile(sql).unwrap_err().code, "001003", "{sql}");
         }
@@ -2222,8 +2235,39 @@ mod tests {
             "alter pipe p refresh prefix = $p",
             "create external table t with location = @s file_format = (type = parquet)",
             "create warehouse w with auto_suspend = null warehouse_type = adaptive",
+            "alter stage if exists s set tag d.s.t = 'v', u = 'w';",
+            "alter stage s unset tag d.s.t, u",
+            "alter user u unset password policy",
+            "alter user u unset authentication policy",
+            "alter warehouse w unset dcm project",
+            "alter warehouse w unset comment, auto_suspend;",
+            "alter application package p unset release directive d",
         ] {
             assert!(compile(sql).is_ok(), "{sql}: {:?}", compile(sql));
+        }
+    }
+
+    /// A tag is no property, also one with the name of one.
+    #[test]
+    fn unset_tag_unsets_no_property() {
+        let sql = "alter stage s unset tag comment";
+        let compiled = compile(sql).unwrap();
+        let Compiled::AlterObject { action, .. } = compiled else {
+            panic!("{sql}: {compiled:?}");
+        };
+        assert_eq!(action, ObjectAlter::Unset(Vec::new()), "{sql}");
+    }
+
+    /// Recorded 2026-12-31.
+    #[test]
+    fn a_tag_value_is_a_string() {
+        for (value, code) in [("5", "001008"), ("abc", "391805"), ("null", "391805")] {
+            let sql = format!("alter stage s set tag t = {value}");
+            assert_eq!(compile(&sql).unwrap_err().code, code, "{sql}");
+        }
+        for value in ["'v'", "$$v$$", "?", "$v", ":1"] {
+            let sql = format!("alter stage s set tag t = {value}");
+            assert!(compile(&sql).is_ok(), "{sql}: {:?}", compile(&sql));
         }
     }
 

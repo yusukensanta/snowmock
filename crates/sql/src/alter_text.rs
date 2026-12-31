@@ -191,26 +191,47 @@ fn behind_values(c: &mut Cursor<'_>) -> SfResult<()> {
     Ok(())
 }
 
-/// `TAG t = 'v', ...` or `TAG t, ...`.
-fn tags(mut c: Cursor<'_>, set: bool) -> SfResult<()> {
+/// `TAG t = 'v', ...` or `TAG t, ...`, at the word `TAG`. A value that is no string
+/// has codes of its own (recorded 2026-12-31).
+pub(crate) fn tags(mut c: Cursor<'_>, set: bool) -> SfResult<()> {
     let start = c.clone();
     c.next();
     loop {
-        if crate::generic::name(&mut c, 3).is_err() {
+        let Ok(tag) = crate::generic::name(&mut c, 3) else {
             return Err(start.unexpected());
-        }
+        };
         if set {
-            let assigned = c.next() == Some(&Token::Eq);
+            if c.next() != Some(&Token::Eq) {
+                return Err(start.unexpected());
+            }
             let bind = is_bind(&c);
             // A bind can be two tokens: `:name`.
             c.pos += usize::from(c.peek() == Some(&Token::Colon));
-            let text = matches!(
-                c.next(),
-                Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_))
-            );
-            let value = bind || text;
-            if !assigned || !value {
-                return Err(start.unexpected());
+            match c.next() {
+                Some(Token::SingleQuotedString(_) | Token::DollarQuotedString(_)) => {}
+                _ if bind => {}
+                Some(Token::Number(number, _)) => {
+                    return Err(SfError::new(
+                        "001008",
+                        "22023",
+                        format!(
+                            "SQL compilation error:\ninvalid value [{number}] for parameter \
+                             'tagValue'"
+                        ),
+                    ));
+                }
+                Some(Token::Word(_)) => {
+                    return Err(SfError::new(
+                        "391805",
+                        "0A000",
+                        format!(
+                            "SQL compilation error: Unsupported value data type for tag {}. \
+                             Only string is supported.",
+                            tag.last()
+                        ),
+                    ));
+                }
+                _ => return Err(start.unexpected()),
             }
         }
         if c.peek() != Some(&Token::Comma) {

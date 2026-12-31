@@ -1268,10 +1268,53 @@ fn tags_and_properties(mut c: Cursor<'_>) -> SfResult<BTreeMap<String, String>> 
     Ok(more)
 }
 
+/// The properties that `UNSET` of an `ALTER` names, apart by commas; none for
+/// `UNSET TAG`. `001003` for anything else (recorded 2026-12-31).
+fn unset_keys(c: &mut Cursor<'_>) -> SfResult<Vec<String>> {
+    let mut keys = Vec::new();
+    if c.word_at(0).as_deref() == Some("TAG") {
+        alter_text::tags(c.clone(), false)?;
+        return Ok(keys);
+    }
+    loop {
+        let Some(first) = c.word_at(0) else {
+            return Err(c.unexpected());
+        };
+        c.pos += 1;
+        let second = c.clone();
+        let mut last = None;
+        // Forms that aren't recorded are left to run.
+        let unrecorded = first == "CONTACT" || first == "RELEASE";
+        keys.push(first);
+        while let Some(word) = c.word_at(0) {
+            c.pos += 1;
+            last = Some(word.clone());
+            keys.push(word);
+        }
+        // Else only the name of a policy or of a project has several words.
+        if last.is_some_and(|word| !unrecorded && word != "POLICY" && word != "PROJECT") {
+            return Err(second.unexpected());
+        }
+        if c.peek() != Some(&Token::Comma) {
+            break;
+        }
+        c.next();
+    }
+    if matches!(c.peek(), None | Some(Token::SemiColon)) {
+        Ok(keys)
+    } else {
+        Err(c.unexpected())
+    }
+}
+
 /// `001003` for words behind an action of `ALTER <ty>` that Snowflake's grammar has no
 /// place for (#1456, recorded 2026-12-30). Actions and types that aren't listed take any
 /// text.
 fn no_trailing_words(mut c: Cursor<'_>, ty: &str) -> SfResult<()> {
+    if c.word_at(0).as_deref() == Some("SET") && c.word_at(1).as_deref() == Some("TAG") {
+        c.pos += 1;
+        return alter_text::tags(c, true);
+    }
     let has_properties = match ty {
         "WAREHOUSE" if c.eat(&["ABORT", "ALL", "QUERIES"]) => &[][..],
         "WAREHOUSE" if c.eat(&["RESUME"]) => {
@@ -1923,15 +1966,9 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 rights.to_string(),
             )]))
         } else if !of_others && c.eat(&["UNSET"]) {
-            let mut keys = Vec::new();
-            while let Some(k) = c.word_at(0) {
-                keys.push(k);
-                c.pos += 1;
-                if c.peek() == Some(&Token::Comma) {
-                    c.next();
-                }
-            }
-            end(c)?;
+            let keys = unset_keys(c)?;
+            // No keys are tags, which have no effect here. A sequence takes none
+            // (recorded 2026-12-31).
             if ty.name == "SEQUENCE" && keys != ["COMMENT"] {
                 return Err(syntax("only COMMENT can be unset for a sequence"));
             }
