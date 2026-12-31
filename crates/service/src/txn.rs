@@ -28,7 +28,7 @@ use snowmock_catalog::{
     Table,
 };
 use snowmock_core::cancel::commit;
-use snowmock_core::{SfError, SfResult, Timestamp};
+use snowmock_core::{Cancel, SfError, SfResult, Timestamp};
 
 use crate::temporary::Temporary;
 
@@ -353,6 +353,9 @@ impl Transaction {
     /// ends it in any case. When it can't be undone its rows stay in the
     /// tables, and the streams get them now or at the next start.
     pub(crate) fn close(&self, store: &dyn MetadataStore) -> SfResult<()> {
+        // What was cancelled is the block, and not this: half of it would be
+        // worse than either.
+        let _never_cancelled = Cancel::default().enter();
         let done = self.rollback(store);
         if self.is_open() && self.commit(store).is_err() {
             *self.changes.lock().map_err(|_| poisoned())? = None;
