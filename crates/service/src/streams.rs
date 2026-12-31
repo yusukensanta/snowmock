@@ -42,7 +42,10 @@ impl Reads {
         match compiled {
             Compiled::Query(_) => Self::Yes,
             Compiled::Explain { statement, .. } if Self::of(statement) == Self::Yes => Self::Within,
-            Compiled::DescribeTable(_) | Compiled::DescribeObject { .. } => Self::Within,
+            // `LIKE` takes the columns of a view, and no rows.
+            Compiled::DescribeTable(_)
+            | Compiled::DescribeObject { .. }
+            | Compiled::CreateTableLike { .. } => Self::Within,
             Compiled::CreateObject { ty, .. } if matches!(ty.name, "VIEW" | "FUNCTION") => {
                 Self::Within
             }
@@ -251,9 +254,8 @@ impl CatalogExec<'_> {
             if e.code != "091901" {
                 return e;
             }
-            // Snowflake leaves the places in its message empty (recorded).
             let message = e.message.trim_end_matches('.');
-            let message = format!("{message} in line {{3}} position {{4}}.");
+            let message = format!("{message}{ONLY_ASKED}");
             SfError::new(e.code, e.sqlstate, message)
         })?;
         Ok(parts.iter().any(|p| p.row_count > 0))
@@ -268,6 +270,10 @@ fn is_readable(stream: &CatalogObject) -> bool {
         .and_then(|definition| snowmock_sql::stream_source(definition).ok())
         .is_some_and(|s| s.kind == "table" && s.append_only && !s.initial_rows)
 }
+
+/// The end of `091901` from `SYSTEM$STREAM_HAS_DATA`: Snowflake leaves the
+/// places in it empty (recorded).
+pub(crate) const ONLY_ASKED: &str = " in line {3} position {4}.";
 
 /// What only the message of [`gone`] has.
 pub(crate) const GONE: &str = "dropped, cannot read from stream";

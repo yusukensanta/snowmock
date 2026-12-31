@@ -412,6 +412,9 @@ fn describing_a_view_whose_columns_are_not_known() {
     f.run("create or replace stream x on table t append_only = true");
     assert_eq!(f.run("describe view vx").len(), 1);
     assert_eq!(f.run("describe table vx").len(), 1);
+    f.run("select get_ddl('view', 'vx')");
+    f.run("create table like_vx like vx");
+    assert_eq!(f.run("describe table like_vx").len(), 1);
 }
 
 /// snowmock's own: Snowflake fails with `000707` while a temporary table hides
@@ -766,6 +769,7 @@ fn a_view_over_a_stream_is_checked() {
     // What only snowmock can't read is made, as before.
     f.run("create view of_std as select nope from std");
     f.run("create view of_both as select s.id from s, std");
+    f.run("create view asks as select system$stream_has_data('s') h");
     f.run("drop table t");
     for (sql, code) in [
         ("create view x as select * from s", "091901"),
@@ -779,6 +783,16 @@ fn a_view_over_a_stream_is_checked() {
         assert_eq!(f.fails(sql).0, code, "{sql}");
     }
     f.run("create view if not exists old as select id from s");
+    // One that only asks about the stream is made (recorded).
+    f.run("create table u (id int)");
+    for sql in [
+        "create view y1 as select 1 q where system$stream_has_data('s')",
+        "create view y2 as select id from u where system$stream_has_data('s')",
+        "create view y3 as select h from asks",
+    ] {
+        f.run(sql);
+    }
+    assert_eq!(f.fails("select * from y1").0, "091901");
     f.run("undrop table t");
     assert_eq!(f.run("select * from old"), Vec::<String>::new());
 }

@@ -62,7 +62,7 @@ Recorded on 2026-12-30 with the Python connector 4.8.1 (`scripts/record/driver.p
 Setup: `CREATE TABLE t (id NUMBER, name VARCHAR);`
 
 - [ ] `ALTER SESSION SET AUTOCOMMIT = FALSE; INSERT INTO t VALUES (1, 'a'); ALTER SESSION SET AUTOCOMMIT = TRUE; ROLLBACK;` then the count. snowmock: 1, turning `AUTOCOMMIT` on commits the open transaction. The same after an explicit `BEGIN`.
-- [ ] With `AUTOCOMMIT` off: does a `SELECT` open a transaction, and does `SHOW TABLES`? snowmock: yes to both, which changes nothing that can be seen.
+- [ ] With `AUTOCOMMIT` off: does a `SELECT` open a transaction, and does `SHOW TABLES`? snowmock: yes to both. It shows in what an append-only stream gives, which ends where the transaction began.
 - [ ] `BEGIN NAME t1`, `BEGIN WORK`, `START TRANSACTION NAME t1`: accepted? And `BEGIN TRANSACTION READ ONLY`. snowmock: the first three, not the last.
 - [ ] `ROLLBACK` and `COMMIT` without a transaction: the result. snowmock: `Statement executed successfully.`
 - [ ] `BEGIN; COPY INTO t FROM @s; ROLLBACK; COPY INTO t FROM @s;`: is the file loaded by the second `COPY`? snowmock: yes.

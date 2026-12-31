@@ -278,22 +278,7 @@ impl CatalogExec<'_> {
                 self.check_starred(starred)?;
                 check_names(&parsed, &columns)
             }
-            // A view can read a sequence of the schema that reads it, which
-            // isn't found here.
-            Err(e) if e.code == "000904" && sequences => Ok(()),
-            // `002025` is that of two columns of one name beside `CONNECT BY`, in a
-            // `USING`, a `REPLACE` or an `UNPIVOT`: no read of the view gets past it,
-            // nor past `002028`, a name that two columns have (recorded 2026-12-30).
-            Err(e)
-                if ["002003", "000904", "002211", "002025", "002028"]
-                    .contains(&e.code.as_str()) =>
-            {
-                Err(e)
-            }
-            // A stream whose table is gone, also through a view, and a `SAMPLE` of a
-            // stream (recorded 2026-12-31).
-            Err(e) if ["091901", "095212"].contains(&e.code.as_str()) => Err(e),
-            Err(e) if e.code == "002037" && e.message.contains(streams::GONE) => Err(e),
+            Err(e) if fails_every_read(&e, sequences) => Err(e),
             Err(_) => Ok(()),
         }
     }
@@ -334,6 +319,27 @@ impl CatalogExec<'_> {
             let failed = streams::given(self.store, &stream, None).err();
             failed.is_some_and(|e| e.code != "091901")
         }))
+    }
+}
+
+/// Whether a view whose query fails with `e` is refused, as on Snowflake.
+/// `sequences`: whether the query may read one.
+fn fails_every_read(e: &SfError, sequences: bool) -> bool {
+    match e.code.as_str() {
+        // A view can read a sequence of the schema that reads it, which isn't
+        // found here.
+        "000904" => !sequences,
+        // `002025` is that of two columns of one name beside `CONNECT BY`, in a
+        // `USING`, a `REPLACE` or an `UNPIVOT`: no read of the view gets past it,
+        // nor past `002028`, a name that two columns have (recorded 2026-12-30).
+        // `095212` is a `SAMPLE` of a stream (recorded 2026-12-31).
+        "002003" | "002211" | "002025" | "002028" | "095212" => true,
+        // A stream whose table is gone, also through a view. One that is only
+        // asked about with `SYSTEM$STREAM_HAS_DATA` doesn't count (recorded
+        // 2026-12-31).
+        "091901" => !e.message.contains(streams::ONLY_ASKED),
+        "002037" => e.message.contains(streams::GONE),
+        _ => false,
     }
 }
 
