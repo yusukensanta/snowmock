@@ -17,7 +17,7 @@ use arrow::datatypes::{
 };
 use snowmock_core::{SfError, SfResult, civil};
 
-use super::one_type;
+use super::{one_type, reads_text};
 use crate::instants::{self, Stamp};
 use crate::ltz;
 use crate::session_formats::SessionFormats;
@@ -330,7 +330,9 @@ impl ParquetRows<'_> {
                 numbers: self.numbers.iter(),
                 zone: self.zone,
             };
-            for ((name, values), column) in columns.iter_mut().zip(batch.columns()) {
+            let read = columns.iter_mut().zip(batch.columns());
+            for (((name, values), column), field) in read.zip(schema.fields()) {
+                reader.format.binary_as_text = reads_text(field, format.binary_as_text);
                 if wanted(name) {
                     values.extend(reader.values(name, column)?);
                 } else {

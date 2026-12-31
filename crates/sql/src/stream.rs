@@ -8,6 +8,10 @@ use sqlparser::tokenizer::Token;
 
 use crate::generic::{Cursor, name};
 
+/// The properties that are `TRUE` or `FALSE`, in the order in which Snowflake names
+/// one of several with another value (recorded 2026-12-31).
+const BOOLEANS: [&str; 3] = ["APPEND_ONLY", "SHOW_INITIAL_ROWS", "INSERT_ONLY"];
+
 /// The comment of a stream whose `ON` is next, where `before` are the properties that
 /// were read before it. Another type than `STREAM`, another word than `ON`, or a source that isn't known, leaves the
 /// statement as it is.
@@ -16,7 +20,8 @@ use crate::generic::{Cursor, name};
 /// - `001003` for a property before `ON`, and for anything behind the source but
 ///   `AT (...)`, `BEFORE (...)` and `<property> = <value> [,] ...`.
 /// - `001424` for a property written twice.
-/// - `001008` for a number as the comment.
+/// - `001008` for a number as the comment, and for a boolean property whose value
+///   is another than `TRUE`, `FALSE`, `NULL` or a placeholder.
 pub(crate) fn comment(
     ty: &str,
     mut c: Cursor<'_>,
@@ -43,6 +48,7 @@ pub(crate) fn comment(
     }
     let mut comment = None;
     let mut seen = BTreeSet::new();
+    let mut not_boolean: Option<(usize, SfError)> = None;
     while !matches!(c.peek(), None | Some(Token::SemiColon)) {
         let written = c.peek().map(ToString::to_string).unwrap_or_default();
         let Some(key) = c.word_at(0).filter(|_| c.peek_at(1) == Some(&Token::Eq)) else {
@@ -51,12 +57,22 @@ pub(crate) fn comment(
             return Err(c.unexpected());
         };
         c.pos += 2;
+        let boolean = BOOLEANS.iter().position(|b| *b == key);
         if !seen.insert(key.clone()) {
             return Err(SfError::new(
                 "001424",
                 "42601",
                 format!("SQL compilation error:\nduplicate property '{written}';"),
             ));
+        }
+        if boolean.is_some() {
+            without_value(&mut c)?;
+        }
+        if let Some(rank) = boolean
+            && not_boolean.as_ref().is_none_or(|(first, _)| rank < *first)
+            && let Some(value) = not_a_boolean(&c)
+        {
+            not_boolean = Some((rank, invalid(&value, &written)));
         }
         match c.next() {
             Some(Token::SingleQuotedString(text)) if key == "COMMENT" => {
@@ -71,13 +87,7 @@ pub(crate) fn comment(
                 comment = (word != "NULL").then_some(word);
             }
             Some(Token::Number(number, _)) if key == "COMMENT" => {
-                return Err(SfError::new(
-                    "001008",
-                    "22023",
-                    format!(
-                        "SQL compilation error:\ninvalid value [{number}] for parameter 'comment'"
-                    ),
-                ));
+                return Err(invalid(number, "comment"));
             }
             Some(Token::Minus) => {
                 c.next();
@@ -89,5 +99,43 @@ pub(crate) fn comment(
             c.next();
         }
     }
-    Ok(comment)
+    not_boolean.map_or(Ok(comment), |(_, error)| Err(error))
+}
+
+/// Refuses what ends before a value, as a syntax error (recorded 2026-12-31).
+fn without_value(c: &mut Cursor<'_>) -> SfResult<()> {
+    if c.peek() == Some(&Token::Minus) && c.peek_at(1).is_none() {
+        c.pos += 1;
+    }
+    match c.peek() {
+        None | Some(Token::Comma | Token::SemiColon | Token::RParen) => Err(c.unexpected()),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The value that is next, where it is one that a boolean property doesn't take.
+/// Snowflake fails inside on `NULL` and on `$<variable>`, which are taken here, as is
+/// a `?`.
+fn not_a_boolean(c: &Cursor<'_>) -> Option<String> {
+    match c.peek()? {
+        Token::Word(word)
+            if word.quote_style.is_none()
+                && ["TRUE", "FALSE", "NULL"]
+                    .iter()
+                    .any(|w| word.value.eq_ignore_ascii_case(w)) =>
+        {
+            None
+        }
+        Token::Placeholder(_) => None,
+        Token::Minus => c.peek_at(1).map(|next| format!("-{next}")),
+        value => Some(value.to_string()),
+    }
+}
+
+fn invalid(value: &str, key: &str) -> SfError {
+    SfError::new(
+        "001008",
+        "22023",
+        format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
+    )
 }

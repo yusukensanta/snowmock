@@ -14,8 +14,8 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-    RecordBatch, StringArray, Time32MillisecondArray, TimestampMillisecondArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Float32Array, RecordBatch, StringArray, Time32MillisecondArray, TimestampMillisecondArray,
 };
 use arrow::datatypes::{Field, Schema};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
@@ -28,7 +28,7 @@ use crate::load::{Compression, decimal_text};
 use crate::session_formats::SessionFormats;
 use crate::variant::json::{self, Json};
 use crate::variant::typed::{Scale, Typed};
-use crate::{format_funcs, ltz};
+use crate::{format_funcs, ltz, uuid_type};
 
 /// How a CSV file is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,7 +639,21 @@ fn parquet_column<'a>(
                 })
                 .collect::<SfResult<StringArray>>()?,
         ),
-        SfType::Uuid | SfType::Unknown(_) => {
+        // Bytes of a fixed size, with nothing that says they are a `UUID` (recorded 2026-12-31).
+        SfType::Uuid => {
+            let bytes: Vec<Option<[u8; 16]>> = values
+                .map(|v| match v {
+                    Value::Null => Ok(None),
+                    Value::Text(t) => uuid_type::parse(t).map(Some).ok_or_else(|| wrong(v)),
+                    other => Err(wrong(other)),
+                })
+                .collect::<SfResult<_>>()?;
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(bytes.into_iter(), 16)
+                    .map_err(write_error)?,
+            )
+        }
+        SfType::Unknown(_) => {
             return Err(SfError::not_supported(format!("the type {ty} in a Parquet file")));
         }
         SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {

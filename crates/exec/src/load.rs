@@ -24,10 +24,11 @@ pub use records::{ParquetFormat, ParquetRows};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
-    DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, Time64NanosecondType, TimeUnit,
-    UInt64Type,
+    DataType, Date32Type, Decimal128Type, Field, Float64Type, Int64Type, Time64NanosecondType,
+    TimeUnit, UInt64Type,
 };
 use snowmock_core::{SfError, SfResult, civil};
+use snowmock_storage::stage::is_plain_uuid;
 
 use crate::detect;
 use crate::instants::{self, Stamp, ltz_type, ntz_type};
@@ -982,6 +983,8 @@ pub struct Columns {
     moments: Vec<Vec<ArrayRef>>,
     /// For each name, whether its values are bytes, written as hexadecimal.
     bytes: Vec<bool>,
+    /// For each name, whether it is as a `UUID` is unloaded ([`is_plain_uuid`]).
+    plain_uuids: Vec<bool>,
     /// For each name, its type in the file.
     types: Vec<DataType>,
 }
@@ -1059,6 +1062,12 @@ fn one_type(file: &str, name: &str, column: &ArrayRef) -> SfResult<(ArrayRef, bo
         DataType::Timestamp(_, Some(_)) => (stamp(&ltz_type())?, true),
         other => return Err(unsupported(other)),
     })
+}
+
+/// Whether bytes in the column `field` are text for a file format with this `BINARY_AS_TEXT`.
+/// Those of a `UUID` never are (recorded 2026-12-31).
+fn reads_text(field: &Field, binary_as_text: bool) -> bool {
+    binary_as_text && !is_plain_uuid(field)
 }
 
 /// One Arrow column as text values. `binary_as_text` reads bytes without a
@@ -1201,6 +1210,7 @@ pub fn parquet(
             rows: 0,
             moments: Vec::new(),
             bytes: Vec::new(),
+            plain_uuids: Vec::new(),
             types: Vec::new(),
         });
     };
@@ -1213,9 +1223,11 @@ pub fn parquet(
         .map(|f| {
             // In a file, bytes of a fixed size are no timestamp.
             let fixed = matches!(f.data_type(), DataType::FixedSizeBinary(_));
-            (fixed || f.data_type().is_bytes()) && !binary_as_text
+            (fixed || f.data_type().is_bytes()) && !reads_text(f, binary_as_text)
         })
         .collect();
+    let fields = schema.fields().iter();
+    let plain_uuids = fields.map(|f| is_plain_uuid(f)).collect();
     let types = schema
         .fields()
         .iter()
@@ -1230,7 +1242,12 @@ pub fn parquet(
         rows += batch.num_rows();
         for (at, (name, column)) in names.iter().zip(batch.columns()).enumerate() {
             if wanted(name) {
-                values[at].extend(column_text(file, name, column, binary_as_text)?);
+                values[at].extend(column_text(
+                    file,
+                    name,
+                    column,
+                    reads_text(schema.field(at), binary_as_text),
+                )?);
                 if instants::is_temporal(&types[at]) {
                     moments[at].push(column.clone());
                 }
@@ -1243,6 +1260,7 @@ pub fn parquet(
         rows,
         moments,
         bytes,
+        plain_uuids,
         types,
     })
 }

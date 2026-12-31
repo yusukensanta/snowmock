@@ -741,6 +741,12 @@ fn scalar(
                 SfError::not_supported(format!("a timestamp of {} seconds", n.text()))
             })?,
         ("UUID", Json::Typed(v @ Typed::Uuid(_))) => v.text(),
+        // Another size is an internal error on Snowflake (recorded 2026-12-31).
+        ("UUID", Json::Typed(v @ Typed::Binary(_))) => {
+            uuid_type::of_hex(&v.text()).ok_or_else(|| {
+                SfError::not_supported("a VARIANT of bytes that are not 16 as a UUID")
+            })?
+        }
         (_, Json::Typed(v)) => match v.cast(target, zone) {
             Some(text) => readable(text),
             None => return Err(failed_cast(&Json::Typed(v), target)),
