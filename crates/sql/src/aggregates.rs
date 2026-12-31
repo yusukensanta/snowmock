@@ -110,7 +110,7 @@ fn name_of(f: &Function) -> Option<&Ident> {
 /// - `002074` for a `PERCENTILE_DISC` without one `ORDER BY` element;
 /// - `002024` for a `LISTAGG(DISTINCT …)` ordered by something else;
 /// - `001080` for a `*` over nothing but a `GENERATOR`;
-/// - `002014` for a call that gives new values in a `VALUES` list.
+/// - `002014` for a call that a `VALUES` list takes not ([`check_values`]).
 pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
     match statement.visit(&mut Check::default()) {
         ControlFlow::Break(e) => Err(e),
@@ -119,15 +119,28 @@ pub(crate) fn check(statement: &impl Visit) -> SfResult<()> {
 }
 
 /// The functions that a `VALUES` list takes no call of, also not with a seed (recorded
-/// 2026-12-31).
+/// 2026-12-31). Snowflake refuses more than these: only what was recorded is here (#1585).
+/// The calls that make semi-structured values are refused where the list is planned.
 const NOT_IN_VALUES: &[&str] = &[
+    "DATEDIFF",
+    "HASH",
+    "LEN",
+    "LENGTH",
+    "LPAD",
+    "MD5",
+    "MD5_HEX",
     "NORMAL",
     "RANDOM",
     "RANDSTR",
+    "REPLACE",
+    "ROUND",
     "SEQ1",
     "SEQ2",
     "SEQ4",
     "SEQ8",
+    "SQRT",
+    "TIMEDIFF",
+    "TIMESTAMPDIFF",
     "UNIFORM",
     "UUIDV7",
     "UUID_STRING",
@@ -137,12 +150,14 @@ const NOT_IN_VALUES: &[&str] = &[
 /// `002014` for a call of one of [`NOT_IN_VALUES`] in `values`, which are in a `VALUES` list.
 pub(crate) fn check_values(values: &impl Visit) -> ControlFlow<SfError> {
     crate::walk::visit_expressions(values, |expr| {
-        let name = match expr {
-            Expr::Function(f) => name_of(f).map(|name| name.value.to_ascii_uppercase()),
-            _ => None,
+        let Expr::Function(f) = expr else {
+            return ControlFlow::Continue(());
         };
-        if name.is_some_and(|name| NOT_IN_VALUES.contains(&name.as_str())) {
-            let shown = expr.to_string().to_uppercase();
+        let name = name_of(f).map(|name| name.value.to_ascii_uppercase());
+        if let Some(name) = name.filter(|name| NOT_IN_VALUES.contains(&name.as_str())) {
+            // Snowflake shows the name in capitals and the strings as written.
+            let mut shown = f.clone();
+            shown.name = ObjectName::from(vec![Ident::new(name)]);
             return ControlFlow::Break(SfError::new(
                 "002014",
                 "22000",
