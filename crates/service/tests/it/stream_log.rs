@@ -113,7 +113,7 @@ impl Fixture {
             name: stream.to_uppercase(),
             signature: String::new(),
         };
-        let parts = match self.catalog.stream_rows(&key, None).unwrap() {
+        let parts = match self.catalog.stream_rows(&key, None, None).unwrap() {
             StreamRows::Since { parts, .. } => parts,
             other => return format!("{other:?}"),
         };

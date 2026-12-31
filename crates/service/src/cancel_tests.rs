@@ -483,7 +483,7 @@ fn a_cancelled_rollback_leaves_the_transaction_open() {
                     signature: String::new(),
                 };
                 let StreamRows::Since { parts: rows, .. } =
-                    catalog.stream_rows(&stream, None).unwrap()
+                    catalog.stream_rows(&stream, None, None).unwrap()
                 else {
                     panic!("{case}: no offset");
                 };

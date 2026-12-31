@@ -18,7 +18,7 @@ use crate::model::{
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::{ColumnStats, PartitionMeta};
 use crate::store::{DroppedVersion, MetadataStore, TextChange};
-use crate::stream_log::{Added, StreamRows};
+use crate::stream_log::{Added, StreamId, StreamRead, StreamRows};
 
 mod server;
 mod streams;
@@ -546,6 +546,8 @@ impl SqliteStore {
         conn.execute_batch(SCHEMA_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(DROPPED_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(streams::STREAMS_SQL)
+            .map_err(|e| sql_err(&e))?;
+        conn.execute_batch(streams::MOVED_SQL)
             .map_err(|e| sql_err(&e))?;
         create_twin_tables(&conn)?;
         // A file of an older version.
@@ -2394,7 +2396,9 @@ impl MetadataStore for SqliteStore {
         )
         .map_err(|e| sql_err(&e))?;
         insert_object(&tx, &object)?;
-        offset.give_to(&tx, tx.last_insert_rowid())?;
+        let written = tx.last_insert_rowid();
+        offset.give_to(&tx, written)?;
+        streams::follow(&tx, row, written)?;
         if &object.key != old {
             change_grants(&tx, |g| grant::renamed(g, old, &object.key))?;
             grantee_changed(&tx, old, Some(&object.key))?;
@@ -2502,9 +2506,38 @@ impl MetadataStore for SqliteStore {
         Ok(())
     }
 
-    fn stream_rows(&self, stream: &ObjectKey, until: Option<u64>) -> SfResult<StreamRows> {
-        let until = until.map_or(i64::MAX, |at| i64::try_from(at).unwrap_or(i64::MAX));
-        streams::rows(&*self.conn()?, stream_name(stream), until)
+    fn stream_rows(
+        &self,
+        stream: &ObjectKey,
+        until: Option<u64>,
+        transaction: Option<u32>,
+    ) -> SfResult<StreamRows> {
+        let until = until.map(|at| i64::try_from(at).unwrap_or(i64::MAX));
+        streams::rows(&*self.conn()?, stream_name(stream), until, transaction)
+    }
+
+    fn consume_stream(
+        &self,
+        read: &StreamRead,
+        at: Timestamp,
+        transaction: Option<u32>,
+    ) -> SfResult<bool> {
+        let conn = self.conn()?;
+        let tx = self.begin(&conn)?;
+        let moved = streams::consume(&tx, read, at, transaction)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        Ok(moved)
+    }
+
+    fn settle_streams(&self, mark: u32, back: &[StreamId]) -> SfResult<Vec<StreamId>> {
+        let conn = self.conn()?;
+        if !streams::has_moved(&conn, mark)? {
+            return Ok(Vec::new());
+        }
+        let tx = self.begin(&conn)?;
+        let left = streams::settle_moves(&tx, mark, back)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        Ok(left)
     }
 
     fn log_end(&self) -> SfResult<u64> {

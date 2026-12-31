@@ -24,7 +24,8 @@ use snowmock_catalog::model::not_to_restore;
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
     Added, CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
-    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamRows, Table,
+    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamId, StreamRead, StreamRows,
+    Table,
 };
 use snowmock_core::cancel::commit;
 use snowmock_core::{SfError, SfResult, Timestamp};
@@ -897,9 +898,28 @@ impl MetadataStore for Recording<'_> {
         let _writes = Writes::hold()?;
         self.inner.start_stream(stream, table, at)
     }
-    fn stream_rows(&self, stream: &ObjectKey, until: Option<u64>) -> SfResult<StreamRows> {
+    fn stream_rows(
+        &self,
+        stream: &ObjectKey,
+        until: Option<u64>,
+        _transaction: Option<u32>,
+    ) -> SfResult<StreamRows> {
         let until = until.or(self.txn.log_end()?);
-        self.inner.stream_rows(stream, until)
+        self.inner.stream_rows(stream, until, self.txn.mark()?)
+    }
+    fn consume_stream(
+        &self,
+        read: &StreamRead,
+        at: Timestamp,
+        _transaction: Option<u32>,
+    ) -> SfResult<bool> {
+        commit()?;
+        let _writes = Writes::hold()?;
+        self.inner.consume_stream(read, at, self.txn.mark()?)
+    }
+    fn settle_streams(&self, mark: u32, back: &[StreamId]) -> SfResult<Vec<StreamId>> {
+        commit()?;
+        self.inner.settle_streams(mark, back)
     }
     fn log_end(&self) -> SfResult<u64> {
         self.inner.log_end()

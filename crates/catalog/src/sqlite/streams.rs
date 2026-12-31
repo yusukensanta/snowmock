@@ -7,8 +7,9 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 
 use super::server::{Server, number_of, take_write_lock};
 use super::{HIDDEN, PARTITION_COLUMNS, exists, read_partitions, sql_err};
+use crate::object::ObjectKey;
 use crate::partition::PartitionMeta;
-use crate::stream_log::{Added, StreamRows};
+use crate::stream_log::{Added, StreamId, StreamRead, StreamRows};
 
 /// The triggers run in an older version too, which has no log: SQLite keeps
 /// them in the file. This version puts the counter back ([`Count`]).
@@ -62,6 +63,39 @@ CREATE TRIGGER IF NOT EXISTS stream_unlogged_columns AFTER UPDATE OF columns ON 
     UPDATE stream_sources SET unlogged = unlogged + 1
         WHERE database = NEW.database AND schema = NEW.schema AND tbl = NEW.name;
 END;
+";
+
+/// The offsets that open transactions of this server have moved, with what is
+/// needed to put them back, and the entries that such a transaction still
+/// reads. They are the connection's: they go with it, and an offset that a
+/// stopped server moved stays where it is, as the rows do that it was moved
+/// for (ADR 0020).
+///
+/// The entries are here too because another server on the directory doesn't
+/// know that they are needed.
+pub(super) const MOVED_SQL: &str = "
+CREATE TEMP TABLE stream_moves (
+    id       INTEGER PRIMARY KEY,
+    mark     INTEGER NOT NULL,
+    stream   INTEGER NOT NULL,
+    database TEXT NOT NULL,
+    schema   TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    made     INTEGER NOT NULL,
+    source   INTEGER NOT NULL,
+    old      INTEGER NOT NULL,
+    new      INTEGER NOT NULL,
+    moved_on INTEGER NOT NULL
+);
+CREATE TEMP TABLE stream_moved_rows (
+    move       INTEGER NOT NULL,
+    position   INTEGER NOT NULL,
+    path       TEXT NOT NULL,
+    row_count  INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL,
+    created_on INTEGER NOT NULL,
+    columns    TEXT NOT NULL
+);
 ";
 
 type Name<'a> = (&'a str, &'a str, &'a str);
@@ -411,12 +445,14 @@ pub(super) fn end(conn: &Connection, object: i64) -> SfResult<()> {
     purge(conn, source)
 }
 
-/// Deletes the entries of a source that no stream needs any more, and the
-/// source when nothing is left of it.
+/// Deletes the entries of a source that no stream and no open transaction
+/// needs any more, and the source when nothing is left of it.
 fn purge(conn: &Connection, source: i64) -> SfResult<()> {
     for sql in [
         "DELETE FROM stream_rows WHERE source = ?1 AND open IS NULL AND position <= \
-             ifnull((SELECT min(position) FROM stream_offsets WHERE source = ?1), \
+             ifnull((SELECT min(position) FROM \
+                        (SELECT position FROM stream_offsets WHERE source = ?1 \
+                         UNION ALL SELECT old FROM temp.stream_moves WHERE source = ?1)), \
                     9223372036854775807)",
         "DELETE FROM stream_sources WHERE id = ?1 \
              AND NOT EXISTS (SELECT 1 FROM stream_offsets WHERE source = ?1) \
@@ -575,17 +611,6 @@ pub(super) fn restore(conn: &Connection, table: Name<'_>, version: i64) -> SfRes
     Ok(())
 }
 
-/// The entries that `place` selects, in their order.
-fn entries(
-    conn: &Connection,
-    place: &str,
-    args: impl rusqlite::Params,
-) -> SfResult<Vec<PartitionMeta>> {
-    let from =
-        format!("FROM (SELECT position AS id, {PARTITION_COLUMNS} FROM stream_rows WHERE {place})");
-    read_partitions(conn, &from, args)
-}
-
 /// The last position that was given, also when its entry is gone.
 pub(super) fn last_position(conn: &Connection) -> SfResult<u64> {
     let last: Option<i64> = conn
@@ -595,15 +620,265 @@ pub(super) fn last_position(conn: &Connection) -> SfResult<u64> {
     Ok(last.and_then(|at| u64::try_from(at).ok()).unwrap_or(0))
 }
 
-/// What the stream has to give, up to the position `until`.
-pub(super) fn rows(conn: &Connection, stream: [&str; 3], until: i64) -> SfResult<StreamRows> {
+/// What an open transaction has moved.
+struct Move {
+    id: i64,
+    mark: u32,
+    /// The id of the stream, which [`follow`] keeps up with it.
+    stream: i64,
+    /// The stream as the transaction knows it.
+    known: StreamId,
+    source: i64,
+    old: i64,
+    new: i64,
+    moved_on: i64,
+}
+
+impl Move {
+    fn all(conn: &Connection, place: &str, args: impl rusqlite::Params) -> SfResult<Vec<Self>> {
+        let sql = format!(
+            "SELECT id, mark, stream, database, schema, name, made, source, old, new, moved_on \
+             FROM temp.stream_moves WHERE {place}"
+        );
+        conn.prepare_cached(&sql)
+            .and_then(|mut stmt| {
+                stmt.query_map(args, |r| {
+                    let key = ObjectKey {
+                        kind: "STREAM".to_string(),
+                        database: Some(r.get(3)?),
+                        schema: Some(r.get(4)?),
+                        name: r.get(5)?,
+                        signature: String::new(),
+                    };
+                    Ok(Self {
+                        id: r.get(0)?,
+                        mark: r.get(1)?,
+                        stream: r.get(2)?,
+                        known: StreamId {
+                            key,
+                            made: Timestamp::from_micros(r.get(6)?),
+                        },
+                        source: r.get(7)?,
+                        old: r.get(8)?,
+                        new: r.get(9)?,
+                        moved_on: r.get(10)?,
+                    })
+                })
+                .and_then(Iterator::collect)
+            })
+            .map_err(|e| sql_err(&e))
+    }
+
+    /// That of the stream with this id, by the transaction with this mark if it
+    /// has moved it, and else by another one.
+    fn of(conn: &Connection, mark: Option<u32>, stream: i64) -> SfResult<Option<Self>> {
+        for moved in Self::all(conn, "true ORDER BY mark IS NOT ?1, id", [mark])? {
+            if moved.stream_now(conn)?.is_some_and(|(id, _)| id == stream) {
+                return Ok(Some(moved));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The id and the name that its stream has now, if it is still there.
+    fn stream_now(&self, conn: &Connection) -> SfResult<Option<(i64, StreamId)>> {
+        let found = |id: i64| {
+            conn.query_row(
+                "SELECT database, schema, name, dropped_on IS NULL FROM objects \
+                 WHERE id = ?1 AND kind = 'STREAM' AND created_on = ?2",
+                [id, self.known.made.as_micros()],
+                |r| {
+                    let key = ObjectKey {
+                        database: r.get(0)?,
+                        schema: r.get(1)?,
+                        name: r.get(2)?,
+                        ..self.known.key.clone()
+                    };
+                    Ok((key, r.get(3)?))
+                },
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))
+        };
+        // Another server that alters a stream gives it another id. One that is
+        // dropped or replaced keeps its own.
+        let (id, row) = match found(self.stream)? {
+            Some(row) => (self.stream, Some(row)),
+            None => match stream_now(conn, &self.known)? {
+                Some(id) => (id, found(id)?),
+                None => return Ok(None),
+            },
+        };
+        let made = self.known.made;
+        Ok(match row {
+            Some((key, true)) => Some((id, StreamId { key, made })),
+            _ => None,
+        })
+    }
+}
+
+/// An `ALTER` has written a stream anew, with another id.
+pub(super) fn follow(conn: &Connection, old: i64, new: i64) -> SfResult<()> {
+    let sql = "UPDATE temp.stream_moves SET stream = ?2 WHERE stream = ?1";
+    conn.execute(sql, [old, new]).map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+/// The id of a stream that is still there, under the name it has now.
+fn stream_now(conn: &Connection, stream: &StreamId) -> SfResult<Option<i64>> {
+    let made = stream.made.as_micros();
+    let [database, schema, name] = super::stream_name(&stream.key);
+    let named = conn
+        .query_row(
+            "SELECT id FROM objects WHERE kind = 'STREAM' AND database = ?1 AND schema = ?2 \
+             AND name = ?3 AND created_on = ?4 AND dropped_on IS NULL",
+            params![database, schema, name, made],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    if named.is_some() {
+        return Ok(named);
+    }
+    let renamed = numbers(
+        conn,
+        "SELECT id FROM objects WHERE kind = 'STREAM' AND created_on = ?1 AND dropped_on IS NULL",
+        [made],
+    )?;
+    // Of two that were made at once it can't be told which one it is.
+    Ok(match renamed[..] {
+        [id] => Some(id),
+        _ => None,
+    })
+}
+
+/// Moves the offset of a stream to the end of what was read; false when it is
+/// no longer where that began.
+pub(super) fn consume(
+    conn: &Connection,
+    read: &StreamRead,
+    at: Timestamp,
+    mark: Option<u32>,
+) -> SfResult<bool> {
+    take_write_lock(conn)?;
+    let Some(stream) = stream_now(conn, &read.stream)? else {
+        return Ok(true);
+    };
+    let Kept(Some((source, position, _, moved_on))) = Kept::of(conn, stream)? else {
+        return Ok(true);
+    };
+    // Moved once by a transaction, it is that one's until it ends.
+    if let Some(moved) = Move::of(conn, mark, stream)? {
+        return Ok(Some(moved.mark) == mark);
+    }
+    if u64::try_from(position) != Ok(read.from) {
+        return Ok(false);
+    }
+    let new = i64::try_from(read.to).unwrap_or(i64::MAX).max(position);
+    if let Some(mark) = mark {
+        let [database, schema, name] = super::stream_name(&read.stream.key);
+        let made = read.stream.made.as_micros();
+        conn.execute(
+            "INSERT INTO temp.stream_moves \
+                 (mark, stream, database, schema, name, made, source, old, new, moved_on) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                mark, stream, database, schema, name, made, source, position, new, moved_on
+            ],
+        )
+        .and_then(|_| {
+            let sql = format!(
+                "INSERT INTO temp.stream_moved_rows (move, position, {PARTITION_COLUMNS}) \
+                 SELECT ?1, position, {PARTITION_COLUMNS} FROM stream_rows \
+                 WHERE source = ?2 AND position > ?3 AND position <= ?4 AND open IS NULL"
+            );
+            conn.execute(&sql, [conn.last_insert_rowid(), source, position, new])
+        })
+        .map_err(|e| sql_err(&e))?;
+    }
+    conn.execute(
+        "UPDATE stream_offsets SET position = ?2, moved_on = ?3 WHERE stream = ?1",
+        [stream, new, at.as_micros()],
+    )
+    .map_err(|e| sql_err(&e))?;
+    purge(conn, source)?;
+    Ok(true)
+}
+
+/// Whether [`settle_moves`] has anything to do for this transaction.
+pub(super) fn has_moved(conn: &Connection, mark: u32) -> SfResult<bool> {
+    let sql = "SELECT 1 FROM temp.stream_moves WHERE mark = ?1";
+    exists(conn, sql, &[&mark])
+}
+
+/// Ends a transaction for the offsets that it moved: those of `back` go back.
+/// Gives those that another server has moved since.
+pub(super) fn settle_moves(
+    conn: &Connection,
+    mark: u32,
+    back: &[StreamId],
+) -> SfResult<Vec<StreamId>> {
+    take_write_lock(conn)?;
+    let mut left = Vec::new();
+    for moved in Move::all(conn, "mark = ?1", [mark])? {
+        // One that is gone, or has no offset any more, has nothing to go back to.
+        let Some((id, now)) = moved.stream_now(conn)? else {
+            continue;
+        };
+        if !back.contains(&moved.known) && !back.contains(&now) {
+            continue;
+        }
+        let Kept(Some((source, position, ..))) = Kept::of(conn, id)? else {
+            continue;
+        };
+        if (source, position) != (moved.source, moved.new) {
+            left.push(moved.known);
+            continue;
+        }
+        let sql = format!(
+            "INSERT OR IGNORE INTO stream_rows (source, position, {PARTITION_COLUMNS}) \
+             SELECT ?1, position, {PARTITION_COLUMNS} FROM temp.stream_moved_rows WHERE move = ?2"
+        );
+        conn.execute(
+            "UPDATE stream_offsets SET position = ?2, moved_on = ?3 WHERE stream = ?1",
+            [id, moved.old, moved.moved_on],
+        )
+        // Another server may have taken them for consumed.
+        .and_then(|_| conn.execute(&sql, [source, moved.id]))
+        .map_err(|e| sql_err(&e))?;
+    }
+    let sources = numbers(
+        conn,
+        "SELECT DISTINCT source FROM temp.stream_moves WHERE mark = ?1",
+        [mark],
+    )?;
+    for sql in [
+        "DELETE FROM temp.stream_moved_rows \
+             WHERE move IN (SELECT id FROM temp.stream_moves WHERE mark = ?1)",
+        "DELETE FROM temp.stream_moves WHERE mark = ?1",
+    ] {
+        conn.execute(sql, [mark]).map_err(|e| sql_err(&e))?;
+    }
+    sources.into_iter().try_for_each(|id| purge(conn, id))?;
+    Ok(left)
+}
+
+/// What the stream has to give, up to the position `until`. One that an open
+/// transaction has consumed gives the same as before: to that one, whose mark is
+/// `mark`, up to where it has read, and to the others also what came since.
+pub(super) fn rows(
+    conn: &Connection,
+    name: [&str; 3],
+    until: Option<i64>,
+    mark: Option<u32>,
+) -> SfResult<StreamRows> {
     struct Place {
         source: i64,
         position: i64,
         logged: bool,
         table: [Option<String>; 3],
     }
-    let Some(stream) = stream_id(conn, stream)? else {
+    let Some(stream) = stream_id(conn, name)? else {
         return Ok(StreamRows::NoOffset);
     };
     let found = conn
@@ -634,24 +909,54 @@ pub(super) fn rows(conn: &Connection, stream: [&str; 3], until: i64) -> SfResult
     if !place.logged {
         return Ok(StreamRows::Unlogged);
     }
+    // Before the entries are read: a later one is not in what is consumed.
+    let last = i64::try_from(last_position(conn)?).unwrap_or(i64::MAX);
+    let to = until.map_or(last, |until| until.min(last));
+    let moved = Move::of(conn, mark, stream)?;
+    let (offset, to) = match &moved {
+        // To the one that moved it, it still ends where it did.
+        Some(moved) if Some(moved.mark) == mark => (moved.old, to.min(moved.new)),
+        Some(moved) => (moved.old, to),
+        None => (place.position, to),
+    };
+    // Another server can have taken away what the transaction has read.
+    let from = format!(
+        "FROM (SELECT position AS id, {PARTITION_COLUMNS} FROM stream_rows \
+             WHERE source = ?1 AND position > ?2 AND position <= ?3 AND open IS NULL \
+         UNION SELECT position, {PARTITION_COLUMNS} FROM temp.stream_moved_rows \
+             WHERE move = ?4 AND position <= ?3)"
+    );
+    let parts = read_partitions(
+        conn,
+        &from,
+        params![place.source, offset, to, moved.map(|moved| moved.id)],
+    )?;
+    let position = |at: i64| u64::try_from(at).unwrap_or(0);
     Ok(StreamRows::Since {
         table: [database, schema, table],
-        parts: entries(
-            conn,
-            "source = ?1 AND position > ?2 AND position <= ?3 AND open IS NULL",
-            [place.source, place.position, until],
-        )?,
+        parts,
+        from: position(offset),
+        to: position(to.max(offset)),
     })
 }
 
-/// Every entry of a table, also those of open transactions.
+/// Every entry of a table, also those of open transactions, and those that a
+/// `ROLLBACK` can write again although another server has taken them away.
 pub(super) fn logged(
     conn: &Connection,
     table: Name<'_>,
     held: &[Held],
 ) -> SfResult<Vec<PartitionMeta>> {
     let mut found = match source_of(conn, table)? {
-        Some(source) => entries(conn, "source = ?1", [source])?,
+        Some(source) => {
+            let from = format!(
+                "FROM (SELECT position AS id, {PARTITION_COLUMNS} FROM stream_rows \
+                     WHERE source = ?1 \
+                 UNION SELECT position, {PARTITION_COLUMNS} FROM temp.stream_moved_rows \
+                     WHERE move IN (SELECT id FROM temp.stream_moves WHERE source = ?1))"
+            );
+            read_partitions(conn, &from, [source])?
+        }
         None => Vec::new(),
     };
     for h in held {
@@ -672,7 +977,8 @@ mod tests {
 
     use crate::{
         Added, CatalogObject, ColumnDef, CreateMode, Database, MetadataStore, ObjectKey,
-        PartitionMeta, Schema, SqliteStore, StreamRows, Table, TableKind, TableSettings,
+        PartitionMeta, Schema, SqliteStore, StreamId, StreamRead, StreamRows, Table, TableKind,
+        TableSettings,
     };
 
     const T: (&str, &str, &str) = ("D", "S", "T");
@@ -801,7 +1107,7 @@ mod tests {
     }
 
     fn given(store: &SqliteStore, name: &str) -> String {
-        match store.stream_rows(&key(name), None).unwrap() {
+        match store.stream_rows(&key(name), None, None).unwrap() {
             StreamRows::Since { parts, .. } => {
                 let paths: Vec<String> = parts.into_iter().map(|p| p.path).collect();
                 paths.join(" ")
@@ -1400,5 +1706,123 @@ mod tests {
         stream(&second, "B");
         store.settle_added(7, &["b".to_string()]).unwrap();
         assert_eq!(given(&second, "B"), "a");
+    }
+
+    /// What the statement of a transaction reads of the stream, and consumes.
+    fn consume(store: &SqliteStore, name: &str, mark: Option<u32>) -> StreamRead {
+        let StreamRows::Since { from, to, .. } = store.stream_rows(&key(name), None, mark).unwrap()
+        else {
+            panic!("{name} can't be read")
+        };
+        let made = store.object(&key(name)).unwrap().unwrap().created_on;
+        let stream = StreamId {
+            key: key(name),
+            made,
+        };
+        let read = StreamRead { stream, from, to };
+        let at = Timestamp::from_micros(20);
+        assert!(store.consume_stream(&read, at, mark).unwrap());
+        read
+    }
+
+    /// The offset moves in the commit of the writes, or not at all.
+    #[test]
+    fn a_move_is_undone_with_the_writes_beside_it() {
+        let file = File::new("consume-atomically");
+        let store = filled(&file);
+        stream(&store, "A");
+        insert(&store, "p1", None);
+        for mark in [None, Some(3)] {
+            let failed = store.atomically(&mut || {
+                consume(&store, "A", mark);
+                Err(snowmock_core::SfError::internal("cut"))
+            });
+            assert!(failed.is_err());
+            assert_eq!(given(&store, "A"), "p1");
+            // Nothing is left of it for the transaction either: it can begin anew.
+            insert(&store, "p2", None);
+            let StreamRows::Since { parts, .. } =
+                store.stream_rows(&key("A"), None, Some(3)).unwrap()
+            else {
+                panic!("the stream can't be read")
+            };
+            assert_eq!(parts.len(), 2);
+            consume(&store, "A", None);
+            insert(&store, "p1", None);
+        }
+    }
+
+    /// A stopped server's transaction is not rolled back: its rows are in the
+    /// tables, and the offset stays with them.
+    #[test]
+    fn a_start_leaves_an_offset_that_an_open_transaction_moved() {
+        let file = File::new("consume-stopped");
+        let store = filled(&file);
+        stream(&store, "A");
+        insert(&store, "p1", None);
+        consume(&store, "A", Some(3));
+        insert(&store, "p2", None);
+        drop(store);
+        let store = file.open();
+        assert_eq!(given(&store, "A"), "p2");
+        assert_eq!(in_file(&file), 1);
+    }
+
+    /// Another server doesn't know what an open transaction of this one needs,
+    /// and takes it away when it starts.
+    #[test]
+    fn another_server_takes_away_what_a_rollback_needs() {
+        let file = File::new("consume-two");
+        let store = filled(&file);
+        stream(&store, "A");
+        insert(&store, "p1", None);
+        insert(&store, "p2", None);
+        let read = consume(&store, "A", Some(3));
+        let other = file.open();
+        assert_eq!(in_file(&file), 0);
+        insert(&other, "p3", None);
+        let own = store.stream_rows(&key("A"), None, Some(3)).unwrap();
+        assert!(matches!(own, StreamRows::Since { parts, .. } if parts.len() == 2));
+        // Their column ids are not free either.
+        assert_eq!(store.logged_partitions(T).unwrap().len(), 3);
+        assert_eq!(given(&store, "A"), "p1 p2 p3");
+        assert_eq!(store.settle_streams(3, &[read.stream]).unwrap(), []);
+        assert_eq!(given(&store, "A"), "p1 p2 p3");
+        assert_eq!(given(&other, "A"), "p1 p2 p3");
+    }
+
+    /// It can have consumed what came since: then the offset can't go back.
+    #[test]
+    fn another_server_moves_an_offset_on() {
+        let file = File::new("consume-moved-on");
+        let store = filled(&file);
+        stream(&store, "A");
+        insert(&store, "p1", None);
+        let read = consume(&store, "A", Some(3));
+        let other = file.open();
+        insert(&other, "p2", None);
+        consume(&other, "A", None);
+        let own = [read.stream];
+        assert_eq!(store.settle_streams(3, &own).unwrap(), own);
+        assert_eq!(given(&store, "A"), "");
+    }
+
+    /// Its `ALTER STREAM` gives the stream another id.
+    #[test]
+    fn another_server_alters_a_consumed_stream() {
+        let file = File::new("consume-altered");
+        let store = filled(&file);
+        stream(&store, "A");
+        stream(&store, "X");
+        insert(&store, "p1", None);
+        let read = consume(&store, "A", Some(3));
+        let other = file.open();
+        let mut altered = other.object(&key("A")).unwrap().unwrap();
+        altered.comment = Some("changed".into());
+        other.update_object(&key("A"), altered).unwrap();
+        assert_eq!(given(&store, "A"), "p1");
+        consume(&store, "A", Some(3));
+        assert_eq!(store.settle_streams(3, &[read.stream]).unwrap(), []);
+        assert_eq!(given(&store, "A"), "p1");
     }
 }

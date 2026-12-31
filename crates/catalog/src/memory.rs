@@ -14,7 +14,7 @@ use crate::model::{
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
 use crate::store::{DroppedVersion, MetadataStore};
-use crate::stream_log::{Added, StreamRows};
+use crate::stream_log::{Added, StreamId, StreamRead, StreamRows};
 
 #[derive(Debug, Default)]
 struct SchemaEntry {
@@ -163,9 +163,20 @@ struct ObjectEntry {
     grants: Vec<Grant>,
 }
 
+impl ObjectEntry {
+    fn id(&self) -> StreamId {
+        StreamId {
+            key: self.object.key.clone(),
+            made: self.object.created_on,
+        }
+    }
+}
+
 /// Where a stream is in the log (ADR 0020).
 #[derive(Debug, Clone, Copy)]
 struct Offset {
+    /// Tells it from that of another stream, also of one that has replaced it.
+    stream: u64,
     source: u64,
     position: u64,
 }
@@ -178,6 +189,19 @@ struct Log {
     /// The last position and the last source that were given.
     position: u64,
     source: u64,
+    /// How many offsets were given.
+    streams: u64,
+    /// The offsets that open transactions have moved.
+    moves: Vec<Move>,
+}
+
+/// An offset that an open transaction has moved.
+#[derive(Debug)]
+struct Move {
+    mark: u32,
+    stream: StreamId,
+    old: Offset,
+    new: u64,
 }
 
 #[derive(Debug)]
@@ -206,6 +230,15 @@ impl Log {
             self.source += 1;
             self.source
         })
+    }
+
+    /// How an open transaction has moved the offset of a stream: the one with
+    /// this mark, or else another one.
+    fn moved(&self, mark: Option<u32>, offset: Offset) -> Option<&Move> {
+        let of = |m: &&Move| m.old.stream == offset.stream;
+        let mut moves = self.moves.iter().filter(of);
+        let first = moves.clone().next();
+        moves.find(|m| Some(m.mark) == mark).or(first)
     }
 
     /// Enters those of `parts` that `added` names. In a transaction each
@@ -240,6 +273,11 @@ impl Log {
         for offset in offsets(dbs, dropped, objects) {
             let least = first.entry(offset.source).or_insert(offset.position);
             *least = offset.position.min(*least);
+        }
+        // What a transaction still reads, and would put back.
+        for Move { old, .. } in &self.moves {
+            let least = first.entry(old.source).or_insert(old.position);
+            *least = old.position.min(*least);
         }
         self.entries.retain(|e| {
             e.open.is_some()
@@ -477,6 +515,38 @@ fn live<'a>(objects: &'a mut [ObjectEntry], key: &ObjectKey) -> Option<&'a mut O
     objects
         .iter_mut()
         .find(|e| e.dropped_on.is_none() && &e.object.key == key)
+}
+
+/// Every object that is there or can come back with its schema or database.
+fn all_objects<'a>(
+    dbs: &'a mut Databases,
+    dropped: &'a mut DroppedDatabases,
+    objects: &'a mut [ObjectEntry],
+) -> Vec<&'a mut ObjectEntry> {
+    let mut all: Vec<_> = objects.iter_mut().collect();
+    let mut kept: Vec<&mut DatabaseEntry> = dbs.values_mut().collect();
+    for database in dropped {
+        all.extend(&mut database.objects);
+        kept.push(&mut database.entry);
+    }
+    for database in kept {
+        let schemas = database.dropped_schemas.iter_mut();
+        all.extend(schemas.flat_map(|schema| &mut schema.objects));
+    }
+    all.retain(|e| e.dropped_on.is_none());
+    all
+}
+
+/// The entry of a stream that is still there, under the name it has now.
+fn stream_now<'a>(
+    mut objects: Vec<&'a mut ObjectEntry>,
+    stream: &StreamId,
+) -> Option<&'a mut ObjectEntry> {
+    objects.retain(|e| e.object.key.kind == stream.key.kind && e.object.created_on == stream.made);
+    // Of two that were made at once it can't be told which one was renamed.
+    let named = objects.iter().position(|e| e.object.key == stream.key);
+    let at = named.or((objects.len() == 1).then_some(0))?;
+    Some(objects.swap_remove(at))
 }
 
 fn decide(exists: bool, mode: CreateMode, name: &str) -> SfResult<Option<Created>> {
@@ -1198,7 +1268,9 @@ impl MetadataStore for MemoryStore {
             return Err(SfError::internal("a stream that isn't there has no offset"));
         };
         let mut log = self.lock_log()?;
+        log.streams += 1;
         entry.offset = Some(Offset {
+            stream: log.streams,
             source: log.source(schema, name),
             position: log.position,
         });
@@ -1209,10 +1281,90 @@ impl MetadataStore for MemoryStore {
         Ok(self.lock_log()?.position)
     }
 
-    fn stream_rows(&self, stream: &ObjectKey, until: Option<u64>) -> SfResult<StreamRows> {
+    fn consume_stream(
+        &self,
+        read: &StreamRead,
+        _at: Timestamp,
+        transaction: Option<u32>,
+    ) -> SfResult<bool> {
+        let mut dbs = self.lock()?;
+        let mut dropped = self.lock_dropped()?;
+        let mut objects = self.lock_objects()?;
+        let mut log = self.lock_log()?;
+        let all = all_objects(&mut dbs, &mut dropped, &mut objects);
+        let Some(entry) = stream_now(all, &read.stream) else {
+            return Ok(true);
+        };
+        let Some(old) = entry.offset else {
+            return Ok(true);
+        };
+        // Moved once by a transaction, it is that one's until it ends.
+        if let Some(moved) = log.moved(transaction, old) {
+            return Ok(Some(moved.mark) == transaction);
+        }
+        if old.position != read.from {
+            return Ok(false);
+        }
+        let new = read.to.max(old.position);
+        entry.offset = Some(Offset {
+            position: new,
+            ..old
+        });
+        if let Some(mark) = transaction {
+            log.moves.push(Move {
+                mark,
+                stream: read.stream.clone(),
+                old,
+                new,
+            });
+        }
+        log.purge(&mut dbs, &mut dropped, &objects);
+        Ok(true)
+    }
+
+    fn settle_streams(&self, mark: u32, back: &[StreamId]) -> SfResult<Vec<StreamId>> {
+        let mut dbs = self.lock()?;
+        let mut dropped = self.lock_dropped()?;
+        let mut objects = self.lock_objects()?;
+        let mut log = self.lock_log()?;
+        let (own, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut log.moves)
+            .into_iter()
+            .partition(|m| m.mark == mark);
+        log.moves = rest;
+        let mut left = Vec::new();
+        for entry in all_objects(&mut dbs, &mut dropped, &mut objects) {
+            let id = entry.id();
+            // One that is gone, or replaced, has nothing to go back to.
+            let Some(now) = &mut entry.offset else {
+                continue;
+            };
+            let Some(moved) = own.iter().find(|m| m.old.stream == now.stream) else {
+                continue;
+            };
+            if !back.contains(&moved.stream) && !back.contains(&id) {
+                continue;
+            }
+            if now.position == moved.new {
+                *now = moved.old;
+            } else {
+                left.push(moved.stream.clone());
+            }
+        }
+        if !own.is_empty() {
+            log.purge(&mut dbs, &mut dropped, &objects);
+        }
+        Ok(left)
+    }
+
+    fn stream_rows(
+        &self,
+        stream: &ObjectKey,
+        until: Option<u64>,
+        transaction: Option<u32>,
+    ) -> SfResult<StreamRows> {
         let dbs = self.lock()?;
-        let offset = live(&mut self.lock_objects()?, stream).and_then(|e| e.offset);
-        let Some(offset) = offset else {
+        let mut objects = self.lock_objects()?;
+        let Some(offset) = live(&mut objects, stream).and_then(|e| e.offset) else {
             return Ok(StreamRows::NoOffset);
         };
         let schemas = dbs.iter().flat_map(|(database, db)| {
@@ -1226,8 +1378,14 @@ impl MetadataStore for MemoryStore {
         let Some(table) = table else {
             return Ok(StreamRows::Gone);
         };
-        let until = until.unwrap_or(u64::MAX);
         let log = self.lock_log()?;
+        let (offset, end) = match log.moved(transaction, offset) {
+            // To the one that moved it, it still ends where it did.
+            Some(moved) if Some(moved.mark) == transaction => (moved.old, moved.new),
+            Some(moved) => (moved.old, log.position),
+            None => (offset, log.position),
+        };
+        let until = until.map_or(end, |until| until.min(end));
         let since = log.entries.iter().filter(|e| {
             e.source == offset.source
                 && e.position > offset.position
@@ -1237,6 +1395,8 @@ impl MetadataStore for MemoryStore {
         Ok(StreamRows::Since {
             table,
             parts: since.map(|e| e.part.clone()).collect(),
+            from: offset.position,
+            to: until.max(offset.position),
         })
     }
 

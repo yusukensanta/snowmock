@@ -127,7 +127,7 @@ fn given_until(
         parts.collect::<Vec<_>>().join(".")
     };
     let refused = |why: String| Err(SfError::new("SNOWMOCK-0001", "0A000", why));
-    match store.stream_rows(&stream.key, until)? {
+    match store.stream_rows(&stream.key, until, None)? {
         StreamRows::Gone => Err(gone(stream, place)?),
         StreamRows::NoOffset if is_readable(stream) => refused(format!(
             "stream {} has no place in the changes of its table. If v0.24.0 or an earlier version \
@@ -145,7 +145,7 @@ fn given_until(
              rows it added. Create the stream again",
             name()
         )),
-        StreamRows::Since { table, parts } => {
+        StreamRows::Since { table, parts, .. } => {
             // The source is the permanent table, also behind a temporary one.
             let [d, s, t] = &table;
             let now = match store.hidden_table(d, s, t)? {
