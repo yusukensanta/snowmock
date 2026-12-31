@@ -26,13 +26,16 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::expr::{Cast, InSubquery, Like, ScalarFunction};
+use datafusion::logical_expr::expr::{
+    Cast, InSubquery, Like, ScalarFunction, Sort, WindowFunction,
+};
 use datafusion::logical_expr::planner::{
     ExprPlanner, PlannerResult, RawAggregateExpr, RawBinaryExpr, RawScalarExpr, RawWindowExpr,
 };
 use datafusion::logical_expr::{
     ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFrameUnits,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFrame,
+    WindowFrameBound, WindowFrameUnits,
 };
 use snowmock_core::{SfError, SfResult};
 use uuid::Uuid;
@@ -601,6 +604,24 @@ fn in_subquery(e: &mut InSubquery, schema: &DFSchema) -> Result<bool> {
     Ok(false)
 }
 
+/// The engine refuses a frame by the values of a struct, also for the functions that read
+/// no frame: one of [`RANKS`] ordered by a `UUID` gets a frame of rows. Whether it did.
+fn unframed(w: &mut WindowFunction, schema: &DFSchema) -> bool {
+    let ordered = |key: &Sort| key.expr.type_of(schema).is_ok_and(|ty| is_uuid(&ty));
+    if !RANKS.contains(&w.fun.name())
+        || w.params.window_frame.units != WindowFrameUnits::Range
+        || !w.params.order_by.iter().any(ordered)
+    {
+        return false;
+    }
+    w.params.window_frame = WindowFrame::new_bounds(
+        WindowFrameUnits::Rows,
+        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+        WindowFrameBound::Following(ScalarValue::UInt64(None)),
+    );
+    true
+}
+
 /// `expr` with what it does to a `UUID` done as Snowflake does.
 fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let of = |e: &Expr| e.type_of(schema).map(|ty| is_uuid(&ty));
@@ -690,6 +711,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             }
         }
         Expr::Like(like) | Expr::SimilarTo(like) => like_texts(like, schema),
+        Expr::WindowFunction(w) => unframed(w, schema),
         Expr::InList(list) => {
             let mut values: Vec<&mut Expr> = vec![list.expr.as_mut()];
             values.extend(list.list.iter_mut());
@@ -753,6 +775,25 @@ const HOLD: [&str; 13] = [
     "object_insert",
 ];
 
+/// The aggregates that only take a `UUID` as a value, with a recorded answer (2026-12-31).
+const AGGREGATES: [&str; 5] = [
+    "any_value",
+    "approx_count_distinct",
+    "hll",
+    "min_by",
+    "max_by",
+];
+
+/// The window functions that only compare the values they are ordered by.
+const RANKS: [&str; 6] = [
+    "rank",
+    "dense_rank",
+    "row_number",
+    "percent_rank",
+    "cume_dist",
+    "ntile",
+];
+
 /// `002016` and `001044`: the aggregates that Snowflake refuses for a `UUID`.
 fn no_aggregate(name: &str) -> DataFusionError {
     let name = name.to_ascii_uppercase();
@@ -780,6 +821,35 @@ const fn compares(op: Operator) -> bool {
             | Operator::IsDistinctFrom
             | Operator::IsNotDistinctFrom
     )
+}
+
+/// Refuses a window function that isn't known to give Snowflake's answer for a `UUID`.
+fn window(w: &WindowFunction, schema: &DFSchema) -> Result<()> {
+    let of = |e: &Expr| e.type_of(schema).map(|ty| is_uuid(&ty));
+    let values = [
+        "count",
+        "lag",
+        "lead",
+        "first_value",
+        "last_value",
+        "any_value",
+    ];
+    if !values.contains(&w.fun.name()) {
+        for argument in &w.params.args {
+            if of(argument)? {
+                return Err(no_aggregate(w.fun.name()));
+            }
+        }
+    }
+    // The engine has no frame by the values of a struct, and these read none.
+    if !RANKS.contains(&w.fun.name()) && w.params.window_frame.units == WindowFrameUnits::Range {
+        for key in &w.params.order_by {
+            if of(&key.expr)? {
+                return Err(refused("a window ordered by a UUID"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fails if an expression of `expr` uses a `UUID` in a way that isn't known to
@@ -843,25 +913,15 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
             Expr::ScalarFunction(f) if HOLD.contains(&f.func.name()) => {}
             Expr::AggregateFunction(f) => {
                 let name = f.func.name();
-                let takes = name == "count" || variant::ARRAY_AGG == name || name == "object_agg";
+                let takes = name == "count"
+                    || variant::ARRAY_AGG == name
+                    || name == "object_agg"
+                    || AGGREGATES.contains(&name);
                 if !takes && any(&f.params.args)? {
                     return Err(no_aggregate(f.func.name()));
                 }
             }
-            Expr::WindowFunction(w) => {
-                let values = ["count", "lag", "lead", "first_value", "last_value"];
-                if !values.contains(&w.fun.name()) && any(&w.params.args)? {
-                    return Err(no_aggregate(w.fun.name()));
-                }
-                // The engine has no frame by the values of a struct.
-                if w.params.window_frame.units == WindowFrameUnits::Range {
-                    for key in &w.params.order_by {
-                        if of(&key.expr)? {
-                            return Err(refused("a window ordered by a UUID"));
-                        }
-                    }
-                }
-            }
+            Expr::WindowFunction(w) => window(w, schema)?,
             other => {
                 let mut found = false;
                 other.apply_children(|child| {
