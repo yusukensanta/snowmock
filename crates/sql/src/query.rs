@@ -2602,7 +2602,13 @@ fn wildcard_columns(body: &SetExpr, lookup: &NamedColumns<'_>) -> Option<Vec<Str
             subquery,
             alias,
             ..
-        } => listed(alias.as_ref(), query_columns(subquery, lookup)?)?,
+        } => {
+            // A `VALUES` in a `FROM` has been given a list of its names. A bare one elsewhere
+            // has the engine's, so it isn't known.
+            let columns =
+                query_columns(subquery, lookup).or_else(|| values_columns(&subquery.body))?;
+            listed(alias.as_ref(), columns)?
+        }
         // Not a table as it was at another time, whose columns may differ.
         TableFactor::Table {
             name,
