@@ -197,7 +197,7 @@ fn syntax(statement: &FileStatement) -> SfResult<()> {
         on_stack(stack_size(sql), || snowmock_sql::compile(sql).map(drop))?
     };
     match compiled(text) {
-        Err(e) if e.code == "001003" => {
+        Err(e) if snowmock_sql::refused_when_read(&e) => {
             // Once more where it stands, for the place in the message.
             let padded = format!(
                 "{}{}{text}",

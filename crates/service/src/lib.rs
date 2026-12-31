@@ -1814,7 +1814,7 @@ impl Service {
             snowmock_sql::compile(&outline).map(|_| ())
         })?;
         match read {
-            Err(error) if matches!(error.code.as_str(), "001003" | "001013") => Err(error),
+            Err(error) if snowmock_sql::refused_when_read(&error) => Err(error),
             _ => Ok(()),
         }
     }

@@ -225,7 +225,9 @@ impl Service {
         for call in calls.iter().rev() {
             outline.replace_range(call.at.clone(), "RESULT_SCAN('')");
         }
-        if snowmock_sql::compile(&outline).is_err_and(|error| error.code == "001003") {
+        if snowmock_sql::compile(&outline)
+            .is_err_and(|error| snowmock_sql::refused_when_read(&error))
+        {
             return Ok(None);
         }
         let mut changed: Option<String> = None;

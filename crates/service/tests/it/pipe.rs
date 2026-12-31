@@ -243,6 +243,20 @@ fn a_dollar_that_names_no_result() {
     assert_eq!(run("select * from $1 where").unwrap_err().code, "001003");
     assert_eq!(run("select count(*) from t").unwrap().rows[0][0], number(0));
 
+    // Nothing of a block that holds one runs, whether or not it is reached.
+    for sql in [
+        "begin insert into t values (2); select * from $1; end",
+        "begin insert into t values (2); select * from $0; end",
+        "declare c cursor for select * from $1; begin insert into t values (2); return 1; end",
+    ] {
+        assert_eq!(run(sql).unwrap_err().code, "001013", "{sql}");
+        assert_eq!(
+            run("select count(*) from t").unwrap().rows[0][0],
+            number(0),
+            "{sql}"
+        );
+    }
+
     // A `//` or `/*` in the path of a stage is no comment.
     for path in ["@s//x", "@s/x/*y", "@s/x//y", "@s/x--y"] {
         let sql = format!("list {path} ->> select count(*) from $1");

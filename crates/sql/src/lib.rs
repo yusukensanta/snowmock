@@ -1154,6 +1154,8 @@ fn begins_create_or_alter(sql: &str) -> bool {
 /// Compiles one SQL statement.
 ///
 /// # Errors
+///
+/// `001013` for a `$n` that stands for a result which the statement doesn't have.
 /// - `001003` / `42000` when the text does not parse.
 /// - `000900` / `42601` for a text without a statement.
 /// - `001796` / `42601` for too many conditions in `AND`s and `OR`s.
@@ -1175,6 +1177,13 @@ pub fn compile(sql: &str) -> SfResult<Compiled> {
         *or_alter = begins_create_or_alter(sql);
     }
     Ok(compiled)
+}
+
+/// Whether `error`, one of [`compile`], refuses the text as it is read: then
+/// nothing of a block, a script or a chain that holds it runs.
+#[must_use]
+pub fn refused_when_read(error: &SfError) -> bool {
+    matches!(error.code.as_str(), "001003" | "001013")
 }
 
 /// [`compile`], with the options of a `CREATE SCHEMA` still to be taken off the text

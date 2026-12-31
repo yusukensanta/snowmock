@@ -1923,7 +1923,7 @@ impl<'a> Reader<'a> {
             text = reader.replaced(0, end)?.text;
         }
         match crate::compile(&text) {
-            Err(e) if e.code == "001003" || e.code.starts_with("SNOWMOCK") => Err(e),
+            Err(e) if crate::refused_when_read(&e) || e.code.starts_with("SNOWMOCK") => Err(e),
             _ => Ok(()),
         }
     }
@@ -2972,7 +2972,9 @@ impl<'a> Reader<'a> {
         );
         for text in texts {
             match crate::compile(&text) {
-                Err(e) if e.code == "001003" || e.code.starts_with("SNOWMOCK") => return Err(e),
+                Err(e) if crate::refused_when_read(&e) || e.code.starts_with("SNOWMOCK") => {
+                    return Err(e);
+                }
                 _ => {}
             }
         }
