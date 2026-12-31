@@ -427,3 +427,58 @@ fn a_long_statement_is_read_for_a_cancel_on_a_small_stack() {
         read.unwrap().join().unwrap();
     });
 }
+
+/// A `ROLLBACK` that is cancelled has done nothing, and can be run again.
+#[test]
+fn a_cancelled_rollback_leaves_the_transaction_open() {
+    let dir = std::env::temp_dir().join(format!("snowmock-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = snowmock_catalog::SqliteStore::open(&dir.join("metadata.sqlite3")).unwrap();
+    let files = snowmock_storage::PartitionStore::local(&dir).unwrap();
+    let on_disk = Service::with_storage(Arc::new(clock()), Arc::new(file), files);
+    for service in [service(), on_disk] {
+        let token = login(&service);
+        let count = |table: &str| {
+            let sql = format!("select a from {table}");
+            run(&service, &token, &sql).rows.len()
+        };
+        for sql in [
+            "create database d",
+            "create table t (a int)",
+            "create stream s on table t append_only = true",
+            "create temporary table own (a int)",
+        ] {
+            run(&service, &token, sql);
+        }
+        // Only the temporary table, only the permanent one, and both.
+        for (own, permanent, rollback) in [
+            (1, 0, "rollback"),
+            (0, 1, "/* a */ -- b\n rollback work"),
+            (1, 1, "execute immediate 'rollback'"),
+            (1, 1, "; rollback"),
+        ] {
+            run(&service, &token, "begin");
+            if own == 1 {
+                run(&service, &token, "insert into own values (1)");
+            }
+            if permanent == 1 {
+                run(&service, &token, "insert into t values (1)");
+            }
+            let failed = cancelled(&service, &token, rollback, false).unwrap_err();
+            assert_eq!(failed.error.code, "000604");
+            assert_eq!((count("own"), count("t")), (own, permanent));
+            run(&service, &token, "rollback");
+            assert_eq!((count("own"), count("t")), (0, 0));
+            // No entry stays in the log.
+            let logged = service.catalog.logged_partitions(("D", "PUBLIC", "T"));
+            assert_eq!(logged.unwrap(), []);
+        }
+        // One that is asked to stop later is done.
+        run(&service, &token, "begin");
+        run(&service, &token, "insert into own values (1)");
+        cancelled(&service, &token, "rollback", true).unwrap();
+        assert_eq!(count("own"), 0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

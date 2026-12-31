@@ -24,7 +24,7 @@ The query runs once, so a random value or a sequence in it is the same for all t
 - A condition that is no boolean is `001044` as on Snowflake, but at position 0 instead of -1.
 - A subquery in a `WHEN` condition works as far as the engine can plan it. Snowflake fails on some with an internal error (`IN (SELECT …)`, recorded).
 - `$1` in a condition or a value is the query's first column, as on Snowflake; in the statement's query it keeps its usual meaning.
-- With `OVERWRITE`, two tables that were made in the same microsecond share one turn. The server's clock makes that practically impossible.
+- With `OVERWRITE`, two tables that were made in the same microsecond share one turn. The server gives no two permanent tables one time any more ([transactions](transactions.md)).
 - The messages of syntax errors and the position of an unknown name differ, as for other statements.
 
 ## Recorded on Snowflake

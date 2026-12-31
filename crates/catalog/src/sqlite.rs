@@ -871,6 +871,20 @@ fn insert_table(conn: &Connection, t: &Table) -> SfResult<()> {
     Ok(())
 }
 
+/// The first time from `at` on at which no other table was made. `at` is about
+/// now, so of the kept versions only those that were dropped last can have it,
+/// and no index is needed.
+fn free_time(conn: &Connection, at: Timestamp) -> SfResult<Timestamp> {
+    let taken = "SELECT 1 FROM tables WHERE created_on = ?1 UNION ALL SELECT 1 FROM \
+                 (SELECT created_on FROM dropped_tables ORDER BY id DESC LIMIT 100) \
+                 WHERE created_on = ?1";
+    let mut at = at.as_micros();
+    while exists(conn, taken, &[&at])? {
+        at += 1;
+    }
+    Ok(Timestamp::from_micros(at))
+}
+
 type RawObject = (
     (String, Option<String>, Option<String>, String, String),
     Option<String>,
@@ -1994,6 +2008,7 @@ impl MetadataStore for SqliteStore {
             }
             _ => {}
         }
+        table.created_on = free_time(&tx, table.created_on)?;
         let key = grant::table_key(&table.database, &table.schema, &table.name);
         if let Some(owner) = grant::future_owner(&load_grants(&tx, None)?, &key) {
             table.owner = owner;

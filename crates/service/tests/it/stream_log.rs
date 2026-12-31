@@ -504,7 +504,7 @@ fn a_rollback_that_fails_leaves_temporary_tables() {
 fn a_block_whose_rollback_fails_leaves_no_transaction() {
     let f = Fixture::on_disk();
     f.run("create table plain (id int)");
-    // The first change is the INSERT's, the second its note of the time.
+    // The first change is the INSERT's, the second the ROLLBACK's.
     let refused = || Err(snowmock_core::SfError::internal("refused"));
     f.sqlite.as_ref().unwrap().at_change(2, refused).unwrap();
     f.fails("begin begin transaction; insert into plain values (1); end");
@@ -539,4 +539,77 @@ fn a_stream_without_its_offset_is_not_made() {
     f.sqlite.as_ref().unwrap().at_change(2, refused).unwrap();
     f.fails("create or replace stream s on table t append_only = true");
     assert_eq!(f.log("s"), "2");
+}
+
+/// What only temporary tables have is undone without the file: another server
+/// can be writing to it.
+#[test]
+fn a_rollback_of_temporary_tables_waits_for_nobody() {
+    let f = Fixture::on_disk();
+    let file = f.dir.as_ref().unwrap().join("metadata.sqlite3");
+    f.run("create temporary table a (id int)");
+    f.run("begin");
+    f.run("insert into a values (1)");
+    let other = SqliteStore::open(&file).unwrap();
+    let writing = other.atomically(&mut || {
+        f.run("rollback");
+        Ok(())
+    });
+    writing.unwrap();
+    let rows = f.svc.execute(&f.token, "select id from a").unwrap().rows;
+    assert_eq!(rows.len(), 0);
+}
+
+/// Two tables that sessions make at the same moment are told apart, whatever
+/// name they get later.
+#[test]
+fn a_commit_tells_tables_apart_that_were_made_at_once() {
+    on_both(|f| {
+        let other = made_at_once(&f);
+        f.run("begin");
+        f.run("insert into t1 values (1)");
+        f.run_as(&other, "alter table t1 rename to away");
+        f.run_as(&other, "alter table u1 rename to t1");
+        f.run_as(&other, "create stream su on table t1 append_only = true");
+        f.run_as(&other, "create stream st on table away append_only = true");
+        f.run("commit");
+        assert_eq!((f.log("su").as_str(), f.log("st").as_str()), ("", "1"));
+    });
+}
+
+/// The same for a `ROLLBACK`, also of a table that was dropped.
+#[test]
+fn a_rollback_tells_tables_apart_that_were_made_at_once() {
+    on_both(|f| {
+        let other = made_at_once(&f);
+        let ids = |table: &str| {
+            let sql = format!("select id from {table}");
+            let rows = f.svc.execute(&f.token, &sql).unwrap().rows;
+            rows.len()
+        };
+        f.run("insert into u1 values (7), (8)");
+        f.run("begin");
+        f.run("insert into t1 values (1)");
+        f.run_as(&other, "alter table t1 rename to away");
+        f.run_as(&other, "alter table u1 rename to t1");
+        f.run("rollback");
+        assert_eq!((ids("away"), ids("t1")), (0, 2));
+        f.run("begin");
+        f.run("insert into away values (1)");
+        f.run_as(&other, "drop table away");
+        f.run_as(&other, "alter table t1 rename to away");
+        f.run("rollback");
+        assert_eq!(ids("away"), 2);
+        f.run_as(&other, "alter table away rename to t1");
+        f.run_as(&other, "undrop table away");
+        assert_eq!((ids("away"), ids("t1")), (0, 2));
+    });
+}
+
+/// Makes `t1` and `u1` at the same moment, and gives a second session.
+fn made_at_once(f: &Fixture) -> String {
+    for sql in ["create table t1 (id int)", "create table u1 (id int)"] {
+        f.svc.execute(&f.token, sql).unwrap();
+    }
+    login(&f.svc)
 }

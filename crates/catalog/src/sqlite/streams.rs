@@ -1149,7 +1149,8 @@ mod tests {
         }
     }
 
-    /// Two tables of one moment: a wrong row is worse than a missing one.
+    /// Two tables of one moment, which an older version could make: a wrong row
+    /// is worse than a missing one.
     #[test]
     fn held_entries_of_two_tables_made_at_once() {
         for renamed in [true, false] {
@@ -1158,8 +1159,8 @@ mod tests {
             let at = Timestamp::from_micros(5);
             store.drop_object(&key("A"), at).unwrap();
             insert(&store, "a", Some(7));
-            // As old as T.
             store.create_table(table("U"), CreateMode::Fail).unwrap();
+            file.older("UPDATE tables SET created_on = 1");
             if renamed {
                 let mut away = store.table("D", "S", "T").unwrap().unwrap();
                 away.name = "AWAY".into();

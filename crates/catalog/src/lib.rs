@@ -139,6 +139,39 @@ mod conformance {
         loads(store);
         grants(store);
         retention_times(store);
+        times_of_creation(store);
+    }
+
+    /// No two tables are made at one time, also not a dropped one and a new one.
+    fn times_of_creation(store: &dyn MetadataStore) {
+        store.create_database(db("TC"), CreateMode::Fail).unwrap();
+        for name in ["S", "GONE"] {
+            let mut schema = schema("TC", name);
+            schema.transient = false;
+            store.create_schema(schema, CreateMode::Fail).unwrap();
+        }
+        let at = 5_000_000_000_000;
+        let make = |schema: &str, name: &str, at: i64, mode| {
+            let mut new = table("TC", schema, name);
+            new.created_on = Timestamp::from_micros(at);
+            // Kept for `UNDROP`.
+            new.settings.retention_days = Some(1);
+            store.create_table(new, mode).unwrap();
+            let made = store.table("TC", schema, name).unwrap().unwrap().created_on;
+            made.as_micros() - at
+        };
+        assert_eq!(make("S", "A", at, CreateMode::Fail), 0);
+        assert_eq!(make("GONE", "B", at, CreateMode::Fail), 1);
+        assert_eq!(make("S", "A", at, CreateMode::Replace), 2);
+        assert_eq!(make("S", "A", at, CreateMode::IfNotExists), 2);
+        store.drop_schema("TC", "GONE").unwrap();
+        let dropped = Timestamp::from_micros(at + 9);
+        store.drop_table("TC", "S", "A", dropped).unwrap();
+        assert_eq!(make("S", "C", at, CreateMode::Fail), 3);
+        // A time that is free is kept.
+        assert_eq!(make("S", "D", at + 4, CreateMode::Fail), 0);
+        assert_eq!(make("S", "E", at - 1, CreateMode::Fail), 0);
+        store.drop_database("TC").unwrap();
     }
 
     /// A database and a schema keep their retention time, also while they are
@@ -232,10 +265,10 @@ mod conformance {
             "002003"
         );
         store
-            .create_table(table("D", "S", "T2"), CreateMode::Fail)
+            .create_table(table("D", "S", "T1"), CreateMode::Fail)
             .unwrap();
         store
-            .create_table(table("D", "S", "T1"), CreateMode::Fail)
+            .create_table(table("D", "S", "T2"), CreateMode::Fail)
             .unwrap();
         assert_eq!(
             store.table("D", "S", "T1").unwrap(),
@@ -303,6 +336,7 @@ mod conformance {
             Constraint::new(fk.into(), kind, vec!["ID".into()], at)
         };
         let mut child = table("K", "S", "CHILD");
+        child.created_on = Timestamp::from_micros(50);
         child.constraints = vec![
             foreign("A", "P", "PK"),
             foreign("B", "P", "U"),
@@ -345,15 +379,18 @@ mod conformance {
             .create_table(table("U", "S", "OTHER"), CreateMode::Fail)
             .unwrap();
 
+        // At a time of its own, which it keeps.
+        let mut expected = table("U", "S", "TOUCHED");
+        expected.created_on = Timestamp::from_micros(100);
+        let as_made = expected.clone();
         store
-            .create_table(table("U", "S", "TOUCHED"), CreateMode::Fail)
+            .create_table(as_made.clone(), CreateMode::Fail)
             .unwrap();
         let touched = ("U", "S", "TOUCHED");
         store
             .touch_table(touched, Timestamp::from_micros(9))
             .unwrap();
         let found = store.table("U", "S", "TOUCHED").unwrap().unwrap();
-        let mut expected = table("U", "S", "TOUCHED");
         expected.changed.as_mut().unwrap().altered_on = Timestamp::from_micros(9);
         assert_eq!(found, expected);
         store
@@ -363,9 +400,7 @@ mod conformance {
         store
             .touch_table(touched, Timestamp::from_micros(7))
             .unwrap();
-        store
-            .update_table(touched, table("U", "S", "TOUCHED"))
-            .unwrap();
+        store.update_table(touched, as_made).unwrap();
         assert_eq!(
             store.table("U", "S", "TOUCHED").unwrap(),
             Some(expected.clone())

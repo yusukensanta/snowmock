@@ -161,7 +161,13 @@ fn short(value: &Value) -> String {
         Value::Text(text) => text.clone(),
         Value::Boolean(b) => b.to_string(),
         Value::Number { unscaled, scale: 0 } => unscaled.to_string(),
-        at if *at == Value::timestamp_ltz(CREATED) => "created".into(),
+        // The three tables are made at once, and get a microsecond each.
+        at if (0..3).any(|n| {
+            *at == Value::timestamp_ltz(Timestamp::from_micros(CREATED.as_micros() + n))
+        }) =>
+        {
+            "created".into()
+        }
         at if *at == Value::timestamp_ltz(DDL) => "ddl".into(),
         at if *at == Value::timestamp_ltz(ALTERED) => "altered".into(),
         other => panic!("{other:?}"),

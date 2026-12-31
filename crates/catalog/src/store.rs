@@ -116,6 +116,10 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     }
 
     /// Creates a table. Errors with 002003 if the schema does not exist.
+    ///
+    /// A table is known by the time it was made, whatever its name is later. So
+    /// one that would share it with another table, also with one that `UNDROP`
+    /// can restore, gets the next microsecond that is free.
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created>;
     /// Creates a table that has `parts` from the start, unless it exists and
     /// stays. A reader can see it empty between the two steps.

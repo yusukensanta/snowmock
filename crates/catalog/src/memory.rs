@@ -1,6 +1,6 @@
 //! In-memory metadata store, for tests and runs without a data directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use snowmock_core::{SfError, SfResult, Timestamp};
@@ -94,6 +94,20 @@ fn all_schemas<'a>(
                 .map(move |s| (gone, s))
                 .chain(db.dropped_schemas.iter_mut().map(|k| (true, &mut k.entry)))
         })
+}
+
+/// The first time from `at` on at which no other table was made.
+fn free_time(dbs: &mut Databases, dropped: &mut DroppedDatabases, at: Timestamp) -> Timestamp {
+    let taken: BTreeSet<Timestamp> = all_schemas(dbs, dropped)
+        .flat_map(|(_, s)| s.tables.values().chain(s.dropped.iter().map(|d| &d.table)))
+        .map(|table| table.created_on)
+        .filter(|made| *made >= at)
+        .collect();
+    let mut at = at;
+    while taken.contains(&at) {
+        at = Timestamp::from_micros(at.as_micros() + 1);
+    }
+    at
 }
 
 /// The grants that are kept with anything dropped: for `UNDROP` of a table, of
@@ -675,6 +689,7 @@ impl MetadataStore for MemoryStore {
     fn create_table(&self, mut table: Table, mode: CreateMode) -> SfResult<Created> {
         table.assign_column_ids();
         let mut dbs = self.lock()?;
+        let made_on = free_time(&mut dbs, &mut *self.lock_dropped()?, table.created_on);
         let qualified = format!("{}.{}", table.database, table.schema);
         let of_database = dbs
             .get(&table.database)
@@ -697,6 +712,7 @@ impl MetadataStore for MemoryStore {
         if let Some(owner) = grant::future_owner(&grants, &key) {
             table.owner = owner;
         }
+        table.created_on = made_on;
         grant::created(&mut grants, &key, table.created_on);
         drop(grants);
         schema.partitions.remove(&table.name);

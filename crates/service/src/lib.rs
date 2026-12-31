@@ -2273,7 +2273,7 @@ impl Service {
         // statement has its turn, and before the compiled one is held (#1227).
         let bind_count = snowmock_sql::bind_count(sql);
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
-        decide_transaction(sql, mode).map_err(with_id)?;
+        decide_transaction(&compiled, mode).map_err(with_id)?;
         let (compiled, copy_grants) = match compiled {
             Compiled::CopyGrants(create) => (*create, true),
             other => (other, false),
@@ -2371,13 +2371,9 @@ impl Service {
 }
 
 /// A transaction is begun or ended as a whole, so a cancel is decided before it starts.
-fn decide_transaction(sql: &str, mode: Mode) -> SfResult<()> {
-    let word = snowmock_sql::first_word(sql);
+fn decide_transaction(compiled: &Compiled, mode: Mode) -> SfResult<()> {
     if mode == Mode::Execute
-        && matches!(
-            word.as_deref(),
-            Some("BEGIN" | "START" | "COMMIT" | "ROLLBACK")
-        )
+        && matches!(compiled, Compiled::Begin | Compiled::EndTransaction { .. })
     {
         snowmock_core::cancel::commit()?;
     }
