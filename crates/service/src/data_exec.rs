@@ -17,8 +17,8 @@ use std::collections::BTreeSet;
 use snowmock_catalog::show;
 use snowmock_catalog::{
     Added, CatalogObject, ColumnDef, ColumnStats, CreateMode, Created, History, LoadedFile,
-    PartitionMeta, Partitions, StreamRead, Table, already_exists, model::does_not_exist, sequence,
-    typed,
+    PartitionMeta, Partitions, StreamRead, Table, TableKind, already_exists, model::does_not_exist,
+    sequence, typed,
 };
 use snowmock_core::stack::{self, on_own_stack, on_stack};
 use snowmock_core::types::{MAX_BINARY_LENGTH, MAX_VARCHAR_LENGTH};
@@ -1622,7 +1622,8 @@ impl CatalogExec<'_> {
         self.require_stored_schema(&full[0], &full[1])?;
         // When another session made the table in between, nothing changes.
         let mut created = Created::AlreadyExisted;
-        self.consuming(Some((table.created_on, table.kind)), || {
+        let first = table.kind == TableKind::Temporary;
+        self.consuming(&[table.created_on], first, || {
             created = self.store.create_filled_table(table, mode, parts)?;
             Ok(created != Created::AlreadyExisted)
         })?;
@@ -1843,7 +1844,7 @@ impl CatalogExec<'_> {
             let now = self.read_again(&found.0, &found.1.name, |name| self.insert_target(name))?;
             let Some(now) = now else {
                 // The rows are gone with the table that they were for.
-                self.consuming(None, || Ok(true))?;
+                self.consuming(&[], false, || Ok(true))?;
                 return Ok(done);
             };
             found = now;

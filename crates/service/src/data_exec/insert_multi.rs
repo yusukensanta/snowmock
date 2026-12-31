@@ -358,9 +358,11 @@ impl CatalogExec<'_> {
         // Every table or, when one fails, none. Temporary tables are in
         // memory and can't be taken back, so they are written last.
         let (mut temporary, mut kept) = (Vec::new(), Vec::new());
+        let mut into = Vec::new();
         let versions = names.into_iter().zip(parts).zip(read).zip(keeps);
         for ((((name, parts), read), keep), w) in versions.zip(&targets.tables) {
             let Some(name) = name else { continue };
+            into.push(w.table.created_on);
             let version = Version {
                 name,
                 parts,
@@ -373,11 +375,17 @@ impl CatalogExec<'_> {
                 kept.push(version);
             }
         }
-        let mut kept = Some(kept);
-        self.store.atomically(&mut || {
-            let mut versions = kept.take().into_iter().flatten();
-            versions.try_for_each(|version| self.commit_version(overwrite, version))
-        })?;
+        let write = || {
+            let mut kept = Some(kept);
+            self.store.atomically(&mut || {
+                let mut versions = kept.take().into_iter().flatten();
+                versions.try_for_each(|version| self.commit_version(overwrite, version))
+            })?;
+            Ok(true)
+        };
+        // The streams that the statement has read move with the permanent
+        // tables, and so before the temporary ones.
+        self.consuming(&into, false, write)?;
         for version in temporary {
             self.commit_version(overwrite, version)?;
         }

@@ -270,6 +270,44 @@ fn a_target_that_goes_while_an_overwrite_starts_again() {
     assert_eq!(ids(&f, "C_LATE_S"), [0; 0]);
 }
 
+/// The same for the statements that change a table's rows.
+#[test]
+fn a_target_that_goes_while_an_update_starts_again() {
+    for (name, sql) in [
+        (
+            "C_LATE_U",
+            "update C_LATE_U_K set id = 5 where id not in (select id from C_LATE_U_S)",
+        ),
+        (
+            "C_LATE_D",
+            "delete from C_LATE_D_K where id not in (select id from C_LATE_D_S)",
+        ),
+        (
+            "C_LATE_M",
+            "merge into C_LATE_M_K k using C_LATE_M_S s on k.id = s.id \
+             when not matched then insert values (s.id)",
+        ),
+    ] {
+        let f = fixture(name);
+        let table = format!("{name}_K");
+        f.then(&format!("insert into {table} values (10)"));
+        let (writer, dropper) = (f.other_session(), f.other_session());
+        let change = {
+            let table = table.clone();
+            move || {
+                writer.then(&format!("insert into {table} values (11)"));
+                let drop_it = format!("drop table {table}");
+                let gone = move || drop(dropper.then(&drop_it));
+                before_the_write(&table, 0, Box::new(gone));
+            }
+        };
+        before_the_write(&table, 0, Box::new(change));
+        f.then(sql);
+        assert_eq!(f.error(&format!("select id from {table}")).code, "002003");
+        assert_eq!(ids(&f, &format!("{name}_S")), [0; 0], "{sql}");
+    }
+}
+
 /// A `CREATE TABLE ... AS` that has committed a transaction can be cancelled while it waits
 /// for a stream: nothing of it is written yet. When it goes on instead, it still reads the
 /// stream as it was in the transaction.

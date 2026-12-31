@@ -1,0 +1,312 @@
+> create or replace table t (id int, v varchar(5))
+ok
+
+> create or replace stream s on table t append_only = true
+ok
+
+> create or replace table k (id int, v varchar(5))
+ok
+
+> create or replace table k2 (id int, v varchar(5))
+ok
+
+> create or replace view w as select id, v from s
+ok
+
+> create or replace function f() returns number as 'select count(*) from s'
+ok
+
+> create or replace stage g
+ok
+
+> insert into k values (1,'k'),(2,'k')
+[{"#rows inserted":2}]
+
+> insert into t values (1,'a')
+[{"#rows inserted":1}]
+
+> update k set v = s.v from s where k.id = s.id
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> select id, v from k order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"k"}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (2,'b')
+[{"#rows inserted":1}]
+
+> update k set v = 'z' from w where k.id = w.id and false
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (3,'c')
+[{"#rows inserted":1}]
+
+> update k set v = f() where id = 1
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> select id, v from k order by id
+[{"ID":1,"V":"1"},{"ID":2,"V":"k"}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (4,'d')
+[{"#rows inserted":1}]
+
+> delete from k using s where k.id = s.id
+[{"#rows deleted":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (5,'e')
+[{"#rows inserted":1}]
+
+> delete from k where id = 99 and exists (select 1 from s)
+[{"#rows deleted":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (6,'f')
+[{"#rows inserted":1}]
+
+> merge into k using w on k.id = w.id when matched then update set v = w.v
+[{"#rows updated":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> merge into t using s on t.id = s.id when matched then update set v = 'm' when not matched then insert values (s.id, s.v)
+[{"#rows inserted":0,"#rows updated":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (7,'g')
+[{"#rows inserted":1}]
+
+> merge into t using (select id + 1 id, v from s) x on t.id = x.id when matched then update set v = 'm' when not matched then insert values (x.id, x.v)
+[{"#rows inserted":1,"#rows updated":0}]
+
+> select id, v from s
+[{"ID":8,"V":"g"}]
+
+> merge into k using (select 1 id) x on k.id = x.id when matched and exists (select 1 from s) then delete
+[{"#rows deleted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> merge into k using (select 1 id) x on k.id = x.id and x.id in (select id from s) when matched then delete
+[{"#rows deleted":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (8,'h')
+[{"#rows inserted":1}]
+
+> insert all into k values (id, v) into k2 values (id, v) select id, v from s
+[{"#rows inserted into K":1,"#rows inserted into K2":1}]
+
+> select (select count(*) from k where id = 8) a, (select count(*) from k2) b, (select count(*) from s) c
+[{"A":1,"B":1,"C":0}]
+
+> insert into t values (9,'i')
+[{"#rows inserted":1}]
+
+> insert overwrite first when id > 100 then into k2 values (id, v) else into k2 values (id, 'x') select id, v from s
+[{"#rows inserted":1}]
+
+> select id, v from k2
+[{"ID":9,"V":"x"}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (10,'j')
+[{"#rows inserted":1}]
+
+> explain using text merge into k using s on k.id = s.id when matched then delete
+[{"content":"GlobalStats:\n    partitionsTotal=2\n    partitionsAssigned=2\n    bytesAssigned=2560\nOperations:\n1:0     ->Result  #rows deleted  \n1:1          ->Merge  ~K  \n1:2               ->InnerJoin  joinKey: (T.ID = K.ID)  \n1:3                    ->Filter  (T_INSERT.ID IS NOT NULL) AND (T_INSERT.METADATA$ORIGINAL_PARTITION_ROW_NUMBER IS NULL)  \n1:4                         ->TableScan  ~T as T_INSERT  ID, METADATA$ORIGINAL_PARTITION_ROW_NUMBER  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1536}\n1:5                    ->JoinFilter  joinKey: (T.ID = K.ID)  \n1:6                         ->TableScan  ~K  ID  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1024}\n"}]
+snowmock: [{"content":"GlobalStats:
+    partitionsTotal=0
+    partitionsAssigned=0
+    bytesAssigned=0
+Operations:
+1:0     ->Result  
+1:1          ->Merge  SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.K  
+"}]
+
+> explain using text update k set v = 'q' where id in (select id from s)
+[{"content":"GlobalStats:\n    partitionsTotal=2\n    partitionsAssigned=2\n    bytesAssigned=2560\nOperations:\n1:0     ->Result  #rows updated, #multi-joined rows updated  \n1:1          ->Update  ~K  \n1:2               ->SemiJoin  joinKey: (T.ID = K.ID)  \n1:3                    ->Aggregate  groupKeys: [T.ID]  \n1:4                         ->Filter  (T_INSERT.ID IS NOT NULL) AND (T_INSERT.METADATA$ORIGINAL_PARTITION_ROW_NUMBER IS NULL)  \n1:5                              ->TableScan  ~T as T_INSERT  ID, METADATA$ORIGINAL_PARTITION_ROW_NUMBER  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1536}\n1:6                    ->JoinFilter  joinKey: (T.ID = K.ID)  \n1:7                         ->TableScan  ~K  ID  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1024}\n"}]
+snowmock: [{"content":"GlobalStats:
+    partitionsTotal=0
+    partitionsAssigned=0
+    bytesAssigned=0
+Operations:
+1:0     ->Result  number of rows updated, number of multi-joined rows updated  
+1:1          ->Update  SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.K  
+"}]
+
+> explain using text delete from k using s where k.id = s.id
+[{"content":"GlobalStats:\n    partitionsTotal=2\n    partitionsAssigned=2\n    bytesAssigned=2560\nOperations:\n1:0     ->Result  #rows deleted  \n1:1          ->Delete  ~K  \n1:2               ->InnerJoin  joinKey: (T.ID = K.ID)  \n1:3                    ->Filter  (T_INSERT.ID IS NOT NULL) AND (T_INSERT.METADATA$ORIGINAL_PARTITION_ROW_NUMBER IS NULL)  \n1:4                         ->TableScan  ~T as T_INSERT  ID, METADATA$ORIGINAL_PARTITION_ROW_NUMBER  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1536}\n1:5                    ->JoinFilter  joinKey: (T.ID = K.ID)  \n1:6                         ->TableScan  ~K  ID  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1024}\n"}]
+snowmock: [{"content":"GlobalStats:
+    partitionsTotal=0
+    partitionsAssigned=0
+    bytesAssigned=0
+Operations:
+1:0     ->Result  number of rows deleted  
+1:1          ->Delete  SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.K  
+"}]
+
+> explain using text insert all into k values (id, v) select id, v from s
+[{"content":"GlobalStats:\n    partitionsTotal=1\n    partitionsAssigned=1\n    bytesAssigned=1536\nOperations:\n1:0     ->Result  #rows inserted  \n1:1          ->Insert  ~K  \n1:2               ->Filter  T_INSERT.METADATA$ORIGINAL_PARTITION_ROW_NUMBER IS NULL  \n1:3                    ->TableScan  ~T as T_INSERT  ID, V, METADATA$ORIGINAL_PARTITION_ROW_NUMBER  {partitionsTotal=1, partitionsAssigned=1, bytesAssigned=1536}\n"}]
+snowmock: ERR SNOWMOCK-0001 0A000 EXPLAIN of this statement is not supported by snowmock yet
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> update k set v = 'toolong' from s
+ERR 100078 22000 DML operation to table K failed on column V with error: String 'toolong' is too long and would be truncated
+snowmock: ERR 100078 22000 DML operation to table ~K failed on column V with error: String 'toolong' is too long and would be truncated
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> merge into k using s on k.id = s.id when not matched then insert values (1/0, s.v)
+ERR 100051 22012 DML operation to table K failed on column ID with error: Division by zero
+snowmock: ERR 100051 22012 Division by zero
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> copy into @g/a from (select id from s where false) file_format = (type = csv)
+[{"input_bytes":0,"output_bytes":0,"rows_unloaded":0}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (11,'k')
+[{"#rows inserted":1}]
+
+> copy into @g/b from w file_format = (type = csv)
+[{"input_bytes":5,"output_bytes":25,"rows_unloaded":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (12,'l')
+[{"#rows inserted":1}]
+
+> copy into @g/c from (select 1/0 from s) file_format = (type = csv)
+ERR 100051 22012 Division by zero
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> copy into @g/d from (select id from s) file_format = (type = csv) validation_mode = return_rows
+[{"C0":"12"}]
+snowmock: ERR SNOWMOCK-0001 0A000 the option validation_mode of COPY INTO <location> is not supported by snowmock yet
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+snowmock: [{"COUNT(*)":1}]
+
+> copy into @g/e from s file_format = (type = csv)
+[{"input_bytes":0,"output_bytes":0,"rows_unloaded":0}]
+snowmock: [{"input_bytes":59,"output_bytes":79,"rows_unloaded":1}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into t values (13,'m')
+[{"#rows inserted":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> copy into @g/f from (select id from s) file_format = (type = csv)
+[{"input_bytes":3,"output_bytes":23,"rows_unloaded":1}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> merge into k using s on k.id = s.id when not matched then insert values (s.id, s.v)
+[{"#rows inserted":1}]
+
+> update k set v = 'u' where id in (select id from s)
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> delete from k where id in (select id from s)
+[{"#rows deleted":1}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert all into k values (id, v) into k2 values (id, v) select id, v from s
+[{"#rows inserted into K":1,"#rows inserted into K2":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from s
+[{"COUNT(*)":0}]
+
+> insert into s values (1,'a')
+ERR 1759 42601 SQL compilation error:
+INSERT statement's target must be a table
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table 'S' does not exist or not authorized.
+
+> update s set v = 'a'
+ERR 1759 42601 SQL compilation error:
+UPDATE statement's target must be a table
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object 'S' does not exist or not authorized.
+
+> merge into s using k on s.id = k.id when matched then delete
+ERR 1759 42601 SQL compilation error:
+MERGE statement's target must be a table
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object 'S' does not exist or not authorized.
+
+> truncate table s
+ERR 2203 02000 SQL compilation error: Object found is of type 'STREAM', not specified type 'TABLE'.
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table 'S' does not exist or not authorized.
+
+> create table kc clone s
+ERR 2136 0A000 SQL compilation error: A clone operation cannot be performed on a TABLE with a STREAM source. Please refer to documentation for details.
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object 'S' does not exist or not authorized.
+
+> create table kl like s
+ERR 603 XX000 SQL execution internal error:
+Processing aborted due to error 300002:3068842722; incident <number>.
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object 'S' does not exist or not authorized.

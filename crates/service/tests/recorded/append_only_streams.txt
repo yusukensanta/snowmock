@@ -214,41 +214,33 @@ snowmock: ERR 100051 22012 Division by zero
 
 > update ~sink2 set v = 'x' where id in (select id from ~a)
 [{"#multi-joined rows updated":0,"#rows updated":0}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":6}]
 
 > insert into ~t2 values (7,'g')
 [{"#rows inserted":1}]
 
 > delete from ~sink2 where id in (select id from ~a)
 [{"#rows deleted":0}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":6},{"ID":7}]
 
 > insert into ~t2 values (8,'h')
 [{"#rows inserted":1}]
 
 > merge into ~sink2 k using ~a on k.id = ~a.id when not matched then insert values (a.id, a.v)
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > merge into ~sink2 k using ~a x on k.id = x.id when not matched then insert values (x.id, x.v)
 [{"#rows inserted":0}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":6},{"ID":7},{"ID":8}]
 
 > select id from ~sink2 order by id
 [{"ID":1},{"ID":2},{"ID":4},{"ID":8}]
-snowmock: [{"ID":1},{"ID":2},{"ID":4}]
 
 > create or replace table ~t3 (id int not null, v varchar(10) default 'z')
 ok
@@ -463,11 +455,9 @@ ok
 
 > insert all when id = 0 then into ~k4 values (id, v) select id, v from ~s4
 [{"#rows inserted":0}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
-snowmock: [{"ID":6}]
 
 > insert into ~t4 values (7,'g')
 [{"#rows inserted":1}]
@@ -477,7 +467,6 @@ ok
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":6},{"ID":7}]
 
 > create table ~k4 as select id, v from ~s4
 ERR 2002 42710 SQL compilation error:
@@ -487,7 +476,6 @@ Object 'K4' already exists.
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":6},{"ID":7}]
 
 > create or replace table ~bad as select 1/0 x from ~s4
 ERR 100051 22012 DML operation to table <account>.~BAD failed on column X with error: Division by zero
@@ -495,14 +483,12 @@ snowmock: ERR 100051 22012 Division by zero
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":6},{"ID":7}]
 
 > create stream if not exists ~s4 on table ~t4 append_only = true
 ok
 
 > select id from ~s4 order by id
 [{"ID":7}]
-snowmock: [{"ID":6},{"ID":7}]
 
 > create or replace stream ~s4c clone ~s4
 ok
@@ -565,18 +551,15 @@ snowmock: ERR SNOWMOCK-0001 0A000 snowmock keeps the definition of stream ~D5 an
 
 > copy into @~g5/out from (select id, v from ~s5) file_format = (type = csv) single = true overwrite = true
 [{"input_bytes":8,"output_bytes":28,"rows_unloaded":2}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S5 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s5 order by id
 []
-snowmock: [{"ID":1},{"ID":2}]
 
 > insert into ~t5 values (3,'w')
 [{"#rows inserted":1}]
 
 > select * from ~s5 order by id
 [{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"w"}]
-snowmock: [{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"x"},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"y"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>","V":"w"}]
 
 > describe result last_query_id()
 [{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"ID","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"NUMBER(38,0)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"V","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(16777216)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ACTION","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(134217728)","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ISUPDATE","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"BOOLEAN","unique key":"N","write default":null},{"check":null,"comment":null,"default":null,"expression":null,"kind":"COLUMN","name":"METADATA$ROW_ID","null?":"Y","policy name":null,"primary key":"N","privacy domain":null,"type":"VARCHAR(134217728)","unique key":"N","write default":null}]
@@ -585,11 +568,9 @@ syntax error: sql parser error: Expected: end of statement, found: last_query_id
 
 > select s.* exclude (metadata$row_id) from ~s5 s order by id
 [{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"w"}]
-snowmock: [{"ID":1,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"x"},{"ID":2,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"y"},{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"V":"w"}]
 
 > select s5.id from ~s5 order by id
 [{"ID":3}]
-snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > create or replace temporary table ~tt5 (id int)
 ok
@@ -624,7 +605,6 @@ ok
 
 > select id from ~s5 order by id
 [{"ID":3}]
-snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > insert into ~s5 values (1,'a')
 ERR 1759 42601 SQL compilation error:

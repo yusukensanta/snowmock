@@ -1309,8 +1309,9 @@ pub fn first_word(sql: &str) -> Option<String> {
 
 /// Whether `sql` begins as `UPDATE`, `DELETE`, `MERGE` or `INSERT OVERWRITE`: it
 /// rewrites rows, and takes turns with the others that do so to the same table.
-/// Or whether it is an `INSERT … SELECT` or a `CREATE TABLE … AS`, which take
-/// turns with the others that consume the same stream.
+/// Or whether it is another `INSERT` with a query, a `CREATE TABLE … AS` or a
+/// `COPY INTO <location>`, which take turns with the others that consume the
+/// same stream.
 #[must_use]
 pub fn changes_rows_of_a_table(sql: &str) -> bool {
     let mut scanner = Scanner::new(sql);
@@ -1324,10 +1325,15 @@ pub fn changes_rows_of_a_table(sql: &str) -> bool {
     match word().as_deref() {
         Some("UPDATE" | "DELETE" | "MERGE") => true,
         Some("INSERT") => match word().as_deref() {
-            Some("OVERWRITE") => true,
+            Some("OVERWRITE" | "ALL" | "FIRST") => true,
             Some("INTO") => selects(&mut scanner),
             _ => false,
         },
+        // Into a table it begins with a name.
+        Some("COPY") => {
+            word().as_deref() == Some("INTO")
+                && !matches!(scanner.next(), Ok(None | Some(Tok::Word { .. })) | Err(_))
+        }
         Some("CREATE") => loop {
             match word().as_deref() {
                 Some("TABLE") => return is_from_a_query(&mut scanner),
@@ -1997,6 +2003,10 @@ mod first_words_tests {
             "create or replace local temporary table if not exists t (a int) as (select 1)",
             "create table t copy grants as select 1",
             "create table t (a int) with tag (x = 'y') as with c as (select 1) select * from c",
+            "insert all into t values (a) select 1 a",
+            "insert first when a > 1 then into t select 1 a",
+            "copy into @s/a from (select 1)",
+            "copy into 's3://b/a' from t",
         ] {
             assert!(changes_rows_of_a_table(sql), "{sql}");
         }
@@ -2009,6 +2019,9 @@ mod first_words_tests {
             "create external table t with location = @s",
             "create dynamic table t as select 1",
             "create view v as select 1",
+            "copy into t from @s",
+            "copy into \"T\" from @s",
+            "copy into",
             "select 'update'",
             "begin update t set a = 1; end",
             "execute immediate 'delete from t'",
