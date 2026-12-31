@@ -1208,14 +1208,20 @@ fn item(
     item: &SelectItem,
     text: Option<&str>,
     table: &str,
+    joined: bool,
     carried: &mut Carried,
 ) -> SfResult<SelectItem> {
     let mut item = item.clone();
     if has_prior(&item) {
         return Err(unsupported("with PRIOR in the SELECT list"));
     }
-    // It would take in the columns that the recursion adds.
-    if has_wildcard_argument(&item) {
+    // A wildcard would take in the columns that the recursion adds, which
+    // `exclude` leaves out once they are all known. Over a join the columns
+    // have other names, and an aggregate reads its rows another way.
+    let starred = has_wildcard_argument(&item);
+    if starred
+        && (joined || functions(&item).aggregate || has_subquery(&item) || !stars_alone(&item))
+    {
         return Err(unsupported(
             "with a wildcard in a function other than COUNT(*)",
         ));
@@ -1224,6 +1230,17 @@ fn item(
     // them, or unknown (recorded 2026-12-28).
     if functions(&item).aggregate {
         return Ok(item);
+    }
+    if starred {
+        unqualify_stars(&mut item, table)?;
+        // Named by its text, which `exclude` changes.
+        if let SelectItem::UnnamedExpr(expr) = &item {
+            let name = computed_name(&text.map_or_else(|| expr.to_string(), str::to_string));
+            item = SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias: quoted(&name),
+            };
+        }
     }
     let hierarchy = reads_hierarchy(&item) || reads_qualified_level(&item, table);
     // A subquery's `LEVEL` is its own, which the replacement below would take.
@@ -1284,22 +1301,129 @@ fn wildcard(item: &mut SelectItem) -> Option<&mut WildcardAdditionalOptions> {
     }
 }
 
+/// Whether each `*` of `item` is all that an `OBJECT_CONSTRUCT` or a `HASH`
+/// takes, which is where `exclude` can leave columns out. `ILIKE` would drop
+/// them before that, so it stays refused.
+fn stars_alone(item: &SelectItem) -> bool {
+    let mut item = item.clone();
+    crate::walk::visit_expressions_mut(&mut item, |expr| {
+        let Expr::Function(function) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let FunctionArguments::List(list) = &function.args else {
+            return ControlFlow::Continue(());
+        };
+        let starred = |argument: &FunctionArg| {
+            matches!(
+                argument,
+                FunctionArg::Unnamed(
+                    FunctionArgExpr::Wildcard
+                        | FunctionArgExpr::WildcardWithOptions(_)
+                        | FunctionArgExpr::QualifiedWildcard(_)
+                )
+            )
+        };
+        let name = canonical_name(function);
+        if name == "COUNT" || !list.args.iter().any(starred) {
+            return ControlFlow::Continue(());
+        }
+        let takes = ["OBJECT_CONSTRUCT", "OBJECT_CONSTRUCT_KEEP_NULL", "HASH"];
+        let filtered = matches!(
+            list.args.as_slice(),
+            [FunctionArg::Unnamed(FunctionArgExpr::WildcardWithOptions(o))] if o.opt_ilike.is_some()
+        );
+        if list.args.len() == 1 && takes.contains(&name.as_str()) && !filtered {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })
+    .is_continue()
+}
+
+fn canonical_name(function: &Function) -> String {
+    let name = function.name.0.last().and_then(ObjectNamePart::as_ident);
+    name.map(canonical).unwrap_or_default()
+}
+
+/// Writes each `t.*` argument in `item` as `*`: the same columns, and a form
+/// that can leave some out. A qualifier other than the table stays refused.
+fn unqualify_stars(item: &mut SelectItem, table: &str) -> SfResult<()> {
+    let mut other = false;
+    for_each_argument(item, |argument| {
+        if let FunctionArgExpr::QualifiedWildcard(of) = argument {
+            if matches!(of.0.as_slice(), [of]
+                if of.as_ident().is_some_and(|of| canonical(of) == table))
+            {
+                *argument = FunctionArgExpr::Wildcard;
+            } else {
+                other = true;
+            }
+        }
+    });
+    if other {
+        return Err(unsupported("with a qualified wildcard"));
+    }
+    Ok(())
+}
+
+fn for_each_argument(item: &mut SelectItem, mut change: impl FnMut(&mut FunctionArgExpr)) {
+    let _ = crate::walk::visit_expressions_mut(item, |expr| {
+        if let Expr::Function(Function {
+            name,
+            args: FunctionArguments::List(list),
+            ..
+        }) = expr
+        {
+            // `COUNT(*)` counts rows.
+            let counts = name
+                .0
+                .last()
+                .and_then(ObjectNamePart::as_ident)
+                .is_some_and(|name| canonical(name) == "COUNT");
+            for argument in &mut list.args {
+                if let FunctionArg::Unnamed(argument) = argument
+                    && !(counts && *argument == FunctionArgExpr::Wildcard)
+                {
+                    change(argument);
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 /// `*` without the columns that the recursion added.
 fn exclude(items: &mut [SelectItem], carried: &Carried) {
-    for options in items.iter_mut().filter_map(wildcard) {
-        let mut names = match options.opt_exclude.take() {
-            Some(ExcludeSelectItem::Single(name)) => vec![name],
-            Some(ExcludeSelectItem::Multiple(names)) => names,
-            None => Vec::new(),
-        };
-        let added = carried.added();
-        names.extend(
-            added
-                .iter()
-                .map(|name| ObjectName::from(vec![quoted(name)])),
-        );
-        options.opt_exclude = Some(ExcludeSelectItem::Multiple(names));
+    for item in items.iter_mut() {
+        for_each_argument(item, |argument| {
+            let mut options = match argument {
+                FunctionArgExpr::Wildcard => WildcardAdditionalOptions::default(),
+                FunctionArgExpr::WildcardWithOptions(options) => options.clone(),
+                _ => return,
+            };
+            leave_out(&mut options, carried);
+            *argument = FunctionArgExpr::WildcardWithOptions(options);
+        });
     }
+    for options in items.iter_mut().filter_map(wildcard) {
+        leave_out(options, carried);
+    }
+}
+
+fn leave_out(options: &mut WildcardAdditionalOptions, carried: &Carried) {
+    let mut names = match options.opt_exclude.take() {
+        Some(ExcludeSelectItem::Single(name)) => vec![name],
+        Some(ExcludeSelectItem::Multiple(names)) => names,
+        None => Vec::new(),
+    };
+    let added = carried.added();
+    names.extend(
+        added
+            .iter()
+            .map(|name| ObjectName::from(vec![quoted(name)])),
+    );
+    options.opt_exclude = Some(ExcludeSelectItem::Multiple(names));
 }
 
 /// Whether `item` reads the level that the recursion counts.
@@ -1726,7 +1850,7 @@ fn hierarchy(query: &mut Query, number: usize, source: &OnDemand) -> SfResult<()
         .enumerate()
         .map(|(i, listed)| {
             let text = texts.as_ref().and_then(|t| t.get(i)).copied();
-            item(listed, text, &table.alias, &mut carried)
+            item(listed, text, &table.alias, joined, &mut carried)
         })
         .collect::<SfResult<Vec<_>>>()?;
     let sorted_around = check_order(query, &items)?;
