@@ -55,6 +55,15 @@ Partitions are never edited, so these statements are copy-on-write: each writes 
 - **`TRUNCATE`** replaces the list with an empty one, without the engine. It also empties the table's load history, so that a `COPY` loads the same staged files again ([stages](stages.md)); a `DELETE` doesn't.
 - `UPDATE` returns `number of rows updated` and `number of multi-joined rows updated`; the second is 0 without `FROM`. The server reports the statement type ids recorded for the three ([catalog](catalog.md)); with them the Python connector's `rowcount` is the number of changed rows.
 
+## The log of added rows
+
+An append-only stream gives each row as it was added, also when the row was changed or removed since. The partitions that a table has now can't tell that, so a table with such a stream gets a log ([ADR 0020](../adr/0020-append-only-streams-from-a-log.md)). The catalog can keep it, but no statement writes or reads it yet: a query of a stream is refused (#1562).
+
+- **Where**: `stream_sources` has the tables, `stream_rows` the entries and `stream_offsets` the streams (`sqlite/streams.rs`; the memory store has the same). An entry refers to the table's own file. It goes when no stream needs it, and the files stay, as all do.
+- **What is logged**: the partitions with new rows only. Each write names them to the catalog (`Added`), which enters them in the commit that changes the table's list.
+- **A transaction's entries** are marked, and no stream has them until `settle_added` ends it. A server that starts settles those that a stopped one left open, since their rows are in the tables. It leaves those of a server that runs on the same directory alone, which it knows by a locked file `metadata.sqlite3.open-<number>` (`sqlite/server.rs`). A server makes that file with its first such entry and takes it away when it ends, unless a statement was cut off. The lock goes with the process, so a file that is left holds nothing, and the next start deletes it. An older version doesn't look at it. Where the file can't be made or locked, the statement works and the server's log has a warning.
+- **An older version** writes without the log. Two triggers in the database, which run in that version too, raise a counter of the table. Every change by this version puts it back, so a stream whose table has another count is known to miss rows.
+
 ## Statements that change one table at once
 
 `UPDATE`, `DELETE`, `MERGE` and an `INSERT OVERWRITE` whose source reads a table wait for one another when they change the same table (`table_writes.rs`), as on Snowflake: five such statements at once all succeed there (recorded 2026-12-26). `INSERT` and `COPY` don't wait. A statement whose table got rows while it ran starts again and reads them; when that has happened 15 times, the next attempt replaces only what it has read, and the rows added meanwhile stay, as if it had run before them. An `INSERT OVERWRITE` of a table with a load history doesn't do that: it would forget the files of rows that stay.

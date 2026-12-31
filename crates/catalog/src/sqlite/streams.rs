@@ -1,0 +1,893 @@
+//! The log of added rows, its sources and the offsets of streams (ADR 0020).
+
+use rusqlite::{
+    Connection, OptionalExtension as _, Transaction as Immediate, TransactionBehavior, params,
+};
+use snowmock_core::{SfError, SfResult, Timestamp};
+
+use super::server::{Server, number_of, take_write_lock};
+use super::{HIDDEN, PARTITION_COLUMNS, exists, read_partitions, sql_err};
+use crate::partition::PartitionMeta;
+use crate::stream_log::{Added, StreamRows};
+
+/// The triggers run in an older version too, which has no log: SQLite keeps
+/// them in the file. This version puts the counter back ([`Count`]).
+///
+/// `dropped` is emptied with the kept version of the table, whose id SQLite
+/// can give to another one afterwards.
+///
+/// `open` is the mark of the open transaction that wrote an entry, with the
+/// number of its server in the upper half ([`Server::mark`]).
+pub(super) const STREAMS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS stream_sources (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    database TEXT,
+    schema   TEXT,
+    tbl      TEXT,
+    dropped  INTEGER REFERENCES dropped_tables(id) ON DELETE SET NULL,
+    unlogged INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (database, schema, tbl) REFERENCES tables(database, schema, name)
+        ON DELETE SET NULL ON UPDATE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS stream_sources_of ON stream_sources (database, schema, tbl);
+CREATE INDEX IF NOT EXISTS stream_sources_dropped ON stream_sources (dropped);
+CREATE TABLE IF NOT EXISTS stream_rows (
+    position   INTEGER PRIMARY KEY AUTOINCREMENT,
+    source     INTEGER NOT NULL REFERENCES stream_sources(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    row_count  INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL,
+    created_on INTEGER NOT NULL,
+    columns    TEXT NOT NULL,
+    open       INTEGER
+);
+CREATE INDEX IF NOT EXISTS stream_rows_of ON stream_rows (source, position);
+CREATE INDEX IF NOT EXISTS stream_rows_open ON stream_rows (open) WHERE open IS NOT NULL;
+CREATE TABLE IF NOT EXISTS stream_offsets (
+    stream   INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+    source   INTEGER NOT NULL REFERENCES stream_sources(id),
+    position INTEGER NOT NULL,
+    unlogged INTEGER NOT NULL,
+    moved_on INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS stream_offsets_of ON stream_offsets (source, position);
+CREATE TRIGGER IF NOT EXISTS stream_unlogged_rows AFTER INSERT ON partitions BEGIN
+    UPDATE stream_sources SET unlogged = unlogged + 1
+        WHERE database = NEW.database AND schema = NEW.schema AND tbl = NEW.tbl;
+END;
+CREATE TRIGGER IF NOT EXISTS stream_unlogged_columns AFTER UPDATE OF columns ON tables
+    WHEN NEW.columns IS NOT OLD.columns BEGIN
+    UPDATE stream_sources SET unlogged = unlogged + 1
+        WHERE database = NEW.database AND schema = NEW.schema AND tbl = NEW.name;
+END;
+";
+
+type Name<'a> = (&'a str, &'a str, &'a str);
+
+fn source_of(conn: &Connection, (database, schema, table): Name<'_>) -> SfResult<Option<i64>> {
+    conn.prepare_cached(
+        "SELECT id FROM stream_sources WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([database, schema, table], |r| r.get(0))
+            .optional()
+    })
+    .map_err(|e| sql_err(&e))
+}
+
+/// The source of a table, made if there is none.
+fn make_source(conn: &Connection, table: Name<'_>) -> SfResult<i64> {
+    if let Some(id) = source_of(conn, table)? {
+        return Ok(id);
+    }
+    let (database, schema, name) = table;
+    conn.execute(
+        "INSERT INTO stream_sources (database, schema, tbl) VALUES (?1, ?2, ?3)",
+        [database, schema, name],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The counter of a source before a change of this version, which raises it as
+/// one of an older version does.
+#[must_use]
+pub(super) struct Count(Option<(i64, i64)>);
+
+impl Count {
+    pub(super) fn of(conn: &Connection, (database, schema, table): Name<'_>) -> SfResult<Self> {
+        conn.prepare_cached(
+            "SELECT id, unlogged FROM stream_sources \
+             WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row([database, schema, table], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+        })
+        .map(Self)
+        .map_err(|e| sql_err(&e))
+    }
+
+    /// To what it was, and not to what a stream has: that would hide what an
+    /// older version wrote.
+    pub(super) fn put_back(self, conn: &Connection) -> SfResult<()> {
+        if let Some((id, unlogged)) = self.0 {
+            conn.execute(
+                "UPDATE stream_sources SET unlogged = ?2 WHERE id = ?1",
+                [id, unlogged],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Enters those of `parts` that `added` names. In a transaction each table is
+/// logged, because a stream on it can be made before the transaction commits.
+pub(super) fn log(
+    conn: &Connection,
+    table: Name<'_>,
+    parts: &[PartitionMeta],
+    added: &Added,
+    server: &Server,
+) -> SfResult<()> {
+    if added.paths().is_empty() {
+        return Ok(());
+    }
+    let source = match added.transaction() {
+        Some(_) => make_source(conn, table)?,
+        None => match source_of(conn, table)? {
+            Some(source) => source,
+            None => return Ok(()),
+        },
+    };
+    let open = match added.transaction() {
+        Some(mark) => Some(server.mark_to_write(conn, mark)?),
+        None => None,
+    };
+    for p in added.among(parts) {
+        let columns =
+            serde_json::to_string(&p.columns).map_err(|e| SfError::internal(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO stream_rows (source, path, row_count, bytes, created_on, columns, open) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                source,
+                p.path,
+                i64::try_from(p.row_count).unwrap_or(i64::MAX),
+                i64::try_from(p.bytes).unwrap_or(i64::MAX),
+                p.created_on.as_micros(),
+                columns,
+                open
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
+}
+
+/// The id of a live stream.
+fn stream_id(conn: &Connection, [database, schema, name]: [&str; 3]) -> SfResult<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM objects WHERE kind = 'STREAM' AND database = ?1 AND schema = ?2 \
+         AND name = ?3 AND dropped_on IS NULL",
+        [database, schema, name],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))
+}
+
+/// Gives the stream the end of the log as its offset.
+pub(super) fn start(
+    conn: &Connection,
+    stream: [&str; 3],
+    table: Name<'_>,
+    at: Timestamp,
+) -> SfResult<()> {
+    let Some(stream) = stream_id(conn, stream)? else {
+        return Err(SfError::internal("a stream that isn't there has no offset"));
+    };
+    let source = make_source(conn, table)?;
+    // The last position that was given, also when its entry is gone.
+    conn.execute(
+        "INSERT OR REPLACE INTO stream_offsets (stream, source, position, unlogged, moved_on) \
+         SELECT ?1, id, ifnull((SELECT seq FROM sqlite_sequence WHERE name = 'stream_rows'), 0), \
+                unlogged, ?3 \
+         FROM stream_sources WHERE id = ?2",
+        params![stream, source, at.as_micros()],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+/// An offset while the row of its stream is written anew.
+pub(super) struct Kept(Option<(i64, i64, i64, i64)>);
+
+impl Kept {
+    /// The offset of the object with this id, if it has one.
+    pub(super) fn of(conn: &Connection, object: i64) -> SfResult<Self> {
+        conn.query_row(
+            "SELECT source, position, unlogged, moved_on FROM stream_offsets WHERE stream = ?1",
+            [object],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map(Self)
+        .map_err(|e| sql_err(&e))
+    }
+
+    pub(super) fn give_to(self, conn: &Connection, object: i64) -> SfResult<()> {
+        if let Some((source, position, unlogged, moved_on)) = self.0 {
+            conn.execute(
+                "INSERT INTO stream_offsets (stream, source, position, unlogged, moved_on) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                [object, source, position, unlogged, moved_on],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Deletes the offset of a dropped or replaced stream, whose row stays.
+pub(super) fn end(conn: &Connection, object: i64) -> SfResult<()> {
+    let Kept(Some((source, ..))) = Kept::of(conn, object)? else {
+        return Ok(());
+    };
+    conn.execute("DELETE FROM stream_offsets WHERE stream = ?1", [object])
+        .map_err(|e| sql_err(&e))?;
+    purge(conn, source)
+}
+
+/// Deletes the entries of a source that no stream needs any more, and the
+/// source when nothing is left of it.
+fn purge(conn: &Connection, source: i64) -> SfResult<()> {
+    for sql in [
+        "DELETE FROM stream_rows WHERE source = ?1 AND open IS NULL AND position <= \
+             ifnull((SELECT min(position) FROM stream_offsets WHERE source = ?1), \
+                    9223372036854775807)",
+        "DELETE FROM stream_sources WHERE id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM stream_offsets WHERE source = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM stream_rows WHERE source = ?1)",
+    ] {
+        conn.execute(sql, [source]).map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
+}
+
+/// The numbers that `sql` selects.
+fn numbers(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> SfResult<Vec<i64>> {
+    conn.prepare_cached(sql)
+        .and_then(|mut stmt| {
+            stmt.query_map(args, |r| r.get(0))
+                .and_then(Iterator::collect)
+        })
+        .map_err(|e| sql_err(&e))
+}
+
+/// Ends a transaction in the log: the entries of `undone` go, and the others
+/// get a new position at the end, behind each offset that was set meanwhile.
+pub(super) fn settle(conn: &Connection, mark: i64, undone: &[String]) -> SfResult<()> {
+    take_write_lock(conn)?;
+    let sources = numbers(
+        conn,
+        "SELECT DISTINCT source FROM stream_rows WHERE open = ?1",
+        [mark],
+    )?;
+    if sources.is_empty() {
+        return Ok(());
+    }
+    for path in undone {
+        conn.execute(
+            "DELETE FROM stream_rows WHERE open = ?1 AND path = ?2",
+            params![mark, path],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    add_at_the_end(conn, mark)?;
+    sources.into_iter().try_for_each(|id| purge(conn, id))
+}
+
+/// Gives the entries with this mark new positions, without it.
+fn add_at_the_end(conn: &Connection, mark: i64) -> SfResult<()> {
+    let sql = format!(
+        "INSERT INTO stream_rows (source, {PARTITION_COLUMNS}) \
+         SELECT source, {PARTITION_COLUMNS} FROM stream_rows WHERE open = ?1 ORDER BY position"
+    );
+    conn.execute(&sql, [mark])
+        .and_then(|_| conn.execute("DELETE FROM stream_rows WHERE open = ?1", [mark]))
+        .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+/// Puts the log in order when a server starts. What a stopped one left open is
+/// in the tables, so it is added now. What one that runs has open is left
+/// alone. An older version that dropped or replaced a stream left its offset,
+/// which would hold the log for ever.
+pub(super) fn open(conn: &Connection, server: &Server) -> SfResult<()> {
+    let any = "SELECT 1 FROM stream_rows WHERE open IS NOT NULL \
+               UNION ALL SELECT 1 FROM stream_offsets \
+                   WHERE stream IN (SELECT id FROM objects WHERE dropped_on IS NOT NULL) \
+               UNION ALL SELECT 1 FROM stream_sources \
+                   WHERE id NOT IN (SELECT source FROM stream_offsets) \
+               UNION ALL SELECT 1 FROM stream_sources s WHERE EXISTS \
+                   (SELECT 1 FROM stream_rows WHERE source = s.id AND open IS NULL AND position <= \
+                       (SELECT min(position) FROM stream_offsets WHERE source = s.id))";
+    // Nearly always there is nothing to do, and nobody is waited for.
+    if !server.any_file() && !exists(conn, any, &[])? {
+        return Ok(());
+    }
+    // From the start with the write lock: nobody else writes entries, or makes
+    // or takes away the files of servers, until this is done. A transaction
+    // that reads first fails at once where this waits.
+    let tx =
+        Immediate::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| sql_err(&e))?;
+    let marks = "SELECT open FROM stream_rows WHERE open IS NOT NULL \
+                 GROUP BY open ORDER BY min(position)";
+    let marks = numbers(&tx, marks, [])?;
+    let running = server.running(&marks.iter().copied().map(number_of).collect());
+    for mark in marks {
+        if !running.contains(&number_of(mark)) {
+            add_at_the_end(&tx, mark)?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM stream_offsets WHERE stream IN \
+             (SELECT id FROM objects WHERE dropped_on IS NOT NULL)",
+        [],
+    )
+    .map_err(|e| sql_err(&e))?;
+    for source in numbers(&tx, "SELECT id FROM stream_sources", [])? {
+        purge(&tx, source)?;
+    }
+    tx.commit().map_err(|e| sql_err(&e))
+}
+
+/// Remembers with the source of a table which kept version it is. The name goes
+/// with the row of the table.
+pub(super) fn set_aside(conn: &Connection, table: Name<'_>, version: i64) -> SfResult<()> {
+    let (database, schema, name) = table;
+    conn.execute(
+        "UPDATE stream_sources SET dropped = ?4 WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+        params![database, schema, name, version],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+/// Links the source of a kept version to the table that it is again. Call it
+/// when the table has its partitions, and before the kept version goes.
+pub(super) fn restore(conn: &Connection, table: Name<'_>, version: i64) -> SfResult<()> {
+    let (database, schema, name) = table;
+    conn.execute(
+        "UPDATE stream_sources SET database = ?1, schema = ?2, tbl = ?3, dropped = NULL \
+         WHERE dropped = ?4",
+        params![database, schema, name, version],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(())
+}
+
+/// The entries that `place` selects, in their order.
+fn entries(
+    conn: &Connection,
+    place: &str,
+    args: impl rusqlite::Params,
+) -> SfResult<Vec<PartitionMeta>> {
+    let from =
+        format!("FROM (SELECT position AS id, {PARTITION_COLUMNS} FROM stream_rows WHERE {place})");
+    read_partitions(conn, &from, args)
+}
+
+/// What the stream has to give.
+pub(super) fn rows(conn: &Connection, stream: [&str; 3]) -> SfResult<StreamRows> {
+    let Some(stream) = stream_id(conn, stream)? else {
+        return Ok(StreamRows::NoOffset);
+    };
+    let found: Option<(i64, i64, bool, bool)> = conn
+        .query_row(
+            "SELECT o.source, o.position, o.unlogged = s.unlogged, \
+                    s.tbl IS NOT NULL AND substr(s.database, 1, 1) <> ?2 \
+                        AND substr(s.schema, 1, 1) <> ?2 \
+             FROM stream_offsets o JOIN stream_sources s ON s.id = o.source WHERE o.stream = ?1",
+            params![stream, HIDDEN.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    Ok(match found {
+        None => StreamRows::NoOffset,
+        Some((_, _, _, false)) => StreamRows::Gone,
+        Some((_, _, false, _)) => StreamRows::Unlogged,
+        Some((source, position, true, true)) => StreamRows::Since(entries(
+            conn,
+            "source = ?1 AND position > ?2 AND open IS NULL",
+            [source, position],
+        )?),
+    })
+}
+
+/// Every entry of a table, also those of open transactions.
+pub(super) fn logged(conn: &Connection, table: Name<'_>) -> SfResult<Vec<PartitionMeta>> {
+    match source_of(conn, table)? {
+        Some(source) => entries(conn, "source = ?1", [source]),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rusqlite::Connection;
+    use snowmock_core::{SfType, Timestamp};
+
+    use crate::{
+        Added, CatalogObject, ColumnDef, CreateMode, Database, MetadataStore, ObjectKey,
+        PartitionMeta, Schema, SqliteStore, StreamRows, Table, TableKind, TableSettings,
+    };
+
+    const T: (&str, &str, &str) = ("D", "S", "T");
+
+    /// What v0.24.0 runs for an `INSERT`.
+    const OLD_INSERT: &str = "INSERT INTO partitions \
+         (database, schema, tbl, path, row_count, bytes, created_on, columns) \
+         VALUES ('D', 'S', 'T', 'old', 1, 1, 0, '[]')";
+
+    /// A file that is deleted with the test.
+    struct File(std::path::PathBuf);
+
+    impl File {
+        fn new(name: &str) -> Self {
+            let file = format!("snowmock-streams-{name}-{}.sqlite3", std::process::id());
+            let file = std::env::temp_dir().join(file);
+            let _ = std::fs::remove_file(&file);
+            Self(file)
+        }
+
+        fn open(&self) -> SqliteStore {
+            SqliteStore::open(&self.0).unwrap()
+        }
+
+        /// Changes the file as an older version does, which knows nothing of the
+        /// log.
+        fn older(&self, sql: &str) {
+            let conn = Connection::open(&self.0).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+            conn.execute_batch(sql).unwrap();
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn key(name: &str) -> ObjectKey {
+        ObjectKey {
+            kind: "STREAM".into(),
+            database: Some("D".into()),
+            schema: Some("S".into()),
+            name: name.into(),
+            signature: String::new(),
+        }
+    }
+
+    fn table(name: &str) -> Table {
+        Table {
+            database: "D".into(),
+            schema: "S".into(),
+            name: name.into(),
+            kind: TableKind::Permanent,
+            created_on: Timestamp::from_micros(1),
+            owner: "R".into(),
+            comment: None,
+            columns: vec![ColumnDef::new("ID", SfType::INTEGER)],
+            constraints: Vec::new(),
+            changed: None,
+            settings: TableSettings::default(),
+        }
+    }
+
+    fn filled(file: &File) -> SqliteStore {
+        let store = file.open();
+        let database = Database {
+            name: "D".into(),
+            created_on: Timestamp::from_micros(1),
+            owner: "R".into(),
+            comment: None,
+            transient: false,
+            retention_days: None,
+        };
+        store.create_database(database, CreateMode::Fail).unwrap();
+        let schema = Schema {
+            database: "D".into(),
+            name: "S".into(),
+            created_on: Timestamp::from_micros(1),
+            owner: "R".into(),
+            comment: None,
+            transient: false,
+            retention_days: None,
+        };
+        store.create_schema(schema, CreateMode::Fail).unwrap();
+        store.create_table(table("T"), CreateMode::Fail).unwrap();
+        stream(&store, "A");
+        store
+    }
+
+    fn stream(store: &SqliteStore, name: &str) {
+        let object = CatalogObject {
+            key: key(name),
+            subtype: None,
+            created_on: Timestamp::from_micros(1),
+            owner: "R".into(),
+            comment: None,
+            properties: BTreeMap::new(),
+            definition: None,
+        };
+        store.create_object(object, CreateMode::Replace).unwrap();
+        store
+            .start_stream(&key(name), T, Timestamp::from_micros(1))
+            .unwrap();
+    }
+
+    fn insert(store: &SqliteStore, path: &str, mark: Option<u32>) {
+        let parts = vec![PartitionMeta {
+            path: path.into(),
+            row_count: 1,
+            bytes: 1,
+            created_on: Timestamp::from_micros(1),
+            columns: Vec::new(),
+        }];
+        let added = Added::all(&parts);
+        let added = match mark {
+            Some(mark) => added.in_transaction(mark),
+            None => added,
+        };
+        store.add_partitions(T, parts, added).unwrap();
+    }
+
+    fn given(store: &SqliteStore, name: &str) -> String {
+        match store.stream_rows(&key(name)).unwrap() {
+            StreamRows::Since(parts) => {
+                let paths: Vec<String> = parts.into_iter().map(|p| p.path).collect();
+                paths.join(" ")
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_an_older_version_writes_is_noticed() {
+        let file = File::new("older");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        drop(store);
+        // It reads, or empties the table: every added row is in the log.
+        file.older("DELETE FROM partitions; UPDATE tables SET comment = 'x', columns = columns");
+        let store = file.open();
+        insert(&store, "b", None);
+        assert_eq!(given(&store, "A"), "a b");
+        drop(store);
+        file.older(OLD_INSERT);
+        let store = file.open();
+        assert_eq!(given(&store, "A"), "Unlogged");
+        // A write of this version doesn't hide it, and a new stream is fine.
+        insert(&store, "c", None);
+        stream(&store, "B");
+        insert(&store, "d", None);
+        assert_eq!(given(&store, "A"), "Unlogged");
+        assert_eq!(given(&store, "B"), "d");
+        drop(store);
+        file.older("UPDATE tables SET columns = replace(columns, 'ID', 'NR')");
+        let store = file.open();
+        assert_eq!(given(&store, "B"), "Unlogged");
+        // Its `ALTER STREAM` writes the row of the stream anew.
+        stream(&store, "B");
+        drop(store);
+        file.older(
+            "CREATE TEMP TABLE o AS SELECT * FROM objects WHERE name = 'B' AND dropped_on IS NULL;
+             DELETE FROM objects WHERE name = 'B' AND dropped_on IS NULL;
+             INSERT INTO objects SELECT * FROM o;",
+        );
+        assert_eq!(given(&file.open(), "B"), "NoOffset");
+    }
+
+    /// SQLite gives the id of a kept version again once it is gone. The new
+    /// one with it is another table.
+    #[test]
+    fn a_kept_version_with_a_used_id_is_another_table() {
+        let file = File::new("ids");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        let at = Timestamp::from_micros(5);
+        store.drop_table("D", "S", "T", at).unwrap();
+        drop(store);
+        // An older version restores the table and drops another one.
+        file.older(
+            "INSERT INTO tables SELECT database, schema, name, kind, created_on, owner, comment, \
+                 columns, altered_on, ddl_on, ddl_by, constraints, settings FROM dropped_tables;
+             DELETE FROM dropped_tables;",
+        );
+        let store = file.open();
+        store.create_table(table("U"), CreateMode::Fail).unwrap();
+        store.drop_table("D", "S", "U", at).unwrap();
+        store.undrop_table("D", "S", "U").unwrap();
+        assert_eq!(given(&store, "A"), "Gone");
+    }
+
+    /// The rows of a transaction that a stopped server left open are in the
+    /// table, so they are in the stream, also in one that has gone past them.
+    #[test]
+    fn a_start_settles_what_was_left_open() {
+        let file = File::new("start");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        insert(&store, "b", None);
+        stream(&store, "LATE");
+        assert_eq!(given(&store, "A"), "b");
+        drop(store);
+        let store = file.open();
+        assert_eq!(given(&store, "A"), "b a");
+        assert_eq!(given(&store, "LATE"), "a");
+        // Positions are never given again, also when no entry is left.
+        for name in ["A", "LATE"] {
+            store
+                .drop_object(&key(name), Timestamp::from_micros(5))
+                .unwrap();
+        }
+        assert_eq!(store.logged_partitions(T).unwrap(), []);
+        drop(store);
+        let store = file.open();
+        stream(&store, "NEW");
+        assert_eq!(given(&store, "NEW"), "");
+        insert(&store, "c", None);
+        assert_eq!(given(&store, "NEW"), "c");
+    }
+
+    /// v0.24.0 only marks the row of a stream that it drops or replaces.
+    #[test]
+    fn a_stream_that_an_older_version_dropped_holds_nothing() {
+        let file = File::new("dropped");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        stream(&store, "B");
+        insert(&store, "b", None);
+        drop(store);
+        let drop_old = |name: &str| {
+            file.older(&format!(
+                "UPDATE objects SET dropped_on = 9 WHERE name = '{name}'"
+            ));
+        };
+        drop_old("A");
+        let store = file.open();
+        assert_eq!(given(&store, "B"), "b");
+        assert_eq!(store.logged_partitions(T).unwrap().len(), 1);
+        drop(store);
+        drop_old("B");
+        let store = file.open();
+        // Nothing is logged for a table without a stream.
+        insert(&store, "c", None);
+        assert_eq!(store.logged_partitions(T).unwrap(), []);
+    }
+
+    /// Each change of the partitions or the columns that is no added row
+    /// raises the counter, as one of an older version does, and has to put it
+    /// back.
+    #[test]
+    fn no_change_of_this_version_looks_like_an_older_one() {
+        let file = File::new("own");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        let mut changed = store.table("D", "S", "T").unwrap().unwrap();
+        changed.columns[0].default = Some("D.S.Q.NEXTVAL".into());
+        changed.name = "T2".into();
+        store.update_table(T, changed).unwrap();
+        assert_eq!(given(&store, "A"), "a");
+        let defaults = |old, new| store.replace_defaults(old, new).unwrap();
+        defaults("D.S.Q.NEXTVAL", "D.S.R.NEXTVAL");
+        assert_eq!(given(&store, "A"), "a");
+        let t2 = ("D", "S", "T2");
+        let parts = store.partitions(t2).unwrap();
+        let none = Added::none();
+        assert!(store.replace_partitions(t2, None, parts, none).unwrap());
+        assert_eq!(given(&store, "A"), "a");
+        // A rollback of a table that is out of sight with its schema.
+        store.drop_schema("D", "S").unwrap();
+        let mut amend = |version: &mut crate::DroppedVersion| {
+            version.table.columns[0].default = None;
+            version.partitions.truncate(1);
+        };
+        let made = Timestamp::from_micros(1);
+        assert!(store.amend_dropped(t2, made, &mut amend).unwrap());
+        store.undrop_schema("D", "S").unwrap();
+        assert_eq!(given(&store, "A"), "a");
+        store.drop_table("D", "S", "T2", made).unwrap();
+        store.undrop_table("D", "S", "T2").unwrap();
+        assert_eq!(given(&store, "A"), "a");
+    }
+
+    /// The start of a second server on the directory must not end what the
+    /// first one has open.
+    #[test]
+    fn a_second_server_leaves_an_open_transaction_alone() {
+        for with_stream in [true, false] {
+            let file = File::new(&format!("alive-{with_stream}"));
+            let store = filled(&file);
+            if !with_stream {
+                let at = Timestamp::from_micros(5);
+                store.drop_object(&key("A"), at).unwrap();
+            }
+            insert(&store, "a", Some(7));
+            let second = file.open();
+            stream(&second, "LATE");
+            assert_eq!(given(&second, "LATE"), "");
+            // The same mark in the other server is another transaction.
+            insert(&second, "b", Some(7));
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&second, "LATE"), "a", "{with_stream}");
+            second.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "LATE"), "a b", "{with_stream}");
+            // A third start, with one server stopped and one running.
+            insert(&store, "c", Some(8));
+            insert(&second, "d", Some(8));
+            drop(store);
+            let third = file.open();
+            assert_eq!(given(&third, "LATE"), "a b c", "{with_stream}");
+            second.settle_added(8, &["d".to_string()]).unwrap();
+            assert_eq!(given(&third, "LATE"), "a b c", "{with_stream}");
+            drop((second, third));
+            // No lock file is left.
+            let name = file.0.file_name().unwrap().to_str().unwrap().to_string();
+            let left = std::fs::read_dir(file.0.parent().unwrap()).unwrap();
+            let left = left.flatten().map(|e| e.file_name());
+            let left: Vec<_> = left
+                .filter(|n| n.to_str().is_some_and(|n| n.starts_with(&name)))
+                .collect();
+            assert_eq!(left, [name.as_str()]);
+        }
+    }
+
+    /// A process that is killed leaves its lock file, but not the lock.
+    #[test]
+    fn the_file_of_a_killed_server_holds_nothing() {
+        let file = File::new("killed");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        let of = |number: i64| {
+            let mut name = file.0.file_name().unwrap().to_os_string();
+            name.push(format!(".open-{number}"));
+            file.0.with_file_name(name)
+        };
+        let conn = Connection::open(&file.0).unwrap();
+        let open = "SELECT open >> 32 FROM stream_rows";
+        let number: i64 = conn.query_row(open, [], |r| r.get(0)).unwrap();
+        assert!(of(number).exists());
+        drop(store);
+        std::fs::write(of(number), "").unwrap();
+        assert_eq!(given(&file.open(), "A"), "a");
+        assert!(!of(number).exists());
+    }
+
+    const FILE_OF_CHILD: &str = "SNOWMOCK_TEST_STREAMS_FILE";
+
+    /// Not a test: the server that the next one kills.
+    #[test]
+    #[ignore = "run by the_lock_goes_with_a_killed_process"]
+    fn a_server_to_kill() {
+        let Some(file) = std::env::var_os(FILE_OF_CHILD) else {
+            return;
+        };
+        let store = SqliteStore::open(std::path::Path::new(&file)).unwrap();
+        insert(&store, "a", Some(7));
+        println!("open");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_lock_goes_with_a_killed_process() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        let file = File::new("process");
+        drop(filled(&file));
+        let test = "sqlite::streams::tests::a_server_to_kill";
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .env(FILE_OF_CHILD, &file.0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let opened = lines.map(Result::unwrap).any(|line| line.contains("open"));
+        let while_it_runs = given(&file.open(), "A");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(opened);
+        assert_eq!(while_it_runs, "");
+        assert_eq!(given(&file.open(), "A"), "a");
+    }
+
+    /// Another server that writes makes a start wait, and not fail; a start
+    /// that has nothing to do doesn't wait either.
+    #[test]
+    fn a_start_beside_a_server_that_writes() {
+        let file = File::new("busy");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        drop(store);
+        let (locked, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let conn = Connection::open(&file.0).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            });
+            wait.recv().unwrap();
+            assert_eq!(given(&file.open(), "A"), "a");
+        });
+        let conn = Connection::open(&file.0).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(given(&file.open(), "A"), "a");
+    }
+
+    /// So does the end of a transaction.
+    #[test]
+    fn a_commit_beside_a_server_that_writes() {
+        let file = File::new("commit");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        let (locked, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let conn = Connection::open(&file.0).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            });
+            wait.recv().unwrap();
+            store.settle_added(7, &[]).unwrap();
+        });
+        assert_eq!(given(&store, "A"), "a");
+    }
+
+    /// The `ALTER STREAM` of an older version takes the offset away.
+    #[test]
+    fn entries_that_only_a_lost_offset_held_go() {
+        let file = File::new("lost");
+        let store = filled(&file);
+        insert(&store, "a", None);
+        stream(&store, "B");
+        insert(&store, "b", None);
+        drop(store);
+        file.older(
+            "DELETE FROM stream_offsets WHERE stream = (SELECT id FROM objects WHERE name = 'A')",
+        );
+        let store = file.open();
+        assert_eq!(store.logged_partitions(T).unwrap().len(), 1);
+        assert_eq!(given(&store, "B"), "b");
+    }
+
+    #[test]
+    fn many_starts_at_once_settle_once() {
+        let file = File::new("starts");
+        let store = filled(&file);
+        insert(&store, "a", Some(7));
+        let running = file.open();
+        insert(&running, "b", Some(7));
+        drop(store);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert_eq!(given(&file.open(), "A"), "a"));
+            }
+        });
+        running.settle_added(7, &[]).unwrap();
+        assert_eq!(given(&running, "A"), "a b");
+    }
+}
