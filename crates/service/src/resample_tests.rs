@@ -450,7 +450,7 @@ fn errors_show_none_of_the_rewrite() {
             "MERGE with RESAMPLE in its source outside a subquery is not supported by snowmock yet",
         )],
     );
-    let got = message(&s, "select snowmock_resample(1, 2, 3, 4, 5, 'é')");
+    let got = message(&s, "select snowmock_resample(1, 2, 3, 4, 5, 6, 'é')");
     assert!(!got.contains("panicked"), "{got}");
 }
 
@@ -577,11 +577,12 @@ fn metadata_columns_are_written_as_snowflake_takes_them() {
 #[test]
 fn a_float_steps_as_snowflakes_does() {
     let s = session(&[]);
-    for (values, by, rows) in [
+    for (values, by, partition, rows) in [
         // Steps from the smallest value's, not multiples of the increment.
         (
             "(0.7, 1), (0.9, 1), (0.95, 1)",
             "0.1",
+            "",
             &[
                 "Float(0.6000000000000001) Float(0.6000000000000001) true",
                 "Float(0.7) Float(0.6000000000000001) false",
@@ -596,6 +597,7 @@ fn a_float_steps_as_snowflakes_does() {
         (
             "(0.05, 1), (0.35000000000000003, 1)",
             "0.1",
+            "",
             &[
                 "Float(0.0) Float(0.0) true",
                 "Float(0.05) Float(0.0) false",
@@ -608,6 +610,7 @@ fn a_float_steps_as_snowflakes_does() {
         (
             "(0.7, 1), (1.0, 1), (0.25, 2), (0.55, 2)",
             "0.3",
+            "partition by k",
             &[
                 "Float(0.0) Float(0.0) true",
                 "Float(0.25) Float(0.0) false",
@@ -619,13 +622,13 @@ fn a_float_steps_as_snowflakes_does() {
                 "Float(1.0) Float(0.8999999999999999) false",
             ],
         ),
-        ("(-5, 1)", "2.5", &["Float(-5.0) Float(-5.0) false"]),
+        ("(-5, 1)", "2.5", "", &["Float(-5.0) Float(-5.0) false"]),
     ] {
         check(
             &s,
             &format!(
                 "select f, b, g from (select column1::float f, column2 k \
-                 from values {values}) resample (using f increment by {by} partition by k \
+                 from values {values}) resample (using f increment by {by} {partition} \
                  metadata_columns bucket_start() b, is_generated() g) as r order by r.f"
             ),
             "F|B|G",
@@ -652,7 +655,7 @@ fn floats_past_counting_are_refused() {
     for (sql, message) in [
         (
             "select count(*) from (select 1 x) where snowmock_resample(9e15::float, 0::float, \
-             null::float, -9e15::float, 9e15::float, 'N1') is not null",
+             null::float, -9e15::float, 9e15::float, null, 'N1') is not null",
             "past 2^53 steps is not supported by snowmock yet",
         ),
         (
@@ -662,4 +665,126 @@ fn floats_past_counting_are_refused() {
     ] {
         errors(&s, &[(sql, "SNOWMOCK-0001", "0A000", message)]);
     }
+}
+
+/// With `PARTITION BY`, the steps start at the smallest value of all, and a
+/// partition has those between its own.
+#[test]
+fn partitions_of_a_float_share_their_steps() {
+    let s = session(&[]);
+    for (values, rows) in [
+        (
+            "(0.7, 1), (0.9, 1), (0.05, 2)",
+            &[
+                "1 0.6000000000000001 true",
+                "1 0.7 false",
+                "1 0.7000000000000001 true",
+                "1 0.8 true",
+                "1 0.9 false",
+                "2 0.0 true",
+                "2 0.05 false",
+            ][..],
+        ),
+        (
+            "(0.7, 1), (0.9, 1), (-0.45, 2), (-0.35, 2)",
+            &[
+                "1 0.7 false",
+                "1 0.7000000000000001 true",
+                "1 0.8000000000000002 true",
+                "1 0.9 false",
+                "2 -0.45 false",
+                "2 -0.4 true",
+                "2 -0.35 false",
+                "2 -0.30000000000000004 true",
+            ],
+        ),
+        // One partition of one: nothing past the step of its largest value.
+        (
+            "(0.7, 1), (0.9, 1)",
+            &[
+                "1 0.6000000000000001 true",
+                "1 0.7 false",
+                "1 0.7000000000000001 true",
+                "1 0.8 true",
+                "1 0.9 false",
+            ],
+        ),
+    ] {
+        let (_, got) = table(
+            &s,
+            &format!(
+                "select k, f, g from (select column1::float f, column2 k from values {values}) \
+                 resample (using f increment by 0.1 partition by k \
+                 metadata_columns is_generated() g) as x order by x.k, x.f"
+            ),
+        );
+        let got: Vec<String> = got
+            .iter()
+            .map(|row| row.replace("Float(", "").replace(')', ""))
+            .collect();
+        assert_eq!(got, rows, "{values}");
+    }
+}
+
+/// Steps of whole numbers and of the calendar are the same from any anchor, as
+/// Snowflake's answers for these are.
+#[test]
+fn partitions_of_whole_steps_need_no_anchor() {
+    let s = session(&[]);
+    check(
+        &s,
+        "select k || ' ' || a::varchar || iff(g, '+', '') r from (select column1::number(10,2) a, \
+         column2 k from values (-5.00, 1), (-4.00, 1), (0.10, 2), (7.00, 3), (11.00, 3)) \
+         resample (using a increment by 3 partition by k metadata_columns is_generated() g) as x \
+         order by x.k, x.a",
+        "R",
+        &[
+            "1 -5.00", "1 -4.00", "1 -3.00+", "2 0.00+", "2 0.10", "3 6.00+", "3 7.00", "3 9.00+",
+            "3 11.00",
+        ],
+    );
+    check(
+        &s,
+        "select k || ' ' || d::varchar || iff(g, '+', '') r from (select column1::date d, \
+         column2 k from values ('2024-01-04', 1), ('2024-01-08', 1), ('2024-03-01', 2), \
+         ('2024-03-12', 2)) resample (using d increment by interval '5 day' partition by k \
+         metadata_columns is_generated() g) as x order by x.k, x.d",
+        "R",
+        &[
+            "1 2024-01-03+",
+            "1 2024-01-04",
+            "1 2024-01-08",
+            "2 2024-02-27+",
+            "2 2024-03-01",
+            "2 2024-03-03+",
+            "2 2024-03-08+",
+            "2 2024-03-12",
+        ],
+    );
+}
+
+#[test]
+fn a_direct_call_with_any_value_ends() {
+    let s = session(&[]);
+    // Far below its partition: it starts where that does, and is stopped there.
+    errors(
+        &s,
+        &[(
+            "select count(*) from (select 1 x) where snowmock_resample((-8e15)::float, \
+             0::float, null::float, 8.9e15::float, 9e15::float, 0::float, 'N1') is not null",
+            "SNOWMOCK-0002",
+            "54000",
+            "a RESAMPLE that adds more than 1000000 rows at once",
+        )],
+    );
+    errors(
+        &s,
+        &[(
+            "select snowmock_resample('nan'::float, 0::float, null::float, 0::float, 1::float, \
+             null, 'N1')",
+            "SNOWMOCK-0001",
+            "0A000",
+            "past 2^53 steps is not supported by snowmock yet",
+        )],
+    );
 }
