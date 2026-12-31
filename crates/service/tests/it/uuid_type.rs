@@ -163,6 +163,58 @@ fn text_functions_take_a_uuid_as_its_text() {
     ]);
 }
 
+/// The aggregates that only take a `UUID` as a value, and the functions that rank by one
+/// (recorded 2026-12-31, #1447).
+#[test]
+fn a_uuid_is_aggregated_and_ranked() {
+    let s = Session::new();
+    let a = "a0000000-0000-0000-0000-000000000000";
+    let f = "0f000000-0000-0000-0000-000000000000";
+    s.all(&[
+        ("create table u (g int, id uuid, k int)", "Table U successfully created."),
+        (
+            &format!("insert into u values (1, '{LOWER}', 2), (1, '{a}', 1), (1, null, 3), (2, null, 1), (3, '{f}', 1), (3, '{f}', 2)"),
+            "6",
+        ),
+        (
+            "select any_value(id), system$typeof(any_value(id)) from u where g = 3",
+            &format!("{f}|UUID[SB16]"),
+        ),
+        (
+            "select approx_count_distinct(id), hll(id) from u group by g order by g",
+            "2|2/0|0/1|1",
+        ),
+        (
+            "select min_by(id, k), max_by(id, k) from u group by g order by g",
+            &format!("{a}|NULL/NULL|NULL/{f}|{f}"),
+        ),
+        (
+            "select min_by(k, id), max_by(k, id) from u group by g order by g",
+            "2|1/NULL|NULL/1|1",
+        ),
+        (
+            "select rank() over (order by id), dense_rank() over (order by id), \
+             row_number() over (order by id, g, k), ntile(2) over (order by id, g, k) \
+             from u order by g, k",
+            "4|3|4|2/1|1|1|1/5|4|5|2/5|4|6|2/2|2|2|1/2|2|3|1",
+        ),
+        (
+            "select rank() over (order by id desc), rank() over (order by id nulls first) \
+             from u order by g, k",
+            "3|6/6|3/1|1/1|1/4|4/4|4",
+        ),
+        (
+            "select percent_rank() over (order by id)::varchar, \
+             round(cume_dist() over (order by id), 4)::varchar from u order by g, k limit 2",
+            "0.6|0.6667/0|0.1667",
+        ),
+        (
+            "select any_value(id) over (partition by g) from u where g = 3",
+            &format!("{f}/{f}"),
+        ),
+    ]);
+}
+
 /// A conditional of a `UUID` and text is a `UUID`, and reads the text as one (recorded 2026-12-31, #1447).
 #[test]
 fn a_uuid_beside_text_in_a_conditional() {
@@ -381,6 +433,11 @@ fn what_is_not_checked_is_refused() {
     for sql in [
         "select hash(id) from t",
         "select hash(uuidv7())",
+        "select rank() over (order by id range between current row and unbounded following) from t",
+        "select iff(true, id, 5) from t",
+        "select id from t union all select s from t",
+        "select nullif(s, id) from t",
+        "select rank() over (order by id range between current row and unbounded following) from t",
         "select iff(true, id, 5) from t",
         "select id from t union all select s from t",
         "select nullif(s, id) from t",
@@ -398,11 +455,8 @@ fn what_is_not_checked_is_refused() {
         "select greatest(id, id::variant) from t",
         "select nvl(id, id::variant) from t",
         "select hash_agg(id) from t",
-        "select rank() over (order by id) from t",
         "select id + 1 from t",
         "select -id from t",
-        "select any_value(id) from t",
-        "select approx_count_distinct(id) from t",
         "select $U::varchar(10)",
         "select $U::char(5)",
         "select object_agg(id, 1) from t",
