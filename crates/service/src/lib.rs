@@ -2115,7 +2115,7 @@ impl Service {
             staging: Some(Staging::new(&session.user, &self.stages, mode)),
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
-            reads_streams: streams::Reads::Within,
+            streams: streams::Reads::Within.into(),
         };
         let evaluated = exec.set_values(query, names.len(), mode)?;
         drop(exec);
@@ -2162,7 +2162,7 @@ impl Service {
             staging: None,
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
-            reads_streams: crate::streams::Reads::No,
+            streams: crate::streams::Reads::No.into(),
         };
         for item in items {
             if let ConstExpr::GetDdl {
@@ -2334,7 +2334,7 @@ impl Service {
                     staging: Some(Staging::new(&session.user, &self.stages, mode)),
                     copy_grants,
                     table_options,
-                    reads_streams: streams::Reads::of(&other),
+                    streams: streams::Reads::of(&other).into(),
                 };
                 let around = (session.user.as_str(), &self.stages, &session.txn);
                 let ran = match other {

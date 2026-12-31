@@ -2028,7 +2028,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SYSTEM$START_USER_EMAIL_VERIFICATION`](https://docs.snowflake.com/en/sql-reference/functions/system_start_user_email_verification) | Not supported |
 | [`SYSTEM$STREAM_BACKLOG`](https://docs.snowflake.com/en/sql-reference/functions/system_stream_backlog) | Not supported |
 | [`SYSTEM$STREAM_GET_TABLE_TIMESTAMP`](https://docs.snowflake.com/en/sql-reference/functions/system_stream_get_table_timestamp) | Not supported |
-| [`SYSTEM$STREAM_HAS_DATA`](https://docs.snowflake.com/en/sql-reference/functions/system_stream_has_data) | Not supported |
+| [`SYSTEM$STREAM_HAS_DATA`](https://docs.snowflake.com/en/sql-reference/functions/system_stream_has_data) | Emulated |
 | [`SYSTEM$SUPPORTED_DBT_VERSIONS`](https://docs.snowflake.com/en/sql-reference/functions/system_supported_dbt_versions) | Not supported |
 | [`SYSTEM$SYNC_ZEROCOPY_OBJECTS`](https://docs.snowflake.com/en/sql-reference/functions/system_sync_zerocopy_objects) | Not supported |
 | [`SYSTEM$TAG_VALUE_CONTAINS`](https://docs.snowflake.com/en/sql-reference/functions/system_tag_value_contains) | Not supported |

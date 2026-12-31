@@ -135,7 +135,7 @@ impl Service {
             staging: None,
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
-            reads_streams: crate::streams::Reads::No,
+            streams: crate::streams::Reads::No.into(),
         };
         exec.script_bytes(&self.stages, location, &session.user)
     }

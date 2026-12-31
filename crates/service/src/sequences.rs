@@ -460,7 +460,21 @@ impl CatalogExec<'_> {
         if !checked || on_stack(stack_size(default), || is_untyped_null(default))? {
             return Ok(());
         }
-        let value = self.value_as(table, column, EngineExpr::sql)?;
+        // Whether a stream has rows is asked when the default is used, also
+        // whether there is one of that name (recorded 2026-12-31).
+        let mut asked = column.clone();
+        if default.to_ascii_uppercase().contains("STREAM_HAS_DATA") {
+            let checks = on_stack(stack_size(default), || {
+                let checks = snowmock_sql::default_stream_checks(default)?;
+                let answers: Vec<_> = checks.into_iter().map(|check| (check, false)).collect();
+                snowmock_sql::default_with_stream_checks(default, &answers)
+            })?;
+            let Ok(answered) = checks else {
+                return Ok(());
+            };
+            asked.default = Some(answered);
+        }
+        let value = self.value_as(table, &asked, EngineExpr::sql)?;
         let sql = format!("SELECT {value}");
         let described = self
             .engine
@@ -662,6 +676,17 @@ impl CatalogExec<'_> {
             None
         };
         let default = identified.as_deref().unwrap_or(default);
+        // So is the schema of a stream's name (recorded 2026-12-31).
+        let checked = if default.to_ascii_uppercase().contains("STREAM_HAS_DATA") {
+            let asked = on_stack(stack, || snowmock_sql::default_stream_checks(default))??;
+            let answers = self.answer_stream_checks(asked)?;
+            Some(on_stack(stack, || {
+                snowmock_sql::default_with_stream_checks(default, &answers)
+            })??)
+        } else {
+            None
+        };
+        let default = checked.as_deref().unwrap_or(default);
         if !default.to_ascii_uppercase().contains("NEXTVAL") {
             return on_stack(stack, || engine_expr(default).map(form))?;
         }

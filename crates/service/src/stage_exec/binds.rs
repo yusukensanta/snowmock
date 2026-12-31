@@ -56,7 +56,7 @@ impl Service {
             texts: snowmock_exec::Texts::Session,
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
-            reads_streams: crate::streams::Reads::No,
+            streams: crate::streams::Reads::No.into(),
         };
         let stage = exec.stage(&location, &session.user, "INSERT")?;
         let FileFormat::Csv(format) = file_format(&exec.format_of(None, &stage)?)? else {
