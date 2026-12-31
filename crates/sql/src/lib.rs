@@ -2289,6 +2289,38 @@ mod tests {
         }
     }
 
+    /// Recorded 2026-12-31.
+    #[test]
+    fn a_secret_takes_no_words_that_mean_nothing_and_names_no_string() {
+        let value = format!("{:p}", &0);
+        let base = format!("create secret s type = generic_string secret_string = '{value}'");
+        let tails = [
+            "garbage".to_string(),
+            "garbage here".to_string(),
+            format!("'{value}'"),
+            format!("$${value}$$"),
+            format!("n'{value}'"),
+            format!("\"{value}\""),
+        ];
+        for tail in &tails {
+            let error = compile(&format!("{base} {tail}")).unwrap_err();
+            assert_eq!(error.code, "001003", "{tail}");
+            assert!(!error.message.contains(&value), "{error}");
+        }
+        for tail in ["", "comment = 'c'", ", comment = 'c'", "with tag (t = 'v')"] {
+            let sql = format!("{base} {tail}");
+            assert!(compile(&sql).is_ok(), "{sql}: {:?}", compile(&sql));
+        }
+        let with = "create secret s with type = generic_string secret_string = 'x'";
+        let Compiled::CreateObject { properties, .. } = compile(with).unwrap() else {
+            panic!("{with}");
+        };
+        assert_eq!(
+            properties.get("TYPE").map(String::as_str),
+            Some("GENERIC_STRING")
+        );
+    }
+
     #[test]
     fn properties_after_with_and_after_tags_are_read() {
         for (sql, comment) in [

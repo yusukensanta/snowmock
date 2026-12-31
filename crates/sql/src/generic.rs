@@ -1146,7 +1146,8 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         let (mut properties, tag) = properties_and_tag(c, ty)?;
         let behind = crate::stream::comment(ty.name, c.clone(), &properties)?;
         if PROPERTIES_ONLY.contains(&ty.name) {
-            properties.extend(tags_and_properties(c.clone())?);
+            let behind = tags_and_properties(c.clone());
+            properties.extend(behind.map_err(|error| without_string(ty.name, error))?);
         }
         if !modifiers.is_empty() {
             properties.insert("MODIFIERS".to_string(), modifiers.join(" "));
@@ -1285,14 +1286,31 @@ fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, Stri
 }
 
 /// The types whose `CREATE` is properties and tags and no text of their own.
-const PROPERTIES_ONLY: [&str; 6] = [
+const PROPERTIES_ONLY: [&str; 7] = [
     "FILE FORMAT",
     "IMAGE REPOSITORY",
     "NETWORK RULE",
     "PASSWORD POLICY",
+    "SECRET",
     "SESSION POLICY",
     "STAGE",
 ];
+
+/// `error` of a `CREATE` of a secret, without what it names unless that is a plain
+/// word: a stray string can be the secret itself, in whatever quotes.
+fn without_string(ty: &str, error: SfError) -> SfError {
+    let plain = error
+        .message
+        .split_once("unexpected '")
+        .is_none_or(|(_, rest)| {
+            let word = rest.strip_suffix("'.").unwrap_or(rest);
+            word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+    if ty != "SECRET" || plain {
+        return error;
+    }
+    syntax("unexpected token")
+}
 
 /// What can stand behind the properties of a [`PROPERTIES_ONLY`] object: tags,
 /// `COPY GRANTS` and more properties, which are returned. `001003` for anything else.
