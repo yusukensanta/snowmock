@@ -1,0 +1,157 @@
+> CREATE TABLE ~NT (i INT, n5 NUMBER(5,0), n7 NUMBER(7,0), n102 NUMBER(10,2), s VARCHAR(10), d DATE)
+ok
+
+> INSERT INTO ~NT VALUES (1, 5, 1234567, 2.5, 'abcd', '2026-01-01')
+[{"#rows inserted":1}]
+
+> CREATE TABLE ~L1 AS SELECT 0 a, 7 b, -5 c, 007 d, 100 e, 12345678901 f, 1e3 g, -(100) h, (7) j, 9223372036854775808 k, 7::INT l, column1 m, column2 n, column3 o, SUM(1) OVER () p, LAG(7) OVER (ORDER BY 1) q, LEAD(7,1,100) OVER (ORDER BY 1) r, FIRST_VALUE(7) OVER (ORDER BY 1) s, AVG(7) OVER () t, (SELECT 7) u FROM VALUES (1, 1, 1), (200, 2.5, NULL)
+ok
+
+> DESCRIBE TABLE ~L1
+A NUMBER(1,0) null
+B NUMBER(1,0) null
+C NUMBER(1,0) null
+D NUMBER(1,0) null
+E NUMBER(3,0) null
+F NUMBER(11,0) null
+G NUMBER(4,0) null
+H NUMBER(3,0) null
+J NUMBER(1,0) null
+K NUMBER(19,0) null
+L NUMBER(38,0) null
+M NUMBER(3,0) null
+N NUMBER(2,1) null
+O NUMBER(1,0) null
+P NUMBER(13,0) null
+Q NUMBER(1,0) null
+R NUMBER(3,0) null
+S NUMBER(1,0) null
+T NUMBER(16,3) null
+U NUMBER(1,0) null
+
+> CREATE TABLE ~L2 AS SELECT SUM(7) a, MIN(7) b, MAX(100) c, AVG(7) d, MEDIAN(7) e, ANY_VALUE(7) f, MODE(7) g, MAX_BY(7,1) h, BITAND_AGG(7) j, SUM(DISTINCT 7) k, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY 7) l, PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY 7) m, SUM(-5) n, SUM(100)/2 o, MIN(x) p, SUM(x) q, AVG(x) r, MIN(1e3) s, MIN_BY(100,1) t, BITOR_AGG(7) u FROM (SELECT 7 x)
+ok
+
+> DESCRIBE TABLE ~L2
+A NUMBER(13,0) null
+B NUMBER(1,0) null
+C NUMBER(3,0) null
+D NUMBER(19,6) null
+E NUMBER(4,3) null
+F NUMBER(1,0) null
+G NUMBER(1,0) null
+H NUMBER(1,0) null
+J NUMBER(2,0) null
+K NUMBER(13,0) null
+L NUMBER(4,3) null
+M NUMBER(1,0) null
+N NUMBER(13,0) null
+O NUMBER(21,6) null
+P NUMBER(1,0) null
+Q NUMBER(13,0) null
+R NUMBER(19,6) null
+S NUMBER(4,0) null
+T NUMBER(3,0) null
+U NUMBER(2,0) null
+
+> CREATE TABLE ~L3 AS SELECT x+1 a, x*2 b, x-10 c, x/3 d, -x e, x+n102 f, x+i g, NULLIF(x,0) h, IFF(TRUE,x,200) j, COALESCE(x,i) k, ABS(x) l, DECODE(x,7,x,100) m, ROUND(x,0) n, LEAST(x,1.5) o, BITAND(x,3) p, MOD(100,x) q, u r, v s FROM (SELECT 7 x) p1, ~NT, (SELECT 1 u, 200 v UNION ALL SELECT 100, 1.25) p2
+ok
+
+> DESCRIBE TABLE ~L3
+A NUMBER(2,0) null
+B NUMBER(2,0) null
+C NUMBER(3,0) null
+D NUMBER(7,6) null
+E NUMBER(1,0) null
+F NUMBER(11,2) null
+G NUMBER(38,0) null
+H NUMBER(1,0) null
+J NUMBER(3,0) null
+K NUMBER(38,0) null
+L NUMBER(2,0) null
+M NUMBER(3,0) null
+N NUMBER(1,0) null
+O NUMBER(2,1) null
+P NUMBER(2,0) null
+Q NUMBER(3,0) null
+R NUMBER(3,0) null
+S NUMBER(5,2) null
+
+> INSERT INTO ~L1 (a) VALUES (10)
+ERR 100046 22003 DML operation to table ~L1 failed on column A with error: Number out of representable range: type FIXED[SB1](1,0){nullable}, value 10
+
+> SELECT 7 a, COUNT(*) c FROM ~NT GROUP BY a
+[{"A":7,"C":1}]
+
+> SELECT * FROM (SELECT 1 a, 2 b) UNPIVOT(v FOR k IN (a, b)) ORDER BY k
+[{"K":"A","V":1},{"K":"B","V":2}]
+
+> select * from (select 1 a, 200 b) unpivot (v for k in (a, b))
+ERR 1090 22000 SQL compilation error:
+The type of column 'B' conflicts with the type of other columns in the UNPIVOT list.
+
+> SELECT SYSTEM$TYPEOF(a) a, SYSTEM$TYPEOF(b) b, SYSTEM$TYPEOF(c) c, SYSTEM$TYPEOF(d) d, SYSTEM$TYPEOF(e) e, SYSTEM$TYPEOF(a+1) f, SYSTEM$TYPEOF(IFF(a=7,b,a)) g, SYSTEM$TYPEOF((SELECT 7)) h FROM (SELECT 7 a, -100 b, -(7) c, 1e3 d, 9223372036854775808 e)
+[{"A":"NUMBER(1,0)[SB1]","B":"NUMBER(3,0)[SB1]","C":"NUMBER(1,0)[SB1]","D":"NUMBER(4,0)[SB2]","E":"NUMBER(19,0)[SB16]","F":"NUMBER(2,0)[SB1]","G":"NUMBER(3,0)[SB1]","H":"NUMBER(1,0)[SB1]"}]
+snowmock: [{"A":"NUMBER(1,0)","B":"NUMBER(3,0)","C":"NUMBER(1,0)","D":"NUMBER(4,0)","E":"NUMBER(19,0)","F":"NUMBER(2,0)","G":"NUMBER(3,0)","H":"NUMBER(1,0)"}]
+
+> CREATE TABLE ~L7 AS SELECT b.x+1 b, c.x+1 c, e.column1 e FROM (SELECT n5 x FROM ~NT UNION ALL SELECT 0) b, (SELECT 7 x UNION SELECT 100 EXCEPT SELECT 5) c, (VALUES (1), (7::INT)) e
+ok
+
+> DESCRIBE TABLE ~L7
+B NUMBER(6,0) null
+C NUMBER(4,0) null
+E NUMBER(38,0) null
+
+> SELECT SYSTEM$TYPEOF(x+1) t FROM (SELECT NULL::INT x UNION ALL SELECT 1) LIMIT 1
+[{"T":"NUMBER(38,0)[SB1]"}]
+snowmock: [{"T":"NUMBER(38,0)"}]
+
+> WITH pad AS (SELECT -1 id, 0 amount), fact AS (SELECT 9007199254740993::INT id, 1.5::FLOAT amount) SELECT id, amount FROM fact UNION ALL SELECT * FROM pad ORDER BY id
+[{"AMOUNT":0.000000000000000e+00,"ID":-1},{"AMOUNT":1.500000000000000e+00,"ID":9007199254740993}]
+
+> WITH u AS (SELECT 0 c UNION ALL SELECT 2.5e-20::FLOAT), g AS (SELECT SUM(c) n FROM u) SELECT n > 0 p FROM g UNION ALL SELECT n > 0 FROM (SELECT n FROM g UNION ALL SELECT 0)  ORDER BY p
+[{"P":false},{"P":true},{"P":true}]
+
+> WITH a AS (SELECT 1 id, 0 score), b AS (SELECT 2 id, 2.5e-20::FLOAT score) SELECT * FROM a UNION ALL SELECT * FROM b ORDER BY id
+[{"ID":1,"SCORE":0.000000000000000e+00},{"ID":2,"SCORE":2.500000000000000e-20}]
+
+> SELECT SUM(7) OVER () a, RATIO_TO_REPORT(7) OVER () b, SUM(x) OVER () c FROM (SELECT 7 x)
+[{"A":7,"B":1,"C":7}]
+
+> SELECT SUM(7) a, SUM(7::INT) b, MIN(-7) c, MIN(-7::INT) d
+[{"A":7,"B":7,"C":-7,"D":-7}]
+
+> SELECT a::VARCHAR v, SYSTEM$TYPEOF(a) t FROM (SELECT 1 a UNION ALL BY NAME SELECT 1.5::FLOAT a) ORDER BY 1
+[{"T":"FLOAT[DOUBLE]","V":"1"},{"T":"FLOAT[DOUBLE]","V":"1.5"}]
+
+> SELECT d, SUM(a) OVER (ORDER BY d RANGE BETWEEN 30 PRECEDING AND CURRENT ROW) s FROM (SELECT column1 d, column2 a FROM VALUES (1,10),(5,20),(9,30)) ORDER BY d
+[{"D":1,"S":10},{"D":5,"S":30},{"D":9,"S":60}]
+
+> WITH RECURSIVE c AS (SELECT * FROM (SELECT 1 a) UNION ALL SELECT 100 FROM c WHERE a<4) SELECT a, SYSTEM$TYPEOF(a) t FROM c ORDER BY a
+[{"A":1,"T":"NUMBER(3,0)[SB1]"},{"A":100,"T":"NUMBER(3,0)[SB1]"}]
+snowmock: [{"A":1,"T":"NUMBER(38,0)"},{"A":100,"T":"NUMBER(38,0)"}]
+
+> WITH RECURSIVE c AS (SELECT * FROM (SELECT 1 a) UNION ALL SELECT (a+1)::INT FROM c WHERE a<4) SELECT a, SYSTEM$TYPEOF(a) t FROM c ORDER BY a
+[{"A":1,"T":"NUMBER(38,0)[SB16]"},{"A":2,"T":"NUMBER(38,0)[SB16]"},{"A":3,"T":"NUMBER(38,0)[SB16]"},{"A":4,"T":"NUMBER(38,0)[SB16]"}]
+snowmock: [{"A":1,"T":"NUMBER(38,0)"},{"A":2,"T":"NUMBER(38,0)"},{"A":3,"T":"NUMBER(38,0)"},{"A":4,"T":"NUMBER(38,0)"}]
+
+> CREATE TABLE ~L6 AS SELECT LAG(7,1,'10') OVER (ORDER BY i) a, LAG(x,1,'100') OVER (ORDER BY i) b, LAG(x,1,5::INT) OVER (ORDER BY i) c, LAG(x,1,1.25) OVER (ORDER BY i) d, LEAD(x,1,'1.25') OVER (ORDER BY i) e, GREATEST(x,5::INT) f, LEAST(x,n5) g FROM (SELECT 7 x) p, ~NT
+ok
+
+> DESCRIBE TABLE ~L6
+A NUMBER(2,0) null
+B NUMBER(3,0) null
+C NUMBER(38,0) null
+D NUMBER(3,2) null
+E NUMBER(3,2) null
+F NUMBER(38,0) null
+G NUMBER(5,0) null
+
+> SELECT a, b, c, d, e FROM ~L6
+[{"A":10,"B":100,"C":5,"D":1.25,"E":1.25}]
+
+> SELECT LAG(7,1,' 12 ') OVER (ORDER BY i) a, LAG(x,1,TRUE) OVER (ORDER BY i) b, LAG(x,1,FALSE) OVER (ORDER BY i) c FROM (SELECT 7 x) p, ~NT
+[{"A":12,"B":true,"C":false}]
+
+> SELECT * REPLACE (7 AS i) FROM (SELECT i, 1 k FROM ~NT)
+[{"I":7,"K":1}]

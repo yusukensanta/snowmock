@@ -69,6 +69,7 @@ A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/c
 
 ## Differences
 
+- `CONNECT_BY_ROOT c` over a number is `NUMBER(38,0)`, on Snowflake the column's own type: `NUMBER(3,0)` over the literals `100` and `2` (recorded 2026-12-31, #1550).
 - A column beside a wildcard of the same name still fails (`SNOWMOCK-0001`) where the `WITH` query's SELECT list has a wildcard or it is a `VALUES` list, so that its columns aren't known.
 - The list of a `WITH` query itself, `WITH r(a, b) AS (…)`, has to name every column; Snowflake fails another length with `001087`, snowmock with `SNOWMOCK-0001`.
 - A list that gives two columns one name, `(SELECT 1, 2) s(a, a)`, is `SNOWMOCK-0001`; Snowflake has both.

@@ -20,8 +20,6 @@ incompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
 > INSERT INTO ~T (id, tz) SELECT 9, 5
 ERR 2023 22000 SQL compilation error:
 Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got NUMBER(1,0) for column TZ
-snowmock: ERR 2023 22000 SQL compilation error:
-Expression type does not match column data type, expecting TIMESTAMP_TZ(9) but got NUMBER(38,0) for column TZ
 
 > INSERT INTO ~T (id, tz) SELECT 9, TRUE
 ERR 2023 22000 SQL compilation error:
@@ -136,8 +134,6 @@ ok
 > CREATE OR REPLACE TABLE ~C4 (a TIMESTAMP_TZ) AS SELECT 5
 ERR 1010 42846 SQL compilation error:
 incompatible types: [NUMBER(1,0)] and [TIMESTAMP_TZ(9)]
-snowmock: ERR 1010 42846 SQL compilation error:
-incompatible types: [NUMBER(38,0)] and [TIMESTAMP_TZ(9)]
 
 > ALTER TABLE ~T ADD COLUMN x TIMESTAMP_TZ(3) DEFAULT '2020-01-01 00:00:00.5 +05:30'::TIMESTAMP_TZ(3)
 ERR 2263 22000 SQL compilation error:

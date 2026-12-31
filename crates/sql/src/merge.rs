@@ -1556,7 +1556,7 @@ mod tests {
         );
         assert!(
             sql.ends_with(concat!(
-                r#"FROM (SELECT 1 AS "ID") AS "__SNOWMOCK_USING", "__SNOWMOCK_TARGET" AS "X" "#,
+                r#"FROM (SELECT snowmock_digits(1, 1) AS "ID") AS "__SNOWMOCK_USING", "__SNOWMOCK_TARGET" AS "X" "#,
                 r#"WHERE ("X"."ID" = "ID")) AS "__SNOWMOCK_USING") AS "__SNOWMOCK_USING" "#,
                 r#"ON "X"."__SNOWMOCK_ROW" = "__SNOWMOCK_USING"."__SNOWMOCK_MATCH""#
             )),
@@ -1581,7 +1581,7 @@ mod tests {
             sql.contains(&format!(
                 concat!(
                     r#"WHERE {on} UNION ALL SELECT "S".*, true AS "TRUE", NULL AS "NULL" FROM "S" AS "S" "#,
-                    r#"WHERE NOT EXISTS (SELECT 1 AS "1" FROM "__SNOWMOCK_TARGET" AS "T" WHERE {on})"#
+                    r#"WHERE NOT EXISTS (SELECT snowmock_digits(1, 1) AS "1" FROM "__SNOWMOCK_TARGET" AS "T" WHERE {on})"#
                 ),
                 on = on
             )),

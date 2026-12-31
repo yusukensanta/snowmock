@@ -110,8 +110,8 @@ fn a_number_default_widens_the_column() {
         ("lag(f, 1, 2.25) over (order by g)", "2.25"),
         ("lag(g, 1, '7') over (order by g)", "7"),
         ("lag(g, 1, null) over (order by g)", "-"),
-        // Snowflake makes this a NUMBER(4,1); it was 8.
-        ("lag(g, 1, '7.5') over (order by g)", "SNOWMOCK-0001"),
+        // A NUMBER(4,1), as on Snowflake.
+        ("lag(g, 1, '7.5') over (order by g)", "7.5"),
         ("lag(g, 1, 'x') over (order by g)", "100038"),
     ] {
         let sql = format!("select x::varchar from (select {column} x {from})");

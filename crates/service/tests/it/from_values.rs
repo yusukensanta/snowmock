@@ -153,3 +153,27 @@ fn a_values_list_takes_no_call_that_gives_new_values() {
     ran("create view v as select * from values (random())");
     assert!(error("select * from v").starts_with("002037 "));
 }
+
+/// Snowflake has no bare `VALUES` as the body of a `WITH` query; snowmock runs one, whose
+/// columns a `*` beside another item must still find.
+#[test]
+fn a_star_over_a_bare_values_body_reads_the_engines_names() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        1_798_700_000_000_000,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("values".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for sql in [
+        "with c as (values (1, 2)) select *, 5 column1 from c",
+        "with c as (values (1, 2)), d as (values (3, 4)) select c.*, d.* from c, d",
+        "select *, 5 column1 from (values (1, 2) union all values (3, 4))",
+    ] {
+        if let Err(e) = svc.execute(&token, sql) {
+            panic!("{sql}: {}", e.error.message);
+        }
+    }
+}

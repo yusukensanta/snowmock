@@ -92,8 +92,6 @@ ERR 100078 22000 DML operation to table ~U4 failed on column S with error: Strin
 > UPDATE ~u4 SET d = 19000
 ERR 2023 22000 SQL compilation error:
 Expression type does not match column data type, expecting DATE but got NUMBER(5,0) for column D
-snowmock: ERR 2023 22000 SQL compilation error:
-Expression type does not match column data type, expecting DATE but got NUMBER(38,0) for column D
 
 > UPDATE ~u4 SET b = 'yes'
 [{"#multi-joined rows updated":0,"#rows updated":1}]
@@ -140,8 +138,6 @@ ERR 100037 22018 DML operation to table ~U4 failed on column B with error: Boole
 > UPDATE ~u4 SET ts = 1700000000
 ERR 2023 22000 SQL compilation error:
 Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got NUMBER(10,0) for column TS
-snowmock: ERR 2023 22000 SQL compilation error:
-Expression type does not match column data type, expecting TIMESTAMP_NTZ(9) but got NUMBER(38,0) for column TS
 
 > SELECT ts FROM ~u4
 [{"TS":"2024-01-03 00:00:00.000"}]

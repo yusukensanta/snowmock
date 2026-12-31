@@ -49,14 +49,6 @@ C NUMBER(18,0) null
 U VARCHAR(60) null
 NOW TIMESTAMP_LTZ(9) null
 EMPTY VARCHAR(1) null
-snowmock: ONE NUMBER(38,0) null
-TXT VARCHAR(3) null
-NUL VARCHAR(16777216) null
-ID NUMBER(38,0) not null
-C NUMBER(18,0) null
-U VARCHAR(60) null
-NOW TIMESTAMP_LTZ(9) null
-EMPTY VARCHAR(1) null
 
 > describe table dt
 ID NUMBER(38,0) not null comment key primary key

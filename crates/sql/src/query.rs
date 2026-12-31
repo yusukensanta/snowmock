@@ -383,6 +383,15 @@ impl VisitorMut for Normalize<'_> {
         if let SetExpr::Values(values) = query.body.as_mut() {
             wrap_cells(values);
         }
+        // Last: the others look for the literals.
+        crate::literal_columns::items(&mut query.body);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Derived { subquery, .. } = factor {
+            crate::literal_columns::cells(&mut subquery.body);
+        }
         ControlFlow::Continue(())
     }
 
@@ -399,6 +408,9 @@ impl VisitorMut for Normalize<'_> {
         semi_structured_cast(expr);
         uuid_cast(expr);
         crate::aggregates::rename(expr);
+        if let Expr::Function(function) = expr {
+            crate::literal_columns::argument(function);
+        }
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
         equal_null(expr);
@@ -2590,7 +2602,13 @@ fn wildcard_columns(body: &SetExpr, lookup: &NamedColumns<'_>) -> Option<Vec<Str
             subquery,
             alias,
             ..
-        } => listed(alias.as_ref(), query_columns(subquery, lookup)?)?,
+        } => {
+            // A `VALUES` in a `FROM` has been given a list of its names. A bare one elsewhere
+            // has the engine's, so it isn't known.
+            let columns =
+                query_columns(subquery, lookup).or_else(|| values_columns(&subquery.body))?;
+            listed(alias.as_ref(), columns)?
+        }
         // Not a table as it was at another time, whose columns may differ.
         TableFactor::Table {
             name,
@@ -4826,7 +4844,7 @@ mod tests {
         );
         assert_eq!(
             q.render(&qualify),
-            r#"SELECT 1.5 AS "1.50", 7.1 AS "007.10", 1 AS "1.0", 0 AS "0.000", 100 AS "1E2", CAST(0.0015 AS DECIMAL(5,4)) AS "1.5E-3", CAST(0.5 AS DECIMAL(2,1)) AS ".5", 100.25 AS "100.250", 12 AS "12", CAST('1e40' AS DOUBLE) AS "1E40", "A" + 2.5 AS "A + 2.50" FROM "DB"."S"."T""#
+            r#"SELECT 1.5 AS "1.50", 7.1 AS "007.10", snowmock_digits(1, 1) AS "1.0", snowmock_digits(0, 1) AS "0.000", snowmock_digits(100, 3) AS "1E2", CAST(0.0015 AS DECIMAL(5,4)) AS "1.5E-3", CAST(0.5 AS DECIMAL(2,1)) AS ".5", 100.25 AS "100.250", snowmock_digits(12, 2) AS "12", CAST('1e40' AS DOUBLE) AS "1E40", "A" + 2.5 AS "A + 2.50" FROM "DB"."S"."T""#
         );
     }
 
@@ -5034,8 +5052,8 @@ mod tests {
         let sql = q.render(&qualify);
         assert_eq!(
             sql,
-            "SELECT 7 AS \"7\", 7 AS \"7\u{1f}2\", 1 AS \"A\", 2 AS \"A\u{1f}2\", 3 AS \"a\", 7 AS \"7\u{1f}3\" \
-             UNION ALL SELECT 1 AS \"1\", 2 AS \"2\", 3 AS \"3\", 4 AS \"4\", 5 AS \"5\", 6 AS \"6\""
+            "SELECT snowmock_digits(7, 1) AS \"7\", snowmock_digits(7, 1) AS \"7\u{1f}2\", snowmock_digits(1, 1) AS \"A\", snowmock_digits(2, 1) AS \"A\u{1f}2\", snowmock_digits(3, 1) AS \"a\", snowmock_digits(7, 1) AS \"7\u{1f}3\" \
+             UNION ALL SELECT snowmock_digits(1, 1) AS \"1\", snowmock_digits(2, 1) AS \"2\", snowmock_digits(3, 1) AS \"3\", snowmock_digits(4, 1) AS \"4\", snowmock_digits(5, 1) AS \"5\", snowmock_digits(6, 1) AS \"6\""
         );
         for (engine, name) in [("7", "7"), ("7\u{1f}2", "7"), ("A\u{1f}2", "A"), ("a", "a")] {
             assert_eq!(column_name(engine), name);
@@ -5084,18 +5102,18 @@ mod tests {
         );
         assert_eq!(
             q.render(&qualify),
-            r#"WITH "C" AS (SELECT 1 AS "A") SELECT "DB"."S"."T".*, "C".*, "X".* FROM "DB"."S"."T", "C", (SELECT 2 AS "B") "X""#
+            r#"WITH "C" AS (SELECT snowmock_digits(1, 1) AS "A") SELECT "DB"."S"."T".*, "C".*, "X".* FROM "DB"."S"."T", "C", (SELECT snowmock_digits(2, 1) AS "B") "X""#
         );
         // Only the tables of the wildcard's own FROM count: here `t` is an
         // alias or a CTE, and the table `s.t` is in another scope.
         for (sql, rendered) in [
             (
                 "select t.* from (select 1 a from s.t) y, t2 as t",
-                r#"SELECT "T".* FROM (SELECT 1 AS "A" FROM "DB"."S"."T") "Y", "DB"."S"."T2" AS "T""#,
+                r#"SELECT "T".* FROM (SELECT snowmock_digits(1, 1) AS "A" FROM "DB"."S"."T") "Y", "DB"."S"."T2" AS "T""#,
             ),
             (
                 "with t as (select 1 a) select t.* from t where exists (select 1 from s.t)",
-                r#"WITH "T" AS (SELECT 1 AS "A") SELECT "T".* FROM "T" WHERE EXISTS (SELECT 1 AS "1" FROM "DB"."S"."T")"#,
+                r#"WITH "T" AS (SELECT snowmock_digits(1, 1) AS "A") SELECT "T".* FROM "T" WHERE EXISTS (SELECT snowmock_digits(1, 1) AS "1" FROM "DB"."S"."T")"#,
             ),
             (
                 "select t.* from a join (b join s.t on true) on true",
@@ -5174,21 +5192,21 @@ mod tests {
         let render = |sql: &str| query(sql).render(&qualify);
         assert_eq!(
             render("select *, a from (select 1 a) d"),
-            "SELECT \"D\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM (SELECT 1 AS \"A\") \"D\""
+            "SELECT \"D\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM (SELECT snowmock_digits(1, 1) AS \"A\") \"D\""
         );
         assert_eq!(
             render("select d.*, a from (select 1 a) d"),
-            "SELECT \"D\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM (SELECT 1 AS \"A\") \"D\""
+            "SELECT \"D\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM (SELECT snowmock_digits(1, 1) AS \"A\") \"D\""
         );
         assert_eq!(
             render("with c as (select 1 a, 2 b) select b, *, a from c"),
-            "WITH \"C\" AS (SELECT 1 AS \"A\", 2 AS \"B\") SELECT \"B\" AS \"B\", \"C\".\"A\" AS \"A\", \"C\".\"B\" AS \"B\u{1f}2\", \"A\" AS \"A\u{1f}2\" FROM \"C\""
+            "WITH \"C\" AS (SELECT snowmock_digits(1, 1) AS \"A\", snowmock_digits(2, 1) AS \"B\") SELECT \"B\" AS \"B\", \"C\".\"A\" AS \"A\", \"C\".\"B\" AS \"B\u{1f}2\", \"A\" AS \"A\u{1f}2\" FROM \"C\""
         );
         // A column the subquery repeats keeps its engine name inside, and its
         // Snowflake name outside.
         assert_eq!(
             render("select *, b from (select 1 a, 2 b, 3 b) d"),
-            "SELECT \"D\".\"A\" AS \"A\", \"D\".\"B\" AS \"B\", \"D\".\"B\u{1f}2\" AS \"B\u{1f}2\", \"B\" AS \"B\u{1f}3\" FROM (SELECT 1 AS \"A\", 2 AS \"B\", 3 AS \"B\u{1f}2\") \"D\""
+            "SELECT \"D\".\"A\" AS \"A\", \"D\".\"B\" AS \"B\", \"D\".\"B\u{1f}2\" AS \"B\u{1f}2\", \"B\" AS \"B\u{1f}3\" FROM (SELECT snowmock_digits(1, 1) AS \"A\", snowmock_digits(2, 1) AS \"B\", snowmock_digits(3, 1) AS \"B\u{1f}2\") \"D\""
         );
         // The CTE that the wildcard reads is the outer one.
         let sql = render(
@@ -5196,7 +5214,7 @@ mod tests {
              u as (select w.*, a from w) select 1 from u",
         );
         assert!(
-            sql.ends_with("(SELECT \"W\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM \"W\") SELECT 1 AS \"1\" FROM \"U\""),
+            sql.ends_with("(SELECT \"W\".\"A\" AS \"A\", \"A\" AS \"A\u{1f}2\" FROM \"W\") SELECT snowmock_digits(1, 1) AS \"1\" FROM \"U\""),
             "{sql}"
         );
     }

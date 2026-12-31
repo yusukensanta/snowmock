@@ -201,7 +201,8 @@ fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
             Ok(scale) => (precision.saturating_sub(scale), scale),
             Err(_) => (precision.saturating_add(scale.unsigned_abs()), 0),
         }),
-        ty if ty.is_integer() => Some((19, 0)),
+        // `5::INT` has 38 digits (recorded 2026-12-31, #1550).
+        ty if ty.is_integer() => Some((DECIMAL128_MAX_PRECISION, 0)),
         _ => None,
     };
     let (Some((whole, scale)), Some((other_whole, other_scale))) = (digits(value), digits(default))
@@ -213,7 +214,7 @@ fn common_types(value: &DataType, default: &DataType) -> (DataType, DataType) {
         return as_they_are;
     }
     let (whole, scale) = (whole.max(other_whole), scale.max(other_scale));
-    let precision = (whole + scale).min(DECIMAL128_MAX_PRECISION);
+    let precision = whole.saturating_add(scale).min(DECIMAL128_MAX_PRECISION);
     let Ok(scale) = i8::try_from(scale) else {
         return as_they_are;
     };

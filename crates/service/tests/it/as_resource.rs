@@ -354,13 +354,6 @@ fn views_have_the_recorded_fields() {
                 "{field}"
             );
         }
-        // A whole number that the query writes is as wide as it is on Snowflake,
-        // and of the widest type here.
-        for column in recorded["columns"].as_array_mut().unwrap() {
-            if column["datatype"] == "NUMBER(1,0)" {
-                column["datatype"] = "NUMBER(38,0)".into();
-            }
-        }
         assert_eq!(got, recorded);
     }
 }
