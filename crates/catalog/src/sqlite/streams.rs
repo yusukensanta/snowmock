@@ -131,13 +131,13 @@ impl Count {
 ///
 /// It knows its table by the time that was made, as a transaction does: another
 /// session or another server can rename the table, or put another one in its
-/// place. An entry whose table was made at the same moment as another one is
-/// written at once instead, where its source follows the table.
+/// place. The time tells nothing once another table was made at the same
+/// moment, so the entry is written before that ([`flush_made`]) or at once,
+/// and its source follows the table. If another server makes that table, the
+/// entry reaches no stream: a missing row is better than a wrong one.
 #[derive(Debug, Clone)]
 pub(super) struct Held {
     mark: u32,
-    /// The table's name when it was written, for two that were made at once.
-    table: [String; 3],
     made: i64,
     part: PartitionMeta,
 }
@@ -155,24 +155,19 @@ impl Held {
         sql: &str,
         read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> SfResult<Option<T>> {
-        let [database, schema, name] = &self.table;
         conn.prepare_cached(sql)
-            .and_then(|mut stmt| {
-                let args = params![self.made, database, schema, name];
-                stmt.query_row(args, read).optional()
-            })
+            .and_then(|mut stmt| stmt.query_row([self.made], read).optional())
             .map_err(|e| sql_err(&e))
     }
 
-    /// The name that the table has now. The time alone tells it only when no
-    /// other table was made at that moment.
+    /// The name that the table has now, if no other table was made at that
+    /// moment.
     fn name(&self, conn: &Connection) -> SfResult<Option<[String; 3]>> {
         self.find(
             conn,
             "SELECT database, schema, name FROM tables WHERE created_on = ?1 \
-             AND (database = ?2 AND schema = ?3 AND name = ?4 \
-                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
-                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
+             AND (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                 + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1",
             |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
         )
     }
@@ -192,9 +187,8 @@ impl Held {
             conn,
             "SELECT s.id FROM stream_sources s JOIN dropped_tables d ON d.id = s.dropped \
              WHERE d.created_on = ?1 \
-             AND (d.database = ?2 AND d.schema = ?3 AND d.name = ?4 \
-                 OR (SELECT count(*) FROM tables WHERE created_on = ?1) \
-                     + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1)",
+             AND (SELECT count(*) FROM tables WHERE created_on = ?1) \
+                 + (SELECT count(*) FROM dropped_tables WHERE created_on = ?1) = 1",
             |r| r.get(0),
         )
     }
@@ -237,10 +231,8 @@ pub(super) fn log(
             }
             return Ok(Vec::new());
         }
-        let table = [database, schema, name].map(String::from);
         let held = added.among(parts).map(|part| Held {
             mark,
-            table: table.clone(),
             made,
             part: part.clone(),
         });
@@ -295,6 +287,25 @@ pub(super) fn flush(
         }
     }
     Ok(rest)
+}
+
+/// Writes the held entries of the table that was made at `made` to the file,
+/// because another one is about to be made with that time. Gives back the rest.
+pub(super) fn flush_made(
+    conn: &Connection,
+    server: &Server,
+    made: Timestamp,
+    held: &[Held],
+) -> SfResult<Vec<Held>> {
+    let same = held.iter().find(|h| h.made == made.as_micros());
+    let name = match same {
+        Some(h) => h.name(conn)?,
+        None => None,
+    };
+    match name {
+        Some([database, schema, name]) => flush(conn, server, (&database, &schema, &name), held),
+        None => Ok(held.to_vec()),
+    }
 }
 
 /// The id of a live stream.
@@ -1221,6 +1232,54 @@ mod tests {
             if !dropped {
                 assert_eq!(given(&store, "OWN"), "a", "none is lost either");
             }
+        }
+    }
+
+    /// The other table is made after the rows, by this server or another one,
+    /// or it is only kept as dropped when they are written.
+    #[test]
+    fn held_entries_and_a_later_table_of_the_same_moment() {
+        for how in ["same", "replace", "server", "dropped"] {
+            let file = File::new(&format!("later-{how}"));
+            let store = filled(&file);
+            let at = Timestamp::from_micros(5);
+            store.drop_object(&key("A"), at).unwrap();
+            if how == "dropped" {
+                store.create_table(table("U"), CreateMode::Fail).unwrap();
+                store.drop_table("D", "S", "U", at).unwrap();
+            }
+            insert(&store, "a", Some(7));
+            let rename = |from: &str, to: &str| {
+                let mut table = store.table("D", "S", from).unwrap().unwrap();
+                table.name = to.into();
+                store.update_table(("D", "S", from), table).unwrap();
+            };
+            match how {
+                "dropped" => store.undrop_table("D", "S", "U").unwrap(),
+                "server" => {
+                    let second = file.open();
+                    second.create_table(table("U"), CreateMode::Fail).unwrap();
+                }
+                "replace" => {
+                    store.create_table(table("T"), CreateMode::Replace).unwrap();
+                }
+                _ => {
+                    store.create_table(table("U"), CreateMode::Fail).unwrap();
+                }
+            }
+            if how == "replace" {
+                rename("T", "U");
+                store.undrop_table("D", "S", "T").unwrap();
+            }
+            rename("T", "AWAY");
+            rename("U", "T");
+            stream(&store, "TWIN");
+            stream_on(&store, "OWN", ("D", "S", "AWAY"));
+            store.settle_added(7, &[]).unwrap();
+            assert_eq!(given(&store, "TWIN"), "", "{how}");
+            // This server can't know of the other one's table in time.
+            let own = if how == "server" { "" } else { "a" };
+            assert_eq!(given(&store, "OWN"), own, "{how}");
         }
     }
 
