@@ -73,6 +73,8 @@ pub enum SfType {
     Object,
     /// `ARRAY`.
     Array,
+    /// `UUID`.
+    Uuid,
     /// The stored type of a column that this version doesn't know, as it is
     /// written in the catalog ([`SfType::stored`]). It can be listed, but no
     /// value of it can be read or written.
@@ -127,6 +129,7 @@ impl fmt::Display for SfType {
             Self::Variant => f.write_str("VARIANT"),
             Self::Object => f.write_str("OBJECT"),
             Self::Array => f.write_str("ARRAY"),
+            Self::Uuid => f.write_str("UUID"),
             Self::Unknown(text) => f.write_str(text),
         }
     }
@@ -179,6 +182,7 @@ impl std::str::FromStr for SfType {
             "VARIANT" => Self::Variant,
             "OBJECT" => Self::Object,
             "ARRAY" => Self::Array,
+            "UUID" => Self::Uuid,
             _ => return Err(format!("unknown type {s}")),
         })
     }
@@ -209,6 +213,7 @@ mod tests {
             SfType::Variant,
             SfType::Object,
             SfType::Array,
+            SfType::Uuid,
         ] {
             assert_eq!(t.to_string().parse::<SfType>().unwrap(), t);
         }

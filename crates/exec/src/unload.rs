@@ -210,7 +210,10 @@ pub fn text(
 
 /// Whether values of this type are never in the enclosing character.
 fn never_enclosed(ty: SfType) -> bool {
-    matches!(ty, SfType::Number { .. } | SfType::Float | SfType::Boolean)
+    matches!(
+        ty,
+        SfType::Number { .. } | SfType::Float | SfType::Boolean | SfType::Uuid
+    )
 }
 
 impl CsvFormat {
@@ -636,7 +639,9 @@ fn parquet_column<'a>(
                 })
                 .collect::<SfResult<StringArray>>()?,
         ),
-        SfType::Unknown(ty) => return Err(SfError::not_supported(format!("the type {ty}"))),
+        SfType::Uuid | SfType::Unknown(_) => {
+            return Err(SfError::not_supported(format!("the type {ty} in a Parquet file")));
+        }
         SfType::TimestampLtz { .. } | SfType::TimestampTz { .. } => {
             let name = if matches!(ty, SfType::TimestampLtz { .. }) {
                 "TIMESTAMP_LTZ"

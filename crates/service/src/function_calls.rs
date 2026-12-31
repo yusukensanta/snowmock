@@ -50,6 +50,7 @@ enum Family {
     Object,
     Array,
     Binary,
+    Uuid,
     /// Of a stored column only: no argument has it.
     Unknown,
 }
@@ -69,6 +70,7 @@ fn family(ty: SfType) -> Family {
         SfType::Variant => Family::Variant,
         SfType::Object => Family::Object,
         SfType::Array => Family::Array,
+        SfType::Uuid => Family::Uuid,
         SfType::Unknown(_) => Family::Unknown,
     }
 }
@@ -78,13 +80,17 @@ fn family(ty: SfType) -> Family {
 /// function for each type and an overloaded one for each pair of types.
 fn taken_for(from: Option<SfType>) -> &'static [Family] {
     use Family::{
-        Array, Binary, Boolean, Date, Float, Ltz, Ntz, Number, Object, Time, Tz, Varchar, Variant,
+        Array, Binary, Boolean, Date, Float, Ltz, Ntz, Number, Object, Time, Tz, Uuid, Varchar,
+        Variant,
     };
     match from.map(family) {
         Some(Family::Unknown) => &[],
         Some(Number) => &[Number, Float, Boolean, Variant, Varchar],
         Some(Float) => &[Float, Boolean, Variant, Varchar, Number],
-        Some(Varchar) => &[Varchar, Boolean, Date, Float, Ltz, Ntz, Tz, Number, Time],
+        // A UUID before a DATE (recorded 2026-12-31).
+        Some(Varchar) => &[
+            Varchar, Boolean, Uuid, Date, Float, Ltz, Ntz, Tz, Number, Time,
+        ],
         Some(Boolean) => &[Boolean, Varchar, Variant],
         Some(Date) => &[Date, Ltz, Ntz, Tz, Varchar],
         // A timestamp wins over a VARCHAR, and then fails (`001010`).
@@ -93,13 +99,14 @@ fn taken_for(from: Option<SfType>) -> &'static [Family] {
         Some(Ltz) => &[Ltz, Tz, Ntz, Varchar, Date, Time],
         Some(Tz) => &[Tz, Varchar, Date, Time],
         Some(Variant) => &[
-            Variant, Array, Boolean, Object, Varchar, Date, Time, Ltz, Ntz, Tz, Float, Number,
+            Variant, Array, Boolean, Object, Varchar, Date, Time, Ltz, Ntz, Tz, Uuid, Float, Number,
         ],
         Some(Object) => &[Object, Variant],
         Some(Array) => &[Array, Variant],
         Some(Binary) => &[Binary],
+        Some(Uuid) => &[Uuid, Variant, Varchar],
         None => &[
-            Array, Binary, Boolean, Date, Number, Object, Float, Varchar, Time, Ltz, Ntz, Tz,
+            Array, Binary, Boolean, Date, Number, Object, Float, Varchar, Time, Ltz, Ntz, Tz, Uuid,
             Variant,
         ],
     }

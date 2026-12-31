@@ -126,6 +126,7 @@ pub(crate) fn literal(v: &Variable) -> SfResult<BindLiteral> {
     Ok(match &v.value {
         Value::Null => BindLiteral::Null,
         Value::Boolean(b) => BindLiteral::Boolean(*b),
+        Value::Text(t) if v.ty == SfType::Uuid => cast(t.clone(), "UUID"),
         Value::Text(t) => BindLiteral::Text(t.clone()),
         // A plain number literal would be a NUMBER; the variable is a FLOAT.
         Value::Float(f) if f.is_finite() => cast(format!("{f:?}"), "FLOAT"),
@@ -205,6 +206,7 @@ pub(crate) fn sql_literal(value: &Value, ty: SfType, in_query: bool) -> SfResult
         Value::Null => "NULL".to_string(),
         Value::Boolean(yes) => yes.to_string().to_uppercase(),
         Value::Text(text) if matches!(ty, SfType::Varchar { .. }) => quoted(text),
+        Value::Text(text) if ty == SfType::Uuid => format!("CAST({} AS UUID)", quoted(text)),
         Value::Text(text) => format!("CAST(PARSE_JSON({}) AS {ty})", quoted(text)),
         Value::Number { unscaled, scale } => {
             let number = number_text(*unscaled, *scale);
@@ -280,6 +282,7 @@ fn type_name(ty: SfType) -> &'static str {
         SfType::TimestampNtz { .. } => "timestamp_ntz",
         SfType::TimestampLtz { .. } => "timestamp_ltz",
         SfType::TimestampTz { .. } => "timestamp_tz",
+        SfType::Uuid => "uuid",
         _ => "variant",
     }
 }

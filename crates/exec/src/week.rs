@@ -310,7 +310,7 @@ pub(crate) fn arity_error(function: &str, expected: usize, got: usize) -> DataFu
 pub(crate) fn type_error(function: &str, value: &Expr, schema: &DFSchema) -> DataFusionError {
     match crate::iff::type_name(value, schema) {
         Err(e) => e,
-        Ok(ty) if ty.starts_with("TIMESTAMP") => {
+        Ok(ty) if ty.starts_with("TIMESTAMP") || ty == "UUID" => {
             sf(SfError::not_supported(format!("{function} over {ty}")))
         }
         Ok(ty) => sf(SfError::new(

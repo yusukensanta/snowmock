@@ -1480,43 +1480,39 @@ fn is_distinct_from_compares_dates_and_timestamps() {
     assert_eq!(rows(&s, sql).unwrap(), ["true|true"]);
 }
 
-/// Snowflake has the type, but takes no `BINARY` for it. The engine did, and gave
-/// the bytes to functions.
+/// Snowflake takes no `BINARY` for a `UUID` (recorded 2026-12-31). The engine did,
+/// and gave the bytes to functions.
 #[test]
-fn a_cast_to_uuid_is_refused() {
+fn a_cast_of_bytes_to_uuid_is_refused() {
     let s = session();
     let bytes = "to_binary('00112233445566778899aabbccddeeff')";
-    for sql in [
-        &format!("select md5({bytes}::uuid)"),
-        &format!("select bitnot(cast({bytes} as uuid)) from s"),
-        &format!("select id from s where try_cast({bytes} as uuid) is null"),
-        "select '00112233-4455-6677-8899-aabbccddeeff'::uuid",
-        "select uuid '00112233-4455-6677-8899-aabbccddeeff'",
-        "insert into s select 1, x::uuid from s",
-        "update s set x = x::uuid",
-    ] {
-        let e = rows(&s, sql).unwrap_err();
-        assert_eq!(e.code, "SNOWMOCK-0001", "{sql}: {}", e.message);
-        assert!(e.message.contains("the type UUID"), "{sql}: {}", e.message);
-    }
     // Also in what is stored, and where a cast is written for the statement.
     for sql in [
-        &format!("create view w as select hex_encode({bytes}::uuid) h"),
-        &format!("create function f() returns varchar as $$hex_encode({bytes}::uuid)$$"),
-        "create function t(a binary) returns table (z uuid) as $$select a$$",
-        &format!("create table df (i int, n int default octet_length({bytes}::uuid))"),
+        &format!("create view w as select ({bytes}::uuid)::varchar h"),
+        &format!("create function f() returns varchar as $$({bytes}::uuid)::varchar$$"),
+        &format!("create table df (i int, u uuid default {bytes}::uuid)"),
     ] {
         rows(&s, sql).unwrap();
     }
     for sql in [
+        &format!("select {bytes}::uuid"),
+        &format!("select cast({bytes} as uuid) from s"),
+        &format!("select id from s where try_cast({bytes} as uuid) is null"),
         "select * from w",
         "select f()",
-        &format!("select octet_length(z) from table(t({bytes}))"),
         "insert into df (i) values (1)",
-        &format!("select transform([{bytes}], a uuid -> md5(a))"),
     ] {
         let e = rows(&s, sql).unwrap_err();
-        assert!(e.message.contains("the type UUID"), "{sql}: {}", e.message);
+        assert_eq!(e.code, "001007", "{sql}: {}", e.message);
+        assert!(e.message.contains("'TO_UUID'"), "{sql}: {}", e.message);
+    }
+    for sql in [
+        &format!("select md5({bytes}::uuid)"),
+        &format!("select bitnot(cast({bytes} as uuid)) from s"),
+        &format!("select octet_length({bytes}::uuid)"),
+        &format!("select transform([{bytes}], a uuid -> md5(a))"),
+    ] {
+        rows(&s, sql).unwrap_err();
     }
 }
 

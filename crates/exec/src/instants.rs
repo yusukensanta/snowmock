@@ -75,6 +75,8 @@ pub(crate) fn with_names(error: &str) -> String {
     error
         .replace(&shown(DataType::Struct(fields())), "TIMESTAMP_TZ")
         .replace(&shown(ltz_type()), "TIMESTAMP_LTZ")
+        // Before the type of its bytes, which is that of a `TIMESTAMP_NTZ`.
+        .replace(&shown(crate::uuid_type::struct_type()), "UUID")
         .replace(&shown(ntz_type()), "TIMESTAMP_NTZ")
 }
 

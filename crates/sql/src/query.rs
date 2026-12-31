@@ -397,6 +397,7 @@ impl VisitorMut for Normalize<'_> {
         timestamp_cast(expr);
         timestamp_tz_cast(expr);
         semi_structured_cast(expr);
+        uuid_cast(expr);
         crate::aggregates::rename(expr);
         array_unique_agg(expr);
         crate::aggregates::rewrite(expr);
@@ -1460,6 +1461,34 @@ fn semi_structured_cast(expr: &mut Expr) {
         _ => return,
     };
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call(function, vec![source]);
+}
+
+/// A cast to `UUID`, also written `UUID '…'`, as the engine function that makes
+/// one: the engine has no such type.
+fn uuid_cast(expr: &mut Expr) {
+    use sqlparser::ast::TypedString;
+    let is_uuid =
+        |ty: &DataType| matches!(crate::types::sf_type(&ty.to_string()), Ok(SfType::Uuid));
+    let (function, source) = match expr {
+        Expr::Cast {
+            kind,
+            expr: inner,
+            data_type,
+            ..
+        } if is_uuid(data_type) => {
+            let function = match kind {
+                CastKind::TryCast | CastKind::SafeCast => "snowmock_try_uuid",
+                CastKind::Cast | CastKind::DoubleColon => "snowmock_uuid",
+            };
+            let null = Expr::value(sqlparser::ast::Value::Null);
+            (function, std::mem::replace(&mut **inner, null))
+        }
+        Expr::TypedString(TypedString {
+            data_type, value, ..
+        }) if is_uuid(data_type) => ("snowmock_uuid", Expr::Value(value.clone())),
+        _ => return,
+    };
     *expr = call(function, vec![source]);
 }
 
