@@ -177,6 +177,11 @@ impl<'a> Cursor<'a> {
         at.map_or((1, 0), |l| (l.line, l.column.saturating_sub(1)))
     }
 
+    /// The statement text.
+    pub(crate) fn text(&self) -> &'a str {
+        self.text
+    }
+
     /// `001003` at the next token.
     pub(crate) fn unexpected(&self) -> SfError {
         let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
@@ -1104,7 +1109,31 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
     }
-    check_properties(ty, &c.written_text())
+    check_properties(ty, &c.written_text())?;
+    if is_policy(ty) {
+        check_behind_body(c)?;
+    }
+    Ok(())
+}
+
+/// Refuses words that mean nothing behind the body of a new policy (recorded
+/// 2027-01-01): one is taken for the key of a property, so the end of the statement
+/// is what is wrong, and of several the second.
+fn check_behind_body(c: &Cursor<'_>) -> SfResult<()> {
+    let definition = c.written_text();
+    let words = alter_text::words_behind(&definition, |text| {
+        crate::stored::policy_clauses(text)
+            .is_ok_and(|read| crate::stored::is_whole_expression(&read.body))
+    });
+    if words == 0 {
+        return Ok(());
+    }
+    let tokens = crate::dml_errors::Tokens::of(c.text);
+    let at = match words {
+        1 => tokens.end(),
+        _ => tokens.back_from_end(words - 1),
+    };
+    Err(tokens.unexpected(&[at]))
 }
 
 /// A task's block has to begin and end, as a procedure's does.
