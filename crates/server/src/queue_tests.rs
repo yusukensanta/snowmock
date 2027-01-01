@@ -34,7 +34,11 @@ impl Server {
             1_700_000_000_000_000,
         )));
         let service = Arc::new(Service::with_catalog(Arc::clone(&clock) as _, catalog));
-        let app = crate::router(Arc::clone(&service));
+        // Every request gets the answer of its statement: one that is held for as long
+        // as a server holds it is answered as in progress, which is a success, and a
+        // busy machine takes that long (#1643). `run` ends a test that hangs.
+        let never = Duration::from_secs(24 * 60 * 60);
+        let app = crate::router_answering_within(Arc::clone(&service), never);
         Self {
             clock,
             service,
