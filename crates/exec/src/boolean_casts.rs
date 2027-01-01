@@ -10,7 +10,7 @@
 
 use crate::typing::TypeOf as _;
 use arrow::datatypes::DataType;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -23,6 +23,39 @@ use crate::mixed_bytes;
 fn compilation(code: &str, message: &str) -> DataFusionError {
     let message = format!("SQL compilation error:\n{message}");
     DataFusionError::External(Box::new(SfError::new(code, "22023", message)))
+}
+
+/// Refuses a `NUMBER` with a fraction type as the condition of a searched
+/// `CASE`, which the engine can't cast, with Snowflake's code (recorded
+/// 2026-12-31). Snowflake refuses the engine's own integers too, which still
+/// run here.
+pub(crate) fn refuse_number_conditions(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
+        let schema = input_schema(node)?;
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                let Expr::Case(case) = e else {
+                    return Ok(TreeNodeRecursion::Continue);
+                };
+                if case.expr.is_some() {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                for (condition, _) in &case.when_then_expr {
+                    // What can't be typed here is left to the engine.
+                    if let Ok(DataType::Decimal128(p, s)) = condition.type_of(&schema) {
+                        let written = mixed_bytes::written(condition).to_ascii_uppercase();
+                        let message = format!(
+                            "Can not convert parameter '{written}' of type [NUMBER({p},{s})] \
+                             into expected type [BOOLEAN]"
+                        );
+                        return Err(compilation("001038", &message));
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(())
 }
 
 /// `plan` with each written cast of a `BOOLEAN` to a number done or refused as

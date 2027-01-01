@@ -44,25 +44,6 @@ T NUMBER(18,0) null
 U NUMBER(18,0) null
 V NUMBER(18,0) null
 W NUMBER(16,8) null
-snowmock: A NUMBER(19,0) null
-B NUMBER(27,6) null
-C NUMBER(27,6) null
-D NUMBER(23,2) null
-E NUMBER(19,0) null
-F NUMBER(19,0) null
-G NUMBER(24,6) null
-H NUMBER(18,0) null
-K NUMBER(30,0) null
-L NUMBER(33,3) null
-M NUMBER(38,0) null
-N NUMBER(38,0) null
-O NUMBER(38,2) null
-P NUMBER(18,0) null
-R NUMBER(18,0) null
-T NUMBER(18,0) null
-U NUMBER(18,0) null
-V NUMBER(18,0) null
-W NUMBER(16,8) null
 
 > create table ~u as select count(*) a from ~n union all select 1.5
 ok

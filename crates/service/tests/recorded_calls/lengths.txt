@@ -18,7 +18,6 @@ CHR(LENGTH(NULL)) => ["-","-","-"] VARCHAR(1)[LOB]
 DATEADD(DAY, LENGTH(NULL), d) => ["-","-","-"] DATE[SB4]
 d - LENGTH(NULL) => ["-","-","-"] DATE[SB4]
 ABS(LENGTH(NULL)) => ["-","-","-"] NUMBER(18,0)[SB1]
-snowmock: ["-","-","-"] NUMBER(38,0)
 REPEAT() => ERR 938 22023 SQL compilation error: error line 1 at position 8\nnot enough arguments for function [REPEAT()], expected 2, got 0
 REPEAT('a') => ERR 938 22023 SQL compilation error: error line 1 at position 8\nnot enough arguments for function [REPEAT('a')], expected 2, got 1
 REPEAT('a', 2, 3) => ERR 939 22023 SQL compilation error: error line 1 at position 8\ntoo many arguments for function [REPEAT('a', 2, 3)] expected 2, got 3

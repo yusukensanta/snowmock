@@ -91,10 +91,26 @@ fn a_median_of_integers_is_a_number() {
     let (svc, token) = session();
     for (sql, expected) in [
         ("select median(i::int) from t", "1500e-3 NUMBER(38,3)"),
-        // Snowflake has (21,3), as its `LENGTH` is a `NUMBER(18,0)`.
-        ("select median(length(s)) from t", "2500e-3 NUMBER(38,3)"),
+        // Recorded on Snowflake: its `LENGTH` is a `NUMBER(18,0)`.
+        ("select median(length(s)) from t", "2500e-3 NUMBER(21,3)"),
     ] {
         let got = answer(&svc, &token, sql);
         assert!(got[0].ends_with(expected), "{sql}: {got:?}");
+    }
+}
+
+#[test]
+fn a_count_has_its_digits_where_the_type_counts() {
+    let (svc, token) = session();
+    // Recorded on Snowflake 2026-12-31: neither runs there.
+    for (sql, expected) in [
+        ("select case when length(s) then 1 end from t", "001038"),
+        (
+            "select * from (select length(s) n, ascii(s) m from t) unpivot (v for k in (n, m))",
+            "001090",
+        ),
+    ] {
+        let found = svc.execute(&token, sql).map_err(|e| e.error.code.clone());
+        assert_eq!(found.err().as_deref(), Some(expected), "{sql}");
     }
 }
