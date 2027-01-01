@@ -314,6 +314,24 @@ fn minimal_with_an_exponent() {
         ("'inf'::float", "TME", "INF"),
         ("'-inf'::float", "TME", "-INF"),
         ("'nan'::float", "TME", "NAN"),
+        // So have `INF` and `NAN`, by both letters of `TM`.
+        ("'inf'::float", "tme", "inf"),
+        ("'-inf'::float", "tme", "-inf"),
+        ("'nan'::float", "tme", "nan"),
+        ("'inf'::float", "Tme", "Inf"),
+        ("'-inf'::float", "Tme", "-Inf"),
+        ("'nan'::float", "Tme", "NaN"),
+        ("'inf'::float", "tME", "iNF"),
+        ("'nan'::float", "tME", "nAn"),
+        ("'inf'::float", "tmE", "inf"),
+        ("'inf'::float", "fmTme", "Inf"),
+        ("'inf'::float", "tm9", "inf"),
+        ("'nan'::float", "tm9", "nan"),
+        ("'inf'::float", "Tm9", "Inf"),
+        ("'-inf'::float", "tM9", "-iNF"),
+        ("'nan'::float", "tM9", "nAn"),
+        ("'nan'::float", "TM9", "NAN"),
+        ("'nan'::float", "tm", "nan"),
     ] {
         let sql = format!("select to_char({value}, '{format}')");
         let got = texts(&svc, &token, &sql);

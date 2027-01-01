@@ -28,8 +28,9 @@ struct Written {
     format: number_format::Format,
     /// `FM`: without padding.
     filled: bool,
-    /// `TME` with a small `t`, which writes a small `e`.
-    small: bool,
+    /// Whether the `T` and the `M` of `TM9` or `TME` are small, which the
+    /// exponent's `E`, `INF` and `NAN` follow.
+    small: (bool, bool),
 }
 
 fn external(error: SfError) -> DataFusionError {
@@ -62,7 +63,11 @@ fn parse(text: &str, kind: &str) -> Result<Option<Written>> {
     if bare.matches("FM").count() > usize::from(filled) {
         return Err(unknown(text));
     }
-    let small = text.contains('t');
+    let upper = text.to_ascii_uppercase();
+    let small_at = |at: usize| text[at..].starts_with(|c: char| c.is_ascii_lowercase());
+    let small = upper
+        .find("TM")
+        .map_or((false, false), |at| (small_at(at), small_at(at + 1)));
     let written = Written {
         format,
         filled,
@@ -240,12 +245,28 @@ impl Written {
 }
 
 impl Written {
+    /// `INF`, `-INF` or `NAN` as `TM9` and `TME` write them.
+    fn word(&self, nan: bool, minus: bool) -> String {
+        let word = match (self.small, nan) {
+            ((false, false), false) => "INF",
+            ((false, false), true) => "NAN",
+            ((true, true), false) => "inf",
+            ((true, true), true) => "nan",
+            ((false, true), false) => "Inf",
+            ((false, true), true) => "NaN",
+            ((true, false), false) => "iNF",
+            ((true, false), true) => "nAn",
+        };
+        let sign = if minus && !nan { "-" } else { "" };
+        format!("{sign}{word}")
+    }
+
     /// `digits`, the first of which stands for 10^`exponent`, as `TME` writes them.
     fn with_exponent(&self, digits: &str, exponent: i64) -> String {
         let (first, rest) = digits.split_at(1);
         let rest = rest.trim_end_matches('0');
         let point = if rest.is_empty() { "" } else { "." };
-        let e = if self.small { 'e' } else { 'E' };
+        let e = if self.small.0 { 'e' } else { 'E' };
         format!("{first}{point}{rest}{e}{exponent}")
     }
 
@@ -342,11 +363,7 @@ impl Written {
         }
         let Digits::Decimal { most, .. } = &self.format.digits else {
             // Of such a value without a layout, nothing is recorded.
-            return (!x.is_finite()).then(|| match () {
-                () if x.is_nan() => "NAN".to_string(),
-                () if minus => "-INF".to_string(),
-                () => "INF".to_string(),
-            });
+            return (!x.is_finite()).then(|| self.word(x.is_nan(), minus));
         };
         // One digit more than the format has.
         let over = 10_i128.checked_pow(u32::try_from(*most).ok()?)?;
