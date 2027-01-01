@@ -238,8 +238,9 @@ makes is named `SNOWMOCK_RECORD_<8 random hex digits>_…`; at the end, also aft
 Ctrl-C, SIGTERM or an error, it looks for that name among the databases,
 warehouses, roles and users, drops what it finds, and says so if something is
 left. Each further session, and the clean-up, signs in again, which a login in the
-browser asks for each time. Close other worksheets first: a few statements list
-the transactions of all sessions of the user.
+browser asks for each time. Close other worksheets first: `SHOW LOCKS`
+and `SHOW TRANSACTIONS` list those of all sessions of the user, with the names of
+their databases.
 
 A case writes `REC_DB`, `REC_WH` and `REC_ROLE_A` for the names of the run,
 `OWNER_ROLE` for the role of the connection and `THE_USER` for its user, and the
@@ -248,7 +249,9 @@ connection's warehouse and the user's names and e-mail address are replaced too,
 query ids are numbered (`<id 3>`), and the values of columns such as
 `client_ip` and `session_id` are `<hidden>`. If a name is left somewhere, or the
 name of another database, role or warehouse of the account comes up, the script
-lists the lines and exits with 2. **Look at them before you commit the file.**
+lists the lines and exits with 2. **The list after `!!!` must be empty before the file is
+committed**: change the lines, or leave them out. The user's first, last and display
+name are looked for and not replaced, since `MAX` is a name too.
 `seconds` in a line says how long the statement took.
 
 The cases run against snowmock too (`--host 127.0.0.1 --out …`), and

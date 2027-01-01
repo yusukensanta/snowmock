@@ -42,6 +42,9 @@ POLL_SECONDS = 4
 JOIN_SECONDS = 300
 # The cases write REC_DB, REC_WH, REC_ROLE_A, ...; the account gets a random name for REC.
 REC = re.compile(r"\bREC(?=_[A-Z])")
+# What looks like one of them and would reach the account as it is: rec_db, REC_1.
+NOT_REC = re.compile(r"\brec(?:_|\d)\w*", re.IGNORECASE)
+IS_REC = re.compile(r"REC_[A-Z][A-Z0-9_]*")
 OWNER = re.compile(r"\bOWNER_ROLE\b")
 USER = re.compile(r"\bTHE_USER\b")
 ROLES = ("REC_ROLE_A", "REC_ROLE_B")
@@ -76,6 +79,10 @@ def say(*lines: str) -> None:
         pass
 
 
+def mentions(upper: str, names: set[str]) -> bool:
+    return any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", upper) for name in names)
+
+
 class Names:
     """The names of the account, and the words that stand for them in the output."""
 
@@ -84,6 +91,8 @@ class Names:
         self.hidden: dict[str, str] = {}
         # Names that no case should bring up. They are looked for, not replaced: one could be a common word.
         self.watched: set[str] = set()
+        # The same for the names of the person, looked for in values only: MAX is a function too.
+        self.people: set[str] = set()
         self.ids: dict[str, str] = {}
 
     def hide(self, name: Any, shown: str) -> None:
@@ -111,7 +120,7 @@ class Names:
             return True
         if any(len(name) > 3 and name in upper for name in self.hidden):
             return True
-        return any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", upper) for name in self.watched)
+        return mentions(upper, self.watched)
 
 
 def read_names(conn: Any, names: Names, local: bool) -> None:
@@ -142,8 +151,12 @@ def read_names(conn: Any, names: Names, local: bool) -> None:
     names.hide(conn.account, "<ACCOUNT>")
     names.hide(conn.host.split(".")[0], "<ACCOUNT>")
     for name, value, *_ in rows(f"DESCRIBE USER {quoted(user)}"):
-        if name in {"NAME", "LOGIN_NAME", "DISPLAY_NAME", "FIRST_NAME", "MIDDLE_NAME", "LAST_NAME", "EMAIL"} and value not in (None, "", "null"):
+        if value in (None, "", "null"):
+            continue
+        if name in {"NAME", "LOGIN_NAME", "EMAIL"}:
             names.hide(value, "THE_USER")
+        elif name in {"DISPLAY_NAME", "FIRST_NAME", "MIDDLE_NAME", "LAST_NAME"} and str(value).upper() not in names.hidden:
+            names.people.add(str(value).upper())
     # The name is the second column of SHOW ROLES and SHOW DATABASES, the first of SHOW WAREHOUSES.
     for sql, column in (("SHOW ROLES", 1), ("SHOW DATABASES", 1), ("SHOW WAREHOUSES", 0)):
         names.watched |= {str(row[column]).upper() for row in rows(sql)} - SYSTEM - names.hidden.keys()
@@ -184,7 +197,10 @@ class Play:
         own = {k: line[k] for k in ("kind", "id", "case", "file", "session", "sql", "target") if k in line}
         with self.lock:
             answer = self.names.clean({k: v for k, v in line.items() if k not in own})
-            if self.names.left_in(json.dumps(answer, ensure_ascii=False)):
+            values = [answer.get("result", {}).get("rows"), answer.get("error", {}).get("message")]
+            if self.names.left_in(json.dumps(answer, ensure_ascii=False)) or mentions(
+                json.dumps(values, ensure_ascii=False).upper(), self.names.people
+            ):
                 self.leaks.append(line.get("id", line["kind"]))
             self.out.write(json.dumps({**own, **answer}, ensure_ascii=False) + "\n")
             self.out.flush()
@@ -207,7 +223,7 @@ class Play:
 
     def start(self, name: str) -> None:
         self.runner(name, "ALTER SESSION SET TIMEZONE = 'UTC'", "fixed session time zone")
-        self.runner(name, f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {self.args.statement_timeout}", "bound a runaway statement")
+        self.runner(name, f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {self.args.statement_timeout}", "bound a runaway statement", must=True)
         # With ALL, a role without a privilege would borrow it from another role of the user.
         self.runner(name, "USE SECONDARY ROLES NONE", "one role at a time")
 
@@ -294,17 +310,20 @@ def ignore_signals() -> None:
         signal.signal(name, lambda *_: None)
 
 
-def made_by(conn: Any, prefix: str) -> list[str]:
-    """DROP statements for everything in the account that carries the name of this run."""
-    drops = []
+def made_by(conn: Any, prefix: str) -> tuple[list[str], list[str]]:
+    """DROP statements for everything in the account that carries the name of this run, and the kinds that can't be listed."""
+    drops, unlisted = [], []
     for kind, column in (("DATABASE", 1), ("WAREHOUSE", 0), ("ROLE", 1), ("USER", 0)):
         cursor = conn.cursor()
         try:
             rows = cursor.execute(f"SHOW {kind}S LIKE '{prefix}%'").fetchall()
+            drops += [f"DROP {kind} IF EXISTS {quoted(row[column])}" for row in rows if str(row[column]).startswith(prefix)]
+        except Exception as e:  # noqa: BLE001  the other kinds must still be dropped
+            say(f"can't list the {kind}S of this run: {getattr(e, 'errno', type(e).__name__)}")
+            unlisted.append(kind)
         finally:
             cursor.close()
-        drops += [f"DROP {kind} IF EXISTS {quoted(row[column])}" for row in rows if str(row[column]).startswith(prefix)]
-    return drops
+    return drops, unlisted
 
 
 def close(conn: Any) -> None:
@@ -323,12 +342,18 @@ def clean_up(args: argparse.Namespace, prefix: str, owner: str, first: Any) -> b
                 conn = log_in(args)
             run_statement(conn, "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120, LOCK_TIMEOUT = 60")
             scalar(conn, f"USE ROLE {quoted(owner)}")
-            for sql in made_by(conn, prefix):
+            drops, unlisted = made_by(conn, prefix)
+            # What every run makes is known without a list. Roles and users of a case aren't.
+            drops += [f"DROP {kind} IF EXISTS {prefix}_{name}" for kind, name in (("DATABASE", "DB"), ("WAREHOUSE", "WH")) if kind in unlisted]
+            drops += [f"DROP ROLE IF EXISTS {role.replace('REC', prefix, 1)}" for role in ROLES if "ROLE" in unlisted]
+            for sql in drops:
                 try:
                     scalar(conn, sql)
                 except Exception as e:  # noqa: BLE001  the others must still be dropped
                     say(f"`{sql}` failed: {getattr(e, 'errno', type(e).__name__)}")
-            if not made_by(conn, prefix):
+            # No case makes a user unless a role without rights can: that kind may stay unlisted.
+            left, unlisted = made_by(conn, prefix)
+            if not left and not set(unlisted) - {"USER"}:
                 return True
         except Exception as e:  # noqa: BLE001  what is left must still be printed
             say(f"clean-up failed ({type(e).__name__})")
@@ -354,6 +379,9 @@ def main() -> int:
         files = load_cases(args.milestone, args.only, OPTIONS)
     except CaseFileError as e:
         sys.exit(f"error: {e}")
+    wrong = [f"{name}:{s.line}: {m[0]}" for name, cases in files.items() for c in cases for s in c.statements for m in NOT_REC.finditer(s.sql) if not IS_REC.fullmatch(m[0])]
+    if wrong:
+        sys.exit("error: a name of the run is written REC_ and capitals, such as REC_DB:\n    " + "\n    ".join(wrong))
     if args.dry_run:
         dry_run(files)
         return 0
@@ -386,30 +414,36 @@ def main() -> int:
         play = Play(args, out, names, owner, user)
         play.sessions["a"] = Session(first)
         try:
-            play.write({
-                "kind": "meta", "format": 1, "target": "snowmock" if args.host else "snowflake", "round": args.milestone, "only": args.only,
-                "started_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), "current_version": version, "database": "REC_DB",
-            })  # fmt: skip
-            play.start("a")
-            # Before anything is made, so that a login that fails costs nothing.
-            for name in sorted({s.options.get("session", "a") for cases in files.values() for c in cases for s in c.statements}):
-                play.session(name)
-            make: Callable[[str], None] = lambda sql: play.runner("a", sql, "what the cases need", must=True)
-            make("CREATE WAREHOUSE REC_WH WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE")
-            make("CREATE DATABASE REC_DB")
-            for role in ROLES:
-                if role in text:
-                    make(f"CREATE ROLE {role}")
-                    make(f"GRANT ROLE {role} TO ROLE OWNER_ROLE")
-                    make(f"GRANT USAGE ON WAREHOUSE REC_WH TO ROLE {role}")
-            for name, cases in files.items():
-                say(f"{name}: {len(cases)} cases")
-                make(f"CREATE SCHEMA REC_DB.{schema_for(name)}")
-                for case in cases:
-                    play.case(case)
-            complete = True
-        except (Exception, KeyboardInterrupt, Interrupted) as e:  # noqa: BLE001  what is below must run and be said
-            say(f"stopped: {type(e).__name__}: {names.clean(str(e))}")
+            try:
+                play.write({
+                    "kind": "meta", "format": 1, "target": "snowmock" if args.host else "snowflake", "round": args.milestone, "only": args.only,
+                    "started_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), "current_version": version, "database": "REC_DB",
+                })  # fmt: skip
+                play.start("a")
+                # Before anything is made, so that a login that fails costs nothing.
+                for name in sorted({s.options.get("session", "a") for cases in files.values() for c in cases for s in c.statements}):
+                    play.session(name)
+                make: Callable[[str], None] = lambda sql: play.runner("a", sql, "what the cases need", must=True)
+                make("CREATE WAREHOUSE REC_WH WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE")
+                make("CREATE DATABASE REC_DB")
+                for role in ROLES:
+                    if role in text:
+                        make(f"CREATE ROLE {role}")
+                        make(f"GRANT ROLE {role} TO ROLE OWNER_ROLE")
+                        make(f"GRANT USAGE ON WAREHOUSE REC_WH TO ROLE {role}")
+                for name, cases in files.items():
+                    say(f"{name}: {len(cases)} cases")
+                    make(f"CREATE SCHEMA REC_DB.{schema_for(name)}")
+                    for case in cases:
+                        play.case(case)
+                ignore_signals()
+                complete = True
+            except (Exception, KeyboardInterrupt, Interrupted) as e:  # noqa: BLE001  what is below must run and be said
+                ignore_signals()
+                say(f"stopped: {type(e).__name__}: {names.clean(str(e))}")
+        except Interrupted as e:
+            # It came after the last statement or in the handler above.
+            say(f"stopped: {e}")
         finally:
             ignore_signals()
             say("dropping what the run made; please wait, with a lost connection for some minutes")
