@@ -69,3 +69,74 @@ fn a_word_behind_the_body() {
         }
     }
 }
+
+/// What stands behind the body is a list of properties and tags (recorded 2027-01-01).
+#[test]
+fn what_stands_behind_a_property() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("policies".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    svc.execute(&token, "create database d").unwrap();
+    for (kind, body) in KINDS {
+        let create = format!("create or replace {kind} d.public.p {body}");
+        for behind in [
+            "comment = 'c',",
+            "with comment = 'c'",
+            "comment = 'c' with tag (d.public.g = 'v')",
+        ] {
+            let sql = format!("{create} {behind}");
+            // A comma at the end is refused, and the other two run.
+            assert_eq!(
+                svc.execute(&token, &sql).is_ok(),
+                !behind.ends_with(','),
+                "{sql}"
+            );
+        }
+        let from = create.len() + 1;
+        for (behind, at, found) in [
+            ("comment = 'c' nonsense", 22, "<EOF>"),
+            ("comment = 'c' nonsense rubbish", 23, "rubbish"),
+            ("with", 4, "<EOF>"),
+            ("comment = 'c' with", 18, "<EOF>"),
+            ("comment = 'c',", 14, "<EOF>"),
+            ("comment = 'c' 'x'", 14, "'x'"),
+        ] {
+            let sql = format!("{create} {behind}");
+            let error = svc.execute(&token, &sql).unwrap_err().error;
+            assert_eq!(
+                error.message,
+                format!(
+                    "SQL compilation error:\nsyntax error line 1 at position {} unexpected '{found}'.",
+                    from + at
+                ),
+                "{sql}"
+            );
+        }
+        let sql = format!("{create} comment = 'a', comment = 'b'");
+        let error = svc.execute(&token, &sql).unwrap_err().error;
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            (
+                "001424",
+                "SQL compilation error:\nduplicate property 'comment';"
+            ),
+        );
+    }
+    // The clauses of a storage lifecycle policy, and a body that names a comment.
+    for sql in [
+        "create or replace storage lifecycle policy d.public.s as (d date) returns boolean -> d < '2020-01-01' archive_tier = cold archive_for_days = 180 comment = 'c'",
+        "create or replace storage lifecycle policy d.public.s as (comment string) returns boolean -> comment = 'x'",
+        "create or replace storage lifecycle policy d.public.s as (comment string, b boolean) returns boolean -> b and comment = 'x' comment = 'c'",
+        "create or replace storage lifecycle policy d.public.s as (comment string) returns boolean -> case when comment = 'x' then true else false end",
+        "create or replace storage lifecycle policy d.public.s as (d date) returns boolean -> d < '2020-01-01'::timestamp with time zone",
+        "create or replace storage lifecycle policy d.public.s as (d date) returns boolean -> d < '2020-01-01'::timestamp with local time zone and d > '2000-01-01' comment = 'c'",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
+}
