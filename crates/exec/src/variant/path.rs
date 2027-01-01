@@ -22,6 +22,7 @@ use datafusion::logical_expr::{
 use snowmock_core::{SfError, SfResult};
 
 use super::arrays::invalid_types;
+use super::functions::{convertible, is_binary, values};
 use super::json::{self, Json};
 use super::{Kind, text_at};
 
@@ -206,8 +207,10 @@ pub(super) fn parse_path(path: &str) -> SfResult<Vec<Key>> {
     Ok(keys)
 }
 
-/// Each row's key from a column of strings or numbers, which are rounded.
-/// A key of another type finds nothing.
+/// Each row's key. A `NUMBER` is an index, rounded. Any other value is a name,
+/// the text that it has: a `FLOAT` of 1 finds the attribute `1` of an object
+/// and no element of an array, and neither does a `VARIANT` with a 1 (recorded
+/// 2027-01-01, #1716).
 fn keys(array: &ArrayRef) -> SfResult<Vec<Option<Key>>> {
     let internal = |e| SfError::internal(format!("key: {e}"));
     if is_text(array.data_type()) {
@@ -223,12 +226,20 @@ fn keys(array: &ArrayRef) -> SfResult<Vec<Option<Key>>> {
             .map(|i| numbers.is_valid(i).then(|| Key::Index(numbers.value(i))))
             .collect());
     }
-    if !array.data_type().is_numeric() {
-        return Ok(vec![None; array.len()]);
+    if is_index(array.data_type()) {
+        let numbers = cast(array, &DataType::Decimal128(38, 0)).map_err(internal)?;
+        let numbers = numbers.as_primitive::<Decimal128Type>();
+        return Ok(numbers.iter().map(|n| n.map(Key::Index)).collect());
     }
-    let numbers = cast(array, &DataType::Decimal128(38, 0)).map_err(internal)?;
-    let numbers = numbers.as_primitive::<Decimal128Type>();
-    Ok(numbers.iter().map(|n| n.map(Key::Index)).collect())
+    let names = values(array)?.into_iter();
+    Ok(names
+        .map(|v| v.and_then(Json::varchar).map(Key::Name))
+        .collect())
+}
+
+/// Whether a key of this type is an index.
+fn is_index(t: &DataType) -> bool {
+    t.is_numeric() && !t.is_floating()
 }
 
 /// The steps of each row's path, of a `GET_PATH` whose path isn't constant.
@@ -281,17 +292,23 @@ impl Function {
         let null = |t: &DataType| *t == DataType::Null;
         let key = key.data_type();
         let known = match self.which {
-            Which::Get => is_text(key) || key.is_numeric() || *key == DataType::Boolean,
+            Which::Get => {
+                let nested = matches!(Kind::of(key), Some(Kind::Array | Kind::Object));
+                convertible(key) && !(nested || is_binary(key) || crate::uuid_type::is_uuid(key))
+            }
             Which::GetPath => is_text(key),
         };
-        if !(Kind::of(value.data_type()).is_some() || null(value.data_type()))
-            || !(known || null(key))
+        // A number or a boolean is taken for a VARIANT, in which a path leads
+        // nowhere. A text or a date isn't (recorded 2027-01-01, #1716).
+        let value_type = value.data_type();
+        let scalar = value_type.is_numeric() || *value_type == DataType::Boolean;
+        if !(Kind::of(value_type).is_some() || scalar || null(value_type)) || !(known || null(key))
         {
             return Err(sf(invalid_types(self.name(), args)));
         }
         // A constant index before the first element.
         if let (Which::Get, Some(index)) = (self.which, args.scalar_arguments[1])
-            && index.data_type().is_numeric()
+            && is_index(&index.data_type())
             && let Ok(ScalarValue::Decimal128(Some(index), ..)) =
                 index.cast_to(&DataType::Decimal128(38, 0))
             && index < 0

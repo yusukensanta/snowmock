@@ -23,8 +23,9 @@ A line is `<expression> => <answer>`:
 The table and the session are in `setup.sql`; `TIMEZONE` was `America/Los_Angeles`.
 
 `tests/it/recorded_bulk.rs` runs them against snowmock and compares values, types,
-codes and SQLSTATEs, not the texts of errors. `known.txt` has the number of lines of
-each file that snowmock answers differently, and the test fails at any other number.
+codes and SQLSTATEs, not the texts of errors. `known/<file>.txt` has the
+number of lines of a file that snowmock answers differently, and the test fails at any
+other number.
 After a fix, look at the list before and after, and write the new number there when no
 new line is in it: the number alone doesn't tell one mistake from another. To see them:
 
