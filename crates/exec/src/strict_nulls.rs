@@ -1,5 +1,5 @@
 //! `CONCAT`, `CONCAT_WS`, `GREATEST` and `LEAST` return NULL for a NULL
-//! argument, and fail with `000938` for too few (#286).
+//! argument, and fail with `000938` for too few (#286), as `COALESCE` does.
 //!
 //! The engine's functions of these names skip NULL arguments, where Snowflake
 //! returns NULL (recorded on Snowflake, #286). [`wrap_all`] replaces each with
@@ -32,6 +32,10 @@ const CONCAT_WS: &str = "concat_ws";
 const FUNCTIONS: [(&str, usize); 4] =
     [("concat", 1), (CONCAT_WS, 2), ("greatest", 1), ("least", 1)];
 
+/// `COALESCE` takes two or more (recorded 2027-01-01, #1716). It isn't wrapped: a
+/// NULL argument doesn't make its result NULL.
+const COALESCE: (&str, usize) = ("coalesce", 2);
+
 /// Replaces each of the functions in `ctx` with its NULL-returning wrapper.
 pub(crate) fn wrap_all(ctx: &SessionContext) {
     let funcs = ctx.state().scalar_functions().clone();
@@ -57,6 +61,7 @@ impl ExprPlanner for Planner {
         let got = expr.args.len();
         if let Some((name, expected)) = FUNCTIONS
             .iter()
+            .chain([&COALESCE])
             .find(|(name, min)| *name == expr.func.name() && got < *min)
         {
             return Err(DataFusionError::External(Box::new(SfError::new(
@@ -270,6 +275,9 @@ mod tests {
             ("least()", "LEAST", 1, 0),
             ("concat_ws()", "CONCAT_WS", 2, 0),
             ("concat_ws(',')", "CONCAT_WS", 2, 1),
+            ("coalesce()", "COALESCE", 2, 0),
+            ("coalesce(1)", "COALESCE", 2, 1),
+            ("coalesce(coalesce(1), 2)", "COALESCE", 2, 1),
         ] {
             let e = rows(&format!("SELECT {expr}")).unwrap_err();
             assert_eq!(
