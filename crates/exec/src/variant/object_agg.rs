@@ -35,7 +35,7 @@ struct ObjectAgg {
 /// scalar subquery has (`alone`).
 pub(super) fn function(alone: bool) -> AggregateUDF {
     AggregateUDF::from(ObjectAgg {
-        signature: Signature::any(2, Volatility::Immutable),
+        signature: Signature::user_defined(Volatility::Immutable),
         alone,
     })
 }
@@ -51,6 +51,24 @@ impl AggregateUDFImpl for ObjectAgg {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// A key is its text, as `::VARCHAR` writes it: a number with the zeros of its
+    /// scale, and a date or a time in the session's format (recorded 2027-01-01,
+    /// #1716). The engine adds the cast for that, which it can't for a timestamp:
+    /// those are refused still.
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [key, value] = arg_types else {
+            return datafusion::common::plan_err!(
+                "{OBJECT_AGG} takes 2 arguments but received {}",
+                arg_types.len()
+            );
+        };
+        let key = match key {
+            DataType::Decimal128(_, 1..) | DataType::Date32 | DataType::Time64(_) => DataType::Utf8,
+            other => other.clone(),
+        };
+        Ok(vec![key, value.clone()])
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

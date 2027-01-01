@@ -129,3 +129,48 @@ fn values_that_differ_in_scale_are_one() {
         r#"["01:02:03.00"]"#
     );
 }
+
+/// A key of `OBJECT_AGG` is the key's text: a number with the zeros of its scale, and a
+/// date or a time as `::VARCHAR` writes it (recorded 2027-01-01, #1716). Snowflake takes
+/// a timestamp too, which snowmock doesn't yet.
+#[test]
+fn a_key_of_object_agg_is_its_text() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let first = |sql: &str| {
+        let out = svc.execute(&token, sql);
+        out.unwrap_or_else(|e| panic!("{sql}: {e:?}")).rows[0][0].clone()
+    };
+    for (key, text) in [
+        ("12.50::number(10,2)", "12.50"),
+        ("-0.5::number(10,3)", "-0.500"),
+        ("5::number(38,0)", "5"),
+        ("'2024-02-29'::date", "2024-02-29"),
+        ("'13:45:06.789'::time", "13:45:06"),
+        ("true", "true"),
+    ] {
+        let sql = format!("select to_json(object_agg({key}, 1))");
+        assert_eq!(
+            first(&sql),
+            Value::text(format!("{{\"{text}\":1}}")),
+            "{key}"
+        );
+        let over = format!("select to_json(object_agg({key}, 1) over ())");
+        assert_eq!(first(&sql), first(&over), "{key}");
+    }
+    for key in [
+        "to_binary('AB', 'hex')",
+        "'2024-02-29 13:45:06 +0530'::timestamp_tz",
+    ] {
+        let sql = format!("select object_agg({key}, 1)");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, "001044", "{sql}");
+    }
+}
