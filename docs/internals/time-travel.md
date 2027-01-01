@@ -10,7 +10,7 @@ References: [Time Travel](https://docs.snowflake.com/en/user-guide/data-time-tra
 
 ## How snowmock does it
 
-Not yet: every statement with one of these clauses is `SNOWMOCK-0001`, except `CREATE STREAM` and `CREATE VIEW`, which keep the clause: the stream or view can't be read. The plan is in #1702.
+Not yet: every statement with one of these clauses is `SNOWMOCK-0001` (`ignored.rs` in `snowmock-sql`), except `CREATE STREAM` and `CREATE VIEW`, which keep the clause: the stream or view can't be read. The plan is in #1702. `time_travel.rs` in `snowmock-sql` tells a clause from an alias: `at` and `before` are names where no bracket follows, and a bracket behind them has to hold one key, `=>` and a value (`001003`). Up to v0.26.0 a table with the alias `at` or `before` without `AS` was a syntax error.
 
 ## Recorded on Snowflake
 
@@ -92,4 +92,5 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 ## Differences
 
 - None of it works yet; see above.
+- The syntax error of a malformed clause names `at` or `before`, without the place. Behind the target of an `UPDATE` or `DELETE` and behind other clauses of a `CREATE TABLE` the clause is `SNOWMOCK-0001`, where Snowflake has a syntax error.
 - `CREATE STREAM … AT | BEFORE` is taken with a value that Snowflake refuses (`000707`, `000709`, `091930`).

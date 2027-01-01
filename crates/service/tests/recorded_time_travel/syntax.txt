@@ -7,30 +7,25 @@ ok
 > select * from ~e at ()
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 49 unexpected ')'.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => 0, offset => 0)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 60 unexpected ','.
 syntax error line 1 at position 69 unexpected '=>'.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset -1)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 56 unexpected '-'.
 syntax error line 1 at position 56 unexpected '-'.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset = 0)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 56 unexpected '='.
 syntax error line 1 at position 56 unexpected '='.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (foo => 1)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 53 unexpected '=>'.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at offset => 0
 ERR 1003 42000 SQL compilation error:
@@ -111,7 +106,6 @@ snowmock: ERR SNOWMOCK-0001
 > select * from ~nope at (foo => 1)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 56 unexpected '=>'.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~nope at (offset => 5)
 ERR 2003 42S02 SQL compilation error:
@@ -164,13 +158,9 @@ snowmock: ERR SNOWMOCK-0001
 
 > select at.id from ~e at
 [{"ID":1}]
-snowmock: ERR 1003 42000 SQL compilation error:
-syntax error: sql parser error: Expected: (, found: EOF
 
 > select before.id from ~e before
 [{"ID":1}]
-snowmock: ERR 1003 42000 SQL compilation error:
-syntax error: sql parser error: Expected: (, found: EOF
 
 > select id from ~e as at
 [{"ID":1}]

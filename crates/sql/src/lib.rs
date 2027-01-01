@@ -118,6 +118,7 @@ mod table_query;
 mod tag_words;
 mod task;
 mod task_words;
+mod time_travel;
 mod transaction;
 mod types;
 mod unkept;
