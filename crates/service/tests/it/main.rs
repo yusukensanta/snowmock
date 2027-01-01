@@ -44,6 +44,7 @@ mod copy_order;
 mod create_alert_words;
 mod create_dynamic_table_words;
 mod create_event_table_words;
+mod create_masking_words;
 mod create_mview_words;
 mod create_options;
 mod create_or_alter;
