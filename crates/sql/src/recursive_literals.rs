@@ -5,16 +5,20 @@
 //! `NUMBER(3,2)`, and beside a `NULL` the anchor's type stays. The engine takes the
 //! anchor's type alone, so where both are written, both are cast to that type.
 //! Not where its own `SELECT` uses the column by its alias: `x / 3` beside `7 x` counts
-//! with the number as it is written.
+//! with the number as it is written. A text made of the alias alone is still that of the
+//! type: `x::VARCHAR` is `7.00` beside a step of `1.25` (recorded 2027-01-01, #1594).
 //! Any other column that a step doesn't just copy has 38 digits: whether it grows
 //! is not seen in the text.
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    CastKind, DataType, ExactNumberInfo, Expr, Ident, Select, SelectItem, SetExpr, UnaryOperator,
-    Value,
+    BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, Ident, Query, Select, SelectItem, SetExpr, UnaryOperator,
+    Value, Visitor,
 };
+
+use crate::walk::Visit;
 
 /// What a term writes in a column.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,17 +91,148 @@ fn uses_alias(select: &Select, at: usize) -> bool {
     let Some(SelectItem::ExprWithAlias { alias, .. }) = select.projection.get(at) else {
         return false;
     };
-    let canon = |ident: &Ident| {
-        let mut ident = ident.clone();
-        crate::query::canon_ident(&mut ident);
-        ident.value
-    };
     let alias = canon(alias);
     crate::walk::visit_expressions(select, |expr| match expr {
         Expr::Identifier(name) if canon(name) == alias => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     })
     .is_break()
+}
+
+/// `expr` as `NUMBER(precision, scale)`.
+fn cast(expr: &mut Expr, (precision, scale): (u8, u8)) {
+    let own = std::mem::replace(expr, Expr::value(Value::Null));
+    *expr = Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(own),
+        data_type: DataType::Decimal(ExactNumberInfo::PrecisionAndScale(
+            precision.into(),
+            scale.into(),
+        )),
+        format: None,
+    };
+}
+
+/// Casts the alias of the item at `at` to `ty`, which has more places than its number,
+/// where `select` makes a text of it and of nothing computed from it: a cast to a string,
+/// `TO_CHAR` without a format, `||` and `CONCAT`. What is computed from it counts with
+/// the number as written. Only without a `FROM`, whose columns would come first.
+fn texts_of_alias(select: &mut Select, at: usize, ty: (u8, u8)) {
+    let Some(SelectItem::ExprWithAlias { expr, alias }) = select.projection.get(at) else {
+        return;
+    };
+    let Some(Written::Number(_, places)) = written(expr) else {
+        return;
+    };
+    if places >= ty.1 || !select.from.is_empty() {
+        return;
+    }
+    let alias = canon(alias);
+    let as_text = |operand: &mut Expr| {
+        let mut inner = &mut *operand;
+        while let Expr::Nested(e)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: e,
+        } = inner
+        {
+            inner = &mut **e;
+        }
+        if matches!(inner, Expr::Identifier(name) if canon(name) == alias) {
+            cast(inner, ty);
+        }
+    };
+    for item in &mut select.projection {
+        if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
+            texts_in(expr, &as_text);
+        }
+    }
+    // The list filters by the same text.
+    if let Some(condition) = &mut select.selection {
+        texts_in(condition, &as_text);
+    }
+}
+
+/// Applies `as_text` to the operands in `node` of which a text is made as they are. Not in
+/// a node with a subquery or a lambda, which can have a name of their own that is the alias.
+fn texts_in(node: &mut Expr, as_text: &impl Fn(&mut Expr)) {
+    let own_names = Visit::visit(node, &mut OwnNames);
+    if own_names.is_break() {
+        return;
+    }
+    let _: ControlFlow<()> = crate::walk::visit_expressions_mut(node, |expr| {
+        match expr {
+            Expr::Cast {
+                expr, data_type, ..
+            } if is_string(data_type) => as_text(expr),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::StringConcat,
+                right,
+            } => {
+                as_text(left);
+                as_text(right);
+            }
+            Expr::Function(f) => texts_of_call(f, as_text),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+}
+
+/// Breaks at a subquery or a lambda.
+struct OwnNames;
+
+impl Visitor for OwnNames {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if matches!(expr, Expr::Lambda(_)) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// Applies `as_text` to the arguments of which `f` makes a text as they are.
+fn texts_of_call(f: &mut Function, as_text: impl Fn(&mut Expr)) {
+    let name = f.name.to_string().to_ascii_uppercase();
+    let FunctionArguments::List(list) = &mut f.args else {
+        return;
+    };
+    let all = match name.as_str() {
+        "CONCAT" => true,
+        "TO_CHAR" | "TO_VARCHAR" => list.args.len() == 1,
+        _ => false,
+    };
+    if !all {
+        return;
+    }
+    for arg in &mut list.args {
+        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
+            as_text(e);
+        }
+    }
+}
+
+fn is_string(data_type: &DataType) -> bool {
+    let name = data_type.to_string().to_ascii_uppercase();
+    let name = name.split('(').next().unwrap_or_default().trim();
+    matches!(
+        name,
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "NVARCHAR"
+    )
+}
+
+fn canon(ident: &Ident) -> String {
+    let mut ident = ident.clone();
+    crate::query::canon_ident(&mut ident);
+    ident.value
 }
 
 /// Casts the numbers of each column that all terms of a recursive CTE with the
@@ -153,20 +288,14 @@ pub(crate) fn settle(anchor: &mut SetExpr, steps: &mut SetExpr, width: usize) ->
             continue;
         };
         if first.iter().chain(&later).any(|s| uses_alias(s, at)) {
+            for select in &mut first {
+                texts_of_alias(select, at, (precision, scale));
+            }
             continue;
         }
         for select in first.iter_mut().chain(&mut later) {
             if let Some(expr) = item(select, at) {
-                let own = std::mem::replace(expr, Expr::value(Value::Null));
-                *expr = Expr::Cast {
-                    kind: CastKind::Cast,
-                    expr: Box::new(own),
-                    data_type: DataType::Decimal(ExactNumberInfo::PrecisionAndScale(
-                        precision.into(),
-                        scale.into(),
-                    )),
-                    format: None,
-                };
+                cast(expr, (precision, scale));
             }
         }
         *kept = true;
