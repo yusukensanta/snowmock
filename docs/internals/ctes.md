@@ -39,6 +39,8 @@ The rows a step reads back have the lengths and nullability of the CTE's result,
 
 The engine makes the table of those rows from the anchor as it is when the SQL is planned, and later passes can type the anchor again: a set operation of casts such as `1::INT` goes from a 64-bit integer to a decimal. `recursive_types.rs` therefore declares each self-reference anew, with the types the anchor has by then. Up to v0.25.0 the step declared the old types and got the new ones, which panicked inside the engine or was refused (`SNOWMOCK-0001`, #1669), where the anchor's column came behind a wildcard (also in `CONNECT BY`) or the step only copied it.
 
+A `*` in the anchor isn't written out where the columns are wrapped in `snowmock_widen`, so the engine refuses a step that computes one. `recursive_retry.rs` then plans the anchor alone, for the names of its columns, and plans the statement again with the computed ones wrapped (`recursion_types.rs`, #1672). Only a statement that was refused is changed.
+
 ## CONNECT BY
 
 A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/constructs/connect-by)), recorded on 2026-12-26 and 2026-12-28 (#661) and replayed by `crates/service/tests/recorded/connect_by.txt`:

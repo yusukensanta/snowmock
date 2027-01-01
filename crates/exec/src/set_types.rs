@@ -45,6 +45,11 @@ pub(crate) async fn parsed(
     {
         planned = Ok(retried);
     }
+    if let Err(error) = &planned
+        && let Some(widened) = recursive_retry::widened(ctx, sql, error).await
+    {
+        planned = Ok(widened);
+    }
     planned.map(DataFrame::into_parts)
 }
 
