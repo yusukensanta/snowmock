@@ -1489,6 +1489,8 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     // After the planners that look at an argument as it was written.
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(whole_counts::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     SessionContext::register_udf(ctx, group_keys::function());
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));

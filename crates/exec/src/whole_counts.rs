@@ -1,22 +1,51 @@
 //! The precision of `GROUPING` and `APPROX_COUNT_DISTINCT`: Snowflake types them
 //! as `NUMBER(18,0)` (recorded 2026-12-26, #724), where the engine's integers
-//! are `NUMBER(38,0)`. `LENGTH` and the ranking functions have their type from
-//! planning on ([`crate::counted_calls`], [`crate::ranking`]).
+//! are `NUMBER(38,0)`. `GROUPING` has that type from planning on ([`Planner`]), as
+//! `LENGTH` and the ranking functions do ([`crate::counted_calls`], [`crate::ranking`]).
 //!
-//! Only the type that is reported changes, and with it that of a column that a
-//! `CREATE TABLE … AS` makes: the result columns that are such a call, also
-//! through subqueries, `WITH`, `MIN`, `MAX` and set operations, get the
-//! precision in their field's metadata ([`crate::sized::with_length`]).
-//! Arithmetic over them keeps the engine's type.
+//! For `APPROX_COUNT_DISTINCT` only the type that is reported changes, and with it that
+//! of a column that a `CREATE TABLE … AS` makes: the result columns that are such a call,
+//! also through subqueries, `WITH`, `MIN`, `MAX` and set operations, get the precision in
+//! their field's metadata ([`crate::sized::with_length`]). Arithmetic over them keeps the
+//! engine's type.
 
 use std::collections::BTreeMap;
 
+use arrow::datatypes::DataType;
 use datafusion::common::Column;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::error::Result;
-use datafusion::logical_expr::{Distinct, Expr, LogicalPlan, Projection};
+use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawAggregateExpr};
+use datafusion::logical_expr::{Cast, Distinct, Expr, LogicalPlan, Projection};
 
 use crate::{sized, stored_paths};
+
+/// Makes each `GROUPING` a `NUMBER(18,0)` where it is planned, so that what is computed
+/// from it has Snowflake's digits too: `GROUPING(a) + 1` is a `NUMBER(19,0)` (recorded
+/// 2027-01-01, #1594). The call stays the aggregate that the engine's rules look for.
+#[derive(Debug)]
+pub(crate) struct Planner;
+
+impl ExprPlanner for Planner {
+    fn plan_aggregate(&self, expr: RawAggregateExpr) -> Result<PlannerResult<RawAggregateExpr>> {
+        if expr.func.name() != "grouping" {
+            return Ok(PlannerResult::Original(expr));
+        }
+        let call = AggregateFunction::new_udf(
+            expr.func,
+            expr.args,
+            expr.distinct,
+            expr.filter,
+            expr.order_by,
+            expr.null_treatment,
+        );
+        Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
+            Box::new(Expr::AggregateFunction(call)),
+            DataType::Decimal128(18, 0),
+        ))))
+    }
+}
 
 /// Result-field metadata key holding the precision of a whole number.
 pub(crate) const PRECISION: &str = "snowmock.precision";
@@ -103,7 +132,7 @@ fn of_column(plan: &LogicalPlan, at: usize) -> Option<u8> {
 
 /// The precision of `expr`, which reads the columns of `input`.
 pub(crate) fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
-    let counted = |name: &str| matches!(name, "approx_distinct" | "grouping").then_some(18);
+    let counted = |name: &str| (name == "approx_distinct").then_some(18);
     match expr {
         Expr::Alias(alias) => of(&alias.expr, input),
         Expr::Column(column) => of_column(input, input.schema().maybe_index_of_column(column)?),
