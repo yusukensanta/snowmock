@@ -36,6 +36,7 @@
 //! `FLOOR(x)` into `snowmock_floor(x)`. These and `sign` are registered only
 //! so the planner finds them, and it replaces each call.
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -257,7 +258,7 @@ impl Planner {
             }
             // A NULL input counts as NUMBER(18,0).
             Some(Operand::Null) => Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
-                Box::new(lit(ScalarValue::Null)),
+                Box::new(unread(std::slice::from_ref(written), ScalarValue::Null)),
                 decimal(round_type((18, 0), scale)),
             )))),
             None => Ok(PlannerResult::Original(expr)),

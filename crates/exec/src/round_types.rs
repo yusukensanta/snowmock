@@ -108,11 +108,7 @@ pub(crate) fn plan(
     if args.first().is_some_and(null) || raw_scale.is_some_and(null) {
         let first = args.first().into_iter().chain(raw_scale).cloned();
         let args: Vec<Expr> = first.collect();
-        return Ok(Some(unread(
-            &args,
-            ScalarValue::Utf8(None),
-            func.name() == "round",
-        )));
+        return Ok(Some(unread(&args, ScalarValue::Utf8(None))));
     }
     let mut args = args.to_vec();
     let Some(first) = args.first() else {

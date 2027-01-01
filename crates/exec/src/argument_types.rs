@@ -158,29 +158,35 @@ fn concat(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
 
 /// `null` in place of a call of `args`, which aren't read. Those that hold an aggregate
 /// or a window function stay in the plan: they decide which rows there are, and the
-/// engine looks for them only after the planners. With `columns`, so do those that hold
-/// a column, which then has to be in the `GROUP BY`, as on Snowflake in `ROUND(s, NULL)`
-/// but not in `TRUNC(s, NULL)` (recorded 2027-01-01, #1716).
-pub(crate) fn unread(args: &[Expr], null: ScalarValue, columns: bool) -> Expr {
+/// engine looks for them only after the planners. A column doesn't stay, so it can be
+/// missing in the `GROUP BY`, as on Snowflake in `TRUNC(s, NULL)` (recorded 2027-01-01,
+/// #1716).
+pub(crate) fn unread(args: &[Expr], null: ScalarValue) -> Expr {
     let counts = |expr: &&Expr| {
         let found = expr.exists(|e| {
-            Ok(match e {
-                Expr::AggregateFunction(_) | Expr::WindowFunction(_) => true,
-                Expr::Column(_) | Expr::OuterReferenceColumn(..) => columns,
-                _ => false,
-            })
+            Ok(matches!(
+                e,
+                Expr::AggregateFunction(_) | Expr::WindowFunction(_)
+            ))
         });
         found.unwrap_or(true)
     };
-    let null = lit(null);
+    let kept: Vec<_> = args.iter().filter(counts).collect();
+    if kept.is_empty() {
+        return lit(null);
+    }
+    // A NULL written as a text has no type beside other values, which a column of texts
+    // has.
+    let null = lit(if matches!(null, ScalarValue::Utf8(None)) {
+        ScalarValue::Null
+    } else {
+        null
+    });
     let branch = |expr: &Expr| {
         let when = Expr::IsNull(Box::new(expr.clone()));
         (Box::new(when), Box::new(null.clone()))
     };
-    let branches: Vec<_> = args.iter().filter(counts).map(branch).collect();
-    if branches.is_empty() {
-        return null;
-    }
+    let branches = kept.into_iter().map(branch).collect();
     Expr::Case(Case::new(None, branches, Some(Box::new(null))))
 }
 
@@ -202,7 +208,7 @@ fn add_months(args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
     let has_null =
         value_type == DataType::Null && !takes_months || months_type == DataType::Null && !keeps;
     if has_null {
-        return Ok(Some(unread(args, ScalarValue::Utf8(None), false)));
+        return Ok(Some(unread(args, ScalarValue::Utf8(None))));
     }
     if takes_value && takes_months {
         return Ok(None);

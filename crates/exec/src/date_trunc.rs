@@ -401,7 +401,7 @@ impl ExprPlanner for Planner {
         }
         let null = || {
             let value = std::slice::from_ref(value);
-            let null = unread(value, ScalarValue::Utf8(None), false);
+            let null = unread(value, ScalarValue::Utf8(None));
             Ok(PlannerResult::Planned(null))
         };
         let name = match part {

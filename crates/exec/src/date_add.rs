@@ -350,7 +350,7 @@ impl ExprPlanner for Planner {
             return Err(arity_error(&function, 3, expr.args.len()));
         };
         let null = || {
-            let null = unread(&expr.args[1..], ScalarValue::Utf8(None), false);
+            let null = unread(&expr.args[1..], ScalarValue::Utf8(None));
             Ok(PlannerResult::Planned(null))
         };
         let name = match part {

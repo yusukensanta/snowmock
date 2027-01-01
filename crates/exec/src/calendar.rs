@@ -640,7 +640,7 @@ impl ExprPlanner for Planner {
         let planned = self.plan(which, name, &expr.args, schema)?;
         Ok(PlannerResult::Planned(
             // An untyped NULL, which takes the type of what it stands beside.
-            planned.unwrap_or_else(|| unread(&expr.args, ScalarValue::Null, false)),
+            planned.unwrap_or_else(|| unread(&expr.args, ScalarValue::Null)),
         ))
     }
 }

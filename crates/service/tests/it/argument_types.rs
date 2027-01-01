@@ -351,8 +351,8 @@ fn the_message_names_what_snowflake_names() {
     }
 }
 
-/// What isn't read beside a NULL still makes the query one of an aggregate, and
-/// in `ROUND` a column still has to be in the `GROUP BY` (asked on Snowflake on 2027-01-01).
+/// What isn't read beside a NULL still makes the query one of an aggregate, but a
+/// column doesn't have to be in the `GROUP BY` (asked on Snowflake on 2027-01-01).
 #[test]
 fn an_aggregate_beside_a_null_stays_one() {
     let s = Session::new();
@@ -368,6 +368,8 @@ fn an_aggregate_beside_a_null_stays_one() {
         "round(max(i), null)",
         "round(null, max(i))",
         "ceil(max(i), null)",
+        "ceil(null, max(i))",
+        "floor(null, max(i))",
         "power(max(i), null)",
         "left(max(s), null)",
         "repeat(max(s), null)",
@@ -388,8 +390,12 @@ fn an_aggregate_beside_a_null_stays_one() {
         let out = run(&format!("select {call}(sum(i) over (), null) from t"));
         assert_eq!(out.unwrap().rows, vec![[Value::Null]; 2], "{call}");
     }
-    let out = run("select i, round(s, null) from t group by i");
-    assert_eq!(out.unwrap_err().error.code, "001104");
+    for call in ["add_months", "round", "trunc"] {
+        let out = run(&format!(
+            "select nvl({call}(max(i), null), 5)::varchar from t"
+        ));
+        assert_eq!(out.unwrap().rows, [[Value::Text("5".into())]], "{call}");
+    }
     for call in [
         "add_months(s, null)",
         "trunc(s, null)",
