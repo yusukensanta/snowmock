@@ -495,7 +495,7 @@ fn a_stage_leaves_out_what_cannot_be_read_or_typed() {
     let (svc, token) = session();
     for sql in [
         "create database d",
-        "create stage d.public.s file_format = (skip_header = 'abc') \
+        "create stage d.public.s file_format = (skip_header = 99999999999999999999) \
          copy_options = (size_limit = -1) directory = (enable)",
     ] {
         svc.execute(&token, sql).unwrap();

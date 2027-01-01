@@ -71,6 +71,7 @@ fn a_view_takes_and_refuses_the_words_as_snowflake_does() {
         ("comment = 'x', nonsense = 1", "001420"),
         ("file_format = (type = csv)", "001004"),
         ("enable_schema_evolution = 2", "001004"),
+        ("auto_refresh = true", "001004"),
     ] {
         let sql = format!("create or replace view w {clauses} as select id from t");
         let failed = svc.execute(&token, &sql).err();

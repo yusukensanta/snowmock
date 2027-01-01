@@ -21,6 +21,9 @@ const NO_NUMBER: [&str; 10] = ["bo", "d", "t", "ntz", "ltz", "tz", "bi", "u", "a
 /// What a text can't be.
 const NO_TEXT: [&str; 3] = ["bi", "a", "o"];
 
+/// What a text that can be a binary can't be.
+const NO_BYTES: [&str; 2] = ["a", "o"];
+
 struct Session(Service, String);
 
 impl Session {
@@ -151,6 +154,156 @@ fn repeat_takes_a_text_and_a_number() {
 }
 
 #[test]
+fn texts_take_no_array_and_some_no_binary() {
+    let s = Session::new();
+    for call in [
+        "left(?, 1)",
+        "right(?, 1)",
+        "substr(?, 1, 1)",
+        "lpad(?, 3, 'x')",
+        "lpad('ab', 3, ?)",
+        "rpad(?, 3, 'x')",
+        "rpad('ab', 3, ?)",
+        "position(?, 'ab', 1)",
+        "position('a', ?, 1)",
+        "concat(?)",
+        "concat(?, 'b')",
+        "concat('a', ?)",
+        "concat_ws(?, 'a', 'b')",
+        "concat_ws('-', ?, 'b')",
+        "concat_ws('-', 'a', ?)",
+    ] {
+        s.refuses(call, &NO_BYTES);
+    }
+    for call in [
+        "replace(?, 'a', 'c')",
+        "replace('ab', ?, 'c')",
+        "replace('ab', 'a', ?)",
+        "translate(?, 'a', 'c')",
+        "translate('ab', ?, 'c')",
+        "translate('ab', 'a', ?)",
+        "split_part(?, '.', 1)",
+        "split_part('a.b', ?, 1)",
+    ] {
+        s.refuses(call, &NO_TEXT);
+    }
+    for call in [
+        "left('ab', ?)",
+        "right('ab', ?)",
+        "substr('ab', ?, 1)",
+        "substr('ab', 1, ?)",
+        "substring('ab', ?)",
+        "lpad('ab', ?, 'x')",
+        "rpad('ab', ?, 'x')",
+        "position('a', 'ab', ?)",
+        "split_part('a.b', '.', ?)",
+    ] {
+        s.refuses(call, &NO_NUMBER);
+    }
+}
+
+#[test]
+fn patterns_take_texts_and_numbers() {
+    let s = Session::new();
+    for call in [
+        "regexp_like(?, 'a', 'i')",
+        "regexp_like('ab', ?, 'i')",
+        "regexp_like('ab', 'a', ?)",
+        "regexp_count(?, 'a', 1, 'i')",
+        "regexp_count('ab', ?, 1, 'i')",
+        "regexp_count('ab', 'a', 1, ?)",
+        "regexp_replace(?, 'a', 'c', 1, 1, 'i')",
+        "regexp_replace('ab', ?, 'c', 1, 1, 'i')",
+        "regexp_replace('ab', 'a', ?, 1, 1, 'i')",
+        "regexp_replace('ab', 'a', 'c', 1, 1, ?)",
+        "regexp_substr(?, 'a', 1, 1, 'i', 1)",
+        "regexp_substr('ab', ?, 1, 1, 'i', 1)",
+        "regexp_substr('ab', 'a', 1, 1, ?, 1)",
+        "regexp_instr(?, 'a', 1, 1, 0, 'i', 1)",
+        "regexp_instr('ab', ?, 1, 1, 0, 'i', 1)",
+        "regexp_instr('ab', 'a', 1, 1, 0, ?, 1)",
+    ] {
+        s.refuses(call, &NO_TEXT);
+    }
+    for call in [
+        "regexp_count('ab', 'a', ?, 'i')",
+        "regexp_replace('ab', 'a', 'c', ?, 1, 'i')",
+        "regexp_replace('ab', 'a', 'c', 1, ?, 'i')",
+        "regexp_substr('ab', 'a', ?, 1, 'i', 1)",
+        "regexp_substr('ab', 'a', 1, ?, 'i', 1)",
+        "regexp_substr('ab', 'a', 1, 1, 'i', ?)",
+        "regexp_instr('ab', 'a', ?, 1, 0, 'i', 1)",
+        "regexp_instr('ab', 'a', 1, ?, 0, 'i', 1)",
+        "regexp_instr('ab', 'a', 1, 1, ?, 'i', 1)",
+        "regexp_instr('ab', 'a', 1, 1, 0, 'i', ?)",
+    ] {
+        s.refuses(call, &NO_NUMBER);
+    }
+}
+
+#[test]
+fn trunc_and_add_months_have_rules_of_their_own() {
+    let s = Session::new();
+    s.refuses("trunc(?, 1)", &["bo", "bi", "u", "a", "o"]);
+    s.refuses("trunc(1.5, ?)", &NO_NUMBER);
+    for value in ["d", "'x'", "v"] {
+        s.refuses(&format!("trunc({value}, ?)"), &["a", "o"]);
+    }
+    s.refuses("add_months(?, 1)", &["i", "f", "bo", "bi", "a", "o"]);
+    s.refuses("add_months(d, ?)", &NO_NUMBER);
+    for (call, code) in [
+        ("trunc(d, i)", "002150"),
+        ("trunc(d, bo)", "002150"),
+        ("trunc(d, nothing)", "000904"),
+    ] {
+        assert_eq!(s.error(call).0, code, "{call}");
+    }
+    s.runs(&[
+        ("trunc(null, a)", "null"),
+        ("trunc(null, bo)", "null"),
+        ("trunc(a, null)", "null"),
+        ("trunc(bo, null)", "null"),
+        ("trunc(d, 'month')", "2024-01-01"),
+        ("trunc(1.55, 1)", "1.5"),
+        ("trunc(s)", "12"),
+        ("add_months(null, bo)", "null"),
+        ("add_months(null, a)", "null"),
+        ("add_months(1, null)", "null"),
+        ("add_months(a, null)", "null"),
+        ("add_months(d, null)", "null"),
+        ("add_months(d, 1)", "2024-02-29"),
+        ("add_months(d, '1')", "2024-02-29"),
+        ("add_months(d, v)", "2024-03-31"),
+    ]);
+}
+
+#[test]
+fn what_a_text_takes_goes_on_running() {
+    let s = Session::new();
+    s.runs(&[
+        ("concat(bi, bi)", "41414141"),
+        ("concat(bi)", "4141"),
+        ("concat(i, d, bo, v)", "22024-01-31true2"),
+        ("concat_ws(bi, bi, bi)", "414141414141"),
+        ("left(bi, 1)", "41"),
+        ("right(bi, 1)", "41"),
+        ("substr(bi, 1, 1)", "41"),
+        ("lpad(bi, 3, bi)", "414141"),
+        ("left(u, 2)", "3f"),
+        ("substr(u, 1, 2)", "3f"),
+        ("substr('abcd', '2')", "bcd"),
+        ("substr('abcd', f)", "bcd"),
+        ("substr('abcd', v, i)", "bc"),
+        ("substring('abcd', 2, 2)", "bc"),
+        ("lpad(i, 3, 0)", "002"),
+        ("lpad('x', 3, bo)", "trx"),
+        ("replace(i, 2, bo)", "true"),
+        ("split_part(f, '.', '2')", "5"),
+        ("regexp_replace(i, '[0-9]', d)", "2024-01-31"),
+    ]);
+}
+
+#[test]
 fn the_message_names_what_snowflake_names() {
     let s = Session::new();
     for (call, function) in [
@@ -167,6 +320,23 @@ fn the_message_names_what_snowflake_names() {
         (
             "repeat(bi, 2)",
             "'LPAD': (VARCHAR(1), NUMBER(19,0), BINARY(8388608))",
+        ),
+        ("left(a, 1)", "'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(1,0))"),
+        ("right(a, 1)", "'RIGHT2': (ARRAY, NUMBER(1,0))"),
+        ("replace('x', a)", "'REPLACE': (VARCHAR(1), ARRAY)"),
+        ("concat_ws('-', a)", "'CONCAT': (ARRAY)"),
+        (
+            "concat_ws(a, 'a', 'b')",
+            "'CONCAT': (VARCHAR(1), ARRAY, VARCHAR(1))",
+        ),
+        ("trunc(d, a)", "'TRUNC': (DATE, ARRAY)"),
+        (
+            "add_months(d, bo)",
+            "'DATE_ADDMONTHSEOMTODATE': (BOOLEAN, DATE)",
+        ),
+        (
+            "add_months(v, bo)",
+            "'DATE_ADDMONTHSEOMTOTIMESTAMP': (BOOLEAN, VARIANT)",
         ),
         // Two arguments are wrong, and a call in another one.
         ("repeat(v, bo)", "'*': (BOOLEAN, NUMBER(18,0))"),
@@ -186,5 +356,8 @@ fn a_wrong_number_of_arguments_comes_first() {
     let s = Session::new();
     for (call, code) in [("repeat(a)", "000938"), ("repeat('a', bo, 1)", "000939")] {
         assert_eq!(s.error(call).0, code, "{call}");
+    }
+    for call in ["left(s, 1, true)", "concat_ws(a)"] {
+        assert_ne!(s.error(call).0, "001044", "{call}");
     }
 }
