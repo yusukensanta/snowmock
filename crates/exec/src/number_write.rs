@@ -11,10 +11,11 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, Decimal128Array, Float64Array, StringArray};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use snowmock_core::SfError;
 
@@ -515,6 +516,13 @@ impl ScalarUDFImpl for Write {
 
     fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
         Ok(DataType::Utf8)
+    }
+
+    /// `VARCHAR` of the greatest length, whatever the format (recorded 2027-01-01,
+    /// #1716).
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        let field = Field::new(NAME, DataType::Utf8, true);
+        Ok(Arc::new(crate::sized::longest(field)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
