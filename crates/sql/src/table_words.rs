@@ -21,6 +21,7 @@ const PROPERTIES: &[&str] = &[
     "DATA_METRIC_SCHEDULE",
     "DATA_RETENTION_TIME_IN_DAYS",
     "DEFAULT_DDL_COLLATION",
+    "ENABLE_DATA_COMPACTION",
     "ENABLE_SCHEMA_EVOLUTION",
     "ERROR_LOGGING",
     "MAX_DATA_EXTENSION_TIME_IN_DAYS",
@@ -113,7 +114,13 @@ fn change(key: &str, value: &[&Token]) -> SfResult<Option<TableChange>> {
         "ENABLE_SCHEMA_EVOLUTION" => flag(value)
             .map(|on| Some(TableChange::SetSchemaEvolution(on)))
             .ok_or_else(|| invalid(key, value)),
+        // How Snowflake stores the table: no statement answers differently.
+        "ENABLE_DATA_COMPACTION" => flag(value).map(|_| None).ok_or_else(|| invalid(key, value)),
         "DATA_RETENTION_TIME_IN_DAYS" => match value {
+            // As `UNSET`.
+            [Token::Word(w)] if w.value.eq_ignore_ascii_case("null") => {
+                Ok(Some(TableChange::SetRetention(None)))
+            }
             [Token::Number(days, _)] => days
                 .parse()
                 .map(|days| Some(TableChange::SetRetention(Some(days))))
