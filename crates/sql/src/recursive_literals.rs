@@ -31,6 +31,11 @@ fn written(expr: &Expr) -> Option<Written> {
             op: UnaryOperator::Minus,
             expr: inner,
         } => written(inner).filter(|w| *w != Written::Null),
+        // Unary plus counts as `ABS` does (`NUMBER(max(p, s+2), s)`).
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } => written(inner).map(plus),
         Expr::Value(value) => match &value.value {
             Value::Null => Some(Written::Null),
             Value::Number(text, _) => {
@@ -39,6 +44,14 @@ fn written(expr: &Expr) -> Option<Written> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// What `+` makes of `written`.
+fn plus(written: Written) -> Written {
+    match written {
+        Written::Null => Written::Number(2, 0),
+        Written::Number(p, s) => Written::Number(p.max(s.saturating_add(2)).min(38), s),
     }
 }
 
