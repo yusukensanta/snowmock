@@ -52,7 +52,6 @@ fn what_still_runs() {
         "finalize = d.s.base as select 1",
         "with tag (d.s.g = 'v') warehouse = w as select 1",
         "with contact (steward = c) warehouse = w as select 1",
-        "copy grants warehouse = w as select 1",
         "comment = 'c' after base as select 1",
         "after base when true as select 1",
         "execute as user tasks as select 1",
@@ -135,5 +134,38 @@ fn a_property_that_a_task_does_not_have_or_has_twice() {
             run(clauses),
             format!("001424 SQL compilation error:\nduplicate property '{key}';"),
         );
+    }
+}
+
+/// Neither for a new task nor with `OR REPLACE` (recorded 2027-01-01): `copy` is named
+/// only right behind a property.
+#[test]
+fn a_task_takes_no_copy_grants() {
+    let run = session();
+    let from = "create or replace task k ".len();
+    for (clauses, at, found) in [
+        ("copy grants as select 1", "copy ".len(), "grants"),
+        (
+            "warehouse = w copy grants as select 1",
+            "warehouse = w ".len(),
+            "copy",
+        ),
+        (
+            "comment = 'c', copy grants as select 1",
+            "comment = 'c', copy ".len(),
+            "grants",
+        ),
+        (
+            "copy grants after base as select 1",
+            "copy ".len(),
+            "grants",
+        ),
+        ("copy as select 1", "copy ".len(), "as"),
+    ] {
+        let want = format!(
+            "001003 SQL compilation error:\nsyntax error line 1 at position {} unexpected '{found}'.",
+            from + at
+        );
+        assert_eq!(run(clauses), want, "{clauses}");
     }
 }
