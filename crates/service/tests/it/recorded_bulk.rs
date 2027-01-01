@@ -102,6 +102,7 @@ impl Answer {
         Self::Values(values.into_iter().map(sort).collect(), ty)
     }
 
+    /// `self` is Snowflake's answer.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Values(a, t), Self::Values(b, u)) => {
@@ -116,20 +117,37 @@ impl Answer {
     }
 }
 
-/// Two floats are the same when they differ in the last digits only.
-fn same_value(a: Option<&String>, b: Option<&String>, ty: &str) -> bool {
-    if a == b {
+/// The same text, or for a `FLOAT` the same number as a driver's session writes it.
+/// The answers were recorded in a session of the SQL API, which writes 17 digits.
+/// snowmock writes the digits of a driver's session (`docs/internals/casts.md`).
+fn same_value(recorded: Option<&String>, got: Option<&String>, ty: &str) -> bool {
+    if recorded == got {
         return true;
     }
-    let (Some(a), Some(b)) = (a, b) else {
+    let (Some(recorded), Some(got)) = (recorded, got) else {
         return false;
     };
-    match (ty, a.parse::<f64>(), b.parse::<f64>()) {
-        ("FLOAT", Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => {
-            (a - b).abs() <= 1e-14 * a.abs().max(b.abs())
+    match (ty, recorded.parse::<f64>(), got.parse::<f64>()) {
+        ("FLOAT", Ok(recorded), Ok(got)) if recorded.is_finite() && got.is_finite() => {
+            // The last digits differ from one mathematics library to another.
+            let near = |a: f64, b: f64| (a - b).abs() <= 1e-14 * a.abs().max(b.abs());
+            near(recorded, got) || near(as_a_driver(recorded), got)
         }
         _ => false,
     }
+}
+
+/// `x` rounded to the digits that a driver's session gets: 10 below 10, one more
+/// for each power of ten, and 15 at most.
+fn as_a_driver(x: f64) -> f64 {
+    let exponent: i32 = format!("{x:e}")
+        .rsplit_once('e')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    let digits = usize::try_from(10 + exponent.clamp(0, 5)).unwrap();
+    format!("{x:.*e}", digits - 1).parse().unwrap()
 }
 
 fn session() -> (Service, String) {
@@ -207,7 +225,7 @@ fn differences(file: &str, lines: &[&str]) -> Vec<(&'static str, String)> {
         {
             (got, recorded) = (got.without_values(), recorded.without_values());
         }
-        if !got.same(&recorded) {
+        if !recorded.same(&got) {
             let kind = recorded.kind(&got);
             out.push((kind, format!("{kind}: {line}\n  snowmock: {got:?}")));
         }
@@ -263,3 +281,39 @@ macro_rules! files {
 }
 
 files! { aggregates binary casts dates ddl formats mixed more operators unary windows }
+
+#[test]
+fn floats_are_compared_as_a_driver_writes_them() {
+    let same = |recorded: &str, got: &str, ty: &str| {
+        same_value(Some(&recorded.into()), Some(&got.into()), ty)
+    };
+    for (recorded, got) in [
+        // The texts of a driver's session in docs/internals/casts.md.
+        ("0.33333333333333331", "0.3333333333"),
+        ("33.333333333333336", "33.333333333"),
+        ("333333.33333333331", "333333.333333333"),
+        ("3333333.3333333335", "3333333.33333333"),
+        ("0.30000000000000004", "0.3"),
+        ("1.2345678901234568e+17", "1.23456789012346e+17"),
+        ("-0.049958374957879977", "-0.04995837496"),
+        ("1.0000000000000002", "1"),
+        ("NaN", "NaN"),
+    ] {
+        assert!(same(recorded, got, "FLOAT"), "{recorded} {got}");
+    }
+    for (recorded, got, ty) in [
+        // The last digit that is written, and one digit too few.
+        ("0.33333333333333331", "0.3333333334", "FLOAT"),
+        ("33.333333333333336", "33.33333333", "FLOAT"),
+        ("0.33333333333333331", "0.333333333", "FLOAT"),
+        ("25", "26", "FLOAT"),
+        ("inf", "1", "FLOAT"),
+        ("NaN", "1", "FLOAT"),
+        ("0", "1e-12", "FLOAT"),
+        // Only a FLOAT.
+        ("0.33333333333333331", "0.3333333333", "VARCHAR(20)"),
+        ("0.33333333333333331", "0.3333333333", "NUMBER(38,20)"),
+    ] {
+        assert!(!same(recorded, got, ty), "{recorded} {got} {ty}");
+    }
+}
