@@ -51,6 +51,21 @@ fn calls(pattern: &Expr, name: &str) -> bool {
             if id.quote_style.is_none() && id.value.eq_ignore_ascii_case(name)))
 }
 
+/// The patterns of `LIKE ALL`, as text, if `pattern` is what the parser makes of
+/// one.
+pub(crate) fn of_all(pattern: &Expr) -> Option<String> {
+    if !calls(pattern, "all") {
+        return None;
+    }
+    let shown: Vec<String> = patterns(pattern)
+        .ok()?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    // An empty list is a syntax error.
+    (!shown.is_empty()).then(|| shown.join(", "))
+}
+
 /// The patterns in the parentheses after `ANY` or `ALL`.
 fn patterns(pattern: &Expr) -> SfResult<Vec<Expr>> {
     let subquery = || SfError::not_supported("LIKE ANY and LIKE ALL over a subquery");

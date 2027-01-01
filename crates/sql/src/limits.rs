@@ -232,7 +232,13 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
         if priors {
             crate::prior_brackets::restore(statement);
         }
+        // A `LIKE ALL` in a `VALUES` list is looked for as it is written, after
+        // the forms that don't parse on Snowflake.
+        let written = crate::values_calls::has_like_all(statement).then(|| statement.clone());
         like_any::expand(statement)?;
+        if let Some(written) = written {
+            crate::values_calls::check_like_all(&written)?;
+        }
     }
     Ok((statements, keys))
 }
