@@ -3,10 +3,13 @@
 
 use snowmock_catalog::object_types::ObjectType;
 use snowmock_core::{SfError, SfResult};
+use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::Token;
 
 use crate::clauses::properties_in;
+use crate::dml_errors::Tokens;
 use crate::generic::{Cursor, is_policy, syntax, takes_property, unknown_property};
+use crate::literals::Tokenizer;
 use crate::names::ObjName;
 use crate::stored::{TextAlter, is_whole_expression, policy_clauses, tag_columns};
 
@@ -121,7 +124,16 @@ pub(crate) fn check(
     change: Option<&TextAlter>,
 ) -> SfResult<()> {
     match change {
-        Some(TextAlter::Body(body)) => return check_body(body),
+        Some(TextAlter::Body(body)) => {
+            check_body(body)?;
+            // Nothing may follow the body: the first word is the wrong one.
+            let words = words_behind(body, is_whole_expression);
+            let tokens = Tokens::of(c.text());
+            return match words {
+                0 => Ok(()),
+                _ => Err(tokens.unexpected(&[tokens.from_end(words)])),
+            };
+        }
         Some(_) => return Ok(()),
         None => {}
     }
@@ -304,6 +316,29 @@ fn unset_properties(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
         return Err(unknown_property(ty, &key));
     }
     check_multi_value(multi.then_some("FALSE"))
+}
+
+/// How many words that mean nothing `text` ends in: without them it is `whole`, and
+/// with them it isn't. None where it isn't known, so that what the parser can't read
+/// still runs. A keyword can be a part of an expression, and counts as that.
+pub(crate) fn words_behind(text: &str, whole: impl Fn(&str) -> bool) -> usize {
+    let Ok(tokens) = Tokenizer::new(text).tokenize_with_location() else {
+        return 0;
+    };
+    let tokens = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::SemiColon));
+    let last: Vec<_> = tokens.collect();
+    for (count, token) in (1..=4).zip(last.into_iter().rev()) {
+        if !matches!(&token.token, Token::Word(word) if word.keyword == Keyword::NoKeyword) {
+            break;
+        }
+        let before = &text[..crate::generic::offset(text, token.span.start)];
+        if whole(before) {
+            return if whole(text) { 0 } else { count };
+        }
+    }
+    0
 }
 
 /// Refuses a clause behind the new body of a policy: `SET BODY -> v COMMENT = 'c'`.
