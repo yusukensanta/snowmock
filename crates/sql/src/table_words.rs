@@ -365,7 +365,7 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
             at += 2;
             continue;
         }
-        if token(at + 1) != Some(&Token::Eq) {
+        if token(at + 1) != Some(&Token::Eq) || token(at + 2) == Some(&Token::SemiColon) {
             at += 1;
             continue;
         }

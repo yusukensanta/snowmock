@@ -160,6 +160,11 @@ fn a_table_takes_and_refuses_the_words_as_snowflake_does() {
         code("create table e (a int); update t set comment = 1"),
         "000008"
     );
+    // A `;` is no value: what follows it isn't this statement's to read.
+    assert_ne!(
+        code("create table e (a int) comment = ; update t set comment = 1"),
+        "001008"
+    );
     for (sql, expected) in [
         ("alter table t set nonsense = 1", "001420"),
         (
