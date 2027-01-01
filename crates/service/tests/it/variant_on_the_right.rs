@@ -40,7 +40,19 @@ fn a_variant_on_the_right_is_cast_to_the_left_side() {
              to_variant(3) = array_construct(3), to_variant(1) = 1"),
         bools(&[false, true, false, true])
     );
+    // A VARIANT that holds the text "true", on either side.
+    assert_eq!(
+        row(
+            "select true = parse_json('\"true\"'), parse_json('\"true\"') = true, \
+             equal_null(nullif(true, parse_json('\"true\"')), null)"
+        ),
+        bools(&[true, false, true])
+    );
     for sql in [
+        "select true <> to_variant(2)",
+        "select true is distinct from to_variant(2)",
+        "select case true when to_variant(2) then 1 end",
+        "select equal_null(true, parse_json('1'))",
         "select true = to_variant(7)",
         "select true in (to_variant(7), to_variant(8))",
         "select equal_null(true, to_variant(7))",
