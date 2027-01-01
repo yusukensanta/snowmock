@@ -1141,6 +1141,11 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     check_properties(ty, &c.written_text())?;
     if is_policy(ty) {
         check_behind_body(c)?;
+    } else if BODY_POLICIES.contains(&ty.name) {
+        refuse_words_behind(c, |text| {
+            (text.split_once("->"))
+                .is_some_and(|(_, body)| crate::stored::is_whole_expression(body))
+        })?;
     }
     Ok(())
 }
@@ -1149,11 +1154,25 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
 /// 2027-01-01): one is taken for the key of a property, so the end of the statement
 /// is what is wrong, and of several the second.
 fn check_behind_body(c: &Cursor<'_>) -> SfResult<()> {
-    let definition = c.written_text();
-    let words = alter_text::words_behind(&definition, |text| {
+    refuse_words_behind(c, |text| {
         crate::stored::policy_clauses(text)
             .is_ok_and(|read| crate::stored::is_whole_expression(&read.body))
-    });
+    })
+}
+
+/// The policies whose body is kept as text and not read here.
+const BODY_POLICIES: [&str; 5] = [
+    "AGGREGATION POLICY",
+    "JOIN POLICY",
+    "PRIVACY POLICY",
+    "PROJECTION POLICY",
+    "STORAGE LIFECYCLE POLICY",
+];
+
+/// `001003` where words stand behind a definition that `whole` takes without them.
+fn refuse_words_behind(c: &Cursor<'_>, whole: impl Fn(&str) -> bool) -> SfResult<()> {
+    let definition = c.written_text();
+    let words = alter_text::words_behind(&definition, whole);
     if words == 0 {
         return Ok(());
     }
