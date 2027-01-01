@@ -37,6 +37,8 @@ A `WITH` query is computed once: every place that reads it has the same values o
 
 The rows a step reads back have the lengths and nullability of the CTE's result, which the engine's plan of the self-reference hasn't, so the step reads them through a projection of its own (`recursive_types.rs`). Without it a step joined by `OR`, as `CONNECT BY a OR b` writes one, failed with `SNOWMOCK-0001` (#1269).
 
+The engine makes the table of those rows from the anchor as it is when the SQL is planned, and later passes can type the anchor again: a set operation of casts such as `1::INT` goes from a 64-bit integer to a decimal. `recursive_types.rs` therefore declares each self-reference anew, with the types the anchor has by then. Up to v0.25.0 the step declared the old types and got the new ones, which panicked inside the engine or was refused (`SNOWMOCK-0001`, #1669), where the anchor's column came behind a wildcard (also in `CONNECT BY`) or the step only copied it.
+
 ## CONNECT BY
 
 A hierarchical query ([CONNECT BY](https://docs.snowflake.com/en/sql-reference/constructs/connect-by)), recorded on 2026-12-26 and 2026-12-28 (#661) and replayed by `crates/service/tests/recorded/connect_by.txt`:
