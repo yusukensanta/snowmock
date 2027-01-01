@@ -66,3 +66,6 @@ K NUMBER(38,0) null
 
 > WITH RECURSIVE r AS (SELECT 7 x, TRIM('7.007x7', x) a, LTRIM('700x', x) b, RTRIM('a007', x) c, INSERT('abc',1,1,x) d, LPAD('a',6,x) e, RPAD('a',6,x) f, SPLIT_PART('a7.00b', x, 2) g, TRIM(x,'7') i, 1 k UNION ALL SELECT 1.25, a,b,c,d,e,f,g,i,k+1 FROM r WHERE k<2) SELECT a,b,c,d,e,f,g,i FROM r ORDER BY k LIMIT 1
 [{"A":"x","B":"x","C":"a","D":"7.00bc","E":"7.007a","F":"a7.007","G":"b","I":".00"}]
+
+> WITH RECURSIVE r AS (SELECT 7 x, SPLIT(x,'.')::VARCHAR a, 1 k UNION ALL SELECT 1.25, a, k+1 FROM r WHERE k<2) SELECT a FROM r ORDER BY k LIMIT 1
+[{"A":"[\"7\",\"00\"]"}]
