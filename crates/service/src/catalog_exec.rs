@@ -1827,6 +1827,11 @@ impl CatalogExec<'_> {
                     definition: None,
                 });
             }
+            // `IF EXISTS` doesn't skip what a network rule can't do (recorded).
+            if if_exists && key.kind == "NETWORK RULE" && matches!(action, ObjectAlter::RenameTo(_))
+            {
+                return Err(no_new_name());
+            }
             return self.nothing_to_alter(ty, &key, &action, if_exists);
         };
         if ty.name == "STAGE" {
@@ -1847,6 +1852,18 @@ impl CatalogExec<'_> {
                 // Its own name is taken too, as recorded on Snowflake.
                 if object.key == key {
                     return Err(already_exists(&key.qualified()));
+                }
+                // A network rule keeps its name, and says so once the new one
+                // could be had (recorded 2027-01-01, #1660).
+                if key.kind == "NETWORK RULE" {
+                    if let (Some(d), Some(s)) = (&object.key.database, &object.key.schema) {
+                        self.require_database(d)?;
+                        self.require_schema(d, s)?;
+                    }
+                    return Err(match self.store.object(&object.key)? {
+                        Some(_) => already_exists(&object.key.qualified()),
+                        None => no_new_name(),
+                    });
                 }
                 typed::rename_view_text(&mut object.properties, &object.key.name);
                 crate::tasks::leave_predecessors(&key, &mut object);
@@ -2645,6 +2662,12 @@ fn left_as_it_was(object: &mut CatalogObject) -> bool {
 }
 
 /// `SET SECURE` or `UNSET SECURE`.
+/// What Snowflake says to `ALTER NETWORK RULE ... RENAME TO`.
+fn no_new_name() -> SfError {
+    let detail = "Unsupported feature 'renaming NETWORK_RULE'.";
+    SfError::new("000002", "0A000", detail)
+}
+
 fn set_secure(object: &mut CatalogObject, secure: bool) {
     let words = object.properties.remove("MODIFIERS").unwrap_or_default();
     let mut words: Vec<&str> = words

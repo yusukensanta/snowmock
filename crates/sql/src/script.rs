@@ -3023,8 +3023,12 @@ impl<'a> Reader<'a> {
             |links| links.iter().map(Link::outline).collect(),
         );
         // Snowflake counts the place of a syntax error from the start of the block.
-        // An `ALTER STREAM` is read where it stands there (#1654).
-        let placed = self.is(start, "ALTER") && self.is(start + 1, "STREAM");
+        // The `ALTER` of a stream, a pipe or a secret is read where it stands there
+        // (#1654, #1660).
+        let placed = self.is(start, "ALTER")
+            && ["STREAM", "PIPE", "SECRET"]
+                .iter()
+                .any(|ty| self.is(start + 1, ty));
         let before = if placed {
             let place = statement.place;
             let lines = usize::try_from(place.line.saturating_sub(1)).unwrap_or(0);
