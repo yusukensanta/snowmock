@@ -134,9 +134,15 @@ impl CatalogExec<'_> {
         filter: &ShowFilter,
     ) -> SfResult<Vec<CatalogObject>> {
         let (database, schema) = self.show_location(scope, "SHOW")?;
-        let streams = self
+        let mut streams = self
             .store
             .objects("STREAM", database.as_deref(), schema.as_deref())?;
+        // Unlike for a table or a view, `FROM` takes the name it gives too
+        // (recorded 2027-01-01).
+        let mut filter = filter.clone();
+        if let Some(from) = filter.after.take() {
+            streams.retain(|o| o.key.name >= from);
+        }
         Ok(filter.apply(streams, |o| &o.key.name))
     }
 

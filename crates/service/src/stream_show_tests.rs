@@ -446,3 +446,34 @@ fn a_view_that_reads_a_staged_file() {
         assert_eq!(s.text("a", "stale"), "false");
     });
 }
+
+/// `FROM` starts at the name it gives, and doesn't leave it out as for a
+/// table or a view.
+#[test]
+fn limit_from_includes_the_name() {
+    on_both(|s| {
+        s.run("create table t (id int)");
+        for name in ["a", "b", "b2", r#""c c""#] {
+            s.run(&format!("create stream {name} on table t"));
+        }
+        let names = |sql: &str| {
+            let (_, rows) = s.rows(sql);
+            rows.into_iter().map(|r| r[1].clone()).collect::<Vec<_>>()
+        };
+        let are = |names: &[&str]| names.iter().copied().map(Value::text).collect::<Vec<_>>();
+        assert_eq!(names("show streams limit 1 from 'A'"), are(&["A"]));
+        assert_eq!(names("show streams limit 2 from 'B'"), are(&["B", "B2"]));
+        assert_eq!(
+            names("show terse streams limit 2 from 'B1'"),
+            are(&["B2", "c c"])
+        );
+        assert_eq!(names("show streams limit 5 from 'b'"), are(&["c c"]));
+        assert_eq!(
+            names("show streams starts with 'B' limit 5 from 'A'"),
+            are(&["B", "B2"])
+        );
+        // Tables leave the name out.
+        s.run("create table u (id int)");
+        assert_eq!(names("show tables limit 5 from 'T'"), are(&["U"]));
+    });
+}
