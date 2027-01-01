@@ -16,7 +16,7 @@ use snowmock_core::SfError;
 
 use super::Kind;
 use super::arrays::duplicate_key;
-use super::functions::{json_type, values, values_of_scale};
+use super::functions::{is_text, json_type, values, values_of_scale};
 use super::json::{self, Json};
 use crate::format_funcs::scale_of;
 use crate::sf_type_of;
@@ -54,7 +54,9 @@ impl AggregateUDFImpl for ObjectAgg {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let value = |t: &DataType| json_type(t) || crate::uuid_type::is_uuid(t);
+        // The value is a `VARIANT`, which Snowflake doesn't make of a text
+        // (recorded 2027-01-01, #1300).
+        let value = |t: &DataType| json_type(t) && !is_text(t) || crate::uuid_type::is_uuid(t);
         if arg_types.iter().take(1).all(json_type) && arg_types.iter().skip(1).all(value) {
             return Ok(Kind::Object.data_type());
         }

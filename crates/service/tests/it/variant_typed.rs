@@ -260,6 +260,25 @@ fn values_meet_other_types() {
     for (sql, want) in [
         ("select to_json('2024-02-29'::date)", "001044"),
         ("select object_agg('k', '2024-02-29'::date)", "001044"),
+        // A text is no `VARIANT` (recorded 2027-01-01, #1300).
+        ("select object_agg('k', 's')", "001044"),
+        (
+            "select object_agg('k', coalesce(to_variant(1), 's'))",
+            "001044",
+        ),
+        ("select object_agg('k', getvariable('unset'))", "001044"),
+        (
+            "select object_agg(column1, column2) from values ('a', 'b')",
+            "001044",
+        ),
+        (
+            "select object_agg(column1, column2) over () from values ('a', 'b')",
+            "001044",
+        ),
+        (
+            "select object_agg(column1, column2) from values ('a', 'b') where false",
+            "001044",
+        ),
         (
             "select array_contains('2024-02-29'::date, array_construct('2024-02-29'::date))",
             "001044",
