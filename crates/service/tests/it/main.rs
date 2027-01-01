@@ -51,6 +51,7 @@ mod create_pipe_words;
 mod create_policy_body_words;
 mod create_tag_words;
 mod create_task_words;
+mod create_view_words;
 mod ctas_mixed;
 mod date_compare;
 mod ddl_transaction;

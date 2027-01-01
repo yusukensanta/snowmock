@@ -117,7 +117,7 @@ fn the_text_of_a_view_is_snowflakes() {
         "create view \"y 3\" as select 1 a",
     );
 
-    // A view can be called `if`, and a value that is no string stays.
+    // A view can be called `if`.
     run("create view if comment = 'c' as select 1 a");
     run("alter view if rename to zz");
     check(
@@ -125,9 +125,6 @@ fn the_text_of_a_view_is_snowflakes() {
         "create view ZZ comment = 'c' as select 1 a",
         "create view ZZ as select 1 a",
     );
-    let numbered = "create view num (a) comment = 5 as select 1";
-    run(numbered);
-    check("NUM", numbered, numbered);
 }
 
 /// The comment of `SHOW VIEWS`' `text` is escaped as a Java string, and a
