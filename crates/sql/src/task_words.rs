@@ -49,15 +49,7 @@ const TASK: Kind = Kind {
         "WAREHOUSE",
     ],
     ends: &["AS", "AFTER", "EXECUTE", "WHEN"],
-    reserved: &[
-        "AS",
-        "COMMENT",
-        "COPY",
-        "STARTED",
-        "SUSPENDED",
-        "TAG",
-        "WITH",
-    ],
+    reserved: &["AS", "COMMENT", "STARTED", "SUSPENDED", "TAG", "WITH"],
 };
 
 const ALERT: Kind = Kind {
@@ -143,8 +135,7 @@ fn takes(kind: &Kind, key: &str) -> bool {
 }
 
 /// Fails for what Snowflake's grammar has no place for, then for a property written
-/// twice, then for one that the type doesn't have. `COPY GRANTS`, which Snowflake
-/// refuses, is left as it ran.
+/// twice, then for one that the type doesn't have. Neither takes `COPY GRANTS`.
 ///
 /// # Errors
 /// `001003`; `001424`; `001420`.
@@ -159,10 +150,6 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
         let is = |words: &[&str]| word.as_deref().is_some_and(|w| words.contains(&w));
         if !after_comma && is(kind.ends) {
             break;
-        }
-        if c.eat(&["COPY", "GRANTS"]) {
-            after_comma = false;
-            continue;
         }
         if seen.is_empty() {
             let contact = ty.name == "TASK" && c.eat(&["WITH", "CONTACT"]);
@@ -203,7 +190,9 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
                 }
             }
         } else {
-            if matches!(c.peek(), Some(Token::Word(_))) && !is(kind.reserved) {
+            // `COPY` is named itself only right behind a property.
+            let copy = is(&["COPY"]) && !seen.is_empty() && !after_comma;
+            if matches!(c.peek(), Some(Token::Word(_))) && !is(kind.reserved) && !copy {
                 c.next();
             }
             // The condition of an alert takes a second line.
