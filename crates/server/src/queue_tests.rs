@@ -37,7 +37,7 @@ impl Server {
         // Every request gets the answer of its statement: one that is held for as long
         // as a server holds it is answered as in progress, which is a success, and a
         // busy machine takes that long (#1643). `run` ends a test that hangs.
-        let never = Duration::from_secs(24 * 60 * 60);
+        let never = Duration::from_hours(24);
         let app = crate::router_answering_within(Arc::clone(&service), never);
         Self {
             clock,
