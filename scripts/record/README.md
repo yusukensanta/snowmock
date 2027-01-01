@@ -228,6 +228,8 @@ uv run scripts/record/milestones.py m4 --connection trial    # writes recordings
 | --- | --- | --- | --- |
 | `m4`: standard streams, retention, isolation, locks | 560 | 10 minutes | 0.2 |
 | `m5`: missing privileges, owner's rights, masking, row access, tags, `SHOW GRANTS` | 670 | 12 minutes | 0.3 |
+| `m6`: tasks, warehouse states, dynamic tables, alerts | 280 | 30 minutes | 0.6 |
+| `m7`: table functions, query history, columns of `ACCOUNT_USAGE` | 130 | 4 minutes | 0.1 |
 
 The times are estimates from the same statements run one by one, not from a run
 of the script.
