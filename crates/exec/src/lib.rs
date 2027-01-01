@@ -503,7 +503,8 @@ impl Engine {
     /// stack than those threads have, is planned on a thread made for the statement: the
     /// caller's if it is one, or a new one. The caller must limit how many do that.
     ///
-    /// So no other thread ever plans. The server has many that stay, and the allocator would
+    /// So no other thread ever plans ([`Self::describe_here`] keeps to that).
+    /// The server has many that stay, and the allocator would
     /// keep what a plan took for each of them.
     fn run<P: Send + 'static, T: Send + 'static, F>(
         &self,
@@ -631,6 +632,101 @@ impl Engine {
             columns(df.schema().as_arrow(), &tables)
         };
         self.run(planning, plan, |columns| std::future::ready(Ok(columns)))
+    }
+
+    /// [`Self::describe`] without the engine's threads: planned on a statement thread, this
+    /// one if it is one and has room, else a new one that this one waits for. For a caller
+    /// that holds a lock that the engine's threads take, such as the one for the values of
+    /// sequences: they may all be waiting for it (#1629). The caller must see that few do
+    /// this at once, as that lock does.
+    ///
+    /// `Ok(None)` when `sql` can't be planned.
+    ///
+    /// # Errors
+    /// When it wasn't tried: `000604` for a cancelled statement, or no thread could be
+    /// started.
+    pub fn describe_here(
+        &self,
+        sql: &str,
+        time: impl Into<StatementTime>,
+    ) -> SfResult<Option<Vec<ResultColumn>>> {
+        snowmock_core::cancel::current().check()?;
+        let (storage, time) = (self.storage.clone(), time.into());
+        let sources = self.sources();
+        let runtime = self.runtime()?;
+        // No less than the engine's threads have.
+        let stack = stack_for(sql, &[]).max(stack::WORKER);
+        let planning = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &[], &counter, &time)?;
+            sources.register(&ctx, &time)?;
+            let df = plan(&ctx, sql, &time, &[]).await?;
+            columns(df.schema().as_arrow(), &[])
+        };
+        let planned = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            on_statement_thread(stack, stack, || runtime.block_on(planning))
+        }));
+        // A plan that panics is one that can't be made, as on the engine's threads.
+        Ok(match planned {
+            Ok(planned) => planned?.ok(),
+            Err(panic) if snowmock_core::engine_locks::is_broken_rule(panic.as_ref()) => {
+                std::panic::resume_unwind(panic)
+            }
+            Err(_) => None,
+        })
+    }
+
+    /// [`Self::query`] without the engine's threads, over no tables: planned and
+    /// evaluated on a statement thread with a runtime of its own, so that it needs
+    /// nothing that they could be holding up. For the constant that a caller which
+    /// holds a lock of theirs needs, as [`Self::describe_here`]. A constant takes no
+    /// values of a sequence and calls no block: both would want what the caller holds.
+    /// A statement that is cancelled stops where it next waits.
+    ///
+    /// # Errors
+    /// As [`Self::query`], and when no thread or runtime could be started.
+    pub fn query_here(&self, sql: &str, time: impl Into<StatementTime>) -> SfResult<QueryResult> {
+        let cancel = snowmock_core::cancel::current();
+        cancel.check()?;
+        let (storage, time) = (self.storage.clone(), time.into());
+        let sources = Sources {
+            sequences: None,
+            blocks: None,
+        };
+        let stack = stack_for(sql, &[]).max(stack::WORKER);
+        let query = async move {
+            let counter = Arc::new(ScanCounter::default());
+            let ctx = context(&storage, &[], &counter, &time)?;
+            sources.register(&ctx, &time)?;
+            let plan = Plan::new(&ctx, sql, &time, &[]).await?;
+            let zone = ltz::zone(&time.time_zone).map_err(|e| engine_error(&e))?;
+            let (schema, batches) = plan.collect().await?;
+            result(&schema, &batches, &[], (&time.formats, zone))
+        };
+        let until_cancelled = async move {
+            let mut query = std::pin::pin!(query);
+            loop {
+                match tokio::time::timeout(LOOK, &mut query).await {
+                    Ok(result) => return result,
+                    Err(_) => cancel.check()?,
+                }
+            }
+        };
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            on_statement_thread(stack, stack, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| SfError::internal(format!("engine runtime: {e}")))?
+                    .block_on(until_cancelled)
+            })?
+        }))
+        .map_err(|panic| {
+            if snowmock_core::engine_locks::is_broken_rule(panic.as_ref()) {
+                std::panic::resume_unwind(panic);
+            }
+            panicked(panic.as_ref())
+        })?
     }
 
     /// The types of the arguments of each call of [`snowmock_sql::PROBE`] in `sql`,
@@ -897,6 +993,7 @@ fn wait<T: Send + 'static>(
     begins: &mpsc::Receiver<()>,
     if_long: impl FnOnce(),
 ) -> SfResult<T> {
+    snowmock_core::engine_locks::assert_none_held();
     let cancel = snowmock_core::cancel::current();
     cancel.check()?;
     let (result, evaluated) = mpsc::channel();

@@ -26,6 +26,7 @@ use snowmock_sql::{
 };
 
 use crate::catalog_exec::CatalogExec;
+use crate::streams::On;
 use crate::temporary::Sessions;
 
 fn key(name: &SequenceName) -> ObjectKey {
@@ -474,12 +475,13 @@ impl CatalogExec<'_> {
             };
             asked.default = Some(answered);
         }
-        let value = self.value_as(table, &asked, EngineExpr::sql)?;
+        // A call inside another's argument is still there, and is answered here.
+        let value = self.value_as(table, &asked, EngineExpr::sql, On::ThisThread)?;
         let sql = format!("SELECT {value}");
-        let described = self
-            .engine
-            .describe(&sql, Vec::new(), self.statement_time());
-        if described.is_ok_and(|columns| {
+        // The caller holds the lock of sequence values, which the engine's
+        // threads can all be waiting for.
+        let described = self.engine.describe_here(&sql, self.statement_time())?;
+        if described.is_some_and(|columns| {
             columns
                 .first()
                 .is_some_and(|c| refuses_type(column.ty, c.ty))
@@ -555,7 +557,7 @@ impl CatalogExec<'_> {
         if column.default.as_deref().is_some_and(is_large) {
             self.take_turn()?;
         }
-        let value = self.value_as(table, column, EngineExpr::sql)?;
+        let value = self.value_as(table, column, EngineExpr::sql, On::Engine)?;
         let semi = matches!(column.ty, SfType::Variant | SfType::Object | SfType::Array);
         let Some(default) = column.default.as_deref().filter(|_| semi) else {
             return Ok(value);
@@ -572,9 +574,10 @@ impl CatalogExec<'_> {
         table: &Table,
         column: &ColumnDef,
         form: fn(EngineExpr) -> T,
+        on: On,
     ) -> SfResult<T> {
         match &column.default {
-            Some(default) => self.default_as(table, &column.name, default, form),
+            Some(default) => self.default_as(table, &column.name, default, form, on),
             None if column.identity.is_some() => Ok(form(self.identity_expr(table, &column.name)?)),
             None => Ok(form(EngineExpr::null())),
         }
@@ -612,7 +615,7 @@ impl CatalogExec<'_> {
                     column.name
                 )));
             }
-            let value = self.value_as(table, column, |value| value)?;
+            let value = self.value_as(table, column, |value| value, On::Engine)?;
             known.borrow_mut().insert(place, value.clone());
             Ok(value)
         })
@@ -633,6 +636,7 @@ impl CatalogExec<'_> {
         column: &str,
         default: &str,
         form: fn(EngineExpr) -> T,
+        on: On,
     ) -> SfResult<T> {
         let gone = || {
             SfError::new(
@@ -679,7 +683,7 @@ impl CatalogExec<'_> {
         // So is the schema of a stream's name (recorded 2026-12-31).
         let checked = if default.to_ascii_uppercase().contains("STREAM_HAS_DATA") {
             let asked = on_stack(stack, || snowmock_sql::default_stream_checks(default))??;
-            let answers = self.answer_stream_checks(asked)?;
+            let answers = self.answer_stream_checks(asked, on)?;
             Some(on_stack(stack, || {
                 snowmock_sql::default_with_stream_checks(default, &answers)
             })??)

@@ -11,6 +11,7 @@
 pub mod cancel;
 pub mod civil;
 pub mod clock;
+pub mod engine_locks;
 pub mod error;
 pub mod ident;
 pub mod stack;

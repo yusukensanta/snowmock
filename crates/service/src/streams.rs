@@ -199,6 +199,16 @@ fn is_plain_name(name: &str) -> bool {
     plain && !quoted
 }
 
+/// Where an argument that isn't written as a name is evaluated.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum On {
+    /// The engine's threads, as a query.
+    Engine,
+    /// For a caller that holds the lock of sequence values, which those threads
+    /// can all be waiting for (#1629).
+    ThisThread,
+}
+
 impl CatalogExec<'_> {
     /// `query` with each `SYSTEM$STREAM_HAS_DATA` answered; `None` when it has
     /// none. It only asks, so a statement that writes can call it too, and
@@ -217,13 +227,14 @@ impl CatalogExec<'_> {
         if asked.is_empty() {
             return Ok(None);
         }
-        let answers = self.answer_stream_checks(asked)?;
+        let answers = self.answer_stream_checks(asked, On::Engine)?;
         on_stack(depth, || query.with_stream_checks(&answers)).map(Some)
     }
 
     pub(crate) fn answer_stream_checks(
         &self,
         asked: Vec<StreamCheck>,
+        on: On,
     ) -> SfResult<Vec<(StreamCheck, bool)>> {
         let mut answers = Vec::with_capacity(asked.len());
         for check in asked {
@@ -233,10 +244,16 @@ impl CatalogExec<'_> {
                     let found = if sql == "NULL" { "null" } else { sql };
                     let not_constant = || stream_name_not_constant(found);
                     let time = self.statement_time();
-                    let result = self
-                        .engine
-                        .query(&format!("SELECT {sql}"), Vec::new(), time)
-                        .map_err(|_| not_constant())?;
+                    let select = format!("SELECT {sql}");
+                    let result = match on {
+                        On::Engine => self.engine.query(&select, Vec::new(), time),
+                        On::ThisThread => self.engine.query_here(&select, time),
+                    }
+                    // A cancelled statement says so, whatever it was at.
+                    .map_err(|_| {
+                        let cancelled = snowmock_core::cancel::current().check().err();
+                        cancelled.unwrap_or_else(not_constant)
+                    })?;
                     match result.rows.first().and_then(|row| row.first()) {
                         Some(Value::Text(name)) => name.clone(),
                         // Only the shape of the result is asked for.

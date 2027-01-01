@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use snowmock_core::{SfResult, Timestamp, cancel};
+use snowmock_core::{SfResult, Timestamp, cancel, engine_locks};
 
 /// A table: the service it is in, and the time it was made, which it keeps
 /// when it is renamed.
@@ -32,6 +32,7 @@ impl TableWrites {
     /// # Errors
     /// `000604` when the statement is cancelled while it waits.
     pub(crate) fn hold<T>(service: &T, created_on: Timestamp) -> SfResult<(Self, bool)> {
+        engine_locks::assert_none_held();
         let key = (std::ptr::from_ref(service).addr(), created_on);
         let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
         let mut waited = false;

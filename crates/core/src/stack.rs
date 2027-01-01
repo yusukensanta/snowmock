@@ -88,8 +88,11 @@ pub fn on_own_stack<T: Send>(size: usize, job: impl FnOnce() -> T + Send) -> SfR
     let job = Mutex::new(Some(job));
     // The new thread runs the same statement, so it can be cancelled like this one.
     let cancel = crate::cancel::current();
+    // This one waits for it, so a wait there is one under this one's locks.
+    let held = crate::engine_locks::held();
     let run = || {
         let _current = cancel.enter();
+        crate::engine_locks::carry(held);
         SIZE.set(size);
         OWN.set(true);
         let job = job.lock().ok().and_then(|mut job| job.take());

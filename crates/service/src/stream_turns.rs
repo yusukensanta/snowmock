@@ -15,7 +15,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use snowmock_catalog::StreamId;
-use snowmock_core::{SfResult, Timestamp, cancel};
+use snowmock_core::{SfResult, Timestamp, cancel, engine_locks};
 
 /// A stream: the service it is in, and when it was made, which it keeps when it is
 /// renamed. Two that were made at once take turns with each other too.
@@ -71,6 +71,7 @@ impl StreamTurn {
     /// # Errors
     /// `000604` when the statement is cancelled while it waits.
     pub(crate) fn wait_for(keys: BTreeSet<Key>) -> SfResult<Vec<Self>> {
+        engine_locks::assert_none_held();
         let mut turns = Vec::with_capacity(keys.len());
         for key in keys {
             let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
