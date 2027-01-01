@@ -16,11 +16,13 @@
 
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
+use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+use datafusion::logical_expr::{Expr, lit};
 
-use crate::mixed_bytes::{invalid_arguments, type_names};
+use crate::instants::Stamp;
+use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::typing::TypeOf as _;
 use crate::{uuid_type, variant};
 
@@ -31,9 +33,11 @@ enum Kind {
     Number,
     /// Everything but `BINARY`, `ARRAY` and `OBJECT`.
     Text,
+    /// What a [`Text`] takes, and `BINARY`.
+    Bytes,
 }
 
-use Kind::{Number, Text};
+use Kind::{Bytes, Number, Text};
 
 /// The parameters of the function with this name in the engine, and how many of
 /// them it needs.
@@ -45,6 +49,17 @@ fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
         "date_from_parts" | "datefromparts" => (3, &[Number, Number, Number]),
         "time_from_parts" | "timefromparts" => (3, &[Number, Number, Number, Number]),
         "repeat" => (2, &[Text, Number]),
+        "left" | "right" => (2, &[Bytes, Number]),
+        "substr" => (2, &[Bytes, Number, Number]),
+        "lpad" | "rpad" => (2, &[Bytes, Number, Bytes]),
+        "position" => (2, &[Bytes, Bytes, Number]),
+        "replace" | "regexp_like" => (2, &[Text, Text, Text]),
+        "translate" => (3, &[Text, Text, Text]),
+        "split_part" => (3, &[Text, Text, Number]),
+        "regexp_count" => (2, &[Text, Text, Number, Text]),
+        "regexp_replace" => (2, &[Text, Text, Text, Number, Number, Text]),
+        "regexp_substr" => (2, &[Text, Text, Number, Number, Text, Number]),
+        "regexp_instr" => (2, &[Text, Text, Number, Number, Number, Text, Number]),
         _ => return None,
     })
 }
@@ -62,6 +77,7 @@ impl Kind {
             return false;
         }
         match self {
+            Self::Bytes => true,
             Self::Text => !matches!(
                 ty,
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView
@@ -91,7 +107,15 @@ fn refused(name: &str, args: &[Expr], schema: &DFSchema) -> Result<DataFusionErr
             invalid_arguments("*", &format!("{count}, NUMBER(18,0)"))
         });
     }
-    let name = name.trim_start_matches("snowmock_").to_ascii_uppercase();
+    if let ("left", [text, count]) = (name, args) {
+        let (text, count) = (type_name(text, schema)?, type_name(count, schema)?);
+        let types = format!("{text}, NUMBER(1,0), {count}");
+        return Ok(invalid_arguments("SUBSTR", &types));
+    }
+    let name = match name {
+        "right" => "RIGHT2".to_string(),
+        name => name.trim_start_matches("snowmock_").to_ascii_uppercase(),
+    };
     Ok(invalid_arguments(&name, &types(args)?))
 }
 
@@ -112,6 +136,79 @@ fn check(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
+/// `CONCAT` and `CONCAT_WS` take any number of texts. The second is made of the
+/// first with the separator between the values, so one value has none.
+fn concat(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
+    let joined: Vec<&Expr> = match (name, args) {
+        ("concat_ws", [separator, first, rest @ ..]) => std::iter::once(first)
+            .chain(rest.iter().flat_map(|value| [separator, value]))
+            .collect(),
+        ("concat_ws", _) => return Ok(()),
+        _ => args.iter().collect(),
+    };
+    let wrong = |arg: &&Expr| arg.type_of(schema).is_ok_and(|ty| !Bytes.takes(&ty));
+    if joined.iter().any(wrong) {
+        let types = type_names(joined, schema)?;
+        return Err(invalid_arguments("CONCAT", &types));
+    }
+    Ok(())
+}
+
+/// `ADD_MONTHS(value, months)` takes a date, a timestamp, a text or a `VARIANT`
+/// and a number. Where one of them is NULL it is NULL, whatever the other is.
+fn add_months(args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
+    let [value, months] = args else {
+        return Ok(None);
+    };
+    let (Ok(value_type), Ok(months_type)) = (value.type_of(schema), months.type_of(schema)) else {
+        return Ok(None);
+    };
+    let is_date = value_type.is_temporal() || Stamp::of(&value_type).is_some();
+    let takes_value = is_date
+        || Text.takes(&value_type) && !value_type.is_numeric() && value_type != DataType::Boolean;
+    let takes_months = Number.takes(&months_type);
+    let has_null =
+        value_type == DataType::Null && !takes_months || months_type == DataType::Null && !is_date;
+    if has_null {
+        return Ok(Some(lit(ScalarValue::Utf8(None))));
+    }
+    if takes_value && takes_months {
+        return Ok(None);
+    }
+    let function = match value_type {
+        DataType::Date32 => "DATE_ADDMONTHSEOMTODATE",
+        _ => "DATE_ADDMONTHSEOMTOTIMESTAMP",
+    };
+    let types = type_names([months, value], schema)?;
+    Err(invalid_arguments(function, &types))
+}
+
+/// `TRUNC` of a number has places, a number too. Behind a date or a text its
+/// second argument is a part of a date, which [`crate::date_trunc`] reads: with a
+/// text there, the function has an error of its own.
+fn trunc(args: &[Expr], schema: &DFSchema) -> Result<()> {
+    let types: Vec<DataType> = args
+        .iter()
+        .map(|a| a.type_of(schema))
+        .collect::<Result<_>>()?;
+    let refused = match types.as_slice() {
+        [value] => !Number.takes(value),
+        [value, part] if *value == DataType::Null || *part == DataType::Null => false,
+        [value, part]
+            if !Text.takes(value) || *value == DataType::Boolean || uuid_type::is_uuid(value) =>
+        {
+            !part.is_string()
+        }
+        [value, places] if value.is_numeric() => !Number.takes(places),
+        [_, part] => !Bytes.takes(part),
+        _ => false,
+    };
+    if refused {
+        return Err(invalid_arguments("TRUNC", &type_names(args, schema)?));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct Planner;
 
@@ -121,7 +218,16 @@ impl ExprPlanner for Planner {
         expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        check(expr.func.name(), &expr.args, schema)?;
+        match expr.func.name() {
+            name @ ("concat" | "concat_ws") => concat(name, &expr.args, schema)?,
+            "trunc" => trunc(&expr.args, schema)?,
+            "add_months" => {
+                if let Some(null) = add_months(&expr.args, schema)? {
+                    return Ok(PlannerResult::Planned(null));
+                }
+            }
+            name => check(name, &expr.args, schema)?,
+        }
         Ok(PlannerResult::Original(expr))
     }
 }
