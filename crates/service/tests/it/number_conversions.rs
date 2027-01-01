@@ -103,10 +103,10 @@ fn a_try_cast_of_a_float_guards_as_any_condition_that_cannot_fail() {
         svc.execute(&token, sql).map_err(|e| e.error).unwrap();
     }
     for condition in [
-        "1 / x > 0 and try_cast(f as number(10,2)) > 0",
-        "ln(x) >= 0 and try_cast(f as number(10,2)) is not null",
-        "s::float > 0 and try_cast(f as number(10,2)) > 0",
-        "f::number(10,2) > 0 and try_cast(f as number(10,2)) is not null",
+        "1 / x > 0 and try_cast(f::varchar as number(10,2)) > 0",
+        "ln(x) >= 0 and try_cast(f::varchar as number(10,2)) is not null",
+        "s::float > 0 and try_cast(f::varchar as number(10,2)) > 0",
+        "f::number(10,2) > 0 and try_cast(f::varchar as number(10,2)) is not null",
     ] {
         let sql = format!("select id::varchar from d.public.g where {condition}");
         assert_eq!(texts(&svc, &token, &sql), ["1"], "{condition}");

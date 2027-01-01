@@ -169,6 +169,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - The text a `TIMESTAMP_LTZ` writes, with ` Z` for UTC, reads back as a `DATE` and as each timestamp type, and not as a `TIME` (`100108`).
   - A `TIMESTAMP_LTZ` inserted into a `TIME` column keeps the session's wall clock.
   - `INSERT` converts to the column's type the same way, so `CURRENT_TIMESTAMP` in a `TIMESTAMP_NTZ` column keeps the session's wall clock. What is stored stays: a `TIMESTAMP_LTZ` is an instant that a later `TIMEZONE` reads differently, and a zoneless value never changes.
+  - `TRY_CAST` converts a string (or an untyped NULL). Another value stays in its type, or the statement fails when it is compiled (recorded 2027-01-01, #1716; `try_casts.rs`): a `NUMBER` keeps its precision and scale, a `BINARY` takes no shorter length, a `FLOAT`, `BOOLEAN` or `DATE` is taken to its own type, and a `VARIANT`, `OBJECT` or `ARRAY` to `VARIANT` or its own type. Anything else is `001065` where `CAST` would take it and `001007` where it wouldn't.
   - `TRY_CAST` of a `DATE`, a `TIME` or a timestamp fails when the statement is compiled, except a `DATE` to `DATE` (recorded 2026-12-30, #303; `tests/recorded/try_cast_temporal.txt`). It is `001065` for a target that `CAST` takes, and `001007` for one that it doesn't. A `NULL` without a type and a string still run.
 - A conversion in a condition reads only the rows that the conditions before it keep (recorded 2026-12-23, #318, on 12 to 3,000,000 rows). The conditions of a CTE, derived table or view and of the query around it become one filter, the inner ones first, so `WITH c AS (SELECT id, s::DATE dd FROM y WHERE k = 'd') SELECT id FROM c WHERE dd >= '2024-05-01'` runs over text that `k = 'd'` excludes.
   - The guard can be a comparison, `IN`, `OR`, `IS NOT NULL`, arithmetic, `COALESCE`, `IFF` or `CASE`, a condition on a join's other table, or the other side of an `OR` (`k = 'x' OR s::DATE >= …`).
@@ -290,7 +291,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - Of two values of one instant, `DISTINCT` in `ARRAY_AGG` and `LISTAGG`, `GREATEST`, `LEAST`, `MODE`, `MAX_BY` and `MIN_BY` can give the other one than Snowflake, which shows in the offset.
   - The offset is kept in whole minutes, so before the zone had standard time (1883 in Los Angeles) a wall clock is read seconds off and doesn't equal the same `TIMESTAMP_LTZ`, where Snowflake's does.
 - Around `TIMESTAMP_LTZ` (#294):
-  - `CREATE VIEW` keeps a `TRY_CAST` of a date, time or timestamp that Snowflake refuses, as it does other casts it refuses; reading the view fails. To `OBJECT`, `ARRAY` or `VARIANT` such a `TRY_CAST` fails with `SNOWMOCK-0001`. The `001065` message can give a time or timestamp scale 9 where Snowflake gives the declared one.
+  - `CREATE VIEW` keeps a `TRY_CAST` of a date, time or timestamp that Snowflake refuses, as it does other casts it refuses; reading the view fails. The `001065` message can give a time or timestamp scale 9 where Snowflake gives the declared one.
   - The error for a `FLOAT` or a `TRY_CAST` of a number names the value or type in the engine's words (`CAST(…)`), where Snowflake shows its own expression.
   - Seconds more than about 246,000 years from 1970 fail with `SNOWMOCK-0001`, such as a column of epoch milliseconds. Snowflake takes the number as seconds whatever its size (`9223372037` is `2262-04-11 23:47:17`; `1700000000000` is a year the driver can't read; `99999999999999999999` fails with `100035`; recorded 2026-12-23).
   - `COALESCE` of a `DATE`, a `TIMESTAMP_LTZ` or another such value and a string fails (`SNOWMOCK-0001`, or `000013` for a `TIMESTAMP_LTZ` column); `NVL` works.
@@ -359,7 +360,6 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a precision of 0 is `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
 - A filter on a `FLOAT` column cast to `NUMBER` reads every micro-partition: the statistics would be rounded as the engine rounds, which isn't Snowflake's way.
 - `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`.
-- `TRY_CAST` of a number to another numeric type works, where Snowflake fails with `001065` (`TRY_TO_NUMBER` fails as there).
 
 ## Try it
 

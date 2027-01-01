@@ -1,8 +1,8 @@
 aggregates 378
 binary 978
-casts 334
+casts 122
 dates 35
-ddl 894
+ddl 824
 formats 144
 mixed 241
 more 188
