@@ -1054,8 +1054,8 @@ fn panicked(panic: &(dyn Any + Send)) -> SfError {
     SfError::internal("engine job panicked")
 }
 
-/// Whether an array of the engine got more bytes than its offsets can count: Arrow says so
-/// with an error of its own, or panics in a task of the engine. The names in a statement can
+/// Whether an array of the engine got more bytes than its offsets can count, as an error of
+/// Arrow says (for a panic in a task see [`panicked_task`]). The names in a statement can
 /// have the same words, so the text of the error doesn't tell.
 fn is_offset_overflow(e: &DataFusionError) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
@@ -1066,15 +1066,22 @@ fn is_offset_overflow(e: &DataFusionError) -> bool {
         ) {
             return true;
         }
-        let task = error
-            .downcast_ref::<JoinError>()
-            .or_else(|| error.downcast_ref::<Arc<JoinError>>().map(Arc::as_ref));
-        if let Some(task) = task {
-            return task.is_panic() && task.to_string().contains(OFFSET_OVERFLOW);
-        }
         cause = error.source();
     }
     false
+}
+
+/// The task of the engine whose panic `e` is.
+fn panicked_task(e: &DataFusionError) -> Option<&JoinError> {
+    let first: &(dyn std::error::Error + 'static) = e;
+    std::iter::successors(Some(first), |error| error.source())
+        .find_map(|error| {
+            // The task's error is itself or shared.
+            error
+                .downcast_ref::<JoinError>()
+                .or_else(|| error.downcast_ref::<Arc<JoinError>>().map(Arc::as_ref))
+        })
+        .filter(|task| task.is_panic())
 }
 
 /// The Arrow type a column is stored as.
@@ -1948,6 +1955,15 @@ fn engine_error(e: &DataFusionError) -> SfError {
         let mut sf = sf.clone();
         sf.message = snowmock_sql::without_hidden(&sf.message);
         return sf;
+    }
+    // Before the text is read: that of a panic can hold values, and can have the words of
+    // any other error (#1673). The client gets what `panicked` says of it.
+    if let Some(task) = panicked_task(e) {
+        tracing::error!("a task of the engine panicked: {task}");
+        if task.to_string().contains(OFFSET_OVERFLOW) {
+            return byte_funcs::more_than_2_gb("values");
+        }
+        return SfError::internal("engine job panicked");
     }
     let text = snowmock_sql::without_hidden(&e.to_string());
     if let Some(sf) = cast::error(&text) {
@@ -3563,6 +3579,35 @@ mod tests {
         );
         // Unmapped columns are NULL, so leaving out a NOT NULL column fails.
         assert_eq!(code("VALUES ('a')", vec![2]), "100072");
+    }
+
+    /// A panic's message can hold values, and no client is to see them (#1673).
+    #[test]
+    fn a_panic_of_a_task_is_not_told() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let panic = |message: &'static str| {
+            let task = runtime.spawn(async move { panic!("{message}") });
+            runtime.block_on(task).unwrap_err()
+        };
+        // One that has the words of a failed cast would be read as one.
+        for message in [
+            "primitive array",
+            "Cannot cast string 'secret' to value of Int64 type",
+        ] {
+            let shared = DataFusionError::External(Box::new(Arc::new(panic(message))));
+            let boxed = DataFusionError::ExecutionJoin(Box::new(panic(message)));
+            for error in [shared.context("Join Error"), boxed] {
+                let sf = engine_error(&error);
+                assert_eq!(sf.code, "SNOWMOCK-0500", "{error}");
+                assert_eq!(sf.message, "internal snowmock error: engine job panicked");
+            }
+        }
+        let overflow =
+            DataFusionError::ExecutionJoin(Box::new(panic("byte array offset overflow")));
+        assert_eq!(
+            engine_error(&overflow),
+            byte_funcs::more_than_2_gb("values")
+        );
     }
 
     #[test]
