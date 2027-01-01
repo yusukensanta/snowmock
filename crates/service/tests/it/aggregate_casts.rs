@@ -91,10 +91,28 @@ fn a_median_of_integers_is_a_number() {
     let (svc, token) = session();
     for (sql, expected) in [
         ("select median(i::int) from t", "1500e-3 NUMBER(38,3)"),
-        // Snowflake has (21,3), as its `LENGTH` is a `NUMBER(18,0)`.
-        ("select median(length(s)) from t", "2500e-3 NUMBER(38,3)"),
+        // Recorded on Snowflake: its `LENGTH` is a `NUMBER(18,0)`.
+        ("select median(length(s)) from t", "2500e-3 NUMBER(21,3)"),
     ] {
         let got = answer(&svc, &token, sql);
         assert!(got[0].ends_with(expected), "{sql}: {got:?}");
+    }
+}
+
+#[test]
+fn a_count_has_its_digits_where_the_type_counts() {
+    let (svc, token) = session();
+    // Snowflake refuses this with `001090` too (recorded 2026-12-31).
+    let sql = "select * from (select length(s) n, ascii(s) m from t) unpivot (v for k in (n, m))";
+    let found = svc.execute(&token, sql).map_err(|e| e.error.code.clone());
+    assert_eq!(found.err().as_deref(), Some("001090"), "{sql}");
+    // It refuses a number as the condition of a `CASE` (`001038`), but runs one
+    // on a later clause of a `MERGE`; both ran here before the count had digits.
+    for sql in [
+        "select case when length(s) then 1 end from t",
+        "merge into t using (select 'x' k) u on false when not matched and length(u.k) then insert (s) values (u.k)",
+    ] {
+        let found = svc.execute(&token, sql).map_err(|e| e.error.code.clone());
+        assert_eq!(found.err(), None, "{sql}");
     }
 }

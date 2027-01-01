@@ -1,7 +1,7 @@
 //! The precision of what counts and places: Snowflake types the ranking
-//! functions and `LENGTH` as `NUMBER(18,0)`, `CHARINDEX` as
-//! `NUMBER(9,0)` and `ASCII` as `NUMBER(4,0)` (recorded 2026-12-26, #724),
-//! where the engine's integers are `NUMBER(38,0)`.
+//! functions as `NUMBER(18,0)` (recorded 2026-12-26, #724), where the engine's
+//! integers are `NUMBER(38,0)`. `LENGTH` and its like have their type from
+//! planning on ([`crate::counted_calls`]).
 //!
 //! Only the type that is reported changes, and with it that of a column that a
 //! `CREATE TABLE … AS` makes: the result columns that are such a call, also
@@ -113,13 +113,6 @@ pub(crate) fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
     match expr {
         Expr::Alias(alias) => of(&alias.expr, input),
         Expr::Column(column) => of_column(input, input.schema().maybe_index_of_column(column)?),
-        Expr::ScalarFunction(f) => match f.func.name() {
-            "character_length" | "octet_length" | "regexp_count" => Some(18),
-            "bit_length" => Some(19),
-            "strpos" | "position" => Some(9),
-            "ascii" => Some(4),
-            _ => None,
-        },
         Expr::AggregateFunction(f) => match f.func.name() {
             "min" | "max" => of(f.params.args.first()?, input),
             name => counted(name),

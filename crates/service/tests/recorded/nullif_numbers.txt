@@ -66,8 +66,8 @@ E NUMBER(38,0) null
 F NUMBER(1,0) null
 snowmock: A NUMBER(5,0) null
 B NUMBER(7,0) null
-C NUMBER(38,0) null
-D NUMBER(38,1) null
+C NUMBER(18,0) null
+D NUMBER(19,1) null
 E NUMBER(38,0) null
 F NUMBER(38,0) null
 

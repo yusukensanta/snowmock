@@ -475,7 +475,7 @@ pub(crate) fn byte_lengths(plan: LogicalPlan) -> Result<LogicalPlan> {
                         && let [value] = f.args.as_slice()
                         && value.type_of(&schema).is_ok_and(|t| t.is_bytes()) =>
                 {
-                    f.func = datafusion::functions::string::octet_length();
+                    f.func = crate::counted_calls::octet_length();
                     Ok(Transformed::yes(Expr::ScalarFunction(f)))
                 }
                 e => Ok(Transformed::no(e)),

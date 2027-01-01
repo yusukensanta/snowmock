@@ -56,6 +56,7 @@ mod convert_timezone;
 mod correlated;
 mod count;
 mod count_tuples;
+mod counted_calls;
 mod date_add;
 mod date_compare;
 mod date_part;
@@ -1303,6 +1304,8 @@ fn register_aliased(ctx: &SessionContext) -> SfResult<()> {
     ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
     let length = ctx.udf("character_length").map_err(|e| engine_error(&e))?;
     ctx.register_udf(length.as_ref().clone().with_aliases(["len"]));
+    // Also under the names just given.
+    counted_calls::wrap_all(ctx);
     Ok(())
 }
 

@@ -12,7 +12,7 @@ use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, JoinConstraint, NullEquality, ScalarValue};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::{Between, Cast, InSubquery, SetComparison};
+use datafusion::logical_expr::expr::{Between, Case, Cast, InSubquery, SetComparison};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery, binary_expr, lit,
@@ -142,6 +142,23 @@ fn between(between: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
     }))
 }
 
+/// Reads each condition of a searched `CASE` that is a whole `NUMBER`, such as
+/// a `LENGTH`, and whether there was one. The engine casts none to a
+/// `BOOLEAN`, and reads its own integers so by itself. Snowflake refuses the
+/// `CASE` (`001038`), but runs such a condition on a later clause of a
+/// `MERGE`, which is a `CASE` here (recorded 2026-12-31).
+fn conditions(case: &mut Case, schema: &DFSchema) -> bool {
+    let mut changed = false;
+    for (condition, _) in &mut case.when_then_expr {
+        // A comparison of types that a later step reads has no type yet.
+        if let Ok(ty @ DataType::Decimal128(_, 0)) = condition.type_of(schema) {
+            read(condition, &ty);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// `expr` itself with its comparisons read so.
 fn expression(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let changed = match &mut expr {
@@ -158,7 +175,7 @@ fn expression(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                 let whens = c.when_then_expr.iter_mut().map(|(when, _)| when.as_mut());
                 list(std::iter::once(value.as_mut()).chain(whens), schema)?
             }
-            None => false,
+            None => conditions(c, schema),
         },
         Expr::InSubquery(InSubquery {
             expr, subquery: q, ..

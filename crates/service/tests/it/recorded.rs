@@ -377,6 +377,7 @@ recorded! {
     syntax_refused
     system_typeof
     timestamp_tz_casts
+    count_arithmetic
     ntile_counts
     greatest_digits
     nullif_numbers
