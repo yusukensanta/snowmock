@@ -170,10 +170,7 @@ fn to_json_and_casts_to_variant() {
             Some("7".into()),
         ]
     );
-    assert_eq!(
-        code(&svc, &t, "select try_cast('1' as variant)"),
-        "SNOWMOCK-0001"
-    );
+    assert_eq!(code(&svc, &t, "select try_cast('1' as variant)"), "001065");
     assert_eq!(code(&svc, &t, "select to_json('x')"), "001044");
 }
 

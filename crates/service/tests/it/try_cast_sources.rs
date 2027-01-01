@@ -70,6 +70,19 @@ fn a_value_that_is_no_text_stays_in_its_type() {
     }
 }
 
+/// A `FLOAT` in a row of `VALUES` is rounded by a `TRY_CAST` that nobody wrote.
+#[test]
+fn a_float_is_still_stored_in_a_number() {
+    let (svc, token) = session();
+    for sql in [
+        "insert into t (n) values (1.5::float)",
+        "insert into t (n) values (1.5::float), ('2')",
+        "insert into t (i) values (pi()), (2)",
+    ] {
+        svc.execute(&token, sql).map_err(|e| e.error).unwrap();
+    }
+}
+
 #[test]
 fn a_semi_structured_target() {
     let (svc, token) = session();

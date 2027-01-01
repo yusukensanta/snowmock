@@ -28,7 +28,7 @@ use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::expr::{Case, Cast, TryCast};
+use datafusion::logical_expr::expr::{Case, Cast};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable as _, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDF, ScalarUDFImpl, Signature, Values, Volatility, lit,
@@ -970,7 +970,7 @@ fn as_text(
 /// The `FLOAT` `own` as a number of the type `ty`; as it is where it doesn't fit,
 /// which the column then fails on.
 fn rounded(own: Expr, ty: &DataType) -> Expr {
-    let number = Expr::TryCast(TryCast::new(Box::new(own.clone()), ty.clone()));
+    let number = crate::try_casts::own(own.clone(), ty.clone());
     let text = |value| Box::new(Expr::Cast(Cast::new(Box::new(value), DataType::Utf8)));
     let fits = Box::new(number.clone().is_not_null());
     Expr::Case(Case::new(None, vec![(fits, text(number))], Some(text(own))))

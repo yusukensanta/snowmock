@@ -13,14 +13,17 @@
 //! are looked over in the plan ([`check`]), as are the `TRY_TO_…` functions that
 //! are a `TRY_CAST` there.
 
-use arrow::datatypes::DataType;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable as _, LogicalPlan, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    ScalarUDFImpl, Signature, TryCast, Volatility,
 };
 use snowmock_core::{SfError, SfType};
 
@@ -133,6 +136,16 @@ fn refusal(code: &str, message: &str) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::new(code, "22023", message)))
 }
 
+/// Marks a `TRY_CAST` that snowmock adds for itself, which nobody wrote.
+const OWN: &str = "snowmock.own_try_cast";
+
+/// A `TRY_CAST` of `value` to `to` that the rule doesn't look at.
+pub(crate) fn own(value: Expr, to: DataType) -> Expr {
+    let marks = HashMap::from([(OWN.to_string(), String::new())]);
+    let field = Field::new("", to, true).with_metadata(marks);
+    Expr::TryCast(TryCast::new_from_field(Box::new(value), Arc::new(field)))
+}
+
 /// The value and the target of the `TRY_CAST` that `e` is, however the rewrite
 /// and the planner made it.
 fn tried(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
@@ -143,6 +156,7 @@ fn tried(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
     };
     let is = |arg: Option<&Expr>| arg == Some(&datafusion::logical_expr::lit(true));
     let f = match e {
+        Expr::TryCast(c) if c.field.metadata().contains_key(OWN) => return Ok(None),
         Expr::TryCast(c) => return Ok(Some((&c.expr, target(c.field.data_type())?))),
         Expr::ScalarFunction(f) => f,
         _ => return Ok(None),
@@ -264,6 +278,21 @@ fn stays(value: &Expr, source: Source, to: &SfType, schema: &DFSchema) -> Result
     })
 }
 
+/// A number read as a timestamp keeps its scale, which the message gives: `to` with
+/// that of the number type `from`, if it is a timestamp.
+fn scaled_as(to: SfType, from: &DataType) -> SfType {
+    let scale = match from {
+        DataType::Decimal128(_, s) => u8::try_from(*s).unwrap_or(0).min(9),
+        _ => 0,
+    };
+    match to {
+        SfType::TimestampNtz { .. } => SfType::TimestampNtz { scale },
+        SfType::TimestampLtz { .. } => SfType::TimestampLtz { scale },
+        SfType::TimestampTz { .. } => SfType::TimestampTz { scale },
+        other => other,
+    }
+}
+
 /// Fails for a `TRY_CAST` of `value` to `to` that Snowflake doesn't take.
 fn refuse(value: &Expr, to: &SfType, schema: &DFSchema) -> Result<()> {
     let ty = value.type_of(schema)?;
@@ -274,6 +303,10 @@ fn refuse(value: &Expr, to: &SfType, schema: &DFSchema) -> Result<()> {
         return Ok(());
     }
     if source.casts_to(to) {
+        let to = match source {
+            Source::Number => scaled_as(*to, &ty),
+            _ => *to,
+        };
         return Err(no_try_cast(
             &iff::type_name(value, schema)?,
             &to.to_string(),

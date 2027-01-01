@@ -4921,13 +4921,19 @@ mod tests {
     #[test]
     fn a_number_has_no_try_cast_to_a_timestamp() {
         let engine = Engine::new(PartitionStore::in_memory());
-        for x in ["cast(5 as decimal(5,0))", "5", "cast(5 as double)"] {
+        // A `FLOAT` has no cast to a timestamp under `TRY_CAST` at all (recorded
+        // 2027-01-01, #1716).
+        for (x, code) in [
+            ("cast(5 as decimal(5,0))", "001065"),
+            ("5", "001065"),
+            ("cast(5 as double)", "001007"),
+        ] {
             for cast in [
                 format!("try_cast({x} as timestamp)"),
                 format!("snowmock_timestamp_scale(snowmock_try_to_ltz({x}), 9, true)"),
             ] {
                 let error = engine.query(&format!("select {cast}"), vec![], T0);
-                assert_eq!(error.unwrap_err().code, "001065", "{cast}");
+                assert_eq!(error.unwrap_err().code, code, "{cast}");
             }
         }
     }
