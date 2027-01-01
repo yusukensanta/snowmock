@@ -655,7 +655,9 @@ syntax error: UNDROP is not a valid statement for STREAM
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 6 unexpected 'stream'.
 syntax error line 1 at position 13 unexpected 'REC_DB'.
-snowmock: [{"status":"Statement executed successfully."}]
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 6 unexpected 'stream'.
+syntax error line 1 at position 13 unexpected 'SNOWMOCK_CLAUDE_DB'.
 
 > create or replace table ~t6 (id int, v varchar)
 ok
