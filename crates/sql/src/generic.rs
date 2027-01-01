@@ -558,7 +558,12 @@ fn routine_details(mut c: Cursor<'_>) -> RoutineDetails {
     let mut put = |key: &str, value: String| {
         details.insert(key.to_string(), value);
     };
-    while let Some(word) = c.word_at(0) {
+    loop {
+        // Between two properties.
+        if c.peek() == Some(&Token::Comma) {
+            c.next();
+        }
+        let Some(word) = c.word_at(0) else { break };
         c.pos += 1;
         match word.as_str() {
             "RETURNS" if c.eat(&["NULL"]) => put(routine::NULL_CALL, "FALSE".into()),
@@ -1282,6 +1287,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         let mut comment = properties.remove("COMMENT").or(behind);
         if ty.signature {
+            crate::routine_words::check(c.clone(), ty)?;
             let (details, written) = checked_facts(c.clone())?;
             let is_sql = (details.get(routine::LANGUAGE)).is_none_or(|language| language == "SQL");
             // What Snowpark's `udf.register` and `sproc.register` make for the
