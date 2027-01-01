@@ -699,7 +699,11 @@ fn is_written_number(expr: &Expr) -> bool {
         Expr::Value(v) => matches!(v.value, Value::Number(..)),
         Expr::Cast {
             data_type, expr, ..
-        } => is_number_type(data_type) && (is_number_text(expr) || is_written_number(expr)),
+        } => {
+            // `NaN` and infinity are `FLOAT`s only.
+            is_number_type(data_type)
+                && (is_number_text(expr, is_float_type(data_type)) || is_written_number(expr))
+        }
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply,
@@ -732,9 +736,47 @@ fn is_number_type(data_type: &DataType) -> bool {
     )
 }
 
-fn is_number_text(expr: &Expr) -> bool {
+/// Whether the written number `expr` is a `FLOAT`: a cast to one, or computed of one.
+fn is_written_float(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: e,
+        } => is_written_float(e),
+        Expr::Cast { data_type, .. } => is_float_type(data_type),
+        Expr::BinaryOp { left, right, .. } => is_written_float(left) || is_written_float(right),
+        _ => false,
+    }
+}
+
+/// Whether the format is `TM9`, in any case: the one that a number has without a format.
+fn is_default_format(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_default_format(e),
+        Expr::Value(v) => matches!(&v.value,
+            Value::SingleQuotedString(format) if format.eq_ignore_ascii_case("TM9")),
+        _ => false,
+    }
+}
+
+fn is_float_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Float(_)
+            | DataType::Float4
+            | DataType::Float8
+            | DataType::Double(_)
+            | DataType::DoublePrecision
+            | DataType::Real
+    )
+}
+
+/// Whether `expr` is a number's text; of `NaN` or infinity only where `float` takes them.
+fn is_number_text(expr: &Expr, float: bool) -> bool {
     matches!(expr, Expr::Value(v) if matches!(&v.value,
-        Value::SingleQuotedString(text) if text.trim().parse::<f64>().is_ok()))
+        Value::SingleQuotedString(text)
+            if text.trim().parse::<f64>().is_ok_and(|number| float || number.is_finite())))
 }
 
 fn is_written_text(expr: &Expr) -> bool {
@@ -761,7 +803,8 @@ fn by_format(name: &str, args: &[&Expr]) -> Option<&'static str> {
         return None;
     };
     let written = if shown == "TO_CHAR" {
-        is_written_number(value)
+        // With `TM9` only a `FLOAT` is refused, as without a format.
+        is_written_number(value) && (!is_default_format(format) || is_written_float(value))
     } else {
         is_written_text(value)
     };
