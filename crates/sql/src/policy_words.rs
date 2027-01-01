@@ -29,7 +29,9 @@ fn behind_body(c: &mut Cursor<'_>) -> bool {
     c.pos += 1;
     let from = c.pos;
     let mut depth = 0_usize;
-    let mut found = None;
+    let mut places = Vec::new();
+    // Where the last token stands, a `;` aside.
+    let mut end = from;
     while let Some(token) = c.peek() {
         let starts = depth == 0
             && match c.word_at(0).as_deref() {
@@ -42,8 +44,8 @@ fn behind_body(c: &mut Cursor<'_>) -> bool {
                 Some("TAG") if c.peek_at(1) == Some(&Token::LParen) => true,
                 _ => is_property(c),
             };
-        if starts && is_whole_expression(&c.written_between(from, c.pos)) {
-            found = Some(c.pos);
+        if starts {
+            places.push(c.pos);
         }
         match token {
             Token::LParen => depth += 1,
@@ -51,13 +53,20 @@ fn behind_body(c: &mut Cursor<'_>) -> bool {
             _ => {}
         }
         c.pos += 1;
+        if *token != Token::SemiColon {
+            end = c.pos;
+        }
     }
-    let end = c.pos - usize::from(c.text().trim_end().ends_with(';'));
-    let Some(found) = found.filter(|_| !is_whole_expression(&c.written_between(from, end))) else {
+    let whole = |to: usize| is_whole_expression(&c.written_between(from, to));
+    if places.is_empty() || whole(end) {
         return false;
-    };
-    c.pos = found;
-    true
+    }
+    // From the end, so that a long body is read few times.
+    let found = places.into_iter().rev().find(|&place| whole(place));
+    found.is_some_and(|place| {
+        c.pos = place;
+        true
+    })
 }
 
 /// Fails for what Snowflake's grammar has no place for behind the body, then for a

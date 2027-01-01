@@ -187,7 +187,7 @@ fn a_property_that_the_policy_does_not_have() {
     }
     // A type of two words, whose second stands in front of `=`.
     let sql = "create or replace storage lifecycle policy d.public.s as (d double) returns boolean -> d::double precision = 1.0";
-    for behind in ["", " comment = 'c'"] {
+    for behind in ["", ";", " -- x;", " comment = 'c'", " comment = 'c';"] {
         assert!(
             svc.execute(&token, &format!("{sql}{behind}")).is_ok(),
             "{behind}"
