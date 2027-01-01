@@ -103,3 +103,115 @@ fn set_and_unset_still_run() {
         assert_eq!(run(sql), Ok(()), "{sql}");
     }
 }
+
+fn refused(code: &str, detail: &str) -> Result<(), (String, String)> {
+    Err((code.into(), format!("SQL compilation error:\n{detail}")))
+}
+
+/// A stream has its comment to set and unset (recorded 2027-01-01).
+#[test]
+fn set_and_unset_take_the_comment() {
+    let run = stream();
+    for sql in [
+        "alter stream s set comment = 'x'",
+        "alter stream s set comment = 'x';",
+        "alter stream s set comment = null",
+        "alter stream s set comment = abc",
+        "alter stream s set comment = \"Abc\"",
+        "alter stream s set comment = $$d$$",
+        "alter stream s unset comment",
+        "alter stream s unset Comment;",
+        "alter stream s set data_retention_time_in_days = 1",
+        "alter stream s unset data_retention_time_in_days",
+        "alter stream if exists nosuch set comment = 'x'",
+        "execute immediate $$ begin alter stream s set comment = 'b'; return 'ok'; end $$",
+    ] {
+        assert_eq!(run(sql), Ok(()), "{sql}");
+    }
+}
+
+#[test]
+fn a_stream_has_no_other_property() {
+    let run = stream();
+    for (clauses, key) in [
+        ("set append_only = false", "append_only"),
+        ("set insert_only = true", "insert_only"),
+        ("set Show_Initial_Rows = true", "Show_Initial_Rows"),
+        ("set comment = 'x' garbage = 1", "garbage"),
+        ("set zzz = 1, aaa = 2", "aaa"),
+        ("set garbage = (1)", "garbage"),
+        ("set garbage = 1 comment = 5", "garbage"),
+        ("set \"COMMENT\" = 'x'", "\"COMMENT\""),
+        ("set comment = 'x', append_only = true", "append_only"),
+        ("unset nosuch", "nosuch"),
+        ("unset comment, tag", "tag"),
+        ("unset zzz, aaa", "aaa"),
+        ("unset \"COMMENT\"", "\"COMMENT\""),
+    ] {
+        let want = refused("001420", &format!("invalid property '{key}' for 'STREAM'"));
+        // Before the stream is looked for.
+        for name in ["s", "nosuch", "if exists nosuch"] {
+            assert_eq!(
+                run(&format!("alter stream {name} {clauses}")),
+                want,
+                "{clauses}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_property_written_twice_and_a_comment_that_is_no_text() {
+    let run = stream();
+    for clauses in [
+        "set comment = 'a' comment = 'b'",
+        "set comment = 5 comment = 'a'",
+        "set comment = 'a' comment = 'b' garbage = 1",
+        "unset comment, comment",
+    ] {
+        let want = refused("001424", "duplicate property 'comment';");
+        assert_eq!(run(&format!("alter stream s {clauses}")), want, "{clauses}");
+    }
+    for (value, shown) in [
+        ("5", "5"),
+        ("1.5", "1.5"),
+        ("-1", "-1"),
+        ("(1)", "1"),
+        ("true", "true"),
+        ("false", "false"),
+    ] {
+        let want = refused(
+            "001008",
+            &format!("invalid value [{shown}] for parameter 'comment'"),
+        );
+        for name in ["s", "nosuch"] {
+            let sql = format!("alter stream {name} set comment = {value}");
+            assert_eq!(run(&sql), want, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn what_is_no_list_of_properties() {
+    let run = stream();
+    for clauses in [
+        "set",
+        "set rubbish",
+        "set garbage = 1 rubbish",
+        "set comment",
+        "set comment =",
+        "set comment = 'x',",
+        "set comment = 'x', , comment = 'y'",
+        "set comment = 'x' = 1",
+        "unset",
+        "unset comment,",
+        "unset comment comment",
+        "unset garbage = 1",
+    ] {
+        assert_eq!(
+            run(&format!("alter stream s {clauses}")),
+            syntax(1, 6, "stream", "s"),
+            "{clauses}"
+        );
+    }
+}
