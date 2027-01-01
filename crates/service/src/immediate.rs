@@ -46,6 +46,7 @@ pub(crate) fn text(
                 }
             }
         };
+        snowmock_sql::script::empty_statement_first(&next)?;
         found = Some(next);
     }
     Err(SfError::new(

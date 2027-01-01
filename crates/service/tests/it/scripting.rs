@@ -913,3 +913,163 @@ fn a_table_is_not_named_by_a_variable_without_a_name() {
         assert!(error.message.contains(message), "{}", error.message);
     }
 }
+
+/// An empty statement before another one in a text that `EXECUTE IMMEDIATE`
+/// runs (#1618). The messages are recorded (2027-01-01).
+#[test]
+fn an_empty_statement_stands_before_no_other_in_a_text() {
+    let (svc, token) = session();
+    let refused = |text: &str, line: u64, position: u64, found: &str| {
+        let e = fails(&svc, &token, &format!("execute immediate $${text}$$"));
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001003", "42000"));
+        assert_eq!(
+            e.message,
+            format!(
+                "SQL compilation error:\nsyntax error line {line} at position {position} \
+                 unexpected '{found}'."
+            ),
+            "{text:?}"
+        );
+    };
+    refused(";select 1", 1, 1, "select");
+    refused("  ;  select 1", 1, 5, "select");
+    refused("\n; select 1", 2, 2, "select");
+    refused(";\nselect 1", 2, 0, "select");
+    // A client's statement counts the comments that its text begins with.
+    refused("/* c */ ; select 1", 1, 10, "select");
+    refused("-- c\n;select 1", 2, 1, "select");
+    refused(";;;select 1", 1, 3, "select");
+    refused("; rollback; select 1", 1, 2, "rollback");
+    refused("; 1", 1, 2, "1");
+    refused("; (select 1)", 1, 2, "(");
+    refused("; begin return 1; end", 1, 2, "begin");
+    refused("; select (", 1, 2, "select");
+    refused("; execute immediate 'select 1'", 1, 2, "execute");
+    refused("; select 1 ->> select 2", 1, 2, "select");
+    refused("select 1 ->> ; select 2", 1, 13, ";");
+    refused("select 1 ->> ;", 1, 13, ";");
+    // What looks like a comment in the path of a stage is none.
+    refused("list @~/* ->> ; rollback", 1, 14, ";");
+    refused("; list @~/*", 1, 2, "list");
+    // A block's `EXECUTE IMMEDIATE` doesn't, but one in its text does (recorded).
+    for (text, line, position) in [
+        ("/* c */ ; select 1", 1, 2),
+        ("-- c\n;select 1", 1, 1),
+        ("execute immediate '/* c */ ; select 1'", 1, 10),
+    ] {
+        let quoted = text.replace('\'', "''");
+        let e = fails(
+            &svc,
+            &token,
+            &format!("begin execute immediate '{quoted}'; end"),
+        );
+        let at = format!("syntax error line {line} at position {position} unexpected 'select'");
+        assert!(e.message.contains(&at), "{text:?}: {}", e.message);
+    }
+    // Also in a text that a text runs, and in one from a variable.
+    let e = fails(
+        &svc,
+        &token,
+        "execute immediate 'execute immediate ''; select 1'''",
+    );
+    assert_eq!(e.code, "001003");
+    run(&svc, &token, "set t = '; select 1'");
+    assert_eq!(fails(&svc, &token, "execute immediate $t").code, "001003");
+
+    // What holds only empty statements, and empty ones behind a statement.
+    for text in [";", "; ;", " ; ", "; -- c"] {
+        let e = fails(&svc, &token, &format!("execute immediate $${text}$$"));
+        assert_eq!(e.code, "000900", "{text:?}");
+    }
+    for text in ["select 1;;", "select 1; ;", "select 1 ->> select 2;;"] {
+        run(&svc, &token, &format!("execute immediate $${text}$$"));
+    }
+    // Only a text of `EXECUTE IMMEDIATE`: a client's statement is read as before.
+    run(&svc, &token, "; select 1");
+}
+
+/// It got past what a block may not do with its caller's transaction (#1618).
+#[test]
+fn an_empty_statement_ends_no_outer_transaction() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (i int)");
+    run(&svc, &token, "begin");
+    run(&svc, &token, "insert into t values (1)");
+    for text in [
+        "; rollback",
+        "; commit",
+        "select 1 ->> ; rollback",
+        "list @~/* ->> ; rollback",
+    ] {
+        let e = fails(
+            &svc,
+            &token,
+            &format!("begin execute immediate '{text}'; end"),
+        );
+        assert!(e.message.contains("syntax error"), "{text}: {}", e.message);
+        assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(1)]]);
+    }
+    run(&svc, &token, "rollback");
+    assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(0)]]);
+}
+
+/// snowmock read `END` as `COMMIT` and `ABORT` as `ROLLBACK`, which got past
+/// what a block may not do with its caller's transaction (#1641). Snowflake has
+/// neither statement (recorded 2027-01-01).
+#[test]
+fn end_and_abort_are_no_statements() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (i int)");
+    run(&svc, &token, "begin");
+    run(&svc, &token, "insert into t values (1)");
+    let refused = |sql: &str, position: u64, found: &str| {
+        let e = fails(&svc, &token, sql);
+        assert_eq!(
+            (e.code.as_str(), e.sqlstate.as_str()),
+            ("001003", "42000"),
+            "{sql}"
+        );
+        let at = format!("syntax error line 1 at position {position} unexpected '{found}'.");
+        assert!(e.message.contains(&at), "{sql}: {}", e.message);
+    };
+    for word in ["abort", "end"] {
+        for rest in ["", ";", " work", " transaction"] {
+            if word == "abort" && rest == " transaction" {
+                continue;
+            }
+            refused(&format!("{word}{rest}"), 0, word);
+        }
+        refused(&format!("/* c */ {word}"), 8, word);
+        refused(&format!("execute immediate '{word}'"), 0, word);
+        refused(&format!("begin execute immediate '{word}'; end"), 0, word);
+        refused(&format!("select 1 ->> {word}"), 13, word);
+        refused(
+            &format!("begin execute immediate 'select 1 ->> {word}'; end"),
+            13,
+            word,
+        );
+    }
+    refused("ABORT", 0, "ABORT");
+    refused("abort transaction", 0, "abort");
+    // Behind empty statements, which a client's text may begin with.
+    refused("; abort", 2, "abort");
+    refused(";;end", 2, "end");
+    refused("; abort ->> select 1", 2, "abort");
+    // The transaction is as it was.
+    assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(1)]]);
+    run(&svc, &token, "rollback");
+    assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(0)]]);
+    // The word where it ends something else.
+    run(&svc, &token, "begin if (true) then return 1; end if; end");
+    run(
+        &svc,
+        &token,
+        "select case when true then 1 end as \"END\", 2 as \"ABORT\"",
+    );
+    run(
+        &svc,
+        &token,
+        "alter session set abort_detached_query = true",
+    );
+    run(&svc, &token, "; commit");
+}

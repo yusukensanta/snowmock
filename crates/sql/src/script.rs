@@ -779,6 +779,65 @@ pub fn pipe(sql: &str) -> Option<Vec<Link>> {
     Some(links)
 }
 
+/// `001003` for a text that `EXECUTE IMMEDIATE` runs in which an empty statement
+/// stands before another one, or is a link of the pipe operator (recorded
+/// 2027-01-01, #1618). A text of empty statements only is left to be `000900`.
+///
+/// # Errors
+/// As above, at the word behind the empty statements, and in a chain at the `;`
+/// of the empty link.
+pub fn empty_statement_first(sql: &str) -> SfResult<()> {
+    // What can't be cut into tokens is refused where it is read. A `/*` in the
+    // path of a stage begins no comment.
+    let read = without_stage_paths(sql);
+    if let Ok(reader) = Reader::new(&read)
+        && reader.is_token(0, &Token::SemiColon)
+    {
+        let word = reader
+            .tokens
+            .iter()
+            .position(|t| t.token != Token::SemiColon);
+        return word.map_or(Ok(()), |at| Err(reader.unexpected(at)));
+    }
+    for link in pipe(sql).iter().flatten().skip(1) {
+        let read = without_stage_paths(&link.text);
+        if Reader::new(&read).is_ok_and(|r| r.is_token(0, &Token::SemiColon)) {
+            return Err(unexpected_at(link.line, link.position, ";"));
+        }
+    }
+    Ok(())
+}
+
+/// `sql` from behind the comments that it begins with. The `EXECUTE IMMEDIATE`
+/// of a block counts the places of an error from there, and a client's doesn't
+/// (recorded 2027-01-01). Blanks before a text without a comment count.
+#[must_use]
+pub fn without_leading_comments(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        let word = rest.trim_start();
+        let end = match word.get(..2) {
+            Some("--" | "//") => "\n",
+            Some("/*") => "*/",
+            _ => return rest,
+        };
+        let Some(found) = word.get(2..).and_then(|body| body.find(end)) else {
+            return rest;
+        };
+        rest = word[2 + found + end.len()..].trim_start();
+    }
+}
+
+fn unexpected_at(line: u64, position: u64, found: &str) -> SfError {
+    SfError::new(
+        "001003",
+        "42000",
+        format!(
+            "SQL compilation error:\nsyntax error line {line} at position {position} unexpected '{found}'."
+        ),
+    )
+}
+
 /// `sql` with `_` for what the path of a stage holds behind its `@`, byte for
 /// byte, so that a reader sees no comment there. A path ends at a blank, a `;`, a
 /// bracket, a `,` or a `->>`.
@@ -1578,14 +1637,7 @@ impl<'a> Reader<'a> {
             Some(t) => (t.place, t.token.to_string()),
             None => (self.end(), "<EOF>".to_string()),
         };
-        SfError::new(
-            "001003",
-            "42000",
-            format!(
-                "SQL compilation error:\nsyntax error line {} at position {} unexpected '{found}'.",
-                place.line, place.position
-            ),
-        )
+        unexpected_at(place.line, place.position, &found)
     }
 
     /// The place after the last token.

@@ -18,7 +18,9 @@ The design is [ADR 0015](../adr/0015-snowflake-scripting.md), which lands in ste
 
 **Binds** are those of the request, in every text: `?` is number 1 again in the inner one.
 
-An empty text, or one of comments only, is `000900`. A variable that runs itself is `001796`.
+An empty text, or one of comments or `;` only, is `000900`. A variable that runs itself is `001796`.
+
+**No empty statement stands before another one** in a text that `EXECUTE IMMEDIATE` runs: `'; rollback'` is a syntax error (`001003`) at the word behind the `;`, and an empty link of the pipe operator, as in `'select 1 ->> ; rollback'`, one at its `;` (recorded 2027-01-01). The place counts the comments that the text begins with, except in a block's own `EXECUTE IMMEDIATE`, which counts from behind them. Empty statements behind the last one are taken. Up to v0.25.0 such a text ran, and got past what a block may not do with its caller's transaction ([#1618](https://github.com/yusukensanta/snowmock/issues/1618)).
 
 ### `EXECUTE IMMEDIATE FROM`
 

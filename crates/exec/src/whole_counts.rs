@@ -1,7 +1,7 @@
-//! The precision of what counts and places: Snowflake types the ranking
-//! functions as `NUMBER(18,0)` (recorded 2026-12-26, #724), where the engine's
-//! integers are `NUMBER(38,0)`. `LENGTH` and its like have their type from
-//! planning on ([`crate::counted_calls`]).
+//! The precision of `GROUPING` and `APPROX_COUNT_DISTINCT`: Snowflake types them
+//! as `NUMBER(18,0)` (recorded 2026-12-26, #724), where the engine's integers
+//! are `NUMBER(38,0)`. `LENGTH` and the ranking functions have their type from
+//! planning on ([`crate::counted_calls`], [`crate::ranking`]).
 //!
 //! Only the type that is reported changes, and with it that of a column that a
 //! `CREATE TABLE … AS` makes: the result columns that are such a call, also
@@ -103,13 +103,7 @@ fn of_column(plan: &LogicalPlan, at: usize) -> Option<u8> {
 
 /// The precision of `expr`, which reads the columns of `input`.
 pub(crate) fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
-    let counted = |name: &str| {
-        matches!(
-            name,
-            "approx_distinct" | "grouping" | "row_number" | "rank" | "dense_rank" | "ntile"
-        )
-        .then_some(18)
-    };
+    let counted = |name: &str| matches!(name, "approx_distinct" | "grouping").then_some(18);
     match expr {
         Expr::Alias(alias) => of(&alias.expr, input),
         Expr::Column(column) => of_column(input, input.schema().maybe_index_of_column(column)?),
