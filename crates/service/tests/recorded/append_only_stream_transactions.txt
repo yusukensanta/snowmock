@@ -512,14 +512,12 @@ invalid identifier 'NOPE'
 > create or replace table c9 (a int, b int) as select id from s
 ERR 2026 42601 SQL compilation error:
 Invalid column definition list
-snowmock: ERR 91900 22000 Stream 'S' was modified during the course of compilation of this statement. Please retry the statement.
 
 > rollback
 [{"status":"Statement executed successfully."}]
 
 > select count(*) from s
 [{"COUNT(*)":2}]
-snowmock: [{"COUNT(*)":0}]
 
 > create or replace table t (id int)
 ok
@@ -589,3 +587,119 @@ ok
 
 > select id from s
 [{"ID":2}]
+
+> create or replace table l_t (id int)
+ok
+
+> create or replace table l_k (id int)
+ok
+
+> create or replace stream l_s on table l_t append_only = true
+ok
+
+> create or replace table l_gone (id int)
+ok
+
+> create or replace stream l_gs on table l_gone append_only = true
+ok
+
+> drop table l_gone
+[{"status":"L_GONE successfully dropped."}]
+
+> insert into l_t values (1), (2)
+[{"#rows inserted":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n (a int, b int) as select id from l_t
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n (a, b) as select id from l_t
+ERR 2026 42601 SQL compilation error:
+Invalid column definition list
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n as select system$stream_has_data('nosuch') h
+ERR 1046 22023 SQL compilation error:
+Invalid value ['nosuch'] for function 'SYSTEM$STREAM_HAS_DATA', parameter 1: must be a valid stream name
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n as select system$stream_has_data('l_gs') h
+ERR 91901 01000 Base table '~L_GONE' dropped, cannot read from stream 'L_GS' in line {3} position {4}.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n as select id, id from l_t
+ERR 2025 42S21 SQL compilation error:
+duplicate column name 'ID'
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n as select 1 / 0 x
+ERR 100051 22012 DML operation to table ~L_N failed on column X with error: Division by zero
+snowmock: ERR 100051 22012 Division by zero
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":0}]

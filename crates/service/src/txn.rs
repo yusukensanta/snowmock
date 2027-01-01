@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::grant::{self, Securable};
@@ -487,9 +487,9 @@ impl Transaction {
     /// For a transaction that nobody ends any more: the store still has the
     /// streams for it, so they are refused to the others until the next start.
     pub(crate) fn abandon(&self) {
-        if let Ok(mut consumed) = self.consumed.lock() {
-            consumed.drain(..).for_each(std::mem::forget);
-        }
+        // Also when the statement failed while it had them.
+        let mut consumed = self.consumed.lock().unwrap_or_else(PoisonError::into_inner);
+        consumed.drain(..).for_each(std::mem::forget);
     }
 
     /// Takes `changes` of the permanent or of the temporary tables out of
