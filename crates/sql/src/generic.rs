@@ -2612,7 +2612,13 @@ fn show_as_resource(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         rest.replace_range(from..to, &" ".repeat(to - from));
         c.pos += 1;
     }
-    Some(crate::compile(&rest).map(|shown| Compiled::ShowAsResource(Box::new(shown))))
+    Some(crate::compile(&rest).and_then(|shown| {
+        // An object has no place for the time at which its table was dropped.
+        if matches!(shown, Compiled::ShowTables { history: true, .. }) {
+            return Err(SfError::not_supported("SHOW AS RESOURCE ... HISTORY"));
+        }
+        Ok(Compiled::ShowAsResource(Box::new(shown)))
+    }))
 }
 
 fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {

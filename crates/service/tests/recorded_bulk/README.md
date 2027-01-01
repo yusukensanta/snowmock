@@ -43,6 +43,14 @@ Each difference begins with its kind:
 | `unsupported` | a value | a `SNOWMOCK-` code |
 | `code` | an error | an error with another code or SQLSTATE |
 
+A `FLOAT` is compared loosely, because of how it was recorded: in a session of the SQL API,
+which writes 17 digits (`0.33333333333333331`). A driver's session writes 10 to 15, and so
+does snowmock (`0.3333333333`; [casts](../../../../docs/internals/casts.md), #394). The test
+takes the recorded number, or that number rounded to a driver's digits, each to 1e-14 of its
+size. So a mistake behind a driver's last digit isn't seen where snowmock writes the short
+form, and from 1e5 on, where a driver gets 15 digits, one in the last digit isn't either.
+`NaN`, infinities, and numbers in columns of other types have to be the same text.
+
 `HASH` and `HASH_AGG` are among the `value` ones: how Snowflake computes them isn't
 published. Not compared are the order in an array of distinct values, and the value of
 `ANY_VALUE`, `MODE` (each value is there once) and `LISTAGG(DISTINCT …)`, which may be

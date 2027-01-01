@@ -704,7 +704,11 @@ impl CatalogExec<'_> {
                 )?))
             }
             Compiled::ShowSchemas { scope, filter } => self.show_schemas(scope, &filter),
-            Compiled::ShowTables { scope, filter } => self.show_tables(scope, &filter),
+            Compiled::ShowTables {
+                history,
+                scope,
+                filter,
+            } => self.show_tables(history, scope, &filter),
             Compiled::ShowRelations { scope, filter } => self.show_relations(scope, &filter),
             Compiled::ShowColumns { within, filter } => self.show_columns(within, &filter),
             Compiled::ShowKeys { keys, within } => self.show_keys(keys, within),
@@ -1174,9 +1178,19 @@ impl CatalogExec<'_> {
         Ok((database, schema))
     }
 
-    fn show_tables(&self, scope: ShowScope, filter: &ShowFilter) -> SfResult<Output> {
+    fn show_tables(
+        &self,
+        history: bool,
+        scope: ShowScope,
+        filter: &ShowFilter,
+    ) -> SfResult<Output> {
         let (database, schema) = self.show_location(scope, "SHOW TABLES")?;
-        Ok(Output::show(show::show_tables(
+        let show = if history {
+            show::show_tables_history
+        } else {
+            show::show_tables
+        };
+        Ok(Output::show(show(
             self.store,
             database.as_deref(),
             schema.as_deref(),

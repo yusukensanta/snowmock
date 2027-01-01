@@ -37,6 +37,17 @@ pub struct DroppedVersion {
     pub loads: Vec<LoadedFile>,
 }
 
+/// A table, or a dropped one that is kept, as `SHOW TABLES HISTORY` needs it.
+#[derive(Debug, Clone)]
+pub struct TableVersion {
+    /// Its definition.
+    pub table: Table,
+    /// When it was dropped or replaced; `None` for a table that is there.
+    pub dropped_on: Option<Timestamp>,
+    /// Its partitions.
+    pub partitions: Vec<PartitionMeta>,
+}
+
 /// Storage for catalog objects. Names passed in are canonical.
 pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// Runs `work`, and keeps what it changes through this store wholly or
@@ -197,6 +208,16 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn hidden_table(&self, _database: &str, _schema: &str, _name: &str) -> SfResult<Option<Table>> {
         Ok(None)
     }
+    /// The tables of one schema, of a database or of all, and the versions that
+    /// [`Self::undrop_table`] can restore, from one read. In the order of the
+    /// names; of one name those that were dropped first come first, and the
+    /// table that is there last. A version whose schema or database is dropped
+    /// isn't among them.
+    fn table_versions(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<TableVersion>>;
     /// Replaces an existing table's definition, possibly under a new name: for `ALTER TABLE`,
     /// and when an identity column hands out values (`sequence.rs`).
     /// A later `altered_on` than the one in `table` is kept.

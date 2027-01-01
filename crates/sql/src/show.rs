@@ -130,17 +130,17 @@ pub(crate) fn compile(stmt: &Statement) -> Option<SfResult<Compiled>> {
             external,
             show_options,
             ..
-        } => no_history(*history)
-            .and_then(|()| {
-                if *external {
-                    return Err(SfError::not_supported("SHOW EXTERNAL TABLES"));
-                }
-                Ok(Compiled::ShowTables {
-                    scope: scope(show_options)?,
-                    filter: filter(show_options)?,
-                })
+        } => (|| {
+            if *external {
+                return Err(SfError::not_supported("SHOW EXTERNAL TABLES"));
+            }
+            Ok(Compiled::ShowTables {
+                history: *history,
+                scope: scope(show_options)?,
+                filter: filter(show_options)?,
             })
-            .map(|shown| if *terse { shown.terse() } else { shown }),
+        })()
+        .map(|shown| if *terse { shown.terse() } else { shown }),
         Statement::ExplainTable {
             describe_alias: DescribeAlias::Describe | DescribeAlias::Desc,
             table_name,
