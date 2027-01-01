@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use snowmock_core::{Timestamp, Value, VirtualClock};
@@ -260,6 +261,7 @@ fn positions_in_grouping_sets() {
 /// A plain `GROUP BY` key that Snowflake refuses, and more than 128 grouping
 /// sets (#1300), as recorded on Snowflake 2026-12-31 and 2027-01-01.
 #[test]
+#[allow(clippy::too_many_lines)] // a table of cases
 fn keys_that_snowflake_refuses() {
     let not_a_key = |shown: &str| {
         format!("ERR 000979 SQL compilation error:\n[{shown}] is not a valid group by expression")
@@ -385,7 +387,8 @@ fn keys_that_snowflake_refuses() {
             got == *expected
         };
         if !ok {
-            wrong.push_str(&format!("{sql}\n  got  {got}\n  want {expected}\n"));
+            // Writing to a `String` doesn't fail.
+            let _ = writeln!(wrong, "{sql}\n  got  {got}\n  want {expected}");
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
