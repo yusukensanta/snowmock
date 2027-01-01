@@ -131,6 +131,14 @@ fn no_conversion(value: &str, function: &str) -> DataFusionError {
     )
 }
 
+/// `001007` for the cast `cast`, as it is written.
+fn refusal_of(cast: &str, function: &str) -> Result<()> {
+    Err(refusal(
+        "001007",
+        &format!("invalid type [{cast}] for parameter '{function}'"),
+    ))
+}
+
 fn refusal(code: &str, message: &str) -> DataFusionError {
     let message = format!("SQL compilation error:\n{message}");
     DataFusionError::External(Box::new(SfError::new(code, "22023", message)))
@@ -186,6 +194,67 @@ fn tried(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
         }
         _ => None,
     })
+}
+
+/// The value and the target of the `CAST` that `e` is, however the rewrite and
+/// the planner made it.
+fn written_cast(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
+    let target = |ty: &DataType| sf_type_of(ty).map_err(|e| DataFusionError::External(Box::new(e)));
+    let number = |arg: Option<&Expr>| match arg {
+        Some(Expr::Literal(n, _)) => n.to_string().parse::<u32>().ok(),
+        _ => None,
+    };
+    let f = match e {
+        Expr::Cast(c) => return Ok(Some((&c.expr, target(c.field.data_type())?))),
+        Expr::ScalarFunction(f) => f,
+        _ => return Ok(None),
+    };
+    let (name, Some(value), Some(n)) = (f.func.name(), f.args.first(), number(f.args.get(1)))
+    else {
+        return Ok(None);
+    };
+    let is_cast = f.args.get(2) == Some(&datafusion::logical_expr::lit(false));
+    Ok(match (name, value) {
+        ("snowmock_time_scale", Expr::Cast(c)) => u8::try_from(n)
+            .ok()
+            .map(|scale| (c.expr.as_ref(), SfType::Time { scale })),
+        ("snowmock_cast_binary", value) if is_cast => Some((value, SfType::Binary { length: n })),
+        _ => None,
+    })
+}
+
+/// Fails for a `CAST` of a value that is no text, no timestamp and not semi-structured
+/// to a type that Snowflake has no cast to. Those of the other values are refused
+/// where they are converted ([`stamp_guard::check_casts`], [`crate::variant`]).
+fn refuse_cast(value: &Expr, to: &SfType, schema: &DFSchema) -> Result<()> {
+    let ty = value.type_of(schema)?;
+    let (Some(source), Some(function)) = (Source::of(&ty), parameter(to)) else {
+        return Ok(());
+    };
+    // The engine's own casts between numbers, booleans and dates are in the plan too
+    // (`NOT n` is one), so only these pairs are looked at: a date, a time or bytes from
+    // or to another type.
+    let odd = |s: Source| matches!(s, Source::Date | Source::Time | Source::Binary);
+    let odd_target = matches!(
+        to,
+        SfType::Date | SfType::Time { .. } | SfType::Binary { .. }
+    );
+    if matches!(source, Source::Stamp | Source::Semi(_))
+        || !(odd(source) || odd_target)
+        || source.casts_to(to)
+    {
+        return Ok(());
+    }
+    // A `FLOAT` to a timestamp is refused by [`crate::format_funcs`].
+    let stamp = matches!(
+        to,
+        SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
+    );
+    if source == Source::Float && stamp {
+        return Ok(());
+    }
+    let written = stamp_guard::source(value, schema)?;
+    refusal_of(&format!("CAST({written} AS {to})"), function)
 }
 
 /// What a value that isn't a text or an untyped NULL is, for the rule.
@@ -329,6 +398,9 @@ pub(crate) fn check(plan: LogicalPlan) -> Result<LogicalPlan> {
             expr.apply(|e| {
                 if let Some((value, to)) = tried(e)? {
                     refuse(value, &to, &schema)?;
+                }
+                if let Some((value, to)) = written_cast(e)? {
+                    refuse_cast(value, &to, &schema)?;
                 }
                 Ok(TreeNodeRecursion::Continue)
             })

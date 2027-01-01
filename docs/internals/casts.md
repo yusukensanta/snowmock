@@ -108,6 +108,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - Precision and scale are 38 and 0, or constants: a whole number (`3.0` counts) from 1 to 38 and from 0 to the smaller of the precision and 37 (`001015`, `001016`, `001854`, `001855`). A precision of 0 is taken too, and only 0 fits it.
   - `TRUE::NUMBER(p,s)` is 1 and `FALSE` 0 (`100046` if it doesn't fit), `TRY_CAST` of a boolean to `NUMBER` is `001065`, and a boolean cast to `FLOAT` fails with `001007` (recorded 2026-12-26, #762).
   - A timestamp has no cast to a `NUMBER`, `FLOAT`, `BOOLEAN` or `BINARY`, nor a `TRY_CAST`: `001007` (`stamp_guard.rs`, recorded 2026-12-27).
+  - A `DATE`, a `TIME` or a `BINARY` has no cast from or to another type that isn't a string (`d::INT`, `1::DATE`, `f::BINARY`): `001007` when the statement is compiled (recorded 2027-01-01, #1716; `try_casts.rs`). A `DATE` to a timestamp is a cast.
 - `LIKE`, `ILIKE` and their `ANY` and `ALL` forms read a boolean as `'true'` or `'false'` (recorded 2026-12-26).
 - A `VARIANT` that doesn't fit `NUMBER(p,s)` fails with `100046` (`type FIXED`) if it holds a number and `100071` if it holds a string.
 - `TO_NUMBER` takes a string, a number, a boolean, a `VARIANT` and `NULL`; `TO_DOUBLE` takes no boolean, though one in a `VARIANT`. Anything else is `001007`.
