@@ -221,12 +221,12 @@ fn divided(divisor: f64, value: f64) -> Result<f64> {
 }
 
 fn modulo(left: f64, right: f64) -> Result<f64> {
-    // Without a remainder on Snowflake, where Rust gives `left`.
-    let value = if right.is_infinite() {
-        f64::NAN
-    } else {
-        left % right
-    };
+    // Snowflake takes the whole quotient, as a `FLOAT` has it, from `left`. Rust's
+    // `%` is exact instead: `1.0 % 0.1` is 0 there and 0.09999999999999995 here.
+    // An infinite `right` gives `NaN` either way (recorded 2027-01-01).
+    let value = left - (left / right).trunc() * right;
+    // `inf - inf` has the sign bit set, and every `NaN` is one here (`nan.rs`).
+    let value = if value.is_nan() { f64::NAN } else { value };
     divided(right, value)
 }
 

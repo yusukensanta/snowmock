@@ -66,6 +66,7 @@ mod empty_batches;
 mod empty_totals;
 mod escapes;
 mod failed_copy_numbers;
+mod float_modulo;
 mod from_values;
 mod function_lambdas;
 mod generated;

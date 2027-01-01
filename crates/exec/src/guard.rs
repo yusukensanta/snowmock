@@ -1656,6 +1656,8 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "sqrt" | "power" if call.args().first().is_some_and(not_negative) => Class::Plain,
         "power" if literal(1).is_some_and(is_whole) => Class::Plain,
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
+        // With a divisor that isn't zero it has a remainder for every number.
+        "snowmock_float_modulo" if call.args().get(1).is_some_and(nonzero) => Class::Plain,
         "snowmock_divide" | "snowmock_divide_cut" | "snowmock_modulo" | "split_part" => {
             Class::Domain
         },
