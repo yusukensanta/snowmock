@@ -1,7 +1,7 @@
 //! Snowflake's answers to some 20,000 generated statements, run again here. The
 //! files and their form are described in `tests/recorded_bulk/README.md`.
 //!
-//! `known.txt` says how many lines of a file snowmock answers differently. Another
+//! `known/<file>.txt` says how many lines of a file snowmock answers differently. Another
 //! number is an error, also a smaller one, or the next mistake would hide in it.
 
 #![allow(clippy::unwrap_used)]
@@ -15,7 +15,6 @@ use snowmock_service::{Credentials, RequestedContext, Service};
 use crate::recorded_calls::type_of;
 
 const SETUP: &str = include_str!("../recorded_bulk/setup.sql");
-const KNOWN: &str = include_str!("../recorded_bulk/known.txt");
 /// Statements of one file run in so many services at once.
 const THREADS: usize = 4;
 
@@ -233,7 +232,7 @@ fn differences(file: &str, lines: &[&str]) -> Vec<(&'static str, String)> {
     out
 }
 
-fn replay(file: &str, text: &str) {
+fn replay(file: &str, text: &str, known: &str) {
     let lines: Vec<&str> = text.lines().collect();
     // The statements of `ddl` build on each other.
     let each = if file == "ddl" {
@@ -257,13 +256,10 @@ fn replay(file: &str, text: &str) {
         println!("{file} {} {kinds:?}", wrong.len());
         return;
     }
-    let known = KNOWN
-        .lines()
-        .find_map(|l| l.strip_prefix(file)?.trim().parse::<usize>().ok())
-        .unwrap();
+    let known: usize = known.trim().parse().unwrap();
     assert!(
         wrong.len() == known,
-        "{file}: {} of {} lines differ, and known.txt says {known}. Run with SNOWMOCK_RECORDED=print before \
+        "{file}: {} of {} lines differ, and known/{file}.txt says {known}. Run with SNOWMOCK_RECORDED=print before \
          and after the change to see which. Write the number there when no new one is among them.",
         wrong.len(),
         lines.len()
@@ -275,7 +271,9 @@ macro_rules! files {
         #[test]
         fn $file() {
             let text = include_str!(concat!("../recorded_bulk/", stringify!($file), ".txt"));
-            replay(stringify!($file), text);
+            // A number for each file, so that two changes of different files don't meet.
+            let known = include_str!(concat!("../recorded_bulk/known/", stringify!($file), ".txt"));
+            replay(stringify!($file), text, known);
         }
     )*};
 }
