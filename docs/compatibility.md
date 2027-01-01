@@ -97,7 +97,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `COUNT(DISTINCT a, b)` counts the combinations without a NULL (recorded 2026-12-26, #720). A `TIMESTAMP_TZ` counts by its instant (#918); with a random value among them it fails with `SNOWMOCK-0001`. Up to v0.14.13 `COUNT(DISTINCT x)` of a `FLOAT` counted `0` and `-0` as two, and both kinds of NaN.
 - `COUNT(DISTINCT *)` fails with `000002`, as on Snowflake (recorded 2026-12-26, #780). Up to v0.14.13 it returned 1.
 - `DESCRIBE TABLE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA` show a column default as Snowflake writes it, for the common forms ([catalog](internals/catalog.md), #798). Up to v0.14.13 they showed it as written; tables created before keep that text.
-- After `JOIN … USING`, an unqualified column that both sides have is the left side's, as on Snowflake (#799). Up to v0.14.13 it failed with `002028`.
+- After `JOIN … USING`, an unqualified column that both sides have is the left side's, as on Snowflake (#799). Up to v0.14.13 it failed with `002028`. A `USING` or `NATURAL` join after another join keeps only the first column of each name of that side in `*`, as on Snowflake (#1678; up to v0.25.0 `*` showed every one).
 - `INITCAP` and `REPLACE` read numbers, booleans, dates, times and `TIMESTAMP_NTZ`s as `::VARCHAR` writes them (recorded 2026-12-26, #796).
 - `EXCEPT DISTINCT`, `INTERSECT DISTINCT`, `MINUS DISTINCT` and an `OFFSET` without `LIMIT` or `FETCH` are `001003`, as on Snowflake (recorded 2026-12-26, #795). Up to v0.14.13 they ran.
 - `IS [NOT] NULL` of an expression that can fail fails with its error; up to v0.14.13 it answered without computing it over NOT NULL columns (#599).
