@@ -152,3 +152,20 @@ fn with_is_no_part_of_the_body_of_a_policy() {
         run(&format!("drop {kind} p"));
     }
 }
+
+/// As without `WITH` (recorded 2027-01-01, `391930`).
+#[test]
+fn a_tag_behind_with_is_checked() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("with".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    svc.execute(&token, "create database d").unwrap();
+    let refused = svc.execute(&token, "create tag d.public.g with multi_value = false");
+    assert_eq!(refused.unwrap_err().error.code, "391930");
+}

@@ -1341,7 +1341,7 @@ fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, Stri
 
 /// Reads the `WITH KEY = value` that can stand anywhere among the properties of these
 /// types, and was lost (#1667, recorded 2027-01-01). Of a property written twice, which
-/// Snowflake refuses, the first stays.
+/// Snowflake refuses for a pipe, the last stays, as without `WITH`.
 fn properties_behind_with(
     c: &mut Cursor<'_>,
     ty: &str,
@@ -1354,9 +1354,7 @@ fn properties_behind_with(
         && c.peek_at(2) == Some(&Token::Eq)
     {
         c.pos += 1;
-        for (key, value) in properties(c)? {
-            read.entry(key).or_insert(value);
-        }
+        read.extend(properties(c)?);
     }
     Ok(())
 }
