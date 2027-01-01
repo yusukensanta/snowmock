@@ -1,0 +1,422 @@
+{
+"session.set_variable": [
+[
+">",
+"SET v1 = 5",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Statement executed successfully."
+]
+]
+}
+],
+[
+">",
+"SELECT $v1 AS a, $v1 + 1 AS b",
+{
+"columns": [
+[
+"A",
+"NUMBER(1,0)",
+false
+],
+[
+"B",
+"NUMBER(2,0)",
+false
+]
+],
+"rows": [
+[
+"5",
+"6"
+]
+]
+}
+],
+[
+">",
+"SET (v2, v3) = ('x', 1.5)",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Statement executed successfully."
+]
+]
+}
+],
+[
+">",
+"SELECT $v2 AS a, $v3 AS b",
+{
+"columns": [
+[
+"A",
+"VARCHAR(1)",
+false
+],
+[
+"B",
+"NUMBER(2,1)",
+false
+]
+],
+"rows": [
+[
+"x",
+"1.5"
+]
+]
+}
+],
+[
+">",
+"UNSET v1",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Statement executed successfully."
+]
+]
+}
+],
+[
+">",
+"SELECT $v1 AS a",
+{
+"error": [
+"2211",
+"02000",
+"SQL compilation error: error line 1 at position 7\nSession variable '$V1' does not exist"
+]
+}
+]
+],
+"session.last_query_id": [
+[
+">",
+"SELECT 1 AS a",
+{
+"columns": [
+[
+"A",
+"NUMBER(1,0)",
+false
+]
+],
+"rows": [
+[
+"1"
+]
+]
+}
+],
+[
+">",
+"SELECT LAST_QUERY_ID() IS NOT NULL AS a, LENGTH(LAST_QUERY_ID()) AS b",
+{
+"columns": [
+[
+"A",
+"BOOLEAN",
+true
+],
+[
+"B",
+"NUMBER(18,0)",
+false
+]
+],
+"rows": [
+[
+"true",
+"36"
+]
+]
+}
+]
+],
+"session.identifier": [
+[
+"+",
+"CREATE OR REPLACE TABLE ~t (a INT)",
+1
+],
+[
+"+",
+"INSERT INTO ~t VALUES (3)",
+1
+],
+[
+">",
+"SELECT * FROM IDENTIFIER('~t')",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"3"
+]
+]
+}
+],
+[
+">",
+"SELECT * FROM TABLE('~t')",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"3"
+]
+]
+}
+]
+],
+"session.parameter_formats": [
+[
+"+",
+"ALTER SESSION SET DATE_OUTPUT_FORMAT = 'DD/MM/YYYY'",
+1
+],
+[
+">",
+"SELECT '2024-05-07'::DATE::VARCHAR AS a",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"07/05/2024"
+]
+]
+}
+],
+[
+">",
+"ALTER SESSION UNSET DATE_OUTPUT_FORMAT",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Statement executed successfully."
+]
+]
+}
+],
+[
+">",
+"SELECT '2024-05-07'::DATE::VARCHAR AS a",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"2024-05-07"
+]
+]
+}
+]
+],
+"session.week_start": [
+[
+"+",
+"ALTER SESSION SET WEEK_START = 7",
+1
+],
+[
+">",
+"SELECT DAYOFWEEK('2024-05-19'::DATE) AS a, DATE_TRUNC('week', '2024-05-17'::DATE) AS b",
+{
+"columns": [
+[
+"A",
+"NUMBER(2,0)",
+false
+],
+[
+"B",
+"DATE",
+false
+]
+],
+"rows": [
+[
+"1",
+"2024-05-12"
+]
+]
+}
+],
+[
+">",
+"ALTER SESSION UNSET WEEK_START",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Statement executed successfully."
+]
+]
+}
+]
+],
+"session.bad_parameter": [
+[
+">",
+"ALTER SESSION SET NO_SUCH_PARAMETER = 1",
+{
+"error": [
+"1006",
+"22023",
+"SQL compilation error:\ninvalid parameter 'NO_SUCH_PARAMETER'"
+]
+}
+],
+[
+">",
+"ALTER SESSION SET WEEK_START = 9",
+{
+"error": [
+"1008",
+"22023",
+"SQL compilation error:\ninvalid value [9] for parameter 'WEEK_START'"
+]
+}
+]
+],
+"session.timezone": [
+[
+"+",
+"ALTER SESSION SET TIMEZONE = 'America/New_York'",
+1
+],
+[
+">",
+"SELECT '2024-07-01 12:00:00'::TIMESTAMP_LTZ AS a, '2024-07-01 12:00:00 +0000'::TIMESTAMP_TZ::TIMESTAMP_NTZ AS b, '2024-07-01 12:00:00 +0000'::TIMESTAMP_TZ::TIMESTAMP_LTZ::TIMESTAMP_NTZ AS c",
+{
+"columns": [
+[
+"A",
+"TIMESTAMP_LTZ(9)",
+false
+],
+[
+"B",
+"TIMESTAMP_NTZ(9)",
+false
+],
+[
+"C",
+"TIMESTAMP_NTZ(9)",
+false
+]
+],
+"rows": [
+[
+"2024-07-01 12:00:00.000000000 -0400",
+"2024-07-01 12:00:00.000000000",
+"2024-07-01 08:00:00.000000000"
+]
+]
+}
+],
+[
+">",
+"ALTER SESSION SET TIMEZONE = 'UTC'",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Statement executed successfully."
+]
+]
+}
+]
+],
+"session.use_missing": [
+[
+">",
+"USE DATABASE NO_SUCH_DATABASE_FOR_SNOWMOCK",
+{
+"error": [
+"2043",
+"02000",
+"SQL compilation error:\nObject does not exist, or operation cannot be performed."
+]
+}
+],
+[
+">",
+"USE SCHEMA SNOWMOCK_CLAUDE_DB.NO_SUCH_SCHEMA",
+{
+"error": [
+"2043",
+"02000",
+"SQL compilation error:\nObject does not exist, or operation cannot be performed."
+]
+}
+]
+]
+}

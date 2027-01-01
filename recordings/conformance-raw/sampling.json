@@ -1,0 +1,58 @@
+{
+"sampling.sizes": [
+[
+">",
+"SELECT COUNT(*) AS n FROM (SELECT * FROM VALUES (1), (2), (3) t(x) SAMPLE (2 ROWS))",
+{
+"columns": [
+[
+"N",
+"NUMBER(18,0)",
+false
+]
+],
+"rows": [
+[
+"2"
+]
+]
+}
+],
+[
+">",
+"SELECT COUNT(*) AS n FROM (SELECT * FROM VALUES (1), (2), (3) t(x) SAMPLE (100))",
+{
+"columns": [
+[
+"N",
+"NUMBER(18,0)",
+false
+]
+],
+"rows": [
+[
+"3"
+]
+]
+}
+],
+[
+">",
+"SELECT COUNT(*) AS n FROM (SELECT * FROM VALUES (1), (2), (3) t(x) SAMPLE (0))",
+{
+"columns": [
+[
+"N",
+"NUMBER(18,0)",
+false
+]
+],
+"rows": [
+[
+"0"
+]
+]
+}
+]
+]
+}

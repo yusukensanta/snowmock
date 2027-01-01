@@ -1,0 +1,236 @@
+{
+"scripting.block_return": [
+[
+">",
+"EXECUTE IMMEDIATE 'BEGIN RETURN 1 + 2; END'",
+{
+"columns": [
+[
+"anonymous block",
+"NUMBER(2,0)",
+true
+]
+],
+"rows": [
+[
+"3"
+]
+]
+}
+],
+[
+">",
+"EXECUTE IMMEDIATE 'DECLARE x INT DEFAULT 4; BEGIN x := x * 2; RETURN x; END'",
+{
+"columns": [
+[
+"anonymous block",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"8"
+]
+]
+}
+]
+],
+"scripting.if_and_loops": [
+[
+">",
+"EXECUTE IMMEDIATE 'DECLARE s INT DEFAULT 0; BEGIN FOR i IN 1 TO 4 DO s := s + i; END FOR; IF (s > 5) THEN RETURN ''big''; ELSE RETURN ''small''; END IF; END'",
+{
+"columns": [
+[
+"anonymous block",
+"VARCHAR(134217728)",
+true
+]
+],
+"rows": [
+[
+"big"
+]
+]
+}
+],
+[
+">",
+"EXECUTE IMMEDIATE 'DECLARE n INT DEFAULT 0; BEGIN WHILE (n < 3) DO n := n + 1; END WHILE; RETURN n; END'",
+{
+"columns": [
+[
+"anonymous block",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"3"
+]
+]
+}
+]
+],
+"scripting.cursor": [
+[
+">",
+"EXECUTE IMMEDIATE 'DECLARE s INT DEFAULT 0; c CURSOR FOR SELECT column1 AS x FROM VALUES (1), (2); BEGIN FOR r IN c DO s := s + r.x; END FOR; RETURN s; END'",
+{
+"columns": [
+[
+"anonymous block",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"3"
+]
+]
+}
+]
+],
+"scripting.exception": [
+[
+">",
+"EXECUTE IMMEDIATE 'BEGIN SELECT 1/0; EXCEPTION WHEN OTHER THEN RETURN SQLSTATE; END'",
+{
+"columns": [
+[
+"anonymous block",
+"VARCHAR(134217728)",
+true
+]
+],
+"rows": [
+[
+"22012"
+]
+]
+}
+],
+[
+">",
+"EXECUTE IMMEDIATE 'DECLARE e EXCEPTION (-20001, ''mine''); BEGIN RAISE e; END'",
+{
+"error": [
+"-20001",
+"P0001",
+"Uncaught exception of type 'E' on line 1 at position 44 : mine"
+]
+}
+]
+],
+"scripting.select_into": [
+[
+">",
+"EXECUTE IMMEDIATE 'DECLARE m INT; BEGIN SELECT MAX(column1) INTO :m FROM VALUES (3), (8); RETURN m; END'",
+{
+"columns": [
+[
+"anonymous block",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"8"
+]
+]
+}
+]
+],
+"scripting.dynamic_statement": [
+[
+">",
+"EXECUTE IMMEDIATE 'SELECT 1 AS a'",
+{
+"columns": [
+[
+"A",
+"NUMBER(1,0)",
+false
+]
+],
+"rows": [
+[
+"1"
+]
+]
+}
+],
+[
+">",
+"EXECUTE IMMEDIATE 'SELEC 1'",
+{
+"error": [
+"1003",
+"42000",
+"SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'SELEC'."
+]
+}
+]
+],
+"scripting.procedure": [
+[
+">",
+"CREATE OR REPLACE PROCEDURE ~p1(a INT) RETURNS INT LANGUAGE SQL AS 'BEGIN RETURN a * 2; END'",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Function P1 successfully created."
+]
+]
+}
+],
+[
+">",
+"CALL ~p1(4)",
+{
+"columns": [
+[
+"P1",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"8"
+]
+]
+}
+],
+[
+">",
+"DROP PROCEDURE ~p1(INT)",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"P1 successfully dropped."
+]
+]
+}
+]
+]
+}

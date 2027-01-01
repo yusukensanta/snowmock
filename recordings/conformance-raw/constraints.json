@@ -1,0 +1,93 @@
+{
+"constraints.not_enforced": [
+[
+"+",
+"CREATE OR REPLACE TABLE ~t (a INT PRIMARY KEY, b INT UNIQUE)",
+1
+],
+[
+">",
+"INSERT INTO ~t VALUES (1, 1), (1, 1)",
+{
+"columns": [
+[
+"number of rows inserted",
+"NUMBER(19,0)",
+false
+]
+],
+"rows": [
+[
+"2"
+]
+]
+}
+],
+[
+">",
+"SELECT COUNT(*) AS n FROM ~t",
+{
+"columns": [
+[
+"N",
+"NUMBER(18,0)",
+false
+]
+],
+"rows": [
+[
+"2"
+]
+]
+}
+]
+],
+"constraints.foreign_key": [
+[
+"+",
+"CREATE OR REPLACE TABLE ~p (a INT PRIMARY KEY)",
+1
+],
+[
+"+",
+"CREATE OR REPLACE TABLE ~c (a INT REFERENCES ~p (a))",
+1
+],
+[
+">",
+"INSERT INTO ~c VALUES (5)",
+{
+"columns": [
+[
+"number of rows inserted",
+"NUMBER(19,0)",
+false
+]
+],
+"rows": [
+[
+"1"
+]
+]
+}
+],
+[
+">",
+"SELECT * FROM ~c",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"5"
+]
+]
+}
+]
+]
+}

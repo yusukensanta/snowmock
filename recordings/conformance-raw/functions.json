@@ -1,0 +1,187 @@
+{
+"functions.uuid_random": [
+[
+">",
+"SELECT LENGTH(UUID_STRING()) AS a, RANDOM() IS NOT NULL AS b, UNIFORM(1, 1, RANDOM()) AS c",
+{
+"columns": [
+[
+"A",
+"NUMBER(18,0)",
+false
+],
+[
+"B",
+"BOOLEAN",
+true
+],
+[
+"C",
+"NUMBER(2,0)",
+false
+]
+],
+"rows": [
+[
+"36",
+"true",
+"1"
+]
+]
+}
+]
+],
+"functions.hash_is_stable": [
+[
+">",
+"SELECT HASH(1) = HASH(1) AS a, HASH(1) = HASH(2) AS b, HASH(1) = HASH(1.0) AS c",
+{
+"columns": [
+[
+"A",
+"BOOLEAN",
+true
+],
+[
+"B",
+"BOOLEAN",
+true
+],
+[
+"C",
+"BOOLEAN",
+true
+]
+],
+"rows": [
+[
+"true",
+"false",
+"true"
+]
+]
+}
+]
+],
+"functions.system_typeof": [
+[
+">",
+"SELECT SYSTEM$TYPEOF(1) AS a, SYSTEM$TYPEOF('abc') AS b, SYSTEM$TYPEOF(1.5::FLOAT) AS c",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+true
+],
+[
+"B",
+"VARCHAR(134217728)",
+true
+],
+[
+"C",
+"VARCHAR(134217728)",
+true
+]
+],
+"rows": [
+[
+"NUMBER(1,0)[SB1]",
+"VARCHAR(3)[LOB]",
+"FLOAT[DOUBLE]"
+]
+]
+}
+]
+],
+"functions.seq_and_range": [
+[
+">",
+"SELECT SEQ8() + 1 AS n, ROW_NUMBER() OVER (ORDER BY SEQ8()) AS r FROM TABLE(GENERATOR(ROWCOUNT => 2)) ORDER BY n",
+{
+"columns": [
+[
+"N",
+"NUMBER(20,0)",
+false
+],
+[
+"R",
+"NUMBER(18,0)",
+false
+]
+],
+"rows": [
+[
+"1",
+"1"
+],
+[
+"2",
+"2"
+]
+]
+}
+]
+],
+"functions.table_udf": [
+[
+">",
+"CREATE OR REPLACE FUNCTION ~tf(n INT) RETURNS TABLE (x INT) AS 'SELECT column1 FROM VALUES (1), (2), (3) WHERE column1 <= n'",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"Function TF successfully created."
+]
+]
+}
+],
+[
+">",
+"SELECT * FROM TABLE(~tf(2)) ORDER BY x",
+{
+"columns": [
+[
+"X",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"1"
+],
+[
+"2"
+]
+]
+}
+],
+[
+">",
+"DROP FUNCTION ~tf(INT)",
+{
+"columns": [
+[
+"status",
+"VARCHAR(16777216)",
+true
+]
+],
+"rows": [
+[
+"TF successfully dropped."
+]
+]
+}
+]
+]
+}
