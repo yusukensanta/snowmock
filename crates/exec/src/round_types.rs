@@ -180,13 +180,9 @@ pub(crate) fn plan(
         let places = crate::null_args::wrap(Arc::new(crate::decimal_step::places()));
         args[0] = places.call(checked);
     }
-    Ok(Some(Expr::Cast(Cast::new(
-        Box::new(Expr::ScalarFunction(ScalarFunction::new_udf(
-            func.clone(),
-            args,
-        ))),
-        DataType::Decimal128(p, i8::try_from(s).unwrap_or(0)),
-    ))))
+    let call = Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), args));
+    let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
+    crate::bitwise::call_cast(call, ty, schema).map(Some)
 }
 
 #[cfg(test)]
