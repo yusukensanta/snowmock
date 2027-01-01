@@ -2,8 +2,8 @@
 //! reads the partitions of the table's log behind its offset, with the columns
 //! that the table has now and three of its own.
 //!
-//! A statement that writes moves the offset too ([`crate::consuming`]). Those that
-//! can't do that yet are refused: they would give the rows twice.
+//! A statement that writes moves the offset too ([`crate::consuming`]). One that
+//! isn't known to do that is refused: it would give the rows twice.
 
 use snowmock_catalog::{
     CatalogObject, MetadataStore, ObjectKey, PartitionMeta, StreamId, StreamRows, Table,
@@ -27,7 +27,7 @@ use crate::views::{Full, within};
 /// Whether a statement can read a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reads {
-    /// It writes and can't move an offset yet, or it isn't known what it does.
+    /// It isn't known what it does.
     No,
     /// It writes, and consumes what it reads.
     Consumes,
@@ -48,6 +48,10 @@ impl Reads {
             Compiled::Explain { statement, .. } if Self::of(statement) != Self::No => Self::Within,
             Compiled::Insert { .. }
             | Compiled::InsertOverwrite { .. }
+            | Compiled::MultiInsert(_)
+            // `UPDATE` and `DELETE` too.
+            | Compiled::Merge(_)
+            | Compiled::Unload(_)
             | Compiled::CreateTableAs { .. } => Self::Consumes,
             // `LIKE` takes the columns of a view, and no rows.
             Compiled::DescribeTable(_)

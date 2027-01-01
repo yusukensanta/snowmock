@@ -172,26 +172,28 @@ impl CatalogExec<'_> {
         write: impl FnOnce((&str, &str, &str)) -> SfResult<bool>,
     ) -> SfResult<bool> {
         let written = self.if_still_there(table, |name| {
-            self.consuming(Some((table.created_on, table.kind)), || write(name))
+            let first = table.kind == TableKind::Temporary;
+            self.consuming(&[table.created_on], first, || write(name))
         })?;
         match written {
             Some(written) => Ok(written),
-            None => self.consuming(None, || Ok(true)),
+            None => self.consuming(&[], false, || Ok(true)),
         }
     }
 
-    /// Runs `write`, which gives the statement's rows to the table `into`, known
-    /// by when it was made, and moves the offsets of the streams that it has
+    /// Runs `write`, which gives the statement's rows to the tables `into`, known
+    /// by when they were made, and moves the offsets of the streams that it has
     /// read, both or neither. When `write` is false it has written nothing, and
     /// nothing moves. In a transaction they move at once too, and `ROLLBACK`
     /// takes both back.
     ///
     /// A temporary table is in memory, and what it got can't be taken back.
-    /// So the offsets are moved first there: a row that is missing is better
+    /// So the offsets are moved `first` there: a row that is missing is better
     /// than one that is given twice.
     pub(crate) fn consuming(
         &self,
-        into: Option<(Timestamp, TableKind)>,
+        into: &[Timestamp],
+        first: bool,
         write: impl FnOnce() -> SfResult<bool>,
     ) -> SfResult<bool> {
         let read = self.streams.read.borrow();
@@ -210,7 +212,6 @@ impl CatalogExec<'_> {
         // Before the store is taken: a writer takes them in this order.
         let _writes = Writes::hold()?;
         // The transaction has them from the moment they have moved.
-        let table = into.map(|(made, _)| made);
         let remember = || {
             let txn = self.facts.txn;
             if !txn.is_open() {
@@ -221,10 +222,10 @@ impl CatalogExec<'_> {
                 let mut turns = self.streams.turns.borrow_mut();
                 let own = turns.iter().position(|turn| *turn.key() == key);
                 let turn = own.map(|at| turns.swap_remove(at));
-                txn.consumed(&read.stream, turn, table)
+                txn.consumed(&read.stream, turn, into)
             })
         };
-        if into.is_some_and(|(_, kind)| kind == TableKind::Temporary) {
+        if first {
             self.store.atomically(&mut || move_offsets())?;
             remember()?;
             return write();

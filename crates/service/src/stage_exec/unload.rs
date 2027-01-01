@@ -761,17 +761,27 @@ impl CatalogExec<'_> {
         let mut stored: Vec<String> = Vec::with_capacity(named.len());
         // Files of a stage are not undone, so from here on it is too late to cancel.
         snowmock_core::cancel::commit()?;
+        let mut done = Ok(());
         for file in named {
             // The key that fails is left alone: a file that it was to replace
             // can still be there.
-            if let Err(e) = stages.put(&file.key, file.written.bytes, None, self.now) {
-                for key in &stored {
-                    // The first error is the one to report.
-                    let _ = stages.remove(key);
-                }
-                return Err(e);
+            done = stages
+                .put(&file.key, file.written.bytes, None, self.now)
+                .map(drop);
+            if done.is_err() {
+                break;
             }
             stored.push(file.key);
+        }
+        // The files are not in the store of the offsets. A server that stops
+        // here gives the rows again.
+        let done = done.and_then(|()| self.consuming(&[], false, || Ok(true)));
+        if let Err(e) = done {
+            for key in &stored {
+                // The first error is the one to report.
+                let _ = stages.remove(key);
+            }
+            return Err(e);
         }
         Ok(Output {
             columns,

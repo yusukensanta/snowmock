@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use snowmock_catalog::{MetadataStore, SqliteStore, StreamRead, StreamRows};
+use snowmock_catalog::{
+    Added, History, MetadataStore, Partitions, SqliteStore, StreamRead, StreamRows,
+};
 use snowmock_core::{Timestamp, Value};
 
 use super::replaced_tests::{before_the_write, race, wait};
@@ -250,6 +252,55 @@ fn another_server_is_first() {
     let _ = std::fs::remove_file(&file);
 }
 
+/// Another server changes a table that an overwrite reads, after this one has looked at it
+/// for the last time. Then nothing is written or consumed, and the statement starts again.
+#[test]
+fn another_server_changes_a_table_of_a_multi_table_overwrite() {
+    let name = format!("snowmock-consumed-multi-{}.sqlite3", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_file(&file);
+    let store = Arc::new(SqliteStore::open(&file).unwrap());
+    let f = with_tables(Fixture::over(store), "C_MULTI");
+    f.then("create table C_MULTI_L (id int)");
+    f.then("insert into C_MULTI_L values (20)");
+    f.then("create stream C_MULTI_LS on table C_MULTI_L append_only = true");
+    f.then("insert into C_MULTI_K values (10)");
+    let schema = f.run("select current_database(), current_schema()").rows[0].clone();
+    let [Value::Text(d), Value::Text(s)] = &schema[..] else {
+        panic!("{schema:?}")
+    };
+    let (d, s, path) = (d.clone(), s.clone(), file.clone());
+    let empty = move || {
+        let other = SqliteStore::open(&path).unwrap();
+        let nothing = Partitions::Replace {
+            expected: None,
+            parts: Vec::new(),
+            added: Added::all(&[]),
+        };
+        let table = (d.as_str(), s.as_str(), "C_MULTI_K");
+        let history = History::Add(Vec::new());
+        assert!(other.write_table(table, nothing, history).unwrap());
+    };
+    before_the_write("C_MULTI_L was checked", 0, Box::new(empty));
+    f.run("begin");
+    f.run(
+        "insert overwrite all into C_MULTI_L into C_MULTI_K \
+         select id from C_MULTI_L union all select id from C_MULTI_K \
+         union all select id from C_MULTI_S",
+    );
+    assert_eq!(ids(&f, "C_MULTI_L"), [1, 2, 20]);
+    assert_eq!(ids(&f, "C_MULTI_K"), [1, 2, 20]);
+    f.run("rollback");
+    assert_eq!(ids(&f, "C_MULTI_L"), [20]);
+    assert_eq!(ids(&f, "C_MULTI_K"), [0; 0]);
+    assert_eq!(ids(&f, "C_MULTI_S"), [1, 2]);
+    // What the first attempt had written is in no stream either.
+    f.run("insert into C_MULTI_L values (21)");
+    assert_eq!(ids(&f, "C_MULTI_LS"), [21]);
+    drop(f);
+    let _ = std::fs::remove_file(&file);
+}
+
 /// An overwrite starts again because its table changed, and then finds that it is gone:
 /// it has consumed, as when it is gone at once.
 #[test]
@@ -268,6 +319,44 @@ fn a_target_that_goes_while_an_overwrite_starts_again() {
     );
     assert_eq!(f.error("select id from C_LATE_K").code, "002003");
     assert_eq!(ids(&f, "C_LATE_S"), [0; 0]);
+}
+
+/// The same for the statements that change a table's rows.
+#[test]
+fn a_target_that_goes_while_an_update_starts_again() {
+    for (name, sql) in [
+        (
+            "C_LATE_U",
+            "update C_LATE_U_K set id = 5 where id not in (select id from C_LATE_U_S)",
+        ),
+        (
+            "C_LATE_D",
+            "delete from C_LATE_D_K where id not in (select id from C_LATE_D_S)",
+        ),
+        (
+            "C_LATE_M",
+            "merge into C_LATE_M_K k using C_LATE_M_S s on k.id = s.id \
+             when not matched then insert values (s.id)",
+        ),
+    ] {
+        let f = fixture(name);
+        let table = format!("{name}_K");
+        f.then(&format!("insert into {table} values (10)"));
+        let (writer, dropper) = (f.other_session(), f.other_session());
+        let change = {
+            let table = table.clone();
+            move || {
+                writer.then(&format!("insert into {table} values (11)"));
+                let drop_it = format!("drop table {table}");
+                let gone = move || drop(dropper.then(&drop_it));
+                before_the_write(&table, 0, Box::new(gone));
+            }
+        };
+        before_the_write(&table, 0, Box::new(change));
+        f.then(sql);
+        assert_eq!(f.error(&format!("select id from {table}")).code, "002003");
+        assert_eq!(ids(&f, &format!("{name}_S")), [0; 0], "{sql}");
+    }
 }
 
 /// A `CREATE TABLE ... AS` that has committed a transaction can be cancelled while it waits

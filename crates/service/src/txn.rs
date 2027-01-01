@@ -325,24 +325,24 @@ impl Transaction {
         consumed.iter().map(with_rows).collect()
     }
 
-    /// Remembers that a statement has consumed `stream` for a table, if that is
+    /// Remembers that a statement has consumed `stream` for the `tables` that are
     /// still there. `turn` is given the first time.
     pub(crate) fn consumed(
         &self,
         stream: &StreamId,
         turn: Option<StreamTurn>,
-        table: Option<Timestamp>,
+        tables: &[Timestamp],
     ) -> SfResult<()> {
         let mut consumed = self.consumed.lock().map_err(|_| poisoned())?;
         if let Some(known) = consumed.iter_mut().find(|c| c.stream == *stream) {
-            known.tables.extend(table);
+            known.tables.extend(tables);
         } else {
             if let Some(turn) = &turn {
                 turn.keep();
             }
             consumed.push(Consumed {
                 stream: stream.clone(),
-                tables: table.into_iter().collect(),
+                tables: tables.iter().copied().collect(),
                 turn,
             });
         }

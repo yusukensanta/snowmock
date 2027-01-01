@@ -27,12 +27,16 @@ fn ids(f: &Fixture, table: &str) -> Vec<i128> {
 fn a_commit_that_fails_consumes_nothing() {
     let f = Fixture::on_disk();
     f.run("create table k (id int)");
+    f.run("create table k2 (id int)");
     f.run("insert into t values (2, 'b'), (3, 'c')");
     let sqlite = f.sqlite.clone().unwrap();
     for sql in [
         "insert into k select id from s",
         "insert overwrite into k select id from s",
         "create or replace table k as select id from s",
+        "insert all into k values (id) select id from s",
+        "insert overwrite all into k values (id) into k2 values (id) select id from s",
+        "merge into k using s on k.id = s.id when not matched then insert values (s.id)",
     ] {
         let mut failed = 0;
         for nth in 1.. {
@@ -92,6 +96,7 @@ fn each_row_is_given_once() {
         f.run("create table k (id int, n int)");
         f.run("create table o (id int, n int)");
         f.run("create table a (id int, n int)");
+        f.run("create table m (id int, n int, twice boolean)");
         f.run("create transient table made (id int, n int)");
         let done = AtomicBool::new(false);
         let consumers = [
@@ -101,6 +106,12 @@ fn each_row_is_given_once() {
              union all select id, 2 from s2",
             "insert overwrite into o select id, n from o union all select id, 2 from s2 \
              union all select id, 1 from s",
+            "merge into m using (select id, 1 n from s union all select id, 2 from s2) x \
+             on m.id = x.id and m.n = x.n \
+             when matched then update set twice = true \
+             when not matched then insert values (x.id, x.n, false)",
+            "insert all into k values (id, n) into m values (id + 1000, n, false) \
+             select id, 2 n from s2 union all select id, 1 from s",
             "create or replace transient table made copy grants comment = 'c' as \
              select id, 1 n from s union all select id, 2 from s2",
         ];
@@ -138,7 +149,8 @@ fn each_row_is_given_once() {
             }
         });
         let sql = "select id * 10 + n from k union all select id * 10 + n from o \
-                   union all select id * 10 + n from a";
+                   union all select id * 10 + n from a \
+                   union all select id * 10 + n from m where id < 1000";
         let mut given: BTreeMap<i128, u32> = BTreeMap::new();
         for row in f.svc.execute(&f.token, sql).unwrap().rows {
             let Value::Number { unscaled, .. } = row[0] else {
@@ -148,6 +160,14 @@ fn each_row_is_given_once() {
         }
         let all = (100..160).flat_map(|id| [(id * 10 + 1, 1), (id * 10 + 2, 1)]);
         assert_eq!(given, all.collect());
+        assert_eq!(
+            f.svc
+                .execute(&f.token, "select id from m where twice")
+                .unwrap()
+                .rows
+                .len(),
+            0
+        );
         assert_eq!((f.log("s"), f.log("s2")), (String::new(), String::new()));
     });
 }
@@ -171,6 +191,7 @@ fn every_way_to_run_an_insert_consumes() {
     on_both(|f| {
         f.run("create table k (id int, n int)");
         f.run("create view w as select * from s");
+        f.run("create stage g");
         f.run("create function f() returns number as $$ select count(*) from s $$");
         for sql in [
             "insert into k select id, 0 from w",
@@ -180,6 +201,21 @@ fn every_way_to_run_an_insert_consumes() {
             "execute immediate 'begin insert into k select id, 0 from s; end'",
             "begin create or replace table made as select * from w; end",
             "insert into k with c as (select id from s) select 1, 1",
+            "insert all into k values (id, 1) select id from w",
+            "insert all when (select count(*) from s) > 9 then into k values (1, 1) select 1 x",
+            "insert first when id < 0 then into k values (id, 1) select id from s",
+            "update k set n = 5 where id in (select id from s)",
+            "update k set n = x.id from w x where k.id = -1",
+            "update k set n = f() where false",
+            "delete from k where exists (select 1 from s where false)",
+            "delete from k using s where k.id = s.id",
+            "merge into k using w on k.id = w.id when matched then update set n = 1",
+            "merge into k using t on k.id = t.id and exists (select 1 from s) \
+             when matched then delete",
+            "copy into @g/a from s overwrite = true",
+            "copy into @g/b from (select 1 where exists (select 1 from w where false)) \
+             overwrite = true",
+            "execute immediate 'begin delete from k where id in (select id from s); end'",
         ] {
             f.run("insert into t values (2, 'b')");
             assert_eq!(f.log("s"), "2");
@@ -190,6 +226,10 @@ fn every_way_to_run_an_insert_consumes() {
         f.run("insert into t values (2, 'b')");
         for sql in [
             "explain insert into k select id, 0 from s",
+            "explain merge into k using s on k.id = s.id when matched then delete",
+            "explain update k set n = 1 where id in (select id from s)",
+            "explain delete from k using s where k.id = s.id",
+            "delete from k where system$stream_has_data('s') and id = -1",
             "explain create table x as select id from s",
             "explain create or replace table made copy grants data_retention_time_in_days = 0 \
              as select id from s",
@@ -472,4 +512,59 @@ fn a_stream_that_is_replaced_is_not_put_back() {
         f.run("rollback");
         assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("", vec![3]));
     });
+}
+
+/// Of an `INSERT` into several tables the temporary ones are written last, and each table
+/// counts for what a `ROLLBACK` can take back.
+#[test]
+fn an_insert_into_several_tables() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("create table l (id int)");
+        f.run("create temporary table own (id int)");
+        f.run("insert into t values (2, 'b')");
+        let all = "insert all into k values (id) into own values (id) into l values (id) \
+                   select id from s";
+        let other = login(&f.svc);
+        f.run("begin");
+        f.run(all);
+        f.run("rollback");
+        let got = |f: &Fixture| (ids(f, "k"), ids(f, "own"), ids(f, "l"));
+        assert_eq!(
+            (f.log("s").as_str(), got(&f)),
+            ("2", (vec![], vec![], vec![]))
+        );
+        f.run("begin");
+        f.run(all);
+        f.run_as(&other, "update l set id = 20");
+        let e = f.svc.execute(&f.token, "rollback").unwrap_err().error;
+        assert!(e.message.contains("D.PUBLIC.S stays"), "{}", e.message);
+        assert_eq!(
+            (f.log("s").as_str(), got(&f)),
+            ("", (vec![], vec![], vec![20]))
+        );
+        f.run("insert into t values (3, 'c')");
+        f.run("insert all into own values (id) select id from s");
+        assert_eq!((f.log("s").as_str(), ids(&f, "own")), ("", vec![3]));
+    });
+}
+
+/// The files of an unload stay when its transaction is rolled back, and the offset doesn't
+/// (recorded). They go when the offset can't be moved.
+#[test]
+fn an_unload_consumes_after_its_files() {
+    let f = Fixture::on_disk();
+    f.run("create stage g");
+    f.run("insert into t values (2, 'b')");
+    let files = |f: &Fixture| f.svc.execute(&f.token, "list @g").unwrap().rows.len();
+    let refused = || Err(SfError::internal("refused"));
+    f.sqlite.as_ref().unwrap().at_change(1, refused).unwrap();
+    f.fails("copy into @g/a from (select id from s)");
+    assert_eq!((f.log("s").as_str(), files(&f)), ("2", 0));
+    f.run("begin");
+    f.run("copy into @g/a from (select id from s)");
+    f.run("rollback");
+    assert_eq!((f.log("s").as_str(), files(&f)), ("2", 1));
+    f.run("copy into @g/b from (select id from s)");
+    assert_eq!((f.log("s").as_str(), files(&f)), ("", 2));
 }

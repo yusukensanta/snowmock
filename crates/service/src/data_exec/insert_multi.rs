@@ -2,6 +2,8 @@
 //! once, and writes each table's rows from them. The catalog gets all tables'
 //! new partitions while no other statement can change a table.
 
+use std::cell::Cell;
+
 use snowmock_catalog::{Added, History, PartitionMeta, Table, TableKind};
 use snowmock_core::{SfError, SfResult, Value};
 use snowmock_exec::{ColumnSpec, IntoTarget, ResultColumn, TableInput, stack_for};
@@ -358,9 +360,11 @@ impl CatalogExec<'_> {
         // Every table or, when one fails, none. Temporary tables are in
         // memory and can't be taken back, so they are written last.
         let (mut temporary, mut kept) = (Vec::new(), Vec::new());
+        let mut into = Vec::new();
         let versions = names.into_iter().zip(parts).zip(read).zip(keeps);
         for ((((name, parts), read), keep), w) in versions.zip(&targets.tables) {
             let Some(name) = name else { continue };
+            into.push(w.table.created_on);
             let version = Version {
                 name,
                 parts,
@@ -373,30 +377,54 @@ impl CatalogExec<'_> {
                 kept.push(version);
             }
         }
-        let mut kept = Some(kept);
-        self.store.atomically(&mut || {
-            let mut versions = kept.take().into_iter().flatten();
-            versions.try_for_each(|version| self.commit_version(overwrite, version))
-        })?;
+        let changed = Cell::new(false);
+        let write = || {
+            let mut kept = Some(kept);
+            self.store.atomically(&mut || {
+                for version in kept.take().into_iter().flatten() {
+                    if !self.commit_version(overwrite, version)? {
+                        // Another server on the directory changed the table since
+                        // it was looked at. Only an error takes back the others.
+                        changed.set(true);
+                        return Err(SfError::internal("a table changed meanwhile"));
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(true)
+        };
+        #[cfg(test)]
+        super::replaced_tests::meanwhile(&format!("{} was checked", targets.tables[0].table.name));
+        // The streams that the statement has read move with the permanent
+        // tables, and so before the temporary ones.
+        match self.consuming(&into, false, write) {
+            Err(_) if changed.get() => return Ok(false),
+            done => done?,
+        };
+        // No other server has these, so they are as they were looked at.
         for version in temporary {
             self.commit_version(overwrite, version)?;
         }
         Ok(true)
     }
 
-    /// Gives one table of a multi-table `INSERT` its new partitions.
-    fn commit_version(&self, overwrite: bool, version: Version<'_>) -> SfResult<()> {
+    /// Gives one table of a multi-table `INSERT` its new partitions. False, and
+    /// nothing is written, as with [`Self::replace_read`].
+    fn commit_version(&self, overwrite: bool, version: Version<'_>) -> SfResult<bool> {
         let [d, s, t] = &version.name;
         let name = (d.as_str(), s.as_str(), t.as_str());
         let added = Added::all(&version.parts);
         if overwrite {
             let empty = History::Replace(Vec::new());
             let parts = (version.parts, added);
-            self.replace_read(name, version.read, parts, version.keep, empty)?;
+            if !self.replace_read(name, version.read, parts, version.keep, empty)? {
+                return Ok(false);
+            }
         } else {
             self.store.add_partitions(name, version.parts, added)?;
         }
-        self.store.touch_table(name, self.now)
+        self.store.touch_table(name, self.now)?;
+        Ok(true)
     }
 }
 

@@ -303,7 +303,7 @@ impl CatalogExec<'_> {
             )?;
             let parts = self.catalog_partitions(merged.partitions.clone());
             let added = Added::all(&parts[parts.len() - merged.of_new_rows..]);
-            let replaced = self.if_still_there(target, |name| {
+            let replaced = self.write_consuming(target, |name| {
                 let last = attempt == CHANGE_ATTEMPTS;
                 let replaced = merged.changed() == 0 || {
                     let history = History::Add(Vec::new());
@@ -319,13 +319,17 @@ impl CatalogExec<'_> {
                 rows: vec![result_row(&merge, &merged)],
                 scan: Some(merged.scan),
             };
-            if replaced.unwrap_or(true) {
+            if replaced {
                 return Ok(done);
             }
-            match self.read_again(target, &input.name, |name| self.table_input(name, action))? {
-                Some(now) => found = now,
-                None => return Ok(done),
-            }
+            let now =
+                self.read_again(target, &input.name, |name| self.table_input(name, action))?;
+            let Some(now) = now else {
+                // As when it is found to be gone at once.
+                self.consuming(&[], false, || Ok(true))?;
+                return Ok(done);
+            };
+            found = now;
         }
         Err(SfError::internal(format!(
             "{action}: table '{}' kept changing while the statement ran",
