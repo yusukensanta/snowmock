@@ -284,7 +284,7 @@ def test_a_dropped_table_comes_back(cur):
 
 def test_forms_that_are_not_supported_say_so(cur):
     for sql in [
-        "create table typed (a int) change_tracking = true as select id from orders",
+        "create table typed (a int) default_ddl_collation = 'de' as select id from orders",
         "create table shaped3 (a int) like orders",
     ]:
         with pytest.raises(DatabaseError) as err:

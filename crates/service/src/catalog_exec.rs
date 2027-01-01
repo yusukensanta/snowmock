@@ -197,7 +197,10 @@ fn of_a_view(change: &TableChange, view: &str) -> Option<SfError> {
         )),
         TableChange::AddColumn { .. }
         | TableChange::DropColumns { .. }
-        | TableChange::SetComment(_) => Some(found_type("VIEW", "TABLE")),
+        | TableChange::SetComment(_)
+        | TableChange::SetChangeTracking(_)
+        | TableChange::SetSchemaEvolution(_)
+        | TableChange::Nothing => Some(found_type("VIEW", "TABLE")),
         TableChange::CommentColumns(columns) if columns.iter().all(|c| c.at.is_none()) => {
             Some(found_type("VIEW", "TABLE"))
         }
@@ -343,6 +346,8 @@ fn change_setting(table: &mut Table, change: TableChange) -> SfResult<()> {
             }
             table.settings.retention_days = days;
         }
+        TableChange::SetSchemaEvolution(on) => table.settings.schema_evolution = on,
+        TableChange::Nothing => {}
         _ => return Err(SfError::internal("not a change of a setting")),
     }
     Ok(())
@@ -1488,39 +1493,72 @@ impl CatalogExec<'_> {
     /// Turns change tracking on for the table of a stream, as Snowflake does
     /// (recorded 2026-12-27).
     fn track_changes(&self, stream: &ObjectKey) -> SfResult<()> {
+        for [database, schema, name] in self.tables_of(stream)? {
+            if let Some(mut table) = self.store.table(&database, &schema, &name)?
+                && !table.settings.change_tracking
+            {
+                table.settings.change_tracking = true;
+                self.store
+                    .update_table((&database, &schema, &name), table)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `SET CHANGE_TRACKING`. A stream of the table would go on reading it after
+    /// `FALSE`, where Snowflake's fails (recorded 2027-01-01).
+    fn set_change_tracking(&self, table: &mut Table, name: [&str; 3], on: bool) -> SfResult<()> {
+        if !on && self.has_stream(name)? {
+            return Err(SfError::not_supported(
+                "ALTER TABLE ... SET CHANGE_TRACKING = FALSE of a table with a stream",
+            ));
+        }
+        table.settings.change_tracking = on;
+        Ok(())
+    }
+
+    /// Whether a stream reads the table, itself or through views.
+    fn has_stream(&self, [database, schema, name]: [&str; 3]) -> SfResult<bool> {
+        for stream in self.store.objects("STREAM", None, None)? {
+            let tables = self.tables_of(&stream.key)?;
+            if tables.iter().any(|t| *t == [database, schema, name]) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The tables a stream reads: its own, or those under its view.
+    fn tables_of(&self, stream: &ObjectKey) -> SfResult<Vec<[String; 3]>> {
+        let mut tables = Vec::new();
         let Some(stream) = self.store.object(stream)? else {
-            return Ok(());
+            return Ok(tables);
         };
         let mut names: Vec<[String; 3]> = referred(&stream)
             .iter()
             .flatten()
             .map(|name| name.map(str::to_string))
             .collect();
-        // A stream on a view tracks the tables under it.
         let mut seen = BTreeSet::new();
         while let Some(full) = names.pop() {
             if !seen.insert(full.clone()) {
                 continue;
             }
             let [database, schema, name] = &full;
-            if let Some(mut table) = self.store.table(database, schema, name)? {
-                if !table.settings.change_tracking {
-                    table.settings.change_tracking = true;
-                    self.store.update_table((database, schema, name), table)?;
-                }
+            if self.store.table(database, schema, name)?.is_some() {
+                tables.push(full);
             } else if let Some(view) = crate::views::object(self.store, &full)?
                 && let Some(definition) = &view.definition
                 && let Ok(view) = snowmock_sql::view_definition(definition)
             {
-                let tables = view.query.tables();
+                let read = view.query.tables();
                 names.extend(
-                    tables
-                        .iter()
+                    read.iter()
                         .map(|t| crate::views::within([database, schema], t)),
                 );
             }
         }
-        Ok(())
+        Ok(tables)
     }
 
     /// [`typed::REFERS`] of a stream or task; `None` when a name can't be
@@ -2567,7 +2605,12 @@ impl CatalogExec<'_> {
                 setting @ (TableChange::ClusterBy(_)
                 | TableChange::DropClusteringKey
                 | TableChange::Recluster { .. }
-                | TableChange::SetRetention(_)) => change_setting(&mut table, setting)?,
+                | TableChange::SetRetention(_)
+                | TableChange::SetSchemaEvolution(_)
+                | TableChange::Nothing) => change_setting(&mut table, setting)?,
+                TableChange::SetChangeTracking(on) => {
+                    self.set_change_tracking(&mut table, [&d, &s, &t], on)?;
+                }
                 TableChange::DropColumns { names, if_exists } => {
                     drop_columns(&mut table, names, if_exists)?;
                 }

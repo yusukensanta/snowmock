@@ -143,6 +143,11 @@ pub(super) fn to_kind_call(value: Expr, kind: Kind) -> Expr {
     call(Which::To(kind), vec![value])
 }
 
+/// `value` converted to the semi-structured type `kind`.
+pub(crate) fn to_call(kind: Kind, value: Expr) -> Expr {
+    call(Which::To(kind), vec![value])
+}
+
 /// `value` as a `VARIANT`.
 pub(crate) fn to_variant_call(value: Expr) -> Expr {
     call(Which::To(Kind::Variant), vec![value])
