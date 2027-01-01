@@ -86,7 +86,9 @@ Transactions: see [there](transactions.md#how-snowmock-does-it), step 7.
 - Only an append-only stream on a table follows a rename of its table in `SHOW STREAMS`. Another stream then shows `No privilege or table dropped`, and one on a table or stage `stale`, where Snowflake shows the new name. It is found by its name, so a table that was made before the stream and renamed to that name since is taken for it.
 - Once the view of a stream is dropped or replaced, `base_tables` is `No privilege or table dropped`; Snowflake still names the tables.
 - `tableOn` of a stream on a stage is the stage's name; Snowflake has a name of its own for the directory table there.
-- A stream that v0.25.0 or earlier cloned with its schema or database can show as `stale` with its table dropped, when the clone has several tables.
+- v0.25.0 and earlier kept no full name of the source of a stream on a stage, or with `AT`, `BEFORE` or `INSERT_ONLY`. Unless its statement has all three parts, `table_name` and `base_tables` of such a stream are NULL.
+- A clone of a schema that v0.25.0 or earlier made with more than 1,000 tables can show some of its streams as `stale` with their tables dropped.
+- `base_tables` of a stream on a view whose query can't be read, as one over staged files, is NULL.
 - A stream on a view shows the tables under it as gone only when none of the name is left that is as old as the stream.
 - `source_type` of a stream on another kind of source than a table, view or stage isn't recorded.
 - `COPY INTO <location>` with `VALIDATION_MODE = RETURN_ROWS` consumes the stream on Snowflake. Here the option is `SNOWMOCK-0001`.

@@ -433,10 +433,6 @@ impl CatalogExec<'_> {
         // A table is found again by the time it was made (`table_now`), so no
         // two of a clone share it.
         let mut made_on = self.now.as_micros();
-        // A stream isn't older than its source: a table that is newer than a
-        // stream has replaced the one it was made on (`stream_show.rs`).
-        let tables: usize = contents.iter().map(|c| c.tables.len()).sum();
-        let streams_made = made_on.saturating_add(i64::try_from(tables).unwrap_or(i64::MAX));
         for contents in contents {
             let tasks: BTreeSet<String> = contents
                 .objects
@@ -454,11 +450,7 @@ impl CatalogExec<'_> {
                 };
                 new.key.database = Some(to_d);
                 new.key.schema = Some(to_s);
-                new.created_on = if new.key.kind == "STREAM" {
-                    Timestamp::from_micros(streams_made)
-                } else {
-                    self.now
-                };
+                new.created_on = self.now;
                 new.owner.clone_from(&self.context.role);
                 move_references(&mut new, moved);
                 if new.key.kind == "TASK" {

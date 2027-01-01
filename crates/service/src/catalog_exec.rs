@@ -1418,6 +1418,11 @@ impl CatalogExec<'_> {
         }
         if let Some(refers) = self.refers(&key.kind, definition.as_deref()) {
             properties.insert(typed::REFERS.into(), refers);
+        } else if key.kind == "STREAM"
+            && let Some((_, written)) = definition.as_deref().and_then(snowmock_sql::stream_target)
+            && let Ok((d, s, n)) = self.resolve_table(&written, "CREATE")
+        {
+            properties.insert(typed::SOURCE.into(), [d, s, n].join("\u{1f}"));
         }
         if key.kind == "WAREHOUSE" {
             // A new warehouse starts unless asked not to (metadata only:
@@ -1507,7 +1512,7 @@ impl CatalogExec<'_> {
     /// completed, which `GET_DDL` then refuses.
     fn refers(&self, kind: &str, definition: Option<&str>) -> Option<String> {
         let names = match kind {
-            "STREAM" => vec![snowmock_sql::stream_target(definition?)?.1],
+            "STREAM" => vec![snowmock_sql::stream_source(definition?).ok()?.name],
             "TASK" => snowmock_sql::task_clauses(definition?).ok()?.after,
             _ => return None,
         };

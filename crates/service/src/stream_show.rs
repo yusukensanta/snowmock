@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use snowmock_catalog::show::{ShowColumn, ShowFilter, ShowResult};
-use snowmock_catalog::{CatalogObject, ObjectKey, Table, retention};
+use snowmock_catalog::{CatalogObject, ObjectKey, Table, retention, typed};
 use snowmock_core::{SfResult, SfType, Timestamp, Value};
-use snowmock_sql::{ShowScope, stream_mode, stream_target};
+use snowmock_sql::{ObjName, ShowScope, stream_mode, stream_target};
 
 use crate::catalog_exec::CatalogExec;
 use crate::get_ddl::names;
@@ -18,6 +18,16 @@ const GONE: &str = "No privilege or table dropped";
 
 /// `MAX_DATA_EXTENSION_TIME_IN_DAYS`, which can't be set here.
 const EXTENSION_DAYS: u64 = 14;
+
+/// v0.25.0 and earlier cloned a schema's streams at one moment and its tables
+/// one microsecond apart from then on.
+const CLONE_SPREAD_MICROS: i64 = 1_000;
+
+/// Whether what was made at `made_on` can be the source of a stream made at
+/// `stream`, and hasn't replaced it since.
+fn was_there(made_on: Timestamp, stream: Timestamp) -> bool {
+    made_on.as_micros() <= stream.as_micros().saturating_add(CLONE_SPREAD_MICROS)
+}
 
 const fn text(name: &'static str) -> ShowColumn {
     ShowColumn {
@@ -66,14 +76,22 @@ struct Source {
     kind: &'static str,
     /// The table, view or stage, if it is still there.
     name: Option<Full>,
-    /// `base_tables`.
-    base: String,
+    /// `base_tables`; `None` when that isn't known.
+    base: Option<String>,
     /// The stream can't be read any more.
     stale: bool,
     /// The longest `DATA_RETENTION_TIME_IN_DAYS` of the tables.
     retention: u64,
     /// When the offset was set.
     offset_on: Timestamp,
+}
+
+impl Source {
+    /// `name` as `shown`, or what stands for it when it is gone or not known.
+    fn shown(&self, shown: impl FnOnce(&Full) -> String) -> Option<String> {
+        let gone = || self.base.as_ref().map(|_| GONE.to_string());
+        self.name.as_ref().map(shown).or_else(gone)
+    }
 }
 
 fn full_name(parts: &Full) -> String {
@@ -91,6 +109,21 @@ fn source_type(kind: &str) -> &'static str {
         "DYNAMIC TABLE" => "Dynamic Table",
         _ => "Event Table",
     }
+}
+
+/// The full name of the source of `stream`, which stands as `written` in its
+/// statement. An older version didn't keep it for a stage, `AT` or `BEFORE`:
+/// there it is known only when the statement has all of it.
+fn source_name(stream: &CatalogObject, written: &ObjName) -> Option<Full> {
+    if let Ok([name]) = referred(stream).as_deref() {
+        return Some(name.map(str::to_string));
+    }
+    let kept = stream.properties.get(typed::SOURCE);
+    let parts: Vec<String> = match kept {
+        Some(kept) => kept.split('\u{1f}').map(str::to_string).collect(),
+        None => written.0.clone(),
+    };
+    parts.try_into().ok()
 }
 
 impl CatalogExec<'_> {
@@ -118,15 +151,14 @@ impl CatalogExec<'_> {
     pub(crate) fn terse_streams(&self, streams: &[CatalogObject]) -> SfResult<ShowResult> {
         let rows = streams.iter().map(|stream| {
             let source = self.stream_reads(stream)?;
-            let table = source.and_then(|s| s.name);
-            let table = table.map_or_else(|| GONE.to_string(), |[_, _, name]| name);
+            let table = source.and_then(|s| s.shown(|[_, _, name]| name.clone()));
             Ok(vec![
                 Value::timestamp_ltz(stream.created_on),
                 Value::text(stream.key.name.as_str()),
                 Value::text("DELTA"),
                 Value::opt_text(stream.key.database.clone()),
                 Value::opt_text(stream.key.schema.clone()),
-                Value::text(table),
+                Value::opt_text(table),
             ])
         });
         Ok(ShowResult {
@@ -138,7 +170,6 @@ impl CatalogExec<'_> {
     fn stream_row(&self, stream: &CatalogObject) -> SfResult<Vec<Value>> {
         let source = self.stream_reads(stream)?;
         let source = source.as_ref();
-        let name = source.and_then(|s| s.name.as_ref()).map(full_name);
         let stale = source.is_some_and(|s| s.stale);
         let stale_after = source.filter(|s| !s.stale).map(|s| {
             let days = s.retention.max(EXTENSION_DAYS);
@@ -153,9 +184,9 @@ impl CatalogExec<'_> {
             Value::opt_text(stream.key.schema.clone()),
             Value::text(stream.owner.as_str()),
             Value::text(stream.comment.as_deref().unwrap_or_default()),
-            Value::opt_text(source.map(|_| name.unwrap_or_else(|| GONE.to_string()))),
+            Value::opt_text(source.and_then(|s| s.shown(full_name))),
             Value::opt_text(source.map(|s| s.kind.to_string())),
-            Value::opt_text(source.map(|s| s.base.clone())),
+            Value::opt_text(source.and_then(|s| s.base.clone())),
             Value::text("DELTA"),
             Value::text(if stale { "true" } else { "false" }),
             Value::text(stream_mode(definition)),
@@ -171,57 +202,57 @@ impl CatalogExec<'_> {
         let Some((kind, written)) = stream_target(definition) else {
             return Ok(None);
         };
-        // An older version didn't keep the full name of each source.
-        let named = if let Ok([name]) = referred(stream).as_deref() {
-            name.map(str::to_string)
-        } else {
-            let key = &stream.key;
-            let own = [&key.database, &key.schema].map(|p| p.as_deref().unwrap_or_default());
-            within(own, &written)
-        };
+        let named = source_name(stream, &written);
         let mut source = Source {
             kind: source_type(kind),
             name: None,
-            base: GONE.to_string(),
+            base: Some(GONE.to_string()),
             stale: false,
             retention: 0,
             offset_on: stream.created_on,
         };
         match kind {
             "TABLE" => {
-                let table = match self.store.stream_offset(&stream.key)? {
-                    // An append-only stream follows its table by more than the name.
-                    Some(offset) => {
-                        source.offset_on = offset.moved_on;
-                        match offset.table {
-                            Some([d, s, t]) => {
-                                source.retention =
-                                    self.retention(&[d.clone(), s.clone(), t.clone()])?;
-                                Some([d, s, t])
-                            }
-                            None => None,
-                        }
+                // An append-only stream follows its table by more than the name.
+                let table = if let Some(offset) = self.store.stream_offset(&stream.key)? {
+                    source.offset_on = offset.moved_on;
+                    if let Some(table) = &offset.table {
+                        source.retention = self.retention(table)?;
                     }
-                    None => self.source_table(&named, stream.created_on)?.map(|days| {
+                    offset.table
+                } else {
+                    let Some(named) = named else {
+                        source.base = None;
+                        return Ok(Some(source));
+                    };
+                    self.source_table(&named, stream.created_on)?.map(|days| {
                         source.retention = days;
                         named
-                    }),
+                    })
                 };
                 match table {
                     Some(table) => {
-                        source.base = full_name(&table);
+                        source.base = Some(full_name(&table));
                         source.name = Some(table);
                     }
                     None => source.stale = true,
                 }
             }
             "VIEW" => {
+                let Some(named) = named else {
+                    source.base = None;
+                    return Ok(Some(source));
+                };
                 if self.source_view(&named, stream.created_on)?.is_some() {
                     self.base_tables(&named, stream.created_on, &mut source)?;
                     source.name = Some(named);
                 }
             }
             _ => {
+                let Some(named) = named else {
+                    source.base = None;
+                    return Ok(Some(source));
+                };
                 let [database, schema, name] = &named;
                 let stored = if kind == "DIRECTORY TABLE" {
                     "STAGE"
@@ -235,8 +266,8 @@ impl CatalogExec<'_> {
                     name: name.clone(),
                     signature: String::new(),
                 })?;
-                if object.is_some_and(|o| o.created_on <= stream.created_on) {
-                    source.base = full_name(&named);
+                if object.is_some_and(|o| was_there(o.created_on, stream.created_on)) {
+                    source.base = Some(full_name(&named));
                     source.name = Some(named);
                 } else {
                     source.stale = true;
@@ -269,7 +300,7 @@ impl CatalogExec<'_> {
     fn source_table(&self, name: &Full, made: Timestamp) -> SfResult<Option<u64>> {
         if let Some(table) = self.table_behind(name)? {
             let days = retention::of_table(self.store, &table)?;
-            return Ok((table.created_on <= made).then_some(days));
+            return Ok((was_there(table.created_on, made)).then_some(days));
         }
         let [database, schema, table] = name;
         for kind in crate::catalog_exec::stream_source::AS_TABLE {
@@ -280,7 +311,7 @@ impl CatalogExec<'_> {
                 name: table.clone(),
                 signature: String::new(),
             })?;
-            if object.is_some_and(|o| o.created_on <= made) {
+            if object.is_some_and(|o| was_there(o.created_on, made)) {
                 return Ok(Some(0));
             }
         }
@@ -288,7 +319,7 @@ impl CatalogExec<'_> {
     }
 
     fn source_view(&self, name: &Full, made: Timestamp) -> SfResult<Option<CatalogObject>> {
-        Ok(views::object(self.store, name)?.filter(|v| v.created_on <= made))
+        Ok(views::object(self.store, name)?.filter(|v| was_there(v.created_on, made)))
     }
 
     /// `base_tables` of a stream on a view: the tables under it, by their names
@@ -296,6 +327,8 @@ impl CatalogExec<'_> {
     fn base_tables(&self, view: &Full, made: Timestamp, source: &mut Source) -> SfResult<()> {
         let (mut found, mut missing) = (BTreeSet::new(), BTreeSet::new());
         let (mut seen, mut names) = (BTreeSet::new(), vec![view.clone()]);
+        // A view whose query can't be read hides what is under it.
+        let mut unread = false;
         while let Some(full) = names.pop() {
             // What is read of `INFORMATION_SCHEMA` is no table of the catalog.
             if !seen.insert(full.clone()) || self.is_information_schema(&full[0], &full[1])? {
@@ -315,6 +348,8 @@ impl CatalogExec<'_> {
                             let [database, schema, _] = &full;
                             let tables = view.query.tables();
                             names.extend(tables.iter().map(|t| within([database, schema], t)));
+                        } else {
+                            unread = true;
                         }
                     }
                     None if crate::streams::find(self.store, &full)?.is_some() => {}
@@ -330,7 +365,7 @@ impl CatalogExec<'_> {
             let and = if base.is_empty() { "" } else { "and " };
             base.push(format!("{and}{} inaccessible table(s)", missing.len()));
         }
-        source.base = base.join(", ");
+        source.base = (!unread).then(|| base.join(", "));
         Ok(())
     }
 }

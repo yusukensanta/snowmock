@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use snowmock_catalog::{MemoryStore, MetadataStore, SqliteStore};
+use snowmock_catalog::{CreateMode, MemoryStore, MetadataStore, SqliteStore, typed};
 use snowmock_core::{Timestamp, Value, VirtualClock};
 
 use crate::get_ddl_tests::run;
@@ -380,5 +380,69 @@ fn a_cloned_schema() {
             s.source("c"),
             five(["D.CL.T", "Table", "D.CL.T", "false", "DEFAULT"])
         );
+    });
+}
+
+/// The name that `SHOW STREAMS` keeps of a source turns nothing on, and lets
+/// no schema be cloned that couldn't be before.
+#[test]
+fn the_kept_name_of_a_source_does_nothing_else() {
+    on_both(|s| {
+        s.run("create table x (id int)");
+        s.run("create stage x directory = (enable = true)");
+        s.run("create stream a on stage x");
+        let (names, rows) = s.rows("show tables like 'X'");
+        let at = names.iter().position(|n| n == "change_tracking").unwrap();
+        assert_eq!(rows[0][at], Value::text("OFF"));
+        let cloned = s.service.execute(&s.token, "create schema d.cl clone d.s");
+        assert_eq!(cloned.unwrap_err().error.code, "SNOWMOCK-0001");
+    });
+}
+
+/// The session's schema completes a name, also where the stream is in another.
+#[test]
+fn a_source_named_from_another_schema() {
+    on_both(|s| {
+        s.run("create schema other");
+        s.run("create table tb (id int)");
+        s.run("create stream d.s.a on table tb at (offset => 0) append_only = true");
+        s.run("use schema d.s");
+        assert_eq!(s.text("a", "table_name"), "D.OTHER.TB");
+    });
+}
+
+/// v0.25.0 kept no full name of such a source. Where the statement doesn't have
+/// it all, nothing is said of it.
+#[test]
+fn a_source_whose_schema_an_older_version_did_not_keep() {
+    let store = Arc::new(MemoryStore::new());
+    let s = on(store.clone());
+    s.run("create table t (id int)");
+    s.run("create stream a on table t at (offset => 0) append_only = true");
+    s.run("create stream b on table d.s.t at (offset => 0)");
+    for mut old in store.objects("STREAM", None, None).unwrap() {
+        old.properties.retain(|key, _| key != typed::SOURCE);
+        store.create_object(old, CreateMode::Replace).unwrap();
+    }
+    let cells = ["table_name", "base_tables"].map(|column| s.cell("a", column));
+    assert_eq!(cells, [Value::Null, Value::Null]);
+    assert_eq!(s.text("a", "source_type"), "Table");
+    assert_eq!(s.text("a", "stale"), "false");
+    assert_eq!(s.lasts("a"), 14 * DAY);
+    let (_, rows) = s.rows("show terse streams like 'a'");
+    assert_eq!(rows[0][5], Value::Null);
+    assert_eq!(s.text("b", "table_name"), "D.S.T");
+}
+
+#[test]
+fn a_view_that_reads_a_staged_file() {
+    on_both(|s| {
+        s.run("create table t (id int)");
+        s.run("create stage st");
+        s.run("create view v as select $1 c from @st union all select id::string from t");
+        s.run("create stream a on view v");
+        assert_eq!(s.cell("a", "base_tables"), Value::Null);
+        assert_eq!(s.text("a", "table_name"), "D.S.V");
+        assert_eq!(s.text("a", "stale"), "false");
     });
 }
