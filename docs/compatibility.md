@@ -356,6 +356,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
 - **`SHOW EVENT ROUTING TABLES`** takes no `IN` clause, `STARTS WITH` or `LIMIT`. `IN` and `STARTS WITH` fail with a `TOK_IN` or `TOK_STARTS_WITH` error, and `LIMIT` is read as an object name (#115, #132).
 - **`DESCRIBE USER`** columns are `property`, `value`, `default` and `description`. That matches the docs' example, not their Output section.
 - A `CREATE … IF NOT EXISTS` that finds its object, and the common forms of DDL that fails to compile, leave an open transaction open, as on Snowflake; up to v0.14.13 they committed it, and a later `ROLLBACK` undid nothing. Some still commit, such as a `CREATE VIEW` with a wrong query ([views-and-ctas](internals/views-and-ctas.md#differences)).
+- **`ALTER … RENAME TO`** of a table, a view or another object in a schema leaves an open transaction open (recorded 2027-01-01, #1635), so a `ROLLBACK` behind it takes back what was written; up to v0.25.0 it committed. With `AUTOCOMMIT` off it still commits here.
 - **`ALTER TABLE … RENAME COLUMN`** (recorded 2026-12-26) leaves an open transaction open, unlike `ADD COLUMN`. A column of the clustering key can't be renamed (`003320`). A `SELECT *` view over the table then fails with `002334`.
 - **`ALTER TABLE … ADD COLUMN`** on a table with rows (#153):
   - Existing rows read the new column's DEFAULT, or NULL.

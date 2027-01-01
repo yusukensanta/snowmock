@@ -177,6 +177,11 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn hidden_objects(&self, _kind: &str, _database: &str) -> SfResult<Vec<CatalogObject>> {
         Ok(Vec::new())
     }
+    /// The store behind a session's own view of it, where a table keeps its
+    /// name when a temporary one hides it.
+    fn permanent_store(&self) -> Option<&dyn MetadataStore> {
+        None
+    }
     /// The grants that aren't a session's own: those on what temporary objects
     /// hide are among them, and those on the temporary objects are not.
     fn permanent_grants(&self) -> SfResult<Vec<Grant>> {
