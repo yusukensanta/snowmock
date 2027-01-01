@@ -1,0 +1,20 @@
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (offset => -864000)
+ERR 707 02000 Time travel data is not available for schema VERIFY_TT. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (offset => 5)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [5] in AT(OFFSET => 5)
+snowmock: ERR SNOWMOCK-0001
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (statement => 'nope')
+ERR 709 02000 Statement nope not found
+snowmock: ERR SNOWMOCK-0001
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt_nope at (offset => 0)
+ERR 2003 02000 SQL compilation error:
+Schema 'SNOWMOCK_CLAUDE_DB.VERIFY_TT_NOPE' does not exist or not authorized.
+snowmock: ERR SNOWMOCK-0001
+
+> show schemas like 'VERIFY_TT_CLONE' in database snowmock_claude_db
+ok

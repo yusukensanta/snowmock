@@ -111,6 +111,7 @@ mod recorded_calls;
 mod recorded_dates;
 mod recorded_functions;
 mod recorded_scripting;
+mod recorded_time_travel;
 mod recursive_clauses;
 mod recursive_copied;
 mod recursive_lists;

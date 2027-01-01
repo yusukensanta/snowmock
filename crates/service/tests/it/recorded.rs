@@ -26,14 +26,14 @@ use snowmock_service::{Credentials, QueryOutcome, RequestedContext, Service};
 const SCHEMA: &str = "SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.";
 
 /// One statement of a script and its answers.
-struct Step {
-    sql: String,
-    recorded: String,
+pub(crate) struct Step {
+    pub(crate) sql: String,
+    pub(crate) recorded: String,
     /// What snowmock answers, where that is something else.
-    differs: Option<String>,
+    pub(crate) differs: Option<String>,
 }
 
-fn steps(script: &str) -> Vec<Step> {
+pub(crate) fn steps(script: &str) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let mut in_sql = false;
     for line in script.lines() {
@@ -156,7 +156,7 @@ fn described(out: &QueryOutcome) -> String {
     out.rows.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
-fn answer(sql: &str, out: &QueryOutcome) -> String {
+pub(crate) fn answer(sql: &str, out: &QueryOutcome) -> String {
     if sql.to_ascii_uppercase().starts_with("CREATE") {
         return "ok".into();
     }
@@ -237,7 +237,7 @@ fn comparable(answer: &str) -> String {
 }
 
 /// Whether `got` is the answer `expected`.
-fn same(got: &str, expected: &str) -> bool {
+pub(crate) fn same(got: &str, expected: &str) -> bool {
     let (got, expected) = (comparable(got), comparable(expected));
     got == expected || (got == "ERR 1003" && expected.starts_with("ERR 1003 "))
 }

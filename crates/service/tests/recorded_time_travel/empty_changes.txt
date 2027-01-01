@@ -1,0 +1,87 @@
+> create or replace table ~q (id int)
+ok
+
+> insert into ~q values (1)
+[{"#rows inserted":1}]
+
+> truncate table ~q
+[{"status":"Statement executed successfully."}]
+
+> alter table ~q add column n int not null
+[{"status":"Statement executed successfully."}]
+
+> select * from ~q at (statement => '{q1}')
+ERR 100072 22000 NULL result in a non-nullable column
+snowmock: ERR SNOWMOCK-0001
+
+> select id from ~q at (statement => '{q1}')
+[{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~q values (2,2)
+[{"#rows inserted":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select * from ~q before (statement => '{q6}')
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~q at (statement => '{q6}')
+[{"ID":2,"N":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> update ~q set id = id where id = 99
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> delete from ~q
+[{"#rows deleted":1}]
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select * from ~q before (statement => '{q13}')
+[{"ID":2,"N":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> use schema snowmock_claude_db.verify_tt
+[{"status":"Statement executed successfully."}]
+
+> select current_schema()
+[{"CURRENT_SCHEMA()":"VERIFY_TT"}]
+
+> create or replace stream ~qs on table ~q
+ok
+
+> select * from ~q at (stream => 'QS')
+[{"ID":2,"N":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~q at (stream => 'qs')
+[{"ID":2,"N":2}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~q at (timestamp => '2200-01-01'::timestamp_ntz)
+ERR 708 02000 Future data is not yet available for table Q.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~q at (timestamp => '2262-01-01'::timestamp_ntz)
+ERR 708 02000 Future data is not yet available for table Q.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~q at (timestamp => '2263-01-01'::timestamp_ntz)
+ERR 707 02000 Time travel data is not available for table Q. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> drop stream ~qs
+[{"status":"QS successfully dropped."}]
+
+> drop table ~q
+[{"status":"Q successfully dropped."}]
