@@ -250,6 +250,31 @@ fn functions_ask_for_a_type_and_give_it() {
     ]);
 }
 
+/// Recorded on Snowflake 2027-01-01 (#1300): neither is made.
+#[test]
+fn no_view_or_function_has_an_object_agg_of_a_text() {
+    let (svc, token) = session();
+    for sql in [
+        "create view v as select object_agg('k', 's') o",
+        "create function f() returns variant as 'select object_agg(''k'', ''s'')'",
+        "create function f() returns object as 'select object_agg(''k'', ''s'')'",
+        "create function f(s varchar) returns object as 'select object_agg(''k'', s)'",
+    ] {
+        let answer = answer(&svc, &token, sql);
+        assert!(answer.starts_with("001044"), "{sql}: {answer}");
+    }
+    for sql in [
+        "create view v as select object_agg('k', 1) o",
+        "create function f() returns object as 'select object_agg(''k'', 1)'",
+        "create function g(x variant) returns object as 'select object_agg(''k'', x)'",
+        // Snowflake takes a date as the key, so the view is made.
+        "create view w as select object_agg(current_date, 1) o",
+    ] {
+        let answer = answer(&svc, &token, sql);
+        assert!(!answer.starts_with('0'), "{sql}: {answer}");
+    }
+}
+
 #[test]
 fn values_meet_other_types() {
     let (svc, token) = session();

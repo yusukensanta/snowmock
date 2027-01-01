@@ -324,6 +324,10 @@ impl CatalogExec<'_> {
     }
 }
 
+/// What `001044` says for arguments of `OBJECT_AGG` with a text key. Of other
+/// keys, Snowflake takes some that snowmock doesn't, such as a date.
+pub(crate) const OF_OBJECT_AGG: &str = "for function 'OBJECT_AGG': (VARCHAR";
+
 /// Whether a view whose query fails with `e` is refused, as on Snowflake.
 /// `sequences`: whether the query may read one.
 fn fails_every_read(e: &SfError, sequences: bool) -> bool {
@@ -345,6 +349,8 @@ fn fails_every_read(e: &SfError, sequences: bool) -> bool {
         // 2026-12-31).
         "091901" => !e.message.contains(streams::ONLY_ASKED),
         "002037" => e.message.contains(streams::GONE),
+        // A text as the value of `OBJECT_AGG` (recorded 2027-01-01, #1300).
+        "001044" => e.message.contains(OF_OBJECT_AGG),
         _ => false,
     }
 }
