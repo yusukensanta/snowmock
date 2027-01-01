@@ -378,11 +378,11 @@ fn reject_table_clauses(ct: &CreateTable, form: &str) -> SfResult<()> {
         "STORAGE LIFECYCLE POLICY"
     } else if ct.default_ddl_collation.is_some() {
         "DEFAULT_DDL_COLLATION"
-    } else if ct.change_tracking == Some(true) {
+    } else if ct.change_tracking == Some(true) && form != "AS SELECT" {
         "CHANGE_TRACKING"
     } else if ct.max_data_extension_time_in_days.is_some() {
         "MAX_DATA_EXTENSION_TIME_IN_DAYS"
-    } else if ct.enable_schema_evolution == Some(true) {
+    } else if ct.enable_schema_evolution == Some(true) && form != "AS SELECT" {
         "ENABLE_SCHEMA_EVOLUTION"
     } else if has_other_options(ct) {
         "table options other than COMMENT"

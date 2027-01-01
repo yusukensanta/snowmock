@@ -3,7 +3,7 @@
 //! ```text
 //! COMMENT [IF EXISTS] ON { TABLE | COLUMN | <type> } <name> IS '<text>'
 //! ALTER TABLE [IF EXISTS] <t> { ALTER | MODIFY } [(] [COLUMN] <c> { COMMENT '<text>' | UNSET COMMENT } [, ...] [)]
-//! ALTER TABLE [IF EXISTS] <t> { SET COMMENT = { '<text>' | NULL } | UNSET COMMENT }
+//! ALTER TABLE [IF EXISTS] <t> UNSET COMMENT (`SET` is read in `table_words.rs`)
 //! ```
 //!
 //! sqlparser doesn't take `$$text$$` in `COMMENT ON`, and has no such actions of
@@ -168,15 +168,6 @@ pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<Compiled> {
     let table = name(&mut c, 3).ok()?;
     let change = if c.eat(&["UNSET", "COMMENT"]) {
         TableChange::SetComment(None)
-    } else if c.eat(&["SET", "COMMENT"]) {
-        if c.next() != Some(&Token::Eq) {
-            return None;
-        }
-        TableChange::SetComment(if c.eat(&["NULL"]) {
-            None
-        } else {
-            Some(text(&mut c).ok()?)
-        })
     } else if c.eat(&["ALTER"]) || c.eat(&["MODIFY"]) {
         crate::alter_columns::list(&mut c)?
     } else {
