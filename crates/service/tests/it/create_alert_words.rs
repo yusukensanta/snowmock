@@ -42,8 +42,6 @@ fn what_still_runs() {
         "suspend_alert_after_num_failures = 1 query_tag = 'x' statement_timeout_in_seconds = 5 log_level = 'info'",
         "with tag (d.s.g = 'v') warehouse = w",
         "tag (d.s.g = 'v') warehouse = w",
-        "copy grants warehouse = w",
-        "warehouse = w, copy grants",
     ] {
         assert_eq!(run(clauses), "ok", "{clauses}");
     }
@@ -94,6 +92,15 @@ fn a_word_that_means_nothing() {
             vec![("warehouse = w ".len(), "comment")],
         ),
         ("warehouse = w 'x'", vec![("warehouse = w ".len(), "'x'")]),
+        ("copy grants", vec![("copy ".len(), "grants")]),
+        (
+            "warehouse = w copy grants",
+            vec![("warehouse = w ".len(), "copy")],
+        ),
+        (
+            "warehouse = w, copy grants",
+            vec![("warehouse = w, copy ".len(), "grants")],
+        ),
     ] {
         let places: Vec<(usize, &str)> = places
             .iter()
