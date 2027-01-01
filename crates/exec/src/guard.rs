@@ -3182,8 +3182,19 @@ mod tests {
     }
 
     /// A copy repeats the first argument of a `COALESCE`.
-    #[tokio::test]
-    async fn a_large_condition_has_no_copy_below_a_join() {
+    #[test]
+    fn a_large_condition_has_no_copy_below_a_join() {
+        // With the least stack that a statement is planned on, which the deepest of
+        // these needs more of than a test's thread has (#1661).
+        use snowmock_core::stack::{ORDINARY, on_stack};
+        on_stack(ORDINARY, || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.unwrap().block_on(large_conditions());
+        })
+        .unwrap();
+    }
+
+    async fn large_conditions() {
         let y = "(select column1 id, column2 q, column3 n from (values (1, 2, '5'), (2, 0, 'x'), (3, null, null)))";
         let sum = |terms| vec!["coalesce(y.n::int, 1)"; terms].join(" + ");
         for (condition, copies) in [
