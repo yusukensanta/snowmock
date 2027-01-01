@@ -72,6 +72,7 @@ mod literal_columns;
 mod literals;
 mod marked;
 mod merge;
+mod mview_words;
 pub mod names;
 mod nth_from;
 mod old_routine;
