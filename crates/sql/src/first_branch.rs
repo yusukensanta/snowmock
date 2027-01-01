@@ -138,12 +138,7 @@ fn of_body(with: Option<With>, body: SetExpr) -> Query {
 }
 
 fn parsed(sql: &str) -> Option<Statement> {
-    let mut statements = Parser::new(&SnowflakeDialect {})
-        .with_recursion_limit(2500)
-        .try_with_sql(sql)
-        .ok()?
-        .parse_statements()
-        .ok()?;
+    let mut statements = crate::time_travel::read_again(sql)?;
     matches!(statements.as_slice(), [Statement::Query(_)])
         .then(|| statements.pop())
         .flatten()

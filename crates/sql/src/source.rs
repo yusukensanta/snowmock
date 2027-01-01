@@ -105,6 +105,7 @@ impl<'a> Source<'a> {
         }
         let mut rest = select_tokens(&self.tokens[keyword + 1..]).to_vec();
         // As the statement was parsed, with the places of the text as written.
+        crate::time_travel::names(&mut rest);
         crate::resample::take(&mut rest).ok()?;
         let dialect = SnowflakeDialect {};
         let mut parser = Parser::new(&dialect).with_tokens_with_locations(rest.clone());

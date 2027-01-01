@@ -34,11 +34,14 @@ pub fn column_written_twice(ty: &str, definition: &str) -> Option<String> {
 /// The names that the query behind `AS` writes for its columns.
 fn query_names(definition: &str) -> Option<Vec<String>> {
     let dialect = SnowflakeDialect {};
-    let tokens = Tokenizer::new(&dialect, definition).tokenize().ok()?;
+    let mut tokens = Tokenizer::new(&dialect, definition)
+        .tokenize_with_location()
+        .ok()?;
+    crate::time_travel::names(&mut tokens);
     let mut depth = 0_usize;
     let mut word = String::new();
     let at = tokens.iter().position(|token| {
-        match token {
+        match &token.token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             Token::Word(w) => {
@@ -51,7 +54,7 @@ fn query_names(definition: &str) -> Option<Vec<String>> {
         false
     })?;
     let query = Parser::new(&dialect)
-        .with_tokens(tokens[at + 1..].to_vec())
+        .with_tokens_with_locations(tokens[at + 1..].to_vec())
         .parse_query()
         .ok()?;
     Some(select_names(&query.body))

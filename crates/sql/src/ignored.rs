@@ -22,6 +22,7 @@ use sqlparser::ast::{
 };
 
 use crate::query::{canon_ident, refers_to};
+use crate::time_travel;
 
 /// Fails if `tree`, a statement or a query, holds a clause at any depth that the engine
 /// would drop.
@@ -353,6 +354,15 @@ impl Visitor for Ignored {
                 inheritance,
             } => {
                 if let Some(version) = version {
+                    if let TableVersion::Function(clause) = version
+                        && let Some(word) = time_travel::malformed(clause)
+                    {
+                        return ControlFlow::Break(SfError::new(
+                            "001003",
+                            "42000",
+                            format!("SQL compilation error:\nsyntax error: unexpected '{word}'"),
+                        ));
+                    }
                     return refuse(match version {
                         TableVersion::Changes { .. } => "the CHANGES clause",
                         TableVersion::Function(_) => "Time Travel (AT and BEFORE)",

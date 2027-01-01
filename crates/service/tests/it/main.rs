@@ -11,6 +11,7 @@ mod alter_stream;
 mod alter_views;
 mod as_resource;
 mod as_variant_only;
+mod at_before_names;
 mod atomic;
 mod bit_widths;
 mod bitmap_functions;

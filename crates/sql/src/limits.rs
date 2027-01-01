@@ -202,6 +202,7 @@ pub(crate) fn parse_with_keys(sql: &str) -> SfResult<(Vec<Statement>, key_option
     let shape = Shape::of(&tokens);
     shape.check()?;
     clause_order(&tokens)?;
+    crate::time_travel::names(&mut tokens);
     let resampled = crate::resample::take(&mut tokens)?;
     let optional = alter_actions::take(sql, &mut tokens)?;
     let mut keys = key_options::take(&mut tokens)?;
@@ -506,6 +507,7 @@ pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    crate::time_travel::names(&mut tokens);
     crate::nth_from::rewrite(&mut tokens);
     crate::directed_join::take(&mut tokens);
     crate::from_values::wrap(&mut tokens);
