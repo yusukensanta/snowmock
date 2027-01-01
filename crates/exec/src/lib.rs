@@ -1965,6 +1965,9 @@ fn engine_error(e: &DataFusionError) -> SfError {
         );
     }
     if let Some(rest) = text.split("No field named ").nth(1) {
+        if let Some(error) = snowmock_sql::group_by_error(rest) {
+            return error;
+        }
         return names::invalid_identifier(&written_name(rest));
     }
     if text.contains("Scalar subquery returned more than one row") {
@@ -1989,6 +1992,17 @@ fn engine_error(e: &DataFusionError) -> SfError {
     }
     if let Some(error) = ungrouped::error(&text) {
         return error;
+    }
+    // A position past what a wildcard stands for.
+    if let Some((at, _)) = text
+        .split_once("Cannot find column with position ")
+        .and_then(|(_, rest)| rest.split_once(" in SELECT clause"))
+    {
+        return SfError::new(
+            "000979",
+            "42601",
+            format!("SQL compilation error:\n[{at}] is not a valid group by expression"),
+        );
     }
     if text.contains("Invalid function") {
         let name = text.split('\'').nth(1).unwrap_or("?");

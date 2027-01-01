@@ -13,8 +13,8 @@ use crate::walk::{Visit, VisitMut, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-    GroupByWithModifier, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
-    TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
+    GroupByWithModifier, Ident, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr,
+    TableFactor, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
 };
 
 use crate::query::ColumnsOf;
@@ -57,9 +57,15 @@ fn body(of: &mut SetExpr, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_
 /// With a wildcard in the list, or a position of a subquery, the statement's
 /// keys are left as they are.
 ///
+/// A plain key that names no item, or an aggregate or window function, and
+/// `ROLLUP`, `CUBE` and `GROUPING SETS` of more than 128 sets become a key that
+/// [`group_by_error`] reads: Snowflake reports an unknown table or column
+/// first, which only the engine knows.
+///
 /// # Errors
-/// `000979` / `42601` for a number that names no item or an aggregate, and
-/// `002063` / `42601` for one of a window function, as on Snowflake (#1300).
+/// In a `ROLLUP`, `CUBE` or `GROUPING SETS`: `000979` / `42601` for a number that
+/// names no item or an aggregate, and `002063` / `42601` for one of a window
+/// function, as on Snowflake (#1300).
 pub(crate) fn resolve_positions(query: &mut Query) -> SfResult<()> {
     match VisitMut::visit(query, &mut Positions) {
         ControlFlow::Break(error) => Err(error),
@@ -96,7 +102,7 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
                     continue;
                 };
                 for key in sets.iter_mut().flatten() {
-                    match at_position(key, items)? {
+                    match at_position(key, items).map_err(SfError::from)? {
                         // In brackets, a constant item isn't taken for a
                         // position again.
                         Some(item @ Expr::Value(_)) => {
@@ -110,6 +116,7 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
             if all {
                 *by = named;
             }
+            refuse_keys(by, items);
         }
         SetExpr::SetOperation { left, right, .. } => {
             positions_of(left)?;
@@ -120,13 +127,110 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
     Ok(())
 }
 
+/// What begins the name of a column that stands for an error in a `GROUP BY`.
+const GROUP_BY_ERROR: &str = "snowmock_group_by_error_";
+
+/// Puts in the place of the keys that Snowflake refuses a column of a name that
+/// no table has, last, so that the engine reports what it can't find first.
+fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem]) {
+    let mut errors = Vec::new();
+    by.retain(|key| match at_position(key, items) {
+        Err(bad) => {
+            errors.push(stand_in("000979", &bad.shown));
+            false
+        }
+        Ok(_) => true,
+    });
+    let sets = by
+        .iter()
+        .filter_map(|expr| match expr {
+            Expr::Rollup(of) => Some(of.len() as u128 + 1),
+            Expr::Cube(of) => Some(
+                u32::try_from(of.len())
+                    .ok()
+                    .and_then(|keys| 1_u128.checked_shl(keys))
+                    .unwrap_or(u128::MAX),
+            ),
+            Expr::GroupingSets(of) => Some(of.len() as u128),
+            _ => None,
+        })
+        .fold(1_u128, u128::saturating_mul);
+    if sets > MOST_SETS as u128 {
+        by.retain(|expr| {
+            !matches!(
+                expr,
+                Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)
+            )
+        });
+        errors.push(stand_in("000980", &sets.to_string()));
+    }
+    by.append(&mut errors);
+}
+
+/// A column that stands for the error `code` about `shown`.
+fn stand_in(code: &str, shown: &str) -> Expr {
+    let hex: String = shown.bytes().map(|b| format!("{b:02x}")).collect();
+    let name = format!("{GROUP_BY_ERROR}{code}_{hex}");
+    Expr::Identifier(Ident::with_quote('"', name))
+}
+
+/// The error of `GROUP BY` that `missing`, the engine's text about a column it
+/// can't find, stands for.
+#[must_use]
+pub fn group_by_error(missing: &str) -> Option<SfError> {
+    let (_, rest) = missing.split_once(GROUP_BY_ERROR)?;
+    let (code, rest) = rest.split_once('_')?;
+    let digits: Vec<u8> = rest.bytes().take_while(u8::is_ascii_hexdigit).collect();
+    let bytes = digits
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let shown = String::from_utf8(bytes).ok()?;
+    match code {
+        "000979" => Some(not_a_key(&shown)),
+        "000980" => Some(SfError::new(
+            "000980",
+            "42601",
+            format!(
+                "SQL compilation error:\nNumber of grouping sets ({shown}) exceeds maximum \
+                 number of grouping sets allowed ({MOST_SETS})\n"
+            ),
+        )),
+        _ => None,
+    }
+}
+
 fn is_number(key: &Expr) -> bool {
     matches!(key, Expr::Value(v) if matches!(v.value, Value::Number(..)))
 }
 
+/// A position that `GROUP BY` can't take.
+struct BadPosition {
+    /// What Snowflake's message names.
+    shown: String,
+    /// The item, when it is a window function.
+    window: Option<String>,
+}
+
+impl From<BadPosition> for SfError {
+    fn from(bad: BadPosition) -> Self {
+        match bad.window {
+            Some(item) => SfError::new(
+                "002063",
+                "42601",
+                format!(
+                    "SQL compilation error:\nWindow function [{item}] appears outside of SELECT, \
+                     QUALIFY, and ORDER BY clauses."
+                ),
+            ),
+            None => not_a_key(&bad.shown),
+        }
+    }
+}
+
 /// The item that `key` names by its position, if it is a number and that item
 /// can be told.
-fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> SfResult<Option<&'a Expr>> {
+fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> Result<Option<&'a Expr>, BadPosition> {
     let (sign, value) = match key {
         Expr::Value(value) => ("", value),
         Expr::UnaryOp {
@@ -144,6 +248,13 @@ fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> SfResult<Option<&'a E
     let Ok(at) = number.parse::<usize>() else {
         return Ok(None);
     };
+    let no_item = || BadPosition {
+        shown: format!("{sign}{number}"),
+        window: None,
+    };
+    if at == 0 || !sign.is_empty() {
+        return Err(no_item());
+    }
     // Past a wildcard a position doesn't say which item it names.
     let Some(exprs) = items
         .iter()
@@ -155,33 +266,32 @@ fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> SfResult<Option<&'a E
     else {
         return Ok(None);
     };
-    let found = at.checked_sub(1).filter(|_| sign.is_empty());
-    let Some((at, item)) = found.and_then(|at| Some((at, exprs.get(at)?))) else {
-        return Err(not_a_key(&format!("{sign}{number}")));
+    let at = at - 1;
+    let Some(item) = exprs.get(at) else {
+        return Err(no_item());
     };
     let mut reads = Reads::default();
     let _ = Visit::visit(*item, &mut reads);
     if reads.window {
-        return Err(SfError::new(
-            "002063",
-            "42601",
-            format!(
-                "SQL compilation error:\nWindow function [{item}] appears outside of SELECT, \
-                 QUALIFY, and ORDER BY clauses."
-            ),
-        ));
+        return Err(BadPosition {
+            shown: item.to_string(),
+            window: Some(item.to_string()),
+        });
     }
     if reads.query {
         return Ok(None);
     }
     if reads.aggregate {
         // By the item's name: the expression may have snowmock's own by now.
-        return Err(not_a_key(&match items.get(at) {
-            Some(SelectItem::ExprWithAlias { alias, .. }) => {
-                crate::query::column_name(&alias.value).to_owned()
-            }
-            _ => item.to_string(),
-        }));
+        return Err(BadPosition {
+            shown: match items.get(at) {
+                Some(SelectItem::ExprWithAlias { alias, .. }) => {
+                    crate::query::column_name(&alias.value).to_owned()
+                }
+                _ => item.to_string(),
+            },
+            window: None,
+        });
     }
     Ok(Some(*item))
 }

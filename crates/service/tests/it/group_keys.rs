@@ -256,3 +256,78 @@ fn positions_in_grouping_sets() {
         ),
     ]);
 }
+
+/// A plain `GROUP BY` key that Snowflake refuses, and more than 128 grouping
+/// sets (#1300), as recorded on Snowflake 2026-12-31 and 2027-01-01.
+#[test]
+fn keys_that_snowflake_refuses() {
+    let not_a_key = |shown: &str| {
+        format!("ERR 000979 SQL compilation error:\n[{shown}] is not a valid group by expression")
+    };
+    let too_many = |sets: u32| {
+        format!(
+            "ERR 000980 SQL compilation error:\nNumber of grouping sets ({sets}) exceeds maximum \
+             number of grouping sets allowed (128)\n"
+        )
+    };
+    let missing_column = "ERR 000904 SQL compilation error:\ninvalid identifier 'NOPE'";
+    let cube = "cube(i, a, v, i, a, v, i, a)";
+    let cases = [
+        ("select i from t group by 3".to_owned(), not_a_key("3")),
+        ("select i from t group by 0".to_owned(), not_a_key("0")),
+        ("select i from t group by -1".to_owned(), not_a_key("-1")),
+        ("select * from t group by 4".to_owned(), not_a_key("4")),
+        ("select * from t group by 0".to_owned(), not_a_key("0")),
+        ("select sum(i) from t group by 1".to_owned(), not_a_key("SUM(I)")),
+        ("select i, sum(i) s from t group by 1, 2".to_owned(), not_a_key("S")),
+        ("select i, count(*) from t group by i, 2".to_owned(), not_a_key("COUNT(*)")),
+        ("select listagg(a) from t group by 1".to_owned(), not_a_key("LISTAGG(A)")),
+        (
+            "select i, rank() over (order by i) from t group by i, 2".to_owned(),
+            not_a_key("rank() OVER (ORDER BY I)"),
+        ),
+        ("select (select count(*) from n group by 2) from t".to_owned(), not_a_key("2")),
+        // What isn't found comes first.
+        ("select nope, sum(i) from t group by 2".to_owned(), missing_column.to_owned()),
+        ("select sum(i) from t where nope = 1 group by 1".to_owned(), missing_column.to_owned()),
+        (format!("select count(*) from t group by {cube}"), too_many(256)),
+        (format!("select i from t group by {cube}"), too_many(256)),
+        (format!("select count(*) from t where 1 = 0 group by {cube}"), too_many(256)),
+        (
+            "select count(*) from t group by cube(i, a, v, i), cube(i, a, v, i)".to_owned(),
+            too_many(256),
+        ),
+        (
+            "select count(*) from t group by rollup(i, a, v, i, a), rollup(i, a, v, i, a), \
+             rollup(i, a, v, i, a)"
+                .to_owned(),
+            too_many(216),
+        ),
+        (
+            format!("select count(*) from t group by grouping sets({}i)", "i, ".repeat(128)),
+            too_many(129),
+        ),
+        (format!("select i from t group by {cube}, 5"), not_a_key("5")),
+        (format!("select count(*) from t group by {cube}, nope"), missing_column.to_owned()),
+        // Up to 128 sets run.
+        (
+            "select count(*) from (select count(*) from t group by cube(i, a, v, i, a, v, i))"
+                .to_owned(),
+            String::new(),
+        ),
+    ];
+    let (svc, token) = session();
+    let mut wrong = String::new();
+    for (sql, expected) in &cases {
+        let got = answer(&svc, &token, sql);
+        let ok = if expected.is_empty() {
+            !got.starts_with("ERR")
+        } else {
+            got == *expected
+        };
+        if !ok {
+            wrong.push_str(&format!("{sql}\n  got  {got}\n  want {expected}\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
