@@ -10,6 +10,7 @@
 //! `ARRAY_CAT`, `ARRAY_COMPACT` and `ARRAY_TO_STRING` fail instead, for a JSON
 //! `null` too, unless an argument is a SQL NULL (recorded 2026-12-30).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,7 +19,8 @@ use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, StringArray,
     Time64NanosecondArray,
 };
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use arrow::compute::kernels::cast_utils::parse_decimal;
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, TimeUnit};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -30,7 +32,7 @@ use super::compare::key;
 use super::flatten::wrong_type;
 use crate::as_text::to_text;
 
-use super::functions::{convertible, is_binary, json_type, values_of_scale};
+use super::functions::{convertible, is_binary, json_type, out_of_range, values_of_scale};
 use super::json::{self, Duplicates, Json, Number};
 use super::typed::Typed;
 use super::{Kind, failed_cast};
@@ -38,7 +40,7 @@ use crate::format_funcs::scale_of;
 use crate::instants::{self, ltz_type, ntz_type};
 use crate::ltz::overflow;
 use crate::sized;
-use crate::{literal, sf_type_of, timestamp_tz};
+use crate::{literal, number_text, sf_type_of, timestamp_tz};
 
 /// What a function gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +61,9 @@ enum Gives {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Takes {
     Array,
-    /// An array, or a `VARIANT` that has to hold one.
+    /// An array, or a `VARIANT` that has to hold one. A number, a boolean or
+    /// an object is made a `VARIANT`, which doesn't (recorded 2027-01-01,
+    /// #1716).
     OnlyArray,
     Object,
     Variant,
@@ -71,6 +75,8 @@ enum Takes {
     Any,
     Text,
     Number,
+    /// A number of nine digits or 32 bits.
+    Place,
     Boolean,
 }
 
@@ -83,6 +89,7 @@ const ARRAY: Gives = Semi(Kind::Array);
 const OBJECT: Gives = Semi(Kind::Object);
 const VARIANT: Gives = Semi(Kind::Variant);
 const NUMBER: Takes = Takes::Number;
+const PLACE: Takes = Takes::Place;
 
 /// A function: its name, how many arguments it needs, its parameters (the last
 /// one repeats when `repeats`), and its result.
@@ -123,17 +130,17 @@ const FUNCTIONS: &[Spec] = &[
     spec("array_except", 2, &[Array, Array], ARRAY),
     spec("array_flatten", 1, &[Array], ARRAY),
     spec("array_generate_range", 2, &[NUMBER, NUMBER, NUMBER], ARRAY),
-    spec("array_insert", 3, &[Array, NUMBER, Any], ARRAY),
+    spec("array_insert", 3, &[Array, PLACE, Any], ARRAY),
     spec("array_intersection", 2, &[Array, Array], ARRAY),
     spec("array_max", 1, &[Array], VARIANT),
     spec("array_min", 1, &[Array], VARIANT),
     spec("array_position", 2, &[Element, Array], Place),
     spec("array_prepend", 2, &[Array, Any], ARRAY),
     spec("array_remove", 2, &[Array, Element], ARRAY),
-    spec("array_remove_at", 2, &[Array, NUMBER], ARRAY),
+    spec("array_remove_at", 2, &[Array, PLACE], ARRAY),
     spec("array_repeat", 2, &[Any, NUMBER], ARRAY),
     spec("array_reverse", 1, &[Array], ARRAY),
-    spec("array_slice", 3, &[Array, NUMBER, NUMBER], ARRAY),
+    spec("array_slice", 3, &[Array, PLACE, PLACE], ARRAY),
     spec("array_sort", 1, &[Array, Boolean, Boolean], ARRAY),
     spec("array_to_string", 2, &[OnlyArray, Text], GivesText),
     spec("arrays_overlap", 2, &[Array, Array], GivesBoolean),
@@ -144,7 +151,7 @@ const FUNCTIONS: &[Spec] = &[
     repeating("object_pick", &[Object, Any], OBJECT),
     spec("split", 2, &[Text, Text], ARRAY),
     spec("strtok_to_array", 1, &[Text, Text], ARRAY),
-    spec("strtok", 1, &[Text, Text, NUMBER], GivesText),
+    spec("strtok", 1, &[Text, Text, PLACE], GivesText),
     spec("get_ignore_case", 2, &[Variant, Text], VARIANT),
     spec("check_json", 1, &[Text], GivesText),
     spec("json_extract_path_text", 2, &[Text, Text], GivesText),
@@ -277,30 +284,88 @@ impl Takes {
         let variant = kind == Some(Kind::Variant) || *t == DataType::Null;
         let text = matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         match self {
-            Self::Array | Self::OnlyArray => variant || kind == Some(Kind::Array),
+            Self::Array => variant || kind == Some(Kind::Array),
             Self::Object => variant || kind == Some(Kind::Object),
             Self::Variant => variant || kind.is_some(),
             Self::Converted => {
                 variant || kind.is_some() || t.is_numeric() || *t == DataType::Boolean
             }
-            Self::Element => (json_type(t) && !text) || crate::uuid_type::is_uuid(t),
+            Self::OnlyArray | Self::Element => {
+                (json_type(t) && !text) || crate::uuid_type::is_uuid(t)
+            }
             Self::Any => convertible(t),
             Self::Text => variant || (convertible(t) && !is_binary(t) && kind.is_none()),
-            Self::Number => variant || t.is_numeric(),
+            Self::Number | Self::Place => {
+                variant || t.is_numeric() || (text && !crate::uuid_type::is_uuid(t))
+            }
             Self::Boolean => variant || *t == DataType::Boolean,
         }
     }
 }
 
-/// `value` as an argument that takes this. `None` is NULL.
-fn argument(takes: Takes, value: Option<Json>) -> SfResult<Option<Json>> {
+/// `text` as a cast to `NUMBER` reads it.
+fn whole_of_text(text: &str) -> Option<i128> {
+    let text = number_text::read(text, false).unwrap_or(Cow::Borrowed(text));
+    parse_decimal::<Decimal128Type>(text.trim(), 38, 0).ok()
+}
+
+/// The whole number in `value`, of a `VARIANT`, of a text or of a number: a place
+/// has nine digits, as a `NUMBER` 32 bits, and any other number 64 (recorded 2027-01-01, #1716).
+fn number_in(value: Json, is_place: bool, is_variant: bool) -> SfResult<Json> {
+    let is_number = !is_variant && matches!(value, Json::Number(Number::Fixed { .. }));
+    let fits = |n: i128| {
+        if is_place && is_number {
+            i32::try_from(n).is_ok()
+        } else if is_place {
+            n.unsigned_abs() < 1_000_000_000
+        } else {
+            i64::try_from(n).is_ok()
+        }
+    };
+    let (number, text) = match &value {
+        Json::Number(n @ Number::Fixed { unscaled, scale }) => {
+            let one = 10i128.checked_pow(u32::from(*scale));
+            (one.map(|one| json::rounded(*unscaled, one)), n.text())
+        }
+        Json::Number(n @ Number::Double(v)) => {
+            #[allow(clippy::cast_possible_truncation)] // it stops at the ends
+            let whole = v.round() as i128;
+            if v.is_nan() || !fits(whole) {
+                return Err(out_of_range(*n));
+            }
+            (Some(whole), String::new())
+        }
+        Json::Bool(b) if is_variant => (Some(i128::from(*b)), String::new()),
+        Json::String(text) if text.is_ascii() => {
+            (whole_of_text(text.trim()), text.trim().to_string())
+        }
+        Json::String(text) => (None, text.clone()),
+        _ => (None, String::new()),
+    };
+    if let Some(unscaled) = number.filter(|n| fits(*n)) {
+        return Ok(Json::Number(Number::Fixed { unscaled, scale: 0 }));
+    }
+    Err(match value {
+        Json::Number(n) if is_variant => out_of_range(n),
+        value if is_variant => failed_cast(&value, "FIXED"),
+        _ if number.is_some_and(|n| i64::try_from(n).is_ok()) => {
+            let message = format!("Numeric value '{text}' is out of range");
+            SfError::new("100039", "22003", message)
+        }
+        _ => crate::cast::numeric_not_recognized(&text),
+    })
+}
+
+/// `value`, of the type `ty`, as an argument that takes this. `None` is NULL.
+fn argument(takes: Takes, value: Option<Json>, ty: &DataType) -> SfResult<Option<Json>> {
     Ok(match (takes, value) {
-        (_, None) | (Array | Object, Some(Json::Null)) => None,
+        (_, None) | (Array | Object | NUMBER | PLACE, Some(Json::Null)) => None,
         (Array, Some(v)) if !matches!(v, Json::Array(_)) => Some(Json::Array(vec![v])),
         (Object, Some(v)) if !matches!(v, Json::Object(_)) => {
             return Err(failed_cast(&v, "OBJECT"));
         }
         (Text, Some(v)) => v.varchar().map(Json::String),
+        (NUMBER | PLACE, Some(v)) => Some(number_in(v, takes == PLACE, Kind::of(ty).is_some())?),
         (_, v) => v,
     })
 }
@@ -526,19 +591,18 @@ fn extreme(items: Vec<Json>, wanted: Ordering) -> Option<Json> {
         })
 }
 
+/// The text of `items`. An array or object in it is its JSON (recorded
+/// 2027-01-01, #1716), SQL NULL is empty, and a JSON `null` has no text.
 fn joined(items: Vec<Json>, separator: &str) -> SfResult<String> {
-    let mut parts = Vec::new();
-    for item in items {
-        if matches!(item, Json::Array(_)) {
-            return Err(SfError::new(
-                "100071",
-                "22000",
-                "Failed to cast variant value from array to string",
-            ));
-        }
-        parts.push(item.varchar().unwrap_or_default());
+    if items.contains(&Json::Null) {
+        return Err(SfError::new(
+            "100071",
+            "22000",
+            "Failed to cast variant value from array to string",
+        ));
     }
-    Ok(parts.join(separator))
+    let texts = items.into_iter().map(|i| i.varchar().unwrap_or_default());
+    Ok(texts.collect::<Vec<_>>().join(separator))
 }
 
 /// The parts of `text` between the characters of `delimiters`, none empty.
@@ -1050,12 +1114,24 @@ impl ScalarUDFImpl for Function {
                 Ok(column.map_err(sf)?.into_iter())
             })
             .collect::<Result<Vec<_>>>()?;
+        // A constant NULL makes the call NULL before a number is read of a text.
+        let types = args.arg_fields.iter().map(|field| field.data_type());
+        let types: Vec<&DataType> = types.collect();
+        let is_null = |(place, arg): (usize, &ColumnarValue)| {
+            matches!(arg, ColumnarValue::Scalar(v) if v.is_null())
+                && !matches!(self.takes(place), Any | Element)
+        };
+        let reads = !args.args.iter().enumerate().any(is_null);
         let mut out = Vec::with_capacity(rows);
         for _ in 0..rows {
             let row = columns
                 .iter_mut()
                 .enumerate()
-                .map(|(i, column)| argument(self.takes(i), column.next().flatten()))
+                .map(|(i, column)| {
+                    let value = column.next().flatten();
+                    let read = reads || !matches!(self.takes(i), NUMBER | PLACE);
+                    argument(self.takes(i), value.filter(|_| read), types[i])
+                })
                 .collect::<SfResult<Vec<_>>>()
                 .map_err(sf)?;
             out.push(answer(self.spec().name, row).map_err(sf)?);
