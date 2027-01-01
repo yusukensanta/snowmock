@@ -10,9 +10,9 @@ use std::ops::ControlFlow;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
-    BinaryOperator, CeilFloorKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Query, SetExpr, UnaryOperator,
-    Value, Visitor,
+    BinaryOperator, CastKind, CeilFloorKind, DataType, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Query,
+    SetExpr, UnaryOperator, Value, Visitor,
 };
 
 use crate::walk::Visit;
@@ -539,6 +539,13 @@ fn maybe_folded(expr: &Expr) -> Vec<&Expr> {
         Expr::BinaryOp { left, right, .. } if may_be_null(left) || may_be_null(right) => {
             vec![left, right]
         }
+        // A text compared with a `TRY_CAST`, which can be `NULL`.
+        Expr::BinaryOp { left, right, .. }
+            if (is_refused_text(left) && has_try_cast(right))
+                || (is_refused_text(right) && has_try_cast(left)) =>
+        {
+            vec![left, right]
+        }
         Expr::In {
             expr,
             target: InTarget::List(list),
@@ -831,8 +838,140 @@ fn whole(expr: &Expr) -> Option<u32> {
     }
 }
 
+/// Whether `expr` is a `BOOLEAN` that is written, and not `NULL`: `TRUE` or `FALSE`, a
+/// comparison of two constants, or a constant made one.
+fn is_written_boolean(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: e,
+        } => is_written_boolean(e),
+        Expr::Value(v) => matches!(v.value, Value::Boolean(_)),
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq,
+            right,
+        } => is_literal(left) && is_literal(right),
+        // With `ESCAPE NULL` it is `NULL`.
+        Expr::Like {
+            expr: value,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            let null = escape_char.as_deref().is_some_and(is_written_null);
+            !null && is_literal(value) && is_literal(pattern)
+        }
+        Expr::Cast {
+            data_type: DataType::Boolean | DataType::Bool,
+            expr,
+            ..
+        } => is_boolean_value(expr),
+        Expr::Function(f) => {
+            name_of(f).as_deref() == Some("TO_BOOLEAN")
+                && matches!(arguments(f).as_slice(), [value] if is_boolean_value(value))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a constant that a `BOOLEAN` can be made of.
+fn is_boolean_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Boolean(_) | Value::Number(..) => true,
+            Value::SingleQuotedString(text) => [
+                "true", "false", "t", "f", "yes", "no", "y", "n", "on", "off", "1", "0",
+            ]
+            .iter()
+            .any(|word| text.trim().eq_ignore_ascii_case(word)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether making a text of `expr` is refused (recorded 2027-01-01): it is a written
+/// `FLOAT` or `BOOLEAN`.
+fn is_float_or_boolean(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_float_or_boolean(e),
+        Expr::Function(f) if name_of(f).as_deref() == Some("TO_DOUBLE") => {
+            matches!(arguments(f).as_slice(),
+                [value] if is_number_text(value, true) || is_written_number(value))
+        }
+        _ => is_written_boolean(expr) || (is_written_number(expr) && is_written_float(expr)),
+    }
+}
+
+fn is_string_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Varchar(_)
+            | DataType::String(_)
+            | DataType::Text
+            | DataType::Char(_)
+            | DataType::Character(_)
+            | DataType::CharacterVarying(_)
+            | DataType::Nvarchar(_)
+    )
+}
+
+/// Whether a `TRY_CAST` is written in `expr`, which can be `NULL`.
+fn has_try_cast(expr: &Expr) -> bool {
+    let found = crate::walk::visit_expressions(expr, |e| match e {
+        Expr::Cast {
+            kind: CastKind::TryCast,
+            ..
+        } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    found.is_break()
+}
+
+/// Whether `expr` makes a text of a `FLOAT` or a `BOOLEAN`, other than with a format.
+fn is_refused_text(expr: &Expr) -> bool {
+    match expr {
+        Expr::Cast {
+            data_type, expr, ..
+        } => is_string_type(data_type) && is_float_or_boolean(expr),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::StringConcat,
+            right,
+        } => {
+            let null = |e: &Expr| may_be_null(e) || has_try_cast(e);
+            !null(left) && !null(right) && (is_float_or_boolean(left) || is_float_or_boolean(right))
+        }
+        Expr::Function(f) => {
+            let args = arguments(f);
+            match name_of(f).as_deref() {
+                Some("TO_CHAR" | "TO_VARCHAR") => {
+                    matches!(args.as_slice(), [value] if is_float_or_boolean(value))
+                }
+                Some("CONCAT") => {
+                    !args.iter().any(|a| may_be_null(a) || has_try_cast(a))
+                        && args.iter().any(|a| is_float_or_boolean(a))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// How the message shows `expr`, if the list takes it not.
 fn refused(expr: &Expr, folded: bool) -> Option<String> {
+    if !folded && is_refused_text(expr) {
+        return Some(expr.to_string());
+    }
     if let Expr::Function(f) = expr {
         let name = name_of(f)?;
         let args = arguments(f);

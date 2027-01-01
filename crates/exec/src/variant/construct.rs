@@ -32,10 +32,11 @@ use snowmock_core::{SfError, SfResult};
 
 use super::arrays::{duplicate_key, invalid_types};
 use super::compare::key;
-use super::functions::{convertible, duplicates, values, values_of_scale};
+use super::functions::{convertible, duplicates, is_binary, values, values_of_scale};
 use super::json::{self, Duplicates, Json, Number};
 use super::{Kind, failed_cast};
 use crate::format_funcs::scale_of;
+use crate::instants::Stamp;
 use crate::sized;
 
 pub(crate) const ARRAY_AGG: &str = "array_agg";
@@ -358,8 +359,19 @@ impl Function {
                     Which::TryParseJson => is_text(first) || null,
                     Which::ArraySize => null || kind.is_some(),
                     Which::ObjectKeys => null || matches!(kind, Some(Kind::Object | Kind::Variant)),
-                    // Any type: what a `VARIANT` of the value would answer.
-                    _ => convertible(first),
+                    // What a `VARIANT` of the value would answer. A value that is a
+                    // string, a date, a time, a timestamp or bytes isn't one
+                    // without a cast (recorded 2027-01-01, #1716).
+                    _ => {
+                        if is_text(first)
+                            || is_binary(first)
+                            || Stamp::of(first).is_some()
+                            || matches!(first, DataType::Date32 | DataType::Time64(_))
+                        {
+                            return Err(sf(invalid_types(name, args)));
+                        }
+                        convertible(first)
+                    }
                 };
                 if !known {
                     return Err(sf(match self.which {
