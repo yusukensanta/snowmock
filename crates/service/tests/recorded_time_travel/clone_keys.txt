@@ -9,14 +9,11 @@ ok
 
 > create or replace table ~p1 clone ~p at (statement => '{q1}')
 ok
-snowmock: ERR SNOWMOCK-0001
 
 > describe table ~p1
 ID NUMBER(38,0) not null primary key
 A NUMBER(38,0) null unique
 B NUMBER(38,0) null default 3 comment gone
-snowmock: ERR 2003 42S02 SQL compilation error:
-Table '~P1' does not exist or not authorized.
 
 > alter table ~p drop column b
 [{"status":"Statement executed successfully."}]
@@ -26,51 +23,36 @@ Table '~P1' does not exist or not authorized.
 
 > create or replace table ~p2 clone ~p at (statement => '{q1}')
 ok
-snowmock: ERR SNOWMOCK-0001
 
 > describe table ~p2
 ID NUMBER(38,0) not null primary key
 A NUMBER(38,0) null unique
 B NUMBER(38,0) null default 3 comment gone
-snowmock: ERR 2003 42S02 SQL compilation error:
-Table '~P2' does not exist or not authorized.
 
 > select * from ~p2
 [{"A":1,"B":1,"ID":1}]
-snowmock: ERR 2003 42S02 SQL compilation error:
-Object '~P2' does not exist or not authorized.
 
 > alter table ~p drop primary key
 [{"status":"Statement executed successfully."}]
 
 > create or replace table ~p3 clone ~p at (statement => '{q1}')
 ok
-snowmock: ERR SNOWMOCK-0001
 
 > describe table ~p3
 ID NUMBER(38,0) not null primary key
 A NUMBER(38,0) null unique
 B NUMBER(38,0) null default 3 comment gone
-snowmock: ERR 2003 42S02 SQL compilation error:
-Table '~P3' does not exist or not authorized.
 
 > create or replace table ~p4 clone ~p at (offset => 0)
 ok
-snowmock: ERR SNOWMOCK-0001
 
 > describe table ~p4
 ID NUMBER(38,0) not null
 A NUMBER(38,0) null unique
 B VARCHAR(16777216) null default 'z'
-snowmock: ERR 2003 42S02 SQL compilation error:
-Table '~P4' does not exist or not authorized.
 
 > alter table ~p2 add column c int default 4
 [{"status":"Statement executed successfully."}]
-snowmock: ERR 2003 42S02 SQL compilation error:
-Table '~P2' does not exist or not authorized.
 
 > select * from ~p2
 [{"A":1,"B":1,"C":4,"ID":1}]
-snowmock: ERR 2003 42S02 SQL compilation error:
-Object '~P2' does not exist or not authorized.

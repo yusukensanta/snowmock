@@ -1,0 +1,45 @@
+> create or replace table ~sc_zero (id int) data_retention_time_in_days = 0
+ok
+
+> create or replace table ~sc_a (id int, v varchar)
+ok
+
+> create or replace table ~sc_gone (id int)
+ok
+
+> insert into ~sc_a values (1,'a')
+[{"#rows inserted":1}]
+
+> insert into ~sc_a values (2,'b')
+[{"#rows inserted":1}]
+
+> alter table ~sc_a add column x int default 7
+[{"status":"Statement executed successfully."}]
+
+> alter table ~sc_a rename to ~sc_b
+[{"status":"Statement executed successfully."}]
+
+> create or replace table ~sc_late (id int)
+ok
+
+> drop table ~sc_gone
+[{"status":"SC_GONE successfully dropped."}]
+
+> insert into ~sc_zero values (1)
+[{"#rows inserted":1}]
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (timestamp => '{t3} +0000'::timestamp_tz)
+ERR 707 02000 Time travel data is not available for table SC_ZERO. The requested time is either beyond the allowed time travel period or before the object creation time.
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (timestamp => '{t3} +0000'::timestamp_tz) ignore tables with insufficient data retention
+ok
+
+> select table_name from snowmock_claude_db.information_schema.tables where table_schema = 'VERIFY_TT_CLONE' and table_name like 'SC%' order by 1
+[{"TABLE_NAME":"SC_A"},{"TABLE_NAME":"SC_GONE"}]
+
+> select * from snowmock_claude_db.verify_tt_clone.sc_a
+[{"ID":1,"V":"a"}]
+
+> select * from snowmock_claude_db.verify_tt_clone.sc_b
+ERR 2003 42S02 SQL compilation error:
+Object 'SNOWMOCK_CLAUDE_DB.VERIFY_TT_CLONE.SC_B' does not exist or not authorized.

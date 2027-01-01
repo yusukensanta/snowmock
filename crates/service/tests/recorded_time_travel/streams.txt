@@ -15,61 +15,51 @@ ok
 
 > select id from ~s at (stream => '~st') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select id from ~s before (stream => '~st') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace stream ~st2 on table ~s at (statement => '{q3}') append_only = true
 ok
 
 > select id from ~st2 order by id
 [{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace stream ~st3 on table ~s before (statement => '{q3}') append_only = true
 ok
 
 > select id from ~st3 order by id
 [{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace stream ~st4 on table ~s at (timestamp => '{t1} +0000'::timestamp_tz) append_only = true
 ok
 
 > select id from ~st4 order by id
 [{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace stream ~st5 on table ~s at (offset => 0) append_only = true
 ok
 
 > select id from ~st5 order by id
 []
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace stream ~st6 on table ~s at (stream => '~st') append_only = true
 ok
 
 > select id from ~st6 order by id
 [{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace stream ~st7 on table ~s at (stream => '~st')
 ok
 
 > select id, metadata$action from ~st7 order by id
 [{"ID":2,"METADATA$ACTION":"INSERT"},{"ID":3,"METADATA$ACTION":"INSERT"}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace stream ~st8 on table ~s at (offset => -86400)
 ERR 707 02000 Time travel data is not available for table S. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ok
 
 > create or replace stream ~st8 on table ~s at (statement => 'nope')
 ERR 709 02000 Statement nope not found
-snowmock: ok
 
 > create or replace table ~s2 (id int)
 ok
@@ -82,20 +72,15 @@ ok
 
 > create or replace stream ~st9 on table ~s2 at (statement => '{q22}')
 ERR 91930 2F003 SQL compilation error: Change tracking is not enabled or has been missing for the time range requested on table 'S2'.
-snowmock: ok
 
 > create or replace stream ~st9 on table ~s2 at (timestamp => '{t22} +0000'::timestamp_tz) append_only = true
 ERR 91930 2F003 SQL compilation error: Change tracking is not enabled or has been missing for the time range requested on table 'S2'.
-snowmock: ok
 
 > alter table ~s2 set change_tracking = true
 [{"status":"Statement executed successfully."}]
-snowmock: ERR 1003 42000 SQL compilation error:
-syntax error: sql parser error: Expected: (, found: change_tracking at Line: 1, Column: 49
 
 > create or replace stream ~st9 on table ~s2 at (statement => '{q22}')
 ERR 91930 2F003 SQL compilation error: Change tracking is not enabled or has been missing for the time range requested on table 'S2'.
-snowmock: ok
 
 > insert into ~s2 values (3)
 [{"#rows inserted":1}]
@@ -105,32 +90,24 @@ ok
 
 > select id from ~st9 order by id
 [{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~s2 changes (information => default) before (statement => '{q28}')
 [{"ID":3,"METADATA$ACTION":"INSERT","METADATA$ISUPDATE":false,"METADATA$ROW_ID":"<row id>"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~s2 changes (information => append_only) at (statement => '{q28}')
 []
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~s2 changes (information => default) at (statement => '{q22}')
 ERR 91930 2F003 SQL compilation error: Change tracking is not enabled or has been missing for the time range requested on table '~S2'.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~s at (stream => '~st9')
 [{"ID":1,"V":"a"},{"ID":2,"V":"b"},{"ID":3,"V":"c"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~st at (offset => 0)
 ERR 1857 01000 SQL compilation error: Cannot select from stream ST: Selecting from streams with time travel is not supported in line 14 position {3}
-snowmock: ERR SNOWMOCK-0001
 
 > select id from ~s at (stream => 'VERIFY_TT.ST') order by id
 ERR 91111 02000 Stream 'VERIFY_TT.ST' not found.
-snowmock: ERR SNOWMOCK-0001
 
 > select id from ~s at (stream => 'ST') order by id
 ERR 91111 02000 Stream 'ST' not found.
-snowmock: ERR SNOWMOCK-0001

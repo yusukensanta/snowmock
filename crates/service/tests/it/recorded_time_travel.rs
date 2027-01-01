@@ -9,8 +9,8 @@
 //!
 //! Recorded on 2027-01-01, each file in one session, by a stored procedure that
 //! runs the statements one by one. So an error has no third line of a block.
-//! Pauses between the statements are left out: the clock here moves a second
-//! after each.
+//! Pauses between the statements are left out: the clock here moves a tenth of
+//! a second after each, about as fast as they ran.
 
 #![allow(clippy::unwrap_used)]
 
@@ -26,12 +26,15 @@ use crate::recorded::{answer, same, steps};
 /// The schema the scripts ran in. Its length counts in the positions of errors.
 const SCHEMA: &str = "SNOWMOCK_CLAUDE_DB.VERIFY_TT.";
 
-/// 2027-01-01 00:00:00 UTC. A script has far fewer statements than an hour has seconds.
+/// 2027-01-01 00:00:00 UTC. A script has fewer than 600 statements, a minute of this clock.
 const START: i64 = 1_798_761_600_000_000;
 
-/// The time half a second after the statement `nth` ran.
+/// How far the clock moves after a statement.
+const STEP: i64 = 100_000;
+
+/// The time half a step after the statement `nth` ran.
 fn time_after(nth: usize) -> String {
-    format!("2027-01-01 00:{:02}:{:02}.500000", nth / 60, nth % 60)
+    format!("2027-01-01 00:00:{:02}.{}50000", nth / 10, nth % 10)
 }
 
 /// `sql` with the query ids and times of the statements before it.
@@ -42,6 +45,8 @@ fn filled(sql: &str, ids: &[String]) -> String {
             .replace(&format!("{{q{nth}}}"), id)
             .replace(&format!("{{t{nth}}}"), &time_after(nth));
     }
+    let left = ["{q", "{t"].iter().any(|mark| sql.contains(mark));
+    assert!(!left, "a mark of no earlier statement: {sql}");
     sql
 }
 
@@ -88,7 +93,7 @@ fn replay(name: &str) {
             }
         };
         ids.push(id);
-        clock.advance_micros(1_000_000);
+        clock.advance_micros(STEP);
         let got = marked(&got, &ids);
         let expected = step.differs.as_ref().unwrap_or(&step.recorded);
         if !same(&got, expected) {
@@ -119,11 +124,14 @@ recorded! {
     clone_keys
     clones
     dropped_and_retention
+    empty_changes
     offsets_and_swaps
     places
     retention_of_a_schema
     retention_of_a_table
     rolled_back
+    schema_clone_errors
+    schema_clones
     statements
     streams
     syntax

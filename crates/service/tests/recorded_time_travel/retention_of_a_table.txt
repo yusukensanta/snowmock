@@ -9,63 +9,51 @@ ok
 
 > select * from ~r at (offset => 0) order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~r at (timestamp => current_timestamp()) order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~r at (statement => '{q1}')
 ERR 707 02000 Time travel data is not available for table R. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~r at (statement => '{q2}')
 ERR 707 02000 Time travel data is not available for table R. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~r before (statement => '{q2}')
 ERR 707 02000 Time travel data is not available for table R. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~r at (timestamp => '{t1} +0000'::timestamp_tz)
 ERR 707 02000 Time travel data is not available for table R. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~r set data_retention_time_in_days = 1
 [{"status":"Statement executed successfully."}]
 
 > select * from ~r at (statement => '{q1}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~r at (timestamp => '{t1} +0000'::timestamp_tz)
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~r values (3)
 [{"#rows inserted":1}]
 
 > select * from ~r before (statement => '{q12}') order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~r at (statement => '{q1}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~r set data_retention_time_in_days = 0
 [{"status":"Statement executed successfully."}]
 
 > select * from ~r before (statement => '{q12}') order by id
 ERR 707 02000 Time travel data is not available for table R. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~r set data_retention_time_in_days = 1
 [{"status":"Statement executed successfully."}]
 
 > select * from ~r before (statement => '{q12}') order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~r set data_retention_time_in_days = 91
 ERR 1048 22023 SQL compilation error:
@@ -74,8 +62,6 @@ Exceeds maximum allowable retention time (90 day(s)).
 > alter table ~r set data_retention_time_in_days = -1
 ERR 1008 22023 SQL compilation error:
 invalid value [-1] for parameter 'DATA_RETENTION_TIME_IN_DAYS'
-snowmock: ERR 1003 42000 SQL compilation error:
-syntax error: sql parser error: Expected: (, found: data_retention_time_in_days at Line: 1, Column: 48
 
 > alter table ~r set data_retention_time_in_days = 90
 [{"status":"Statement executed successfully."}]

@@ -10,7 +10,7 @@ References: [Time Travel](https://docs.snowflake.com/en/user-guide/data-time-tra
 
 ## How snowmock does it
 
-Not yet: every statement with one of these clauses is `SNOWMOCK-0001`, except `CREATE STREAM` and `CREATE VIEW`, which keep the clause and can't be read. The plan is in #1702.
+Not yet: every statement with one of these clauses is `SNOWMOCK-0001`, except `CREATE STREAM` and `CREATE VIEW`, which keep the clause: the stream or view can't be read. The plan is in #1702.
 
 ## Recorded on Snowflake
 
@@ -18,17 +18,18 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 
 **Which version is read**
 
-- `AT` includes the changes of the moment or statement that it names, `BEFORE (STATEMENT => …)` leaves that statement's out. A statement that changed nothing in the table, such as a `SELECT` or an `INSERT` into another table, gives the version that was current when it ran, with `AT` and with `BEFORE`.
-- A statement of another session can be named, and one that failed, also with a syntax error.
-- **A transaction is one version.** After the `COMMIT`, each of its statements that changed something stands for the whole of it: `AT` gives what it left, `BEFORE` what was there before its first change. So do its `BEGIN` and its `COMMIT`. A `SELECT` in it gives what was there before it.
+- `AT` includes the changes of the moment or statement that it names, `BEFORE (STATEMENT => …)` leaves that statement's out. A statement that didn't write to the table, such as a `SELECT` or an `INSERT` into another table, gives the version that was current when it ran, with `AT` and with `BEFORE`.
+- A statement that failed can be named, also one with a syntax error. So can one of another session (seen while recording; each file is one session).
+- An `UPDATE` that changes no row makes a version all the same. It shows only in what stands below about a `ROLLBACK`.
+- **A transaction is one version.** After the `COMMIT`, each of its statements that changed something stands for the whole of it: `AT` gives what it left, `BEFORE` what was there before its first change. So does its `COMMIT`, and its `BEGIN` with `AT`. A `SELECT` before its first change gives what was there before it.
 - While it is open, its own session reads its changes with `OFFSET => 0` or a time, and not with `AT (STATEMENT => …)`.
-- `BEFORE` the first change, or the `BEGIN`, of a transaction that is open or was rolled back gives the version *before* the last committed one (for the `BEGIN` only recorded after a `ROLLBACK`). That looks like an error of Snowflake's. `BEFORE` the second change of an open one gives the last committed version.
+- `BEFORE` the first change, or the `BEGIN`, of a transaction that is open or was rolled back gives the version *before* the last committed one (for the `BEGIN` only recorded after a `ROLLBACK`). So after an `UPDATE` without rows it gives the right rows. That looks like an error of Snowflake's. `BEFORE` the second change of an open one gives the last committed version.
 - `BEFORE` takes an `OFFSET` and a `TIMESTAMP` like `AT`.
 
 **What is read from it**
 
 - **A query reads the old rows with the columns of today**: a column added since has its default, a dropped one is an unknown name (`000904`), a renamed one has its new name.
-- **A clone has the columns of that time**, by their names then, and the keys of that time. A column that was dropped since is back with its type, default and comment. The columns that are still there have today's type, default, comment and `NOT NULL`, and the table has today's comment, clustering key and retention.
+- **A clone has the columns of that time**, by their names then, and the keys of that time. A change of a type, a default, a comment or `NOT NULL` is not undone: only a column that was dropped since has its old ones. The columns that are still there are as today but for the name, and the table has today's comment, clustering key and retention.
 - A clone has no history of its own from before it was made (`000707`), and so has a table that replaced another one. `UNDROP`, a rename and `SWAP WITH` take the history along.
 
 **Where it can stand**
@@ -42,19 +43,21 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 **Values**
 
 - `TIMESTAMP`: a time without a zone is in UTC, whatever the session's time zone is; text and a `DATE` are cast. `NULL` is `000707`.
-- `OFFSET`: a whole number of seconds, 0 or less, also computed, from a variable or a subquery. `-1.0` is one, `-1.0::FLOAT`, `'-1'`, `NULL`, `TRUE` and any positive number are not (`002038`).
-- `STATEMENT`: any constant text. `STREAM`: the stream's full name in text.
+- `OFFSET`: a whole number of seconds, 0 or less, also computed, from a variable or a subquery. `-1.0` is one, `-1::FLOAT`, `'-1'`, `NULL`, `TRUE` and any positive number are not (`002038`).
+- `STATEMENT`: any constant text. `STREAM`: the stream's name in text, in any case, which is looked for in the current schema when it isn't full.
 - A value that isn't constant is `001015`, a column `000904`.
 
 **Errors**
 
 | Code | SQLSTATE | When |
 |---|---|---|
-| `000707` | `02000` | the time is outside the retention period, or before the table was made |
+| `000707` | `02000` | the time is outside the retention period, or before the table was made; also a time that 64 bits of nanoseconds can't hold, as in 2263, and `NULL` |
 | `000708` | `02000` | the time is in the future |
 | `000709` | `02000` | the statement is not known |
-| `000713` | `22023` | the statement is one that can't be named: each recorded DDL statement, also `CREATE TABLE … AS`, and `SHOW`, `SET` and `ALTER SESSION`. `TRUNCATE` can be |
-| `002038` | `22000` | the value of `OFFSET` has the wrong type or is positive |
+| `000713` | `22023` | the statement is one that can't be named: `CREATE TABLE`, also with `AS` or `CLONE`, `CREATE VIEW`, `ALTER TABLE`, `SHOW`, `SET` and `ALTER SESSION`. `TRUNCATE` can be |
+| `001007` | `22023` | the value of `TIMESTAMP` can't be cast, as `TRUE` |
+| `002038` | `22000` | the value of `OFFSET` has the wrong type or is positive; the same for `VERSION => 1` |
+| `100072` | `22000` | an old row has no value for a column that is `NOT NULL` now, and the query reads it |
 | `091111` | `02000` | the stream is not known |
 | `091930` | `2F003` | a stream or `CHANGES` from before change tracking was on |
 
@@ -70,6 +73,11 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 - `SHOW TABLES HISTORY` lists dropped tables with the days that apply now, also those that `UNDROP` can't restore.
 - A transient and a temporary table have Time Travel like others, for one day at most.
 
+**Schemas**
+
+- `CREATE SCHEMA … CLONE … AT` makes the tables that were there at that time, under their names then: one that was renamed has its old name, one that was dropped since is back, one that was made since is missing.
+- A table whose retention doesn't reach back that far makes the statement fail with `000707`, which names the table. `IGNORE TABLES WITH INSUFFICIENT DATA RETENTION` leaves it out. A time before the schema was made is `000707` for the schema.
+
 **Streams**
 
 - `CREATE STREAM … ON TABLE t AT | BEFORE (…)` starts there. `AT (STREAM => 's')` starts where `s` stands, and behind a table it reads the version at the offset of `s`, which can be a stream on another table.
@@ -77,9 +85,12 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 ## Not verified against Snowflake
 
 - [ ] What happens when a period has really passed: reading, `UNDROP`, and raising `DATA_RETENTION_TIME_IN_DAYS` afterwards. Tables for it were made on 2027-01-01.
-- [ ] `CREATE SCHEMA … CLONE … AT` and `CREATE DATABASE … CLONE … AT`, among them a table that was made after that time.
+- [ ] `CREATE DATABASE … CLONE … AT`, and what a schema clone of the past does with objects other than tables.
+- [ ] `BEFORE (TIMESTAMP => …)` at the very moment of a commit.
+- [ ] `BEFORE` the `BEGIN` of a transaction that was committed.
 - [ ] Whether another session's open transaction shows in `AT (OFFSET => 0)`.
 
 ## Differences
 
 - None of it works yet; see above.
+- `CREATE STREAM … AT | BEFORE` is taken with a value that Snowflake refuses (`000707`, `000709`, `091930`).
