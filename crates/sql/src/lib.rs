@@ -95,6 +95,7 @@ mod recursion_types;
 mod redact;
 mod resample;
 mod results;
+mod routine_words;
 mod row_counts;
 mod sample;
 mod schema_options;
