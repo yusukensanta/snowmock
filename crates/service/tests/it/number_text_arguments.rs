@@ -40,6 +40,10 @@ fn a_number_is_written_with_its_scale() {
             "object_pick(object_construct('12.50', 1, '12.5', 2), n)::varchar",
             r#"{"12.50":1}"#,
         ),
+        (
+            r#"get_ignore_case(parse_json('{"12.50": 1, "12.5": 2}'), n)::varchar"#,
+            "1",
+        ),
         // A whole number, a float and a literal have no zeros to keep.
         ("split(i, '.')::varchar", r#"["3"]"#),
         ("split(f, '.')::varchar", r#"["0","5"]"#),
