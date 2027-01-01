@@ -1,0 +1,961 @@
+{
+"strings.case": [
+[
+">",
+"SELECT UPPER('aBc') AS a, LOWER('aBc') AS b, INITCAP('hello big-world') AS c",
+{
+"columns": [
+[
+"A",
+"VARCHAR(9)",
+false
+],
+[
+"B",
+"VARCHAR(3)",
+false
+],
+[
+"C",
+"VARCHAR(45)",
+false
+]
+],
+"rows": [
+[
+"ABC",
+"abc",
+"Hello Big-World"
+]
+]
+}
+]
+],
+"strings.trim": [
+[
+">",
+"SELECT TRIM('  a ') AS a, LTRIM('  a ') AS b, RTRIM('  a ') AS c, TRIM('xxaxx', 'x') AS d, LTRIM('0012', '0') AS e",
+{
+"columns": [
+[
+"A",
+"VARCHAR(4)",
+false
+],
+[
+"B",
+"VARCHAR(4)",
+false
+],
+[
+"C",
+"VARCHAR(4)",
+false
+],
+[
+"D",
+"VARCHAR(5)",
+false
+],
+[
+"E",
+"VARCHAR(4)",
+false
+]
+],
+"rows": [
+[
+"a",
+"a ",
+"  a",
+"a",
+"12"
+]
+]
+}
+]
+],
+"strings.substring": [
+[
+">",
+"SELECT SUBSTR('abcdef', 2, 3) AS a, SUBSTRING('abcdef', 3) AS b, SUBSTR('abcdef', -2) AS c, SUBSTR('abcdef', 0, 2) AS d, LEFT('abc', 2) AS e, RIGHT('abc', 2) AS f, SUBSTR('abc', 9) AS g",
+{
+"columns": [
+[
+"A",
+"VARCHAR(6)",
+false
+],
+[
+"B",
+"VARCHAR(6)",
+false
+],
+[
+"C",
+"VARCHAR(6)",
+false
+],
+[
+"D",
+"VARCHAR(6)",
+false
+],
+[
+"E",
+"VARCHAR(3)",
+false
+],
+[
+"F",
+"VARCHAR(3)",
+false
+],
+[
+"G",
+"VARCHAR(3)",
+false
+]
+],
+"rows": [
+[
+"bcd",
+"cdef",
+"ef",
+"ab",
+"ab",
+"bc",
+""
+]
+]
+}
+]
+],
+"strings.pad": [
+[
+">",
+"SELECT LPAD('7', 3, '0') AS a, RPAD('a', 4, 'xy') AS b, LPAD('abcd', 2, 'x') AS c, LPAD('a', 3) AS d",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+],
+[
+"B",
+"VARCHAR(134217728)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"007",
+"axyx",
+"ab",
+"  a"
+]
+]
+}
+]
+],
+"strings.concat": [
+[
+">",
+"SELECT 'a' || 'b' || 'c' AS a, CONCAT('a', 'b', 'c') AS b, 'a' || NULL AS c, CONCAT_WS('-', 'a', 'b') AS d, CONCAT_WS('-', 'a', NULL) AS e",
+{
+"columns": [
+[
+"A",
+"VARCHAR(3)",
+false
+],
+[
+"B",
+"VARCHAR(3)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+true
+],
+[
+"D",
+"VARCHAR(3)",
+false
+],
+[
+"E",
+"VARCHAR(134217728)",
+true
+]
+],
+"rows": [
+[
+"abc",
+"abc",
+null,
+"a-b",
+null
+]
+]
+}
+]
+],
+"strings.replace": [
+[
+">",
+"SELECT REPLACE('banana', 'an', 'o') AS a, REPLACE('banana', 'an') AS b, TRANSLATE('abc', 'ab', 'x') AS c, INSERT('abcdef', 2, 3, 'X') AS d",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+],
+[
+"B",
+"VARCHAR(134217728)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+],
+[
+"D",
+"VARCHAR(13)",
+false
+]
+],
+"rows": [
+[
+"booa",
+"ba",
+"xc",
+"aXef"
+]
+]
+}
+]
+],
+"strings.position": [
+[
+">",
+"SELECT POSITION('b' IN 'abcb') AS a, POSITION('b', 'abcb', 3) AS b, CHARINDEX('z', 'abc') AS c, CONTAINS('abc', 'bc') AS d, STARTSWITH('abc', 'ab') AS e, ENDSWITH('abc', 'x') AS f",
+{
+"columns": [
+[
+"A",
+"NUMBER(9,0)",
+false
+],
+[
+"B",
+"NUMBER(9,0)",
+false
+],
+[
+"C",
+"NUMBER(9,0)",
+false
+],
+[
+"D",
+"BOOLEAN",
+true
+],
+[
+"E",
+"BOOLEAN",
+true
+],
+[
+"F",
+"BOOLEAN",
+true
+]
+],
+"rows": [
+[
+"2",
+"4",
+"0",
+"true",
+"true",
+"false"
+]
+]
+}
+]
+],
+"strings.split": [
+[
+">",
+"SELECT SPLIT('a,b,,c', ',') AS a, SPLIT_PART('a,b,c', ',', 2) AS b, SPLIT_PART('a,b,c', ',', -1) AS c, SPLIT_PART('a,b,c', ',', 9) AS d, STRTOK('a b c', ' ', 2) AS e, STRTOK_TO_ARRAY('a.b', '.') AS f",
+{
+"columns": [
+[
+"A",
+"ARRAY",
+false
+],
+[
+"B",
+"VARCHAR(5)",
+false
+],
+[
+"C",
+"VARCHAR(5)",
+false
+],
+[
+"D",
+"VARCHAR(5)",
+false
+],
+[
+"E",
+"VARCHAR(5)",
+true
+],
+[
+"F",
+"ARRAY",
+false
+]
+],
+"rows": [
+[
+"[\"a\",\"b\",\"\",\"c\"]",
+"b",
+"c",
+"",
+"b",
+"[\"a\",\"b\"]"
+]
+]
+}
+]
+],
+"strings.split_to_table": [
+[
+">",
+"SELECT index, value FROM TABLE(SPLIT_TO_TABLE('a,b', ',')) ORDER BY index",
+{
+"columns": [
+[
+"INDEX",
+"NUMBER(38,0)",
+true
+],
+[
+"VALUE",
+"VARCHAR(134217728)",
+true
+]
+],
+"rows": [
+[
+"1",
+"a"
+],
+[
+"2",
+"b"
+]
+]
+}
+]
+],
+"strings.repeat_reverse": [
+[
+">",
+"SELECT REPEAT('ab', 3) AS a, REVERSE('abc') AS b, SPACE(3) AS c, REPEAT('x', 0) AS d",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+],
+[
+"B",
+"VARCHAR(3)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"ababab",
+"cba",
+"   ",
+""
+]
+]
+}
+]
+],
+"strings.ascii": [
+[
+">",
+"SELECT ASCII('A') AS a, CHR(66) AS b, UNICODE('é') AS c, ASCII('') AS d",
+{
+"columns": [
+[
+"A",
+"NUMBER(4,0)",
+false
+],
+[
+"B",
+"VARCHAR(1)",
+false
+],
+[
+"C",
+"NUMBER(18,0)",
+false
+],
+[
+"D",
+"NUMBER(4,0)",
+false
+]
+],
+"rows": [
+[
+"65",
+"B",
+"233",
+"0"
+]
+]
+}
+]
+],
+"strings.regexp_replace": [
+[
+">",
+"SELECT REGEXP_REPLACE('a1b22', '[0-9]+', '#') AS a, REGEXP_REPLACE('John Smith', '(\\\\w+) (\\\\w+)', '\\\\2, \\\\1') AS b, REGEXP_REPLACE('aaa', 'a', 'b', 1, 2) AS c, REGEXP_REPLACE('abc', 'b') AS d",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+],
+[
+"B",
+"VARCHAR(134217728)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"a#b#",
+"Smith, John",
+"aba",
+"ac"
+]
+]
+}
+]
+],
+"strings.regexp_substr": [
+[
+">",
+"SELECT REGEXP_SUBSTR('a1b22', '[0-9]+') AS a, REGEXP_SUBSTR('a1b22', '[0-9]+', 1, 2) AS b, REGEXP_SUBSTR('key=val', '(\\\\w+)=(\\\\w+)', 1, 1, 'e', 2) AS c, REGEXP_SUBSTR('abc', 'x') AS d",
+{
+"columns": [
+[
+"A",
+"VARCHAR(6)",
+true
+],
+[
+"B",
+"VARCHAR(6)",
+true
+],
+[
+"C",
+"VARCHAR(11)",
+true
+],
+[
+"D",
+"VARCHAR(3)",
+true
+]
+],
+"rows": [
+[
+"1",
+"22",
+"val",
+null
+]
+]
+}
+]
+],
+"strings.regexp_others": [
+[
+">",
+"SELECT REGEXP_COUNT('a1b22', '[0-9]') AS a, REGEXP_INSTR('a1b22', '[0-9]+', 1, 2) AS b, REGEXP_LIKE('abc', 'A.*', 'i') AS c, REGEXP_SUBSTR_ALL('a1b22', '[0-9]+') AS d",
+{
+"columns": [
+[
+"A",
+"NUMBER(18,0)",
+false
+],
+[
+"B",
+"NUMBER(18,0)",
+false
+],
+[
+"C",
+"BOOLEAN",
+true
+],
+[
+"D",
+"ARRAY",
+true
+]
+],
+"rows": [
+[
+"3",
+"4",
+"true",
+"[\"1\",\"22\"]"
+]
+]
+}
+]
+],
+"strings.md5_sha": [
+[
+">",
+"SELECT MD5('a') AS a, SHA1('a') AS b, SHA2('a') AS c, MD5_NUMBER_LOWER64('a') AS d",
+{
+"columns": [
+[
+"A",
+"VARCHAR(32)",
+false
+],
+[
+"B",
+"VARCHAR(40)",
+false
+],
+[
+"C",
+"VARCHAR(128)",
+false
+],
+[
+"D",
+"NUMBER(38,0)",
+false
+]
+],
+"rows": [
+[
+"0cc175b9c0f1b6a831c399e269772661",
+"86f7e437faa5a7fce15d1ddcb9eaeaea377667b8",
+"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+"3585878926028121697"
+]
+]
+}
+]
+],
+"strings.base64_hex": [
+[
+">",
+"SELECT BASE64_ENCODE('hi') AS a, BASE64_DECODE_STRING('aGk=') AS b, HEX_ENCODE('hi') AS c, HEX_DECODE_STRING('6869') AS d",
+{
+"columns": [
+[
+"A",
+"VARCHAR(12)",
+false
+],
+[
+"B",
+"VARCHAR(3)",
+false
+],
+[
+"C",
+"VARCHAR(16)",
+false
+],
+[
+"D",
+"VARCHAR(2)",
+false
+]
+],
+"rows": [
+[
+"aGk=",
+"hi",
+"6869",
+"hi"
+]
+]
+}
+]
+],
+"strings.editdistance": [
+[
+">",
+"SELECT EDITDISTANCE('kitten', 'sitting') AS a, JAROWINKLER_SIMILARITY('martha', 'marhta') AS b, SOUNDEX('Robert') AS c",
+{
+"columns": [
+[
+"A",
+"NUMBER(9,0)",
+false
+],
+[
+"B",
+"NUMBER(4,0)",
+false
+],
+[
+"C",
+"VARCHAR(7)",
+false
+]
+],
+"rows": [
+[
+"3",
+"96",
+"R163"
+]
+]
+}
+]
+],
+"strings.length_of_null_and_numbers": [
+[
+">",
+"SELECT LENGTH(NULL) AS a, LENGTH(123) AS b, LEN('abc') AS c, UPPER(NULL) AS d",
+{
+"columns": [
+[
+"A",
+"NUMBER(18,0)",
+true
+],
+[
+"B",
+"NUMBER(18,0)",
+false
+],
+[
+"C",
+"NUMBER(18,0)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+true
+]
+],
+"rows": [
+[
+null,
+"3",
+"3",
+null
+]
+]
+}
+]
+],
+"strings.ilike_any": [
+[
+">",
+"SELECT 'abc' LIKE ANY ('x%', '%c') AS a, 'abc' ILIKE ANY ('A%') AS b, 'abc' LIKE ALL ('a%', '%z') AS c",
+{
+"columns": [
+[
+"A",
+"BOOLEAN",
+true
+],
+[
+"B",
+"BOOLEAN",
+true
+],
+[
+"C",
+"BOOLEAN",
+true
+]
+],
+"rows": [
+[
+"true",
+"true",
+"false"
+]
+]
+}
+]
+],
+"strings.compare_trailing_spaces": [
+[
+">",
+"SELECT 'a' = 'a ' AS a, 'a' = 'A' AS b, 'a' < 'b' AS c, '' IS NULL AS d",
+{
+"columns": [
+[
+"A",
+"BOOLEAN",
+true
+],
+[
+"B",
+"BOOLEAN",
+true
+],
+[
+"C",
+"BOOLEAN",
+true
+],
+[
+"D",
+"BOOLEAN",
+true
+]
+],
+"rows": [
+[
+"false",
+"false",
+"true",
+"false"
+]
+]
+}
+]
+],
+"strings.collate": [
+[
+">",
+"SELECT 'a' COLLATE 'en-ci' = 'A' AS a, COLLATE('x', 'en-ci') AS b",
+{
+"columns": [
+[
+"A",
+"BOOLEAN",
+true
+],
+[
+"B",
+"VARCHAR(1) COLLATE 'en-ci'",
+false
+]
+],
+"rows": [
+[
+"true",
+"x"
+]
+]
+}
+]
+],
+"strings.parse_url": [
+[
+">",
+"SELECT PARSE_URL('https://example.com:8080/a/b?x=1#f') AS a",
+{
+"columns": [
+[
+"A",
+"OBJECT",
+false
+]
+],
+"rows": [
+[
+"{\"fragment\":\"f\",\"host\":\"example.com\",\"parameters\":{\"x\":\"1\"},\"path\":\"a/b\",\"port\":\"8080\",\"query\":\"x=1\",\"scheme\":\"https\"}"
+]
+]
+}
+]
+],
+"strings.in_table_lengths": [
+[
+"+",
+"CREATE OR REPLACE TABLE ~s (a VARCHAR(5), b VARCHAR, c CHAR(3), d STRING)",
+1
+],
+[
+">",
+"INSERT INTO ~s VALUES ('abcdef', 'x', 'y', 'z')",
+{
+"error": [
+"100078",
+"22000",
+"DML operation to table ~S failed on column A with error: String 'abcdef' is too long and would be truncated"
+]
+}
+],
+[
+">",
+"INSERT INTO ~s VALUES ('abcde', 'x', 'y', 'z')",
+{
+"columns": [
+[
+"number of rows inserted",
+"NUMBER(19,0)",
+false
+]
+],
+"rows": [
+[
+"1"
+]
+]
+}
+],
+[
+">",
+"SELECT a, b, c, d, a || c AS e, UPPER(a) AS f, LEFT(a, 2) AS g FROM ~s",
+{
+"columns": [
+[
+"A",
+"VARCHAR(5)",
+true
+],
+[
+"B",
+"VARCHAR(16777216)",
+true
+],
+[
+"C",
+"VARCHAR(3)",
+true
+],
+[
+"D",
+"VARCHAR(16777216)",
+true
+],
+[
+"E",
+"VARCHAR(8)",
+true
+],
+[
+"F",
+"VARCHAR(15)",
+true
+],
+[
+"G",
+"VARCHAR(5)",
+true
+]
+],
+"rows": [
+[
+"abcde",
+"x",
+"y",
+"z",
+"abcdey",
+"ABCDE",
+"ab"
+]
+]
+}
+]
+],
+"strings.wrong_argument_count": [
+[
+">",
+"SELECT UPPER()",
+{
+"error": [
+"938",
+"22023",
+"SQL compilation error: error line 1 at position 7\nnot enough arguments for function [UPPER()], expected 1, got 0"
+]
+}
+],
+[
+">",
+"SELECT UPPER('a', 'b')",
+{
+"error": [
+"939",
+"22023",
+"SQL compilation error: error line 1 at position 7\ntoo many arguments for function [UPPER('a', 'b')] expected 1, got 2"
+]
+}
+],
+[
+">",
+"SELECT NO_SUCH_FUNCTION(1)",
+{
+"error": [
+"2139",
+"02000",
+"SQL compilation error:\nUnknown function NO_SUCH_FUNCTION."
+]
+}
+]
+]
+}

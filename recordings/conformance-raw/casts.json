@@ -1,0 +1,1092 @@
+{
+"casts.string_to_number": [
+[
+">",
+"SELECT '12'::INT AS a, ' 12 '::INT AS b, '1.5'::INT AS c, '1.49'::NUMBER(10,1) AS d, '1e3'::NUMBER AS e, '-0.5'::INT AS f",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+false
+],
+[
+"B",
+"NUMBER(38,0)",
+false
+],
+[
+"C",
+"NUMBER(38,0)",
+false
+],
+[
+"D",
+"NUMBER(10,1)",
+false
+],
+[
+"E",
+"NUMBER(38,0)",
+false
+],
+[
+"F",
+"NUMBER(38,0)",
+false
+]
+],
+"rows": [
+[
+"12",
+"12",
+"2",
+"1.5",
+"1000",
+"-1"
+]
+]
+}
+],
+[
+">",
+"SELECT 'abc'::NUMBER",
+{
+"error": [
+"100038",
+"22018",
+"Numeric value 'abc' is not recognized"
+]
+}
+],
+[
+">",
+"SELECT ''::NUMBER",
+{
+"error": [
+"100038",
+"22018",
+"Numeric value '' is not recognized"
+]
+}
+]
+],
+"casts.number_to_number": [
+[
+">",
+"SELECT 1.5::INT AS a, 2.5::INT AS b, -1.5::INT AS c, 123.456::NUMBER(5,2) AS d",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+false
+],
+[
+"B",
+"NUMBER(38,0)",
+false
+],
+[
+"C",
+"NUMBER(38,0)",
+false
+],
+[
+"D",
+"NUMBER(5,2)",
+false
+]
+],
+"rows": [
+[
+"2",
+"3",
+"-2",
+"123.46"
+]
+]
+}
+],
+[
+">",
+"SELECT 1234.5::NUMBER(4,1) AS a",
+{
+"error": [
+"100046",
+"22003",
+"Number out of representable range: type FIXED[SB2](4,1){not null}, value 1234.5"
+]
+}
+]
+],
+"casts.number_to_string": [
+[
+">",
+"SELECT 1::VARCHAR AS a, 1.50::VARCHAR AS b, 1.50::NUMBER(5,2)::VARCHAR AS c, -0.25::VARCHAR AS d, 1e10::VARCHAR AS e, 0.1::FLOAT::VARCHAR AS f",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+],
+[
+"B",
+"VARCHAR(134217728)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+],
+[
+"D",
+"FLOAT",
+false
+],
+[
+"E",
+"VARCHAR(134217728)",
+false
+],
+[
+"F",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"1",
+"1.5",
+"1.50",
+"-0.25",
+"10000000000",
+"0.10000000000000001"
+]
+]
+}
+]
+],
+"casts.string_length": [
+[
+">",
+"SELECT 'abcdef'::VARCHAR(3) AS a, 'abc'::CHAR AS b, 'abc'::CHAR(5) AS c",
+{
+"error": [
+"100078",
+"22000",
+"String 'abcdef' is too long and would be truncated"
+]
+}
+],
+[
+">",
+"SELECT CAST('abcdef' AS STRING) AS a, CAST('x' AS TEXT) AS b",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+],
+[
+"B",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"abcdef",
+"x"
+]
+]
+}
+],
+[
+">",
+"SELECT 12345::VARCHAR(3) AS a",
+{
+"error": [
+"100078",
+"22000",
+"String '12345' is too long and would be truncated"
+]
+}
+]
+],
+"casts.boolean": [
+[
+">",
+"SELECT 'true'::BOOLEAN AS a, 'f'::BOOLEAN AS b, 'Yes'::BOOLEAN AS c, '0'::BOOLEAN AS d, 5::BOOLEAN AS e, 0::BOOLEAN AS f, TRUE::VARCHAR AS g, TRUE::INT AS h",
+{
+"columns": [
+[
+"A",
+"BOOLEAN",
+false
+],
+[
+"B",
+"BOOLEAN",
+false
+],
+[
+"C",
+"BOOLEAN",
+false
+],
+[
+"D",
+"BOOLEAN",
+false
+],
+[
+"E",
+"BOOLEAN",
+false
+],
+[
+"F",
+"BOOLEAN",
+false
+],
+[
+"G",
+"VARCHAR(134217728)",
+true
+],
+[
+"H",
+"NUMBER(38,0)",
+true
+]
+],
+"rows": [
+[
+"true",
+"false",
+"true",
+"false",
+"true",
+"false",
+"true",
+"1"
+]
+]
+}
+],
+[
+">",
+"SELECT 'maybe'::BOOLEAN",
+{
+"error": [
+"100037",
+"22018",
+"Boolean value 'maybe' is not recognized"
+]
+}
+]
+],
+"casts.try_cast": [
+[
+">",
+"SELECT TRY_CAST('12' AS INT) AS a, TRY_CAST('x' AS INT) AS b, TRY_CAST('2024-02-30' AS DATE) AS c, TRY_CAST('true' AS BOOLEAN) AS d, TRY_CAST(NULL AS INT) AS e, TRY_CAST('1.257' AS NUMBER(5,2)) AS f",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+true
+],
+[
+"B",
+"NUMBER(38,0)",
+true
+],
+[
+"C",
+"DATE",
+true
+],
+[
+"D",
+"BOOLEAN",
+true
+],
+[
+"E",
+"NUMBER(38,0)",
+true
+],
+[
+"F",
+"NUMBER(5,2)",
+true
+]
+],
+"rows": [
+[
+"12",
+null,
+null,
+"true",
+null,
+"1.26"
+]
+]
+}
+],
+[
+">",
+"SELECT TRY_CAST(1 AS INT)",
+{
+"error": [
+"1065",
+"22023",
+"SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types NUMBER(1,0) and NUMBER(38,0)"
+]
+}
+]
+],
+"casts.float": [
+[
+">",
+"SELECT '1.5'::FLOAT AS a, 'inf'::FLOAT AS b, '-inf'::FLOAT AS c, 'nan'::FLOAT AS d, 1e-7::FLOAT AS e, 1::DOUBLE AS f, 1.1::REAL AS g",
+{
+"columns": [
+[
+"A",
+"FLOAT",
+false
+],
+[
+"B",
+"FLOAT",
+false
+],
+[
+"C",
+"FLOAT",
+false
+],
+[
+"D",
+"FLOAT",
+false
+],
+[
+"E",
+"FLOAT",
+false
+],
+[
+"F",
+"FLOAT",
+false
+],
+[
+"G",
+"FLOAT",
+false
+]
+],
+"rows": [
+[
+"1.5",
+"inf",
+"-inf",
+"NaN",
+"9.9999999999999995e-08",
+"1",
+"1.1000000000000001"
+]
+]
+}
+]
+],
+"casts.float_to_number": [
+[
+">",
+"SELECT 2.5::FLOAT::INT AS a, 3.5::FLOAT::INT AS b, 1.005::FLOAT::NUMBER(10,2) AS c",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+false
+],
+[
+"B",
+"NUMBER(38,0)",
+false
+],
+[
+"C",
+"NUMBER(10,2)",
+false
+]
+],
+"rows": [
+[
+"3",
+"4",
+"1.00"
+]
+]
+}
+],
+[
+">",
+"SELECT 1e40::FLOAT::NUMBER(38,0)",
+{
+"error": [
+"100046",
+"22003",
+"Number out of representable range: type FIXED[SB16](38,0){not null}, value 1e+40"
+]
+}
+]
+],
+"casts.date_from_string": [
+[
+">",
+"SELECT '2024-02-29'::DATE AS a, '2024-02-29 10:20:30'::DATE AS b, '02/29/2024'::DATE AS c, '29-FEB-2024'::DATE AS d",
+{
+"columns": [
+[
+"A",
+"DATE",
+false
+],
+[
+"B",
+"DATE",
+false
+],
+[
+"C",
+"DATE",
+false
+],
+[
+"D",
+"DATE",
+false
+]
+],
+"rows": [
+[
+"2024-02-29",
+"2024-02-29",
+"2024-02-29",
+"2024-02-29"
+]
+]
+}
+],
+[
+">",
+"SELECT '2023-02-29'::DATE",
+{
+"error": [
+"100040",
+"22007",
+"Date '2023-02-29' is not recognized"
+]
+}
+],
+[
+">",
+"SELECT 'hello'::DATE",
+{
+"error": [
+"100040",
+"22007",
+"Date 'hello' is not recognized"
+]
+}
+]
+],
+"casts.timestamp_from_string": [
+[
+">",
+"SELECT '2024-01-02 03:04:05'::TIMESTAMP_NTZ AS a, '2024-01-02T03:04:05.123456789'::TIMESTAMP_NTZ AS b, '2024-01-02'::TIMESTAMP_NTZ AS c, '2024-01-02 03:04:05 +02:00'::TIMESTAMP_TZ AS d, '2024-01-02 03:04:05 +02:00'::TIMESTAMP_NTZ AS e, '2024-01-02 03:04:05'::TIMESTAMP_LTZ AS f",
+{
+"columns": [
+[
+"A",
+"TIMESTAMP_NTZ(9)",
+false
+],
+[
+"B",
+"TIMESTAMP_NTZ(9)",
+false
+],
+[
+"C",
+"TIMESTAMP_NTZ(9)",
+false
+],
+[
+"D",
+"TIMESTAMP_TZ(9)",
+false
+],
+[
+"E",
+"TIMESTAMP_NTZ(9)",
+false
+],
+[
+"F",
+"TIMESTAMP_LTZ(9)",
+false
+]
+],
+"rows": [
+[
+"2024-01-02 03:04:05.000000000",
+"2024-01-02 03:04:05.123456789",
+"2024-01-02 00:00:00.000000000",
+"2024-01-02 03:04:05.000000000 +0200",
+"2024-01-02 03:04:05.000000000",
+"2024-01-02 03:04:05.000000000 Z"
+]
+]
+}
+]
+],
+"casts.timestamp_precision": [
+[
+">",
+"SELECT '2024-01-02 03:04:05.987654'::TIMESTAMP_NTZ(3) AS a, '2024-01-02 03:04:05.987654'::TIMESTAMP_NTZ(0) AS b",
+{
+"columns": [
+[
+"A",
+"TIMESTAMP_NTZ(3)",
+false
+],
+[
+"B",
+"TIMESTAMP_NTZ(0)",
+false
+]
+],
+"rows": [
+[
+"2024-01-02 03:04:05.987000000",
+"2024-01-02 03:04:05.000000000"
+]
+]
+}
+]
+],
+"casts.timestamp_to_others": [
+[
+">",
+"SELECT '2024-01-02 03:04:05'::TIMESTAMP_NTZ::DATE AS a, '2024-01-02 03:04:05'::TIMESTAMP_NTZ::TIME AS b, '2024-01-02'::DATE::TIMESTAMP_NTZ AS c, '2024-01-02 03:04:05'::TIMESTAMP_NTZ::VARCHAR AS d, '2024-01-02'::DATE::VARCHAR AS e, '03:04:05'::TIME::VARCHAR AS f",
+{
+"columns": [
+[
+"A",
+"DATE",
+false
+],
+[
+"B",
+"TIME(9)",
+false
+],
+[
+"C",
+"TIMESTAMP_NTZ(9)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+false
+],
+[
+"E",
+"VARCHAR(134217728)",
+false
+],
+[
+"F",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"2024-01-02",
+"03:04:05.000000000",
+"2024-01-02 00:00:00.000000000",
+"2024-01-02 03:04:05.000",
+"2024-01-02",
+"03:04:05"
+]
+]
+}
+]
+],
+"casts.number_to_date": [
+[
+">",
+"SELECT 0::TIMESTAMP_NTZ AS a, 1700000000::TIMESTAMP_NTZ AS b, '1700000000'::TIMESTAMP_NTZ AS c, 1700000000000::TIMESTAMP_NTZ AS d",
+{
+"columns": [
+[
+"A",
+"TIMESTAMP_NTZ(0)",
+false
+],
+[
+"B",
+"TIMESTAMP_NTZ(0)",
+false
+],
+[
+"C",
+"TIMESTAMP_NTZ(9)",
+false
+],
+[
+"D",
+"TIMESTAMP_NTZ(0)",
+false
+]
+],
+"rows": [
+[
+"1970-01-01 00:00:00.000000000",
+"2023-11-14 22:13:20.000000000",
+"2023-11-14 22:13:20.000000000",
+"55840-11-08 22:13:20.000000000"
+]
+]
+}
+],
+[
+">",
+"SELECT 1::DATE",
+{
+"error": [
+"1007",
+"22023",
+"SQL compilation error:\ninvalid type [CAST(1 AS DATE)] for parameter 'TO_DATE'"
+]
+}
+]
+],
+"casts.time": [
+[
+">",
+"SELECT '10:20'::TIME AS a, '10:20:30.5'::TIME AS b, '25:00'::TIME",
+{
+"error": [
+"100108",
+"22007",
+"Time '25:00' is not recognized"
+]
+}
+],
+[
+">",
+"SELECT '10:20'::TIME AS a, '10:20:30.5'::TIME AS b, '11:59 PM'::TIME AS c",
+{
+"columns": [
+[
+"A",
+"TIME(9)",
+false
+],
+[
+"B",
+"TIME(9)",
+false
+],
+[
+"C",
+"TIME(9)",
+false
+]
+],
+"rows": [
+[
+"10:20:00.000000000",
+"10:20:30.500000000",
+"23:59:00.000000000"
+]
+]
+}
+]
+],
+"casts.binary": [
+[
+">",
+"SELECT 'ABCD'::BINARY AS a, TO_BINARY('hello', 'UTF-8') AS b, TO_BINARY('aGk=', 'BASE64') AS c, TO_VARCHAR(TO_BINARY('6869'), 'UTF-8') AS d, 'ABCD'::BINARY::VARCHAR AS e",
+{
+"columns": [
+[
+"A",
+"BINARY(67108864)",
+false
+],
+[
+"B",
+"BINARY(67108864)",
+false
+],
+[
+"C",
+"BINARY(67108864)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+false
+],
+[
+"E",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"ABCD",
+"68656C6C6F",
+"6869",
+"hi",
+"ABCD"
+]
+]
+}
+],
+[
+">",
+"SELECT 'XYZ'::BINARY",
+{
+"error": [
+"100115",
+"22000",
+"The following string is not a legal hex-encoded value: 'XYZ'"
+]
+}
+]
+],
+"casts.to_number_formats": [
+[
+">",
+"SELECT TO_NUMBER('1,234.56', '9,999.99', 10, 2) AS a, TO_NUMBER('$5.1', '$9.9', 5, 1) AS b, TO_NUMBER('12.3456', 10, 2) AS c, TO_DECIMAL('7.5', 3, 1) AS d",
+{
+"columns": [
+[
+"A",
+"NUMBER(10,2)",
+false
+],
+[
+"B",
+"NUMBER(5,1)",
+false
+],
+[
+"C",
+"NUMBER(10,2)",
+false
+],
+[
+"D",
+"NUMBER(3,1)",
+false
+]
+],
+"rows": [
+[
+"1234.56",
+"5.1",
+"12.35",
+"7.5"
+]
+]
+}
+],
+[
+">",
+"SELECT TRY_TO_NUMBER('x') AS a, TRY_TO_NUMBER('12.7') AS b, TRY_TO_DECIMAL('12.75', 10, 1) AS c",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+true
+],
+[
+"B",
+"NUMBER(38,0)",
+true
+],
+[
+"C",
+"NUMBER(10,1)",
+true
+]
+],
+"rows": [
+[
+null,
+"13",
+"12.8"
+]
+]
+}
+]
+],
+"casts.to_char_numbers": [
+[
+">",
+"SELECT TO_CHAR(1234.5, '9,999.00') AS a, TO_CHAR(-5, '999') AS b, TO_CHAR(5, '000') AS c, TO_CHAR(255, 'XXX') AS d, TO_CHAR(0.5, '$0.99') AS e, TO_VARCHAR(12) AS f",
+{
+"columns": [
+[
+"A",
+"VARCHAR(134217728)",
+false
+],
+[
+"B",
+"VARCHAR(134217728)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+false
+],
+[
+"E",
+"VARCHAR(134217728)",
+false
+],
+[
+"F",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+" 1,234.50",
+"  -5",
+" 005",
+" FF",
+" $0.5 ",
+"12"
+]
+]
+}
+]
+],
+"casts.to_boolean": [
+[
+">",
+"SELECT TO_BOOLEAN('on') AS a, TO_BOOLEAN(3.5) AS b, TRY_TO_BOOLEAN('x') AS c",
+{
+"columns": [
+[
+"A",
+"BOOLEAN",
+false
+],
+[
+"B",
+"BOOLEAN",
+false
+],
+[
+"C",
+"BOOLEAN",
+true
+]
+],
+"rows": [
+[
+"true",
+"true",
+null
+]
+]
+}
+]
+],
+"casts.double_colon_precedence": [
+[
+">",
+"SELECT -1::VARCHAR AS a, 1 + '2'::INT AS b, '1' || 2::VARCHAR AS c",
+{
+"columns": [
+[
+"A",
+"FLOAT",
+false
+],
+[
+"B",
+"NUMBER(38,0)",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+]
+],
+"rows": [
+[
+"-1",
+"3",
+"12"
+]
+]
+}
+]
+],
+"casts.implicit": [
+[
+">",
+"SELECT '5' + 1 AS a, '5' * '2' AS b, 'a' || 1 AS c, 1 || 2 AS d, '1' = 1 AS e, TRUE = 'true' AS f",
+{
+"columns": [
+[
+"A",
+"NUMBER(19,0)",
+false
+],
+[
+"B",
+"FLOAT",
+false
+],
+[
+"C",
+"VARCHAR(134217728)",
+false
+],
+[
+"D",
+"VARCHAR(134217728)",
+false
+],
+[
+"E",
+"BOOLEAN",
+true
+],
+[
+"F",
+"BOOLEAN",
+true
+]
+],
+"rows": [
+[
+"6",
+"10",
+"a1",
+"12",
+"true",
+"true"
+]
+]
+}
+],
+[
+">",
+"SELECT 'a' + 1",
+{
+"error": [
+"100038",
+"22018",
+"Numeric value 'a' is not recognized"
+]
+}
+]
+],
+"casts.null": [
+[
+">",
+"SELECT NULL::INT AS a, NULL::VARCHAR(5) AS b, NULL::DATE AS c, NULL::VARIANT AS d",
+{
+"columns": [
+[
+"A",
+"NUMBER(38,0)",
+true
+],
+[
+"B",
+"VARCHAR(5)",
+true
+],
+[
+"C",
+"DATE",
+true
+],
+[
+"D",
+"VARIANT",
+true
+]
+],
+"rows": [
+[
+null,
+null,
+null,
+null
+]
+]
+}
+]
+],
+"casts.overflow": [
+[
+">",
+"SELECT 300::NUMBER(2,0)",
+{
+"error": [
+"100046",
+"22003",
+"Number out of representable range: type FIXED[SB2](2,0){not null}, value 300"
+]
+}
+],
+[
+">",
+"SELECT 99999999999999999999999999999999999999 + 1",
+{
+"error": [
+"100071",
+"22000",
+"Failed to cast variant value \"100000000000000000000000000000000000000\" to FIXED"
+]
+}
+]
+]
+}
