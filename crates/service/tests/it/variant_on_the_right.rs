@@ -19,7 +19,12 @@ fn a_variant_on_the_right_is_cast_to_the_left_side() {
     let login = svc.login(&credentials, &RequestedContext::default());
     let token = login.unwrap().session_token;
     let row = |sql: &str| svc.execute(&token, sql).unwrap().rows.remove(0);
-    let bools = |values: &[bool]| values.iter().map(|v| Value::Boolean(*v)).collect::<Vec<_>>();
+    let bools = |values: &[bool]| {
+        values
+            .iter()
+            .map(|v| Value::Boolean(*v))
+            .collect::<Vec<_>>()
+    };
 
     assert_eq!(
         row(
@@ -31,10 +36,8 @@ fn a_variant_on_the_right_is_cast_to_the_left_side() {
     );
     // What stays: on the left, the two are compared as VARIANTs.
     assert_eq!(
-        row(
-            "select to_variant(1) = true, to_variant(7) > true, \
-             to_variant(3) = array_construct(3), to_variant(1) = 1"
-        ),
+        row("select to_variant(1) = true, to_variant(7) > true, \
+             to_variant(3) = array_construct(3), to_variant(1) = 1"),
         bools(&[false, true, false, true])
     );
     for sql in [
