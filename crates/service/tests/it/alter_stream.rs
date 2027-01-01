@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, VirtualClock};
+use snowmock_core::{Timestamp, Value, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 
 /// A service with a table `d.public.t` and its stream `s`, and what a statement answers.
@@ -213,5 +213,48 @@ fn what_is_no_list_of_properties() {
             syntax(1, 6, "stream", "s"),
             "{clauses}"
         );
+    }
+}
+
+#[test]
+fn a_parameter_behind_a_comment_that_is_no_text_changes_nothing() {
+    let run = stream();
+    let got = run("alter stream s set comment = 5, data_retention_time_in_days = 1");
+    let want = refused("001008", "invalid value [5] for parameter 'comment'");
+    assert_eq!(got, want);
+}
+
+/// A comment of several parts is kept as written.
+#[test]
+fn a_comment_of_several_parts() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("streams".into()),
+    };
+    let token = (svc.login(&credentials, &RequestedContext::default()))
+        .unwrap()
+        .session_token;
+    let run = |sql: &str| svc.execute(&token, sql).unwrap();
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table t (a int)",
+        "create stream s on table t",
+    ] {
+        run(sql);
+    }
+    for (value, shown) in [
+        ("abc.def", "abc.def"),
+        ("a.b.c", "a.b.c"),
+        ("\"a\".\"b\"", "\"a\".\"b\""),
+        ("x'41'", "x'41'"),
+        ("abc", "ABC"),
+    ] {
+        run(&format!("alter stream s set comment = {value}"));
+        let rows = run("show streams ->> select \"comment\" from $1").rows;
+        assert_eq!(rows[0][0], Value::Text(shown.into()), "{value}");
     }
 }

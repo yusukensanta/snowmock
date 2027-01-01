@@ -229,47 +229,9 @@ fn properties(mut c: Cursor<'_>, ty: &ObjectType, set: bool) -> SfResult<ObjectA
             if c.next() != Some(&Token::Eq) {
                 return Err(no_list);
             }
-            let first = c.peek();
-            let second = c.peek_at(1);
-            let from = c.pos;
-            value(&mut c).map_err(|_| no_list.clone())?;
-            let text = match first {
-                // Not read here, and not recorded.
-                Some(Token::Placeholder(_)) => return Err(syntax("expected a property value")),
-                Some(Token::SingleQuotedString(text)) => text.clone(),
-                Some(Token::DollarQuotedString(text)) => text.value.clone(),
-                Some(Token::Word(word)) => {
-                    // A bare word is read as a name, `NULL` is no comment, and no
-                    // comment is `TRUE` or `FALSE`.
-                    let name = word.quote_style.is_none();
-                    let upper = word.value.to_ascii_uppercase();
-                    if name && (upper == "TRUE" || upper == "FALSE") {
-                        not_text.get_or_insert(word.value.clone());
-                    }
-                    match name {
-                        true if upper == "NULL" => String::new(),
-                        true => upper,
-                        false => word.value.clone(),
-                    }
-                }
-                Some(Token::Number(number, _)) => {
-                    not_text.get_or_insert(number.clone());
-                    number.clone()
-                }
-                Some(Token::Minus | Token::LParen) => {
-                    let shown = match (first, second) {
-                        (Some(Token::Minus), Some(next)) => format!("-{next}"),
-                        (_, Some(next)) => next.to_string(),
-                        _ => String::new(),
-                    };
-                    not_text.get_or_insert(shown.clone());
-                    shown
-                }
-                _ => c.text_between(from, c.pos),
-            };
-            // A comment only: a parameter's value is no comment.
-            if key != "COMMENT" {
-                not_text = None;
+            let (text, refused) = comment_value(&mut c, &no_list)?;
+            if key == "COMMENT" {
+                not_text = not_text.or(refused);
             }
             values.insert(key, text);
         } else {
@@ -306,4 +268,45 @@ fn properties(mut c: Cursor<'_>, ty: &ObjectType, set: bool) -> SfResult<ObjectA
     } else {
         ObjectAlter::Unset(names)
     })
+}
+
+/// The value that is next, as the text of a comment, and what `001008` names where it
+/// is none (recorded 2027-01-01). Another property than the comment is refused before
+/// its value is looked at.
+fn comment_value(c: &mut Cursor<'_>, no_list: &SfError) -> SfResult<(String, Option<String>)> {
+    let (first, second, from) = (c.peek(), c.peek_at(1), c.pos);
+    // Not read here, and not recorded.
+    if matches!(first, Some(Token::Placeholder(_))) {
+        return Err(syntax("expected a property value"));
+    }
+    value(c).map_err(|_| no_list.clone())?;
+    // A name of several parts is kept as written.
+    let written = c.written_between(from, c.pos);
+    let text = match first {
+        Some(Token::SingleQuotedString(text)) => text.clone(),
+        Some(Token::DollarQuotedString(text)) => text.value.clone(),
+        Some(Token::Word(word)) if word.quote_style.is_none() => {
+            let upper = word.value.to_ascii_uppercase();
+            match upper.as_str() {
+                _ if c.pos > from + 1 => written,
+                // A bare word is read as a name, `NULL` is no comment, and no
+                // comment is `TRUE` or `FALSE`.
+                "TRUE" | "FALSE" => return Ok((written.clone(), Some(written))),
+                "NULL" => String::new(),
+                _ => upper,
+            }
+        }
+        Some(Token::Word(word)) if c.pos == from + 1 => word.value.clone(),
+        Some(Token::Number(number, _)) => return Ok((written, Some(number.clone()))),
+        Some(Token::Minus | Token::LParen) => {
+            let shown = match (first, second) {
+                (Some(Token::Minus), Some(next)) => format!("-{next}"),
+                (_, Some(next)) => next.to_string(),
+                _ => String::new(),
+            };
+            return Ok((written, Some(shown)));
+        }
+        _ => written,
+    };
+    Ok((text, None))
 }
