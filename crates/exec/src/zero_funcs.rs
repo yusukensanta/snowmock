@@ -28,6 +28,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::arith::{self, MAX_PRECISION, Op};
+use crate::bitwise;
 use crate::int_args::{MAX_STRING, is_text, sf};
 use crate::mixed_bytes;
 use crate::value_windows::written;
@@ -193,7 +194,7 @@ fn zero_if_null(value: Expr, schema: &DFSchema) -> Result<Expr> {
             let precision = precision.max(scale + 2).min(MAX_PRECISION);
             let scale = i8::try_from(scale).unwrap_or(0);
             let ty = DataType::Decimal128(precision, scale);
-            Expr::Cast(Cast::new(Box::new(value), ty))
+            bitwise::common_cast(value, ty, schema)?
         }
         None => as_float(value),
     };
