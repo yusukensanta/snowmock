@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from record import (
-    REPO, Case, CaseFileError, Interrupted, Statement, cleanup_statements, connect, dry_run, load_cases, run_statement, scalar, schema_for,
+    LOST_LIMIT, REPO, Case, CaseFileError, Interrupted, Statement, cleanup_statements, connect, dry_run, load_cases, run_statement, scalar, schema_for,
 )  # fmt: skip
 
 # What a case can say before a statement, with a value:
@@ -54,7 +54,13 @@ PRIVATE_COLUMNS = {
     "client_ip", "ip_address", "session_id", "user_id", "login_name", "email", "first_name", "last_name", "display_name",
     "client_environment", "authn_event_id", "login_event_id", "session", "scope",
 }  # fmt: skip
+IP = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
 ID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.IGNORECASE)
+
+
+def log_in(args: argparse.Namespace) -> Any:
+    # Without a limit, a statement whose connection is gone is asked for again for ever.
+    return connect(args, query_timeout=args.statement_timeout + 60)
 
 
 def quoted(name: str) -> str:
@@ -91,8 +97,10 @@ class Names:
         return ID.sub(lambda m: self.ids.setdefault(m[0].lower(), f"<id {len(self.ids) + 1}>"), text)
 
     def left_in(self, text: str) -> bool:
-        """Whether a cleaned text still has one of the names, also as a part of a longer word."""
+        """Whether a cleaned text still has one of the names, also as a part of a longer word, or an IP address."""
         upper = text.upper()
+        if IP.search(text):
+            return True
         if any(len(name) > 3 and name in upper for name in self.hidden):
             return True
         return any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", upper) for name in self.watched)
@@ -155,6 +163,8 @@ class Play:
         self.lock = threading.Lock()
         self.counts = {"statements": 0, "errors": 0, "runner_errors": 0}
         self.leaks: list[str] = []
+        # Statements in a row that failed without an SQL error.
+        self.lost = 0
 
     def sql(self, text: str) -> str:
         """A case's statement with the names of this run."""
@@ -173,7 +183,7 @@ class Play:
 
     def session(self, name: str) -> Session:
         if name not in self.sessions:
-            self.sessions[name] = Session(connect(self.args))
+            self.sessions[name] = Session(log_in(self.args))
             self.start(name)
         return self.sessions[name]
 
@@ -194,16 +204,14 @@ class Play:
         self.runner(name, "USE SECONDARY ROLES NONE", "one role at a time")
 
     def reset(self, name: str, schema: str) -> None:
-        self.runner(name, "USE ROLE OWNER_ROLE", "back to the owner's role")
-        self.runner(name, "USE WAREHOUSE REC_WH", "the run's own warehouse")
-        self.runner(name, f"USE SCHEMA REC_DB.{schema}", "start each case in its file's schema")
+        # A case that ran on after a failure here could change what is not of this run.
+        self.runner(name, "USE ROLE OWNER_ROLE", "back to the owner's role", must=True)
+        self.runner(name, "USE WAREHOUSE REC_WH", "the run's own warehouse", must=True)
+        self.runner(name, f"USE SCHEMA REC_DB.{schema}", "start each case in its file's schema", must=True)
 
     def run(self, case: Case, statement: Statement) -> None:
         name = statement.options.get("session", "a")
-        known = name in self.sessions
         session = self.session(name)
-        if not known:
-            self.reset(name, schema_for(case.file))
         session.wait()
         time.sleep(float(statement.options.get("wait", 0)))
         if "background" in statement.options:
@@ -235,9 +243,12 @@ class Play:
             line["gave_up"] = True
         line |= {k: True for k in ("volatile", "unordered") if getattr(statement, k)}
         self.write({**line, **outcome})
+        # As in record.py: no SQLSTATE, or one of class 08, is the connection's error and not SQL's.
+        state = outcome.get("error", {"sqlstate": "00000"}).get("sqlstate")
         with self.lock:
             self.counts["statements"] += 1
             self.counts["errors"] += "error" in outcome
+            self.lost = self.lost + 1 if state is None or state.startswith("08") else 0
 
     def case(self, case: Case) -> None:
         schema = schema_for(case.file)
@@ -246,6 +257,8 @@ class Play:
         errors = self.counts["errors"]
         for statement in case.statements:
             self.run(case, statement)
+            if self.lost >= LOST_LIMIT:
+                raise RuntimeError(f"{self.lost} statements in a row failed without an SQL error; is the connection gone?")
         for session in self.sessions.values():
             session.wait()
         print(f"  {case.id}: {len(case.statements)} statements, {self.counts['errors'] - errors} errors", file=sys.stderr)
@@ -253,6 +266,17 @@ class Play:
             own = Case(case.id, case.file, case.line, [s for s in case.statements if s.options.get("session", "a") == name])
             for sql in cleanup_statements(own):
                 self.runner(name, sql, f"reset session {name} after {case.id}")
+            # An UNSET takes the runner's own values away too.
+            self.start(name)
+
+
+SIGNALS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+
+def ignore_signals() -> None:
+    """From the first signal on, and from the start of the clean-up. `uv run` passes one on, so it comes twice."""
+    for name in SIGNALS:
+        signal.signal(name, lambda *_: print("dropping what the run made; please wait", file=sys.stderr))
 
 
 def made_by(conn: Any, prefix: str) -> list[str]:
@@ -268,23 +292,34 @@ def made_by(conn: Any, prefix: str) -> list[str]:
     return drops
 
 
-def clean_up(args: argparse.Namespace, prefix: str, owner: str) -> bool:
-    """Drops what the run made, on a connection of its own: the others may hang or be gone."""
-    for _ in range(2):
+def close(conn: Any) -> None:
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001, S110  the server ends the session by itself
+        pass
+
+
+def clean_up(args: argparse.Namespace, prefix: str, owner: str, first: Any) -> bool:
+    """Drops what the run made, on a new connection, or on the first one when nobody can log in any more."""
+    for again in (True, False):
+        conn = first
         try:
-            conn = connect(args)
+            if again:
+                conn = log_in(args)
+            scalar(conn, "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120, LOCK_TIMEOUT = 60")
             scalar(conn, f"USE ROLE {quoted(owner)}")
             for sql in made_by(conn, prefix):
                 try:
                     scalar(conn, sql)
                 except Exception as e:  # noqa: BLE001  the others must still be dropped
                     print(f"`{sql}` failed: {getattr(e, 'errno', type(e).__name__)}", file=sys.stderr)
-            left = made_by(conn, prefix)
-            conn.close()
-            if not left:
+            if not made_by(conn, prefix):
                 return True
-        except BaseException as e:  # noqa: BLE001  a second Ctrl-C too: the list below must be printed
+        except Exception as e:  # noqa: BLE001  what is left must still be printed
             print(f"clean-up failed ({type(e).__name__})", file=sys.stderr)
+        finally:
+            if conn is not first:
+                close(conn)
     return False
 
 
@@ -315,14 +350,14 @@ def main() -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
 
     def stop(signum: int, _frame: Any) -> None:
+        ignore_signals()
         raise Interrupted(signal.Signals(signum).name)
 
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), stop)
+    for name in SIGNALS:
+        signal.signal(name, stop)
 
     prefix = f"SNOWMOCK_RECORD_{secrets.token_hex(4).upper()}"
-    first = connect(args)
+    first = log_in(args)
     owner, user = scalar(first, "SELECT CURRENT_ROLE()"), scalar(first, "SELECT CURRENT_USER()")
     if not owner:
         sys.exit("The connection has no role. Name one in connections.toml (role = ...).")
@@ -341,6 +376,9 @@ def main() -> int:
                 "started_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), "current_version": version, "database": "REC_DB",
             })  # fmt: skip
             play.start("a")
+            # Before anything is made, so that a login that fails costs nothing.
+            for name in sorted({s.options.get("session", "a") for cases in files.values() for c in cases for s in c.statements}):
+                play.session(name)
             make: Callable[[str], None] = lambda sql: play.runner("a", sql, "what the cases need", must=True)
             make("CREATE WAREHOUSE REC_WH WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE")
             make("CREATE DATABASE REC_DB")
@@ -355,17 +393,17 @@ def main() -> int:
                 for case in cases:
                     play.case(case)
             complete = True
-        except (KeyboardInterrupt, Interrupted, RuntimeError) as e:
-            print(f"stopped: {e or type(e).__name__}", file=sys.stderr)
+        except (Exception, KeyboardInterrupt, Interrupted) as e:  # noqa: BLE001  what is below must run and be said
+            print(f"stopped: {type(e).__name__}: {names.clean(str(e))}", file=sys.stderr)
         finally:
-            for session in play.sessions.values():
-                # Not one that still runs a statement: its close would wait for it.
-                if not (session.running and session.running.is_alive()):
-                    try:
-                        session.conn.close()
-                    except Exception:  # noqa: BLE001, S110  the clean-up has its own connection
-                        pass
-            dropped = clean_up(args, prefix, owner)
+            ignore_signals()
+            # One that still runs a statement would make everything here wait for it.
+            idle = [s.conn for s in play.sessions.values() if not (s.running and s.running.is_alive())]
+            for conn in idle:
+                run_statement(conn, "ROLLBACK")
+            dropped = clean_up(args, prefix, owner, first)
+            for conn in idle:
+                close(conn)
             play.write({"kind": "summary", **play.counts, "complete": complete, "dropped": dropped})
     print(f"wrote {path}{'' if complete else ' (incomplete)'}: {play.counts}", file=sys.stderr)
     if play.leaks:

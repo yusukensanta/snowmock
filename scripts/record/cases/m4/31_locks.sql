@@ -118,7 +118,7 @@ ROLLBACK;
 
 -- case: locks.error_in_a_transaction
 -- A lock timeout inside a transaction of b: whether it stays open, with and
--- without TRANSACTION_ABORT_ON_ERROR.
+-- without TRANSACTION_ABORT_ON_ERROR, and another error with it.
 CREATE TABLE l5 (id INT);
 CREATE TABLE l5_other (id INT);
 INSERT INTO l5 VALUES (1);
@@ -144,11 +144,22 @@ BEGIN;
 --@ session=b
 INSERT INTO l5_other VALUES (2);
 --@ session=b
-SELECT 1 / 0;
+DELETE FROM l5;
 --@ session=b
 SELECT CURRENT_TRANSACTION() IS NULL;
 --@ session=b
 INSERT INTO l5_other VALUES (3);
+--@ session=b
+COMMIT;
+SELECT COUNT(*) FROM l5_other;
+--@ session=b
+BEGIN;
+--@ session=b
+INSERT INTO l5_other VALUES (4);
+--@ session=b
+SELECT 1 / 0;
+--@ session=b
+SELECT CURRENT_TRANSACTION() IS NULL;
 --@ session=b
 COMMIT;
 SELECT COUNT(*) FROM l5_other;
@@ -182,14 +193,15 @@ COMMIT;
 SELECT (SELECT MAX(id) FROM l6), (SELECT MAX(id) FROM l7);
 
 -- case: locks.aborted_by_another
--- a ends b's transaction: what b's next statements are told.
+-- a ends b's transaction, found by its name, which is of this run only: what
+-- b's next statements are told.
 CREATE TABLE l8 (id INT);
 --@ session=b
-BEGIN NAME other;
+BEGIN NAME REC_TX;
 --@ session=b
 INSERT INTO l8 VALUES (1);
 SHOW TRANSACTIONS;
-SET l8_t = (SELECT MAX("id") FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())));
+SET l8_t = (SELECT MAX("id") FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())) WHERE UPPER("name") = 'REC_TX');
 SELECT SYSTEM$ABORT_TRANSACTION($l8_t);
 SELECT SYSTEM$ABORT_TRANSACTION($l8_t);
 --@ session=b

@@ -226,7 +226,7 @@ uv run scripts/record/milestones.py m4 --connection trial    # writes recordings
 
 | Run | Statements | Takes about | Credits, about |
 | --- | --- | --- | --- |
-| `m4`: standard streams, retention, isolation, locks | 550 | 10 minutes | 0.2 |
+| `m4`: standard streams, retention, isolation, locks | 560 | 10 minutes | 0.2 |
 
 The times are estimates from the same statements run one by one, not from a run
 of the script.
@@ -237,8 +237,9 @@ one of the connection, and changes nothing that it did not make. Everything it
 makes is named `SNOWMOCK_RECORD_<8 random hex digits>_…`; at the end, also after
 Ctrl-C, SIGTERM or an error, it looks for that name among the databases,
 warehouses, roles and users, drops what it finds, and says so if something is
-left. A case with a second session signs in again, which a login in the browser
-asks for each time.
+left. Each further session, and the clean-up, signs in again, which a login in the
+browser asks for each time. Close other worksheets first: a few statements list
+the transactions of all sessions of the user.
 
 A case writes `REC_DB`, `REC_WH` and `REC_ROLE_A` for the names of the run,
 `OWNER_ROLE` for the role of the connection and `THE_USER` for its user, and the
