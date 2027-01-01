@@ -1122,6 +1122,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if ty.name == "PIPE" {
         crate::pipe_words::check(c.clone(), ty)?;
     }
+    if ty.name == "TASK" {
+        crate::task_words::check(c.clone(), ty)?;
+    }
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
     }

@@ -44,6 +44,7 @@ mod create_options;
 mod create_or_alter;
 mod create_pipe_words;
 mod create_tag_words;
+mod create_task_words;
 mod ctas_mixed;
 mod date_compare;
 mod ddl_transaction;
