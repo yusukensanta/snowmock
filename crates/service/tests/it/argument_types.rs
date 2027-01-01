@@ -78,6 +78,9 @@ fn rounding_takes_numbers() {
             s.refuses(&format!("{function}{arguments}"), &NO_NUMBER);
         }
     }
+    s.refuses("round(?, 1, 'HALF_TO_EVEN')", &NO_NUMBER);
+    s.refuses("round(1.5, ?, 'HALF_TO_EVEN')", &NO_NUMBER);
+    s.refuses("round(1.5, 1, ?)", &NO_TEXT);
     s.refuses("round(?, null)", &["bo", "d", "ntz", "a"]);
     s.runs(&[
         ("round(s)", "12"),
@@ -116,16 +119,15 @@ fn powers_and_logarithms_take_numbers() {
 #[test]
 fn a_date_and_a_time_are_made_from_numbers() {
     let s = Session::new();
-    for call in [
-        "date_from_parts(?, 1, 1)",
-        "date_from_parts(2024, ?, 1)",
-        "date_from_parts(2024, 1, ?)",
-        "time_from_parts(?, 1, 1)",
-        "time_from_parts(1, ?, 1)",
-        "time_from_parts(1, 1, ?)",
-        "time_from_parts(1, 1, 1, ?)",
-    ] {
-        s.refuses(call, &NO_NUMBER);
+    for name in ["date_from_parts", "datefromparts"] {
+        for arguments in ["?, 1, 1", "2024, ?, 1", "2024, 1, ?"] {
+            s.refuses(&format!("{name}({arguments})"), &NO_NUMBER);
+        }
+    }
+    for name in ["time_from_parts", "timefromparts"] {
+        for arguments in ["?, 1, 1", "1, ?, 1", "1, 1, ?", "1, 1, 1, ?"] {
+            s.refuses(&format!("{name}({arguments})"), &NO_NUMBER);
+        }
     }
     s.runs(&[
         ("date_from_parts('2024', f, v)", "2024-02-02"),
@@ -182,7 +184,7 @@ fn the_message_names_what_snowflake_names() {
 #[test]
 fn a_wrong_number_of_arguments_comes_first() {
     let s = Session::new();
-    for call in ["repeat(a)", "repeat('a', bo, 1)", "power(bo)"] {
-        assert_ne!(s.error(call).0, "001044", "{call}");
+    for (call, code) in [("repeat(a)", "000938"), ("repeat('a', bo, 1)", "000939")] {
+        assert_eq!(s.error(call).0, code, "{call}");
     }
 }

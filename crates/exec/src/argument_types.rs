@@ -39,10 +39,11 @@ use Kind::{Number, Text};
 /// them it needs.
 fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
     Some(match name {
-        "round" | "snowmock_ceil" | "snowmock_floor" => (1, &[Number, Number]),
+        "round" => (1, &[Number, Number, Text]),
+        "snowmock_ceil" | "snowmock_floor" => (1, &[Number, Number]),
         "atan2" | "log" | "power" => (2, &[Number, Number]),
-        "date_from_parts" => (3, &[Number, Number, Number]),
-        "time_from_parts" => (3, &[Number, Number, Number, Number]),
+        "date_from_parts" | "datefromparts" => (3, &[Number, Number, Number]),
+        "time_from_parts" | "timefromparts" => (3, &[Number, Number, Number, Number]),
         "repeat" => (2, &[Text, Number]),
         _ => return None,
     })
