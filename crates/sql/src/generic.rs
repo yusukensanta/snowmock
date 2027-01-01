@@ -182,6 +182,15 @@ impl<'a> Cursor<'a> {
         self.text
     }
 
+    /// `001003` at the next token, or at the end of the statement.
+    pub(crate) fn unexpected_or_end(&self) -> SfError {
+        if self.done() {
+            let tokens = crate::dml_errors::Tokens::of(self.text);
+            return tokens.unexpected(&[tokens.end()]);
+        }
+        self.unexpected()
+    }
+
     /// `001003` at the next token.
     pub(crate) fn unexpected(&self) -> SfError {
         let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
@@ -1105,6 +1114,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     // The syntax comes before what a property is.
     if ty.name == "TAG" {
         crate::tag_words::check(c.clone(), ty)?;
+    }
+    if ty.name == "PIPE" {
+        crate::pipe_words::check(c.clone(), ty)?;
     }
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;

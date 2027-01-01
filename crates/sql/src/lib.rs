@@ -76,6 +76,7 @@ pub mod names;
 mod nth_from;
 mod old_routine;
 mod one_key;
+mod pipe_words;
 mod pivot;
 mod pivot_values;
 mod placeholder;
