@@ -36,6 +36,7 @@
 //! `FLOOR(x)` into `snowmock_floor(x)`. These and `sign` are registered only
 //! so the planner finds them, and it replaces each call.
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -193,7 +194,7 @@ impl ExprPlanner for Planner {
             Some(Operand::Null) => {
                 let out = if rounding { (18, 0) } else { (2, 0) };
                 Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
-                    Box::new(lit(ScalarValue::Null)),
+                    Box::new(unread(std::slice::from_ref(arg), ScalarValue::Null)),
                     decimal(out),
                 ))))
             }
@@ -257,7 +258,7 @@ impl Planner {
             }
             // A NULL input counts as NUMBER(18,0).
             Some(Operand::Null) => Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
-                Box::new(lit(ScalarValue::Null)),
+                Box::new(unread(&[arg.clone(), written.clone()], ScalarValue::Null)),
                 decimal(round_type((18, 0), scale)),
             )))),
             None => Ok(PlannerResult::Original(expr)),
@@ -418,10 +419,17 @@ fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawSca
         arg.type_of(schema)?,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
-    let arg = if text {
-        Expr::Cast(Cast::new(Box::new(arg.clone()), DataType::Float64))
+    // `-NULL` is a `NUMBER(18,0)` (recorded 2027-01-01, #1716).
+    let to = if text {
+        Some(DataType::Float64)
     } else {
-        arg.clone()
+        arg.type_of(schema)?
+            .is_null()
+            .then_some(DataType::Decimal128(18, 0))
+    };
+    let arg = match to {
+        Some(to) => Expr::Cast(Cast::new(Box::new(arg.clone()), to)),
+        None => arg.clone(),
     };
     Ok(PlannerResult::Planned(Expr::Negative(Box::new(arg))))
 }

@@ -17,7 +17,9 @@
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::TreeNode as _;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{Expr, lit};
 
@@ -154,6 +156,40 @@ fn concat(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
+/// `null`, or another constant, in place of a call of `args`, which aren't read. Those that hold an aggregate
+/// or a window function stay in the plan: they decide which rows there are, and the
+/// engine looks for them only after the planners. A column doesn't stay, so it can be
+/// missing in the `GROUP BY`, as on Snowflake in `TRUNC(s, NULL)` (recorded 2027-01-01,
+/// #1716).
+pub(crate) fn unread(args: &[Expr], null: ScalarValue) -> Expr {
+    let counts = |expr: &&Expr| {
+        let found = expr.exists(|e| {
+            Ok(matches!(
+                e,
+                Expr::AggregateFunction(_) | Expr::WindowFunction(_)
+            ))
+        });
+        found.unwrap_or(true)
+    };
+    let kept: Vec<_> = args.iter().filter(counts).collect();
+    if kept.is_empty() {
+        return lit(null);
+    }
+    // A NULL written as a text has no type beside other values, which a column of texts
+    // has.
+    let null = lit(if matches!(null, ScalarValue::Utf8(None)) {
+        ScalarValue::Null
+    } else {
+        null
+    });
+    let branch = |expr: &Expr| {
+        let when = Expr::IsNull(Box::new(expr.clone()));
+        (Box::new(when), Box::new(null.clone()))
+    };
+    let branches = kept.into_iter().map(branch).collect();
+    Expr::Case(Case::new(None, branches, Some(Box::new(null))))
+}
+
 /// `ADD_MONTHS(value, months)` takes a date, a timestamp, a text or a `VARIANT`
 /// and a number. Where one of them is NULL it is NULL, whatever the other is.
 fn add_months(args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
@@ -167,10 +203,12 @@ fn add_months(args: &[Expr], schema: &DFSchema) -> Result<Option<Expr>> {
     let takes_value = is_date
         || Text.takes(&value_type) && !value_type.is_numeric() && value_type != DataType::Boolean;
     let takes_months = Number.takes(&months_type);
+    // A date beside a NULL keeps its type, and a time is taken only there.
+    let keeps = is_date && !matches!(value_type, DataType::Time64(_));
     let has_null =
-        value_type == DataType::Null && !takes_months || months_type == DataType::Null && !is_date;
+        value_type == DataType::Null && !takes_months || months_type == DataType::Null && !keeps;
     if has_null {
-        return Ok(Some(lit(ScalarValue::Utf8(None))));
+        return Ok(Some(unread(args, ScalarValue::Utf8(None))));
     }
     if takes_value && takes_months {
         return Ok(None);
