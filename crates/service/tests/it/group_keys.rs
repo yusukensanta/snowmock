@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use snowmock_core::{Timestamp, Value, VirtualClock};
@@ -255,4 +256,241 @@ fn positions_in_grouping_sets() {
             "1, 3; 1, 3",
         ),
     ]);
+}
+
+/// A plain `GROUP BY` key that Snowflake refuses, and more than 128 grouping
+/// sets (#1300), as recorded on Snowflake 2026-12-31 and 2027-01-01.
+#[test]
+#[allow(clippy::too_many_lines)] // a table of cases
+fn keys_that_snowflake_refuses() {
+    let not_a_key = |shown: &str| {
+        format!("ERR 000979 SQL compilation error:\n[{shown}] is not a valid group by expression")
+    };
+    let too_many = |sets: u32| {
+        format!(
+            "ERR 000980 SQL compilation error:\nNumber of grouping sets ({sets}) exceeds maximum \
+             number of grouping sets allowed (128)\n"
+        )
+    };
+    let not_grouped = |column: &str| {
+        format!(
+            "ERR 001104 SQL compilation error: error line 0 at position -1\n'{column}' in \
+             select clause is neither an aggregate nor in the group by clause."
+        )
+    };
+    let missing_column =
+        "ERR 000904 SQL compilation error: error line 0 at position 0\ninvalid identifier 'NOPE'";
+    let cube = "cube(i, a, v, i, a, v, i, a)";
+    let cases = [
+        ("select i from t group by 3".to_owned(), not_a_key("3")),
+        ("select i from t group by 0".to_owned(), not_a_key("0")),
+        ("select i from t group by -1".to_owned(), not_a_key("-1")),
+        ("select * from t group by 4".to_owned(), not_a_key("4")),
+        ("select * from t group by 0".to_owned(), not_a_key("0")),
+        (
+            "select sum(i) from t group by 1".to_owned(),
+            not_a_key("SUM(I)"),
+        ),
+        (
+            "select i, sum(i) s from t group by 1, 2".to_owned(),
+            not_a_key("S"),
+        ),
+        (
+            "select i, count(*) from t group by i, 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select listagg(a) from t group by 1".to_owned(),
+            not_a_key("LISTAGG(A)"),
+        ),
+        (
+            "select i, rank() over (order by i) from t group by i, 2".to_owned(),
+            not_a_key("rank() OVER (ORDER BY \"I\")"),
+        ),
+        (
+            "select (select count(*) from n group by 2) from t".to_owned(),
+            not_a_key("2"),
+        ),
+        // A column that isn't grouped comes before an aggregate position.
+        (
+            "select i, count(*) from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "select count(*), i from t group by 1".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "select i, a, count(*) from t group by 3, i".to_owned(),
+            not_grouped("T.A"),
+        ),
+        (
+            "create table c as select i, count(*) n from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "insert into n select i, count(*) from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "select i, count(*) from t group by 2, 5".to_owned(),
+            not_a_key("5"),
+        ),
+        // Also beside grouping sets, and where nothing reads the result.
+        (
+            "select count(*) from t group by 1, rollup(a)".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select a, count(*) from t group by rollup(a), 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "explain select count(*) from t group by 1".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "with x as (select count(*) c from t group by 1) select 1".to_owned(),
+            not_a_key("C"),
+        ),
+        (
+            "select i + 1, count(*) from t group by i + 1, 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select i as k, count(*) from t group by k, 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        // A date part, a lambda's parameter and a grouped part aren't columns.
+        (
+            "select datediff(day, '2027-01-01'::date, '2027-01-02'::date), count(*) from t \
+             group by 2"
+                .to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select upper(a), lower(upper(a)), count(*) from t group by 1, 3".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select i as x, x + 1, count(*) from t group by x, 3".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select i + 1, count(*) from t group by (i + 1), 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        // `CREATE VIEW` fails too.
+        (
+            "create view w as select i, count(*) n from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "create view w as select count(*) n from t group by 1".to_owned(),
+            not_a_key("N"),
+        ),
+        (
+            "create view w as select count(*) n from t group by 3".to_owned(),
+            not_a_key("3"),
+        ),
+        // A window item is named by its first column that isn't grouped.
+        (
+            "select i, sum(i) over () from t group by 2".to_owned(),
+            not_a_key("T.I"),
+        ),
+        (
+            "select a, sum(i) over () from t group by 2".to_owned(),
+            not_a_key("T.I"),
+        ),
+        (
+            "select i, row_number() over (order by i) from t group by 2".to_owned(),
+            not_a_key("T.I"),
+        ),
+        // What isn't found comes first.
+        (
+            "select nope, sum(i) from t group by 2".to_owned(),
+            missing_column.to_owned(),
+        ),
+        (
+            "select sum(i) from t where nope = 1 group by 1".to_owned(),
+            missing_column.to_owned(),
+        ),
+        (
+            format!("select count(*) from t group by {cube}"),
+            too_many(256),
+        ),
+        (format!("select i from t group by {cube}"), too_many(256)),
+        (
+            format!("select count(*) from t where 1 = 0 group by {cube}"),
+            too_many(256),
+        ),
+        (
+            "select count(*) from t group by cube(i, a, v, i), cube(i, a, v, i)".to_owned(),
+            too_many(256),
+        ),
+        (
+            "select count(*) from t group by rollup(i, a, v, i, a), rollup(i, a, v, i, a), \
+             rollup(i, a, v, i, a)"
+                .to_owned(),
+            too_many(216),
+        ),
+        (
+            format!(
+                "select count(*) from t group by grouping sets({}i)",
+                "i, ".repeat(128)
+            ),
+            too_many(129),
+        ),
+        (
+            format!("select i from t group by {cube}, 5"),
+            not_a_key("5"),
+        ),
+        (
+            format!("select count(*) from t group by {cube}, nope"),
+            missing_column.to_owned(),
+        ),
+        (
+            "select count(*) from t group by cube(i, a, v, i, a, v, i, nope)".to_owned(),
+            missing_column.to_owned(),
+        ),
+        (
+            "delete from n where i in (select count(*) from t group by 2)".to_owned(),
+            not_a_key("2"),
+        ),
+        (
+            "update n set i = q.s from (select count(*) s from t group by 2) q".to_owned(),
+            not_a_key("2"),
+        ),
+        (
+            "delete from n where exists (select sum(i) from t group by 1)".to_owned(),
+            not_a_key("SUM(I)"),
+        ),
+        (
+            "merge into n using (select sum(i) s from t group by 1) q on n.i = q.s::varchar \
+             when matched then delete"
+                .to_owned(),
+            not_a_key("S"),
+        ),
+        // Up to 128 sets run.
+        (
+            "select count(*) from (select count(*) from t group by cube(i, a, v, i, a, v, i))"
+                .to_owned(),
+            String::new(),
+        ),
+    ];
+    let (svc, token) = session();
+    let mut wrong = String::new();
+    for (sql, expected) in &cases {
+        let got = answer(&svc, &token, sql);
+        let ok = if expected.is_empty() {
+            !got.starts_with("ERR")
+        } else {
+            got == *expected
+        };
+        if !ok {
+            // Writing to a `String` doesn't fail.
+            let _ = writeln!(wrong, "{sql}\n  got  {got}\n  want {expected}");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

@@ -7,14 +7,15 @@
 //! equal stay as they are: the engine groups by them once.
 
 use std::collections::BTreeSet;
+use std::fmt::Write;
 use std::ops::ControlFlow;
 
 use crate::walk::{Visit, VisitMut, visit_expressions_mut};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     CastKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-    GroupByWithModifier, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
-    TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
+    GroupByWithModifier, Ident, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr,
+    TableFactor, TableWithJoins, UnaryOperator, Value, Visitor, VisitorMut,
 };
 
 use crate::query::ColumnsOf;
@@ -57,9 +58,15 @@ fn body(of: &mut SetExpr, order_by: Option<&mut OrderBy>, columns: &ColumnsOf<'_
 /// With a wildcard in the list, or a position of a subquery, the statement's
 /// keys are left as they are.
 ///
+/// A plain key that names no item, or an aggregate or window function, and
+/// `ROLLUP`, `CUBE` and `GROUPING SETS` of more than 128 sets become a key that
+/// [`group_by_error`] reads: Snowflake reports an unknown table or column
+/// first, which only the engine knows.
+///
 /// # Errors
-/// `000979` / `42601` for a number that names no item or an aggregate, and
-/// `002063` / `42601` for one of a window function, as on Snowflake (#1300).
+/// In a `ROLLUP`, `CUBE` or `GROUPING SETS`: `000979` / `42601` for a number that
+/// names no item or an aggregate, and `002063` / `42601` for one of a window
+/// function, as on Snowflake (#1300).
 pub(crate) fn resolve_positions(query: &mut Query) -> SfResult<()> {
     match VisitMut::visit(query, &mut Positions) {
         ControlFlow::Break(error) => Err(error),
@@ -96,7 +103,7 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
                     continue;
                 };
                 for key in sets.iter_mut().flatten() {
-                    match at_position(key, items)? {
+                    match at_position(key, items).map_err(SfError::from)? {
                         // In brackets, a constant item isn't taken for a
                         // position again.
                         Some(item @ Expr::Value(_)) => {
@@ -110,6 +117,7 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
             if all {
                 *by = named;
             }
+            refuse_keys(by, items, &select.from);
         }
         SetExpr::SetOperation { left, right, .. } => {
             positions_of(left)?;
@@ -120,13 +128,338 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
     Ok(())
 }
 
+/// What begins the name of a column that stands for an error in a `GROUP BY`.
+const GROUP_BY_ERROR: &str = "snowmock_group_by_error_";
+
+/// Puts in the place of the keys that Snowflake refuses a column of a name that
+/// no table has, last, so that the engine reports what it can't find first.
+fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem], from: &[TableWithJoins]) {
+    // What the other keys group by, for the column of a window item.
+    let mut plain = Vec::new();
+    for key in by.iter() {
+        match key {
+            Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets) => {
+                plain.extend(sets.iter().flatten());
+            }
+            key => plain.push(key),
+        }
+    }
+    let grouped: Vec<Expr> = plain
+        .into_iter()
+        .filter_map(|key| match at_position(key, items) {
+            Ok(Some(item)) => Some(item.clone()),
+            Ok(None) => Some(key.clone()),
+            Err(_) => None,
+        })
+        .collect();
+    // A key that is an alias groups by its item too.
+    let aliased: Vec<Expr> = items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias }
+                if grouped
+                    .iter()
+                    .any(|key| matches!(key, Expr::Identifier(id) if *id == *alias)) =>
+            {
+                Some(expr.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let grouped: Vec<Expr> = grouped.into_iter().chain(aliased).collect();
+    // A number that names no item comes before any column.
+    let no_item = by.iter().any(
+        |key| matches!(at_position(key, items), Err(bad) if !bad.aggregate && bad.window.is_none()),
+    );
+    let mut errors = Vec::new();
+    by.retain(|key| match at_position(key, items) {
+        // Beside an aggregate position, Snowflake reports a column that isn't
+        // grouped first.
+        // A number that names no item speaks for the statement.
+        Err(bad) if bad.aggregate && no_item => false,
+        Err(bad) if bad.aggregate => {
+            errors.push(match plain_ungrouped(items, &grouped, from) {
+                Some(column) => stand_in("001104", &column),
+                None => stand_in("000979", &bad.shown),
+            });
+            false
+        }
+        Err(bad) => {
+            let column = bad.window.as_ref().and_then(|_| {
+                let position = key.to_string().parse::<usize>().ok()?;
+                ungrouped_column(items.get(position.checked_sub(1)?)?, &grouped, from)
+            });
+            errors.push(stand_in("000979", column.as_deref().unwrap_or(&bad.shown)));
+            false
+        }
+        Ok(_) => true,
+    });
+    let sets = by
+        .iter()
+        .filter_map(|expr| match expr {
+            Expr::Rollup(of) => Some(of.len() as u128 + 1),
+            Expr::Cube(of) => Some(
+                u32::try_from(of.len())
+                    .ok()
+                    .and_then(|keys| 1_u128.checked_shl(keys))
+                    .unwrap_or(u128::MAX),
+            ),
+            Expr::GroupingSets(of) => Some(of.len() as u128),
+            _ => None,
+        })
+        .fold(1_u128, u128::saturating_mul);
+    if sets > MOST_SETS as u128 {
+        // Their keys stay, each once, so that one that isn't found is reported.
+        let mut kept: Vec<Expr> = Vec::new();
+        for expr in std::mem::take(by) {
+            let (Expr::Rollup(of) | Expr::Cube(of) | Expr::GroupingSets(of)) = expr else {
+                kept.push(expr);
+                continue;
+            };
+            for key in of.into_iter().flatten() {
+                if !is_number(&key) && !kept.contains(&key) {
+                    kept.push(key);
+                }
+            }
+        }
+        *by = kept;
+        errors.push(stand_in("000980", &sets.to_string()));
+    }
+    by.append(&mut errors);
+}
+
+/// `expr` without what is no ungrouped column: a part that a key groups by, and
+/// the date part of a call such as `DATEDIFF(day, …)`.
+fn without_grouped(expr: &Expr, grouped: &[Expr]) -> Expr {
+    let grouped: Vec<Expr> = grouped.iter().map(alike).collect();
+    let null = || Expr::value(Value::Null);
+    let mut expr = expr.clone();
+    let _ = visit_expressions_mut(&mut expr, |e| {
+        if grouped.contains(&alike(e)) {
+            *e = null();
+        } else if let Expr::Function(function) = e {
+            let name = function.name.to_string().to_ascii_lowercase();
+            if (name.contains("date") || name.contains("time"))
+                && let FunctionArguments::List(list) = &mut function.args
+                && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) =
+                    list.args.first_mut()
+                && matches!(first, Expr::Identifier(_))
+                && is_date_part(first)
+            {
+                *first = null();
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr
+}
+
+fn is_date_part(expr: &Expr) -> bool {
+    const PARTS: [&str; 24] = [
+        "year",
+        "y",
+        "yy",
+        "yyyy",
+        "quarter",
+        "q",
+        "month",
+        "mm",
+        "mon",
+        "week",
+        "wk",
+        "day",
+        "d",
+        "dd",
+        "dayofweek",
+        "dayofyear",
+        "hour",
+        "h",
+        "minute",
+        "mi",
+        "second",
+        "s",
+        "epoch_second",
+        "nanosecond",
+    ];
+    matches!(expr, Expr::Identifier(id)
+        if PARTS.iter().any(|p| id.value.eq_ignore_ascii_case(p)))
+}
+
+/// The first column that isn't grouped in the items that have no aggregate,
+/// window function or subquery.
+fn plain_ungrouped(
+    items: &[SelectItem],
+    grouped: &[Expr],
+    from: &[TableWithJoins],
+) -> Option<String> {
+    items.iter().find_map(|item| {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+            return None;
+        };
+        let mut reads = Reads::default();
+        let _ = Visit::visit(expr, &mut reads);
+        if reads.aggregate || reads.window {
+            return None;
+        }
+        ungrouped_column(item, grouped, from)
+    })
+}
+
+/// The first column that `item` reads and `grouped` doesn't have, as Snowflake
+/// names it (`T.D`): what it reports of a window function.
+fn ungrouped_column(
+    item: &SelectItem,
+    grouped: &[Expr],
+    from: &[TableWithJoins],
+) -> Option<String> {
+    let (SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) = item
+    else {
+        return None;
+    };
+    let name = |ident: &Ident| crate::query::column_name(&ident.value).to_owned();
+    let last = |expr: &Expr| match expr {
+        Expr::Identifier(id) => Some(name(id)),
+        Expr::CompoundIdentifier(parts) => parts.last().map(name),
+        _ => None,
+    };
+    let item = &without_grouped(item, grouped);
+    let grouped: Vec<String> = grouped.iter().filter_map(last).collect();
+    // The one table's name, for a column written without it.
+    let table = match from {
+        [
+            TableWithJoins {
+                relation:
+                    TableFactor::Table {
+                        name: of, alias, ..
+                    },
+                joins,
+            },
+        ] if joins.is_empty() => match alias {
+            Some(alias) => Some(name(&alias.name)),
+            None => of.0.last().and_then(|part| part.as_ident()).map(name),
+        },
+        _ => None,
+    };
+    // A subquery's columns are its own, and a lambda's parameters are none.
+    let mut reads = Reads::default();
+    let _ = Visit::visit(item, &mut reads);
+    if reads.query || reads.lambda {
+        return None;
+    }
+    let found = crate::walk::visit_expressions(item, |expr| {
+        let column = match expr {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => last(expr),
+            _ => None,
+        };
+        match column {
+            Some(column) if !grouped.contains(&column) => {
+                let of = match expr {
+                    Expr::CompoundIdentifier(parts) => parts
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .map(name)
+                        .or_else(|| table.clone()),
+                    _ => table.clone(),
+                };
+                ControlFlow::Break(match of {
+                    Some(of) => format!("{of}.{column}"),
+                    None => column,
+                })
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    });
+    match found {
+        ControlFlow::Break(column) => Some(column),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
+/// A column that stands for the error `code` about `shown`.
+fn stand_in(code: &str, shown: &str) -> Expr {
+    let mut hex = String::new();
+    for byte in shown.bytes() {
+        // Writing to a `String` doesn't fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let name = format!("{GROUP_BY_ERROR}{code}_{hex}");
+    Expr::Identifier(Ident::with_quote('"', name))
+}
+
+/// Whether `sql`, as snowmock writes it, has a key that is refused.
+#[must_use]
+pub fn has_group_by_error(sql: &str) -> bool {
+    sql.contains(GROUP_BY_ERROR)
+}
+
+/// The error of `GROUP BY` that `missing`, the engine's text about a column it
+/// can't find, stands for.
+#[must_use]
+pub fn group_by_error(missing: &str) -> Option<SfError> {
+    let (_, rest) = missing.split_once(GROUP_BY_ERROR)?;
+    let (code, rest) = rest.split_once('_')?;
+    let digits: Vec<u8> = rest.bytes().take_while(u8::is_ascii_hexdigit).collect();
+    let bytes = digits
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let shown = String::from_utf8(bytes).ok()?;
+    match code {
+        "000979" => Some(not_a_key(&shown)),
+        "001104" => Some(SfError::new(
+            "001104",
+            "42601",
+            format!(
+                "SQL compilation error: error line 0 at position -1\n\
+                 '{shown}' in select clause is neither an aggregate nor in the group by clause."
+            ),
+        )),
+        "000980" => Some(SfError::new(
+            "000980",
+            "42601",
+            format!(
+                "SQL compilation error:\nNumber of grouping sets ({shown}) exceeds maximum \
+                 number of grouping sets allowed ({MOST_SETS})\n"
+            ),
+        )),
+        _ => None,
+    }
+}
+
 fn is_number(key: &Expr) -> bool {
     matches!(key, Expr::Value(v) if matches!(v.value, Value::Number(..)))
 }
 
+/// A position that `GROUP BY` can't take.
+struct BadPosition {
+    /// What Snowflake's message names.
+    shown: String,
+    /// Whether the item is an aggregate.
+    aggregate: bool,
+    /// The item, when it is a window function.
+    window: Option<String>,
+}
+
+impl From<BadPosition> for SfError {
+    fn from(bad: BadPosition) -> Self {
+        match bad.window {
+            Some(item) => SfError::new(
+                "002063",
+                "42601",
+                format!(
+                    "SQL compilation error:\nWindow function [{item}] appears outside of SELECT, \
+                     QUALIFY, and ORDER BY clauses."
+                ),
+            ),
+            None => not_a_key(&bad.shown),
+        }
+    }
+}
+
 /// The item that `key` names by its position, if it is a number and that item
 /// can be told.
-fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> SfResult<Option<&'a Expr>> {
+fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> Result<Option<&'a Expr>, BadPosition> {
     let (sign, value) = match key {
         Expr::Value(value) => ("", value),
         Expr::UnaryOp {
@@ -144,6 +477,14 @@ fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> SfResult<Option<&'a E
     let Ok(at) = number.parse::<usize>() else {
         return Ok(None);
     };
+    let no_item = || BadPosition {
+        shown: format!("{sign}{number}"),
+        aggregate: false,
+        window: None,
+    };
+    if at == 0 || !sign.is_empty() {
+        return Err(no_item());
+    }
     // Past a wildcard a position doesn't say which item it names.
     let Some(exprs) = items
         .iter()
@@ -155,33 +496,34 @@ fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> SfResult<Option<&'a E
     else {
         return Ok(None);
     };
-    let found = at.checked_sub(1).filter(|_| sign.is_empty());
-    let Some((at, item)) = found.and_then(|at| Some((at, exprs.get(at)?))) else {
-        return Err(not_a_key(&format!("{sign}{number}")));
+    let at = at - 1;
+    let Some(item) = exprs.get(at) else {
+        return Err(no_item());
     };
     let mut reads = Reads::default();
     let _ = Visit::visit(*item, &mut reads);
     if reads.window {
-        return Err(SfError::new(
-            "002063",
-            "42601",
-            format!(
-                "SQL compilation error:\nWindow function [{item}] appears outside of SELECT, \
-                 QUALIFY, and ORDER BY clauses."
-            ),
-        ));
+        return Err(BadPosition {
+            shown: item.to_string(),
+            aggregate: false,
+            window: Some(item.to_string()),
+        });
     }
     if reads.query {
         return Ok(None);
     }
     if reads.aggregate {
         // By the item's name: the expression may have snowmock's own by now.
-        return Err(not_a_key(&match items.get(at) {
-            Some(SelectItem::ExprWithAlias { alias, .. }) => {
-                crate::query::column_name(&alias.value).to_owned()
-            }
-            _ => item.to_string(),
-        }));
+        return Err(BadPosition {
+            shown: match items.get(at) {
+                Some(SelectItem::ExprWithAlias { alias, .. }) => {
+                    crate::query::column_name(&alias.value).to_owned()
+                }
+                _ => item.to_string(),
+            },
+            aggregate: true,
+            window: None,
+        });
     }
     Ok(Some(*item))
 }
@@ -196,10 +538,12 @@ fn not_a_key(shown: &str) -> SfError {
 
 /// What an expression reads beyond its own row.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // one flag for each thing seen
 struct Reads {
     query: bool,
     window: bool,
     aggregate: bool,
+    lambda: bool,
 }
 
 impl Visitor for Reads {
@@ -211,6 +555,7 @@ impl Visitor for Reads {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        self.lambda |= matches!(expr, Expr::Lambda(_));
         if let Expr::Function(function) = expr {
             // Two aggregates have a name of snowmock's own by now.
             let renamed = ["snowmock_listagg", "snowmock_percentile_disc"];

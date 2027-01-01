@@ -158,7 +158,7 @@ pub use functions::{
 };
 pub use generic::{ObjectAlter, returns_not_null, routine_reference, unwritten_routine_clause};
 pub use getnextval::PER_ROW;
-pub use group_keys::NAMED_KEY;
+pub use group_keys::{NAMED_KEY, group_by_error, has_group_by_error};
 pub use identifier_fn::{Given, Named, resolve_identifiers};
 pub use insert_multi::{IntoRows, MultiInsert, MultiInto, MultiRows, SOURCE_ROWS};
 pub use key_options::KeyOptions;
