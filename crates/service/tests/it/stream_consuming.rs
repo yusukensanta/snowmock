@@ -425,7 +425,8 @@ fn a_rollback_that_keeps_the_rows_keeps_the_offset() {
 }
 
 /// The same when another session has renamed the stream between two statements that
-/// consume it: whichever table can't be undone, it stays consumed under both names.
+/// consume it: whichever table can't be undone, it stays consumed under both names. No
+/// statement renames a stream (#1654), so the store does.
 #[test]
 fn a_rollback_after_the_stream_was_renamed() {
     on_both(|f| {
@@ -437,7 +438,7 @@ fn a_rollback_after_the_stream_was_renamed() {
             f.run("insert into t values (2, 'b')");
             f.run("begin");
             f.run(&format!("insert into k select id from {now}"));
-            f.run_as(&other, &format!("alter stream {now} rename to {next}"));
+            f.rename_stream(now, next);
             f.run(&format!("insert into l select id from {next}"));
             if rewritten.is_empty() {
                 f.run("rollback");

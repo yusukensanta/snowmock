@@ -122,7 +122,7 @@ fn a_stream_that_is_renamed_meanwhile() {
     f.then("create table C_NAME_L (id int)");
     let (name, other) = (f.other_session(), f.other_session());
     let rename = move || {
-        name.then("alter stream C_NAME_S rename to C_NAME_S9");
+        name.rename_stream("C_NAME_S", "C_NAME_S9");
         std::thread::spawn(move || {
             other.then("insert into C_NAME_L select id from C_NAME_S9");
         });

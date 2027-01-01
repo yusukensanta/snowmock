@@ -7,6 +7,7 @@ mod aggregate_types;
 mod aggregates;
 mod alias_columns;
 mod alter_column;
+mod alter_stream;
 mod alter_views;
 mod as_resource;
 mod as_variant_only;

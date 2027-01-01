@@ -4013,6 +4013,15 @@ pub(crate) mod tests {
             snowmock_catalog::StreamId { key, made }
         }
 
+        /// Gives the stream `DB.PUBLIC.<name>` the name `to`, in the store: no
+        /// statement renames one (#1654).
+        pub(crate) fn rename_stream(&self, name: &str, to: &str) {
+            let key = self.stream(name).key;
+            let mut object = self.svc.catalog.object(&key).unwrap().unwrap();
+            object.key.name = to.into();
+            self.svc.catalog.update_object(&key, object).unwrap();
+        }
+
         /// Another session, in `DB.PUBLIC`.
         pub(crate) fn other_session(&self) -> Self {
             let other = Self {

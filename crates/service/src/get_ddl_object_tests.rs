@@ -160,7 +160,8 @@ fn a_schema_with_streams_pipes_and_tasks() {
 /// object's own schema is.
 #[test]
 fn names_mean_what_they_did_when_the_object_was_made() {
-    let s = session();
+    let catalog = Arc::new(MemoryStore::default());
+    let s = session_on(Arc::clone(&catalog));
     for sql in [
         "create schema d.other",
         "use schema d.s",
@@ -171,10 +172,20 @@ fn names_mean_what_they_did_when_the_object_was_made() {
         "create task c after a as select 1",
         "use schema d.s",
         "create stream moved on table t",
-        "alter stream moved rename to d.other.moved",
     ] {
         run(&s, sql);
     }
+    // No statement renames a stream (#1654), but v0.25.0 and earlier could move one.
+    let key = snowmock_catalog::ObjectKey {
+        kind: "STREAM".into(),
+        database: Some("D".into()),
+        schema: Some("S".into()),
+        name: "MOVED".into(),
+        signature: String::new(),
+    };
+    let mut moved = catalog.object(&key).unwrap().unwrap();
+    moved.key.schema = Some("OTHER".into());
+    catalog.update_object(&key, moved).unwrap();
     check(
         &s,
         "'stream', 'd.other.st', true",
