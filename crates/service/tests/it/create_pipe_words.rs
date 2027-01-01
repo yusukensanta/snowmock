@@ -167,3 +167,22 @@ fn a_value_that_a_property_does_not_take() {
         );
     }
 }
+
+/// A pipe loads. It is said behind a syntax error and before a property's (recorded
+/// 2027-01-01).
+#[test]
+fn no_pipe_unloads() {
+    let run = session();
+    let want = "002076 SQL compilation error:\nInvalid query block: TOK_UNLOAD.";
+    for rest in [
+        "as copy into @st from t",
+        "garbage = 1 as copy into @st from t",
+        "auto_ingest = maybe as copy into @st/path/ from t",
+        "as copy into 's3://bucket/x' from t",
+    ] {
+        assert_eq!(run(rest), want, "{rest}");
+    }
+    assert!(run("as copy into @st from t garbage").starts_with("001003"));
+    // Without `FROM` it runs, as on Snowflake.
+    assert_eq!(run("as copy into t"), "ok");
+}
