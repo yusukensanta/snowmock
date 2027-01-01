@@ -173,4 +173,20 @@ fn a_key_of_object_agg_is_its_text() {
         let error = svc.execute(&token, &sql).err().unwrap().error;
         assert_eq!(error.code, "001044", "{sql}");
     }
+    // A value that isn't taken is reported beside the key's own type, and a view of such
+    // a call is made as before.
+    let sql = "select object_agg(1.5::number(10,2), 'x')";
+    let error = svc.execute(&token, sql).err().unwrap().error;
+    assert!(
+        error.message.contains("(NUMBER(10,2), VARCHAR"),
+        "{}",
+        error.message
+    );
+    for sql in [
+        "create database d",
+        "create table t (k number(10,2))",
+        "create view v as select object_agg(k, 'x') o from t",
+    ] {
+        assert!(svc.execute(&token, sql).is_ok(), "{sql}");
+    }
 }
