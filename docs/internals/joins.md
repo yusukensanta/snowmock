@@ -204,6 +204,7 @@ The engine runs `EXISTS`, and a correlated `IN` or scalar subquery over both sid
   - in some window functions, such as `RANK() OVER (ORDER BY ABS(id))`, or `RANK() OVER (ORDER BY id)` over `x + 1 AS id` (not recorded).
 
   In the first two, giving the output another name (`a.id AS k … ORDER BY ABS(k)`) works.
+- **`*` over a chain of `USING` joins** shows a column that is no key from each side that has it. Where a later `USING` join follows, Snowflake shows the name once (recorded 2027-01-01, #1678).
 - **An alias on a join in parentheses** fails with `000989` only in a FROM with a `USING` or `NATURAL` join. Elsewhere it is accepted, but its columns aren't found.
 - **`HAVING` over an alias named like the key.** `SELECT MAX(x) AS id FROM a JOIN b USING (id) HAVING id > 1` fails with `000979` as on Snowflake, but names the key `A.ID`, where Snowflake has `SYS_VW.ID` (recorded 2026-12-26). In `WHERE`, `GROUP BY`, `HAVING` and `QUALIFY` snowmock takes the key before such an alias, and in `ORDER BY` the alias; other statements of this kind aren't recorded.
 

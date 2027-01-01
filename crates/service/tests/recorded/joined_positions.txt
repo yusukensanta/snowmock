@@ -68,3 +68,18 @@ ok
 
 > SELECT $1, $2, $3, $4, $5 FROM ~a FULL JOIN ~b USING (k) ORDER BY $1
 [{"$1":2,"$2":1,"$3":2,"$4":5,"$5":2},{"$1":4,"$2":3,"$3":4,"$4":null,"$5":null},{"$1":7,"$2":null,"$3":null,"$4":6,"$5":7}]
+
+> WITH c AS (SELECT * FROM (SELECT 1 a, 10 b UNION ALL SELECT 2, 20) l JOIN (SELECT 1 a, 100 m) r USING (a)) SELECT $1, $2, $3 FROM c
+[{"$1":1,"$2":10,"$3":100}]
+
+> SELECT $1, $2, $3 FROM (SELECT * FROM (SELECT 1 b, 2 k) l FULL JOIN (SELECT 7 k, 3 m) r USING (k)) s ORDER BY 1
+[{"$1":2,"$2":1,"$3":null},{"$1":7,"$2":null,"$3":3}]
+
+> SELECT $1, $2, $3 FROM (SELECT * FROM (SELECT 1 b, 2 k) l NATURAL JOIN (SELECT 2 k, 3 m) r) s
+[{"$1":2,"$2":1,"$3":3}]
+
+> SELECT $1, $2, $3, $4 FROM (SELECT *, 9 z FROM (SELECT 1 a, 2 k) l LEFT JOIN (SELECT 5 k, 3 m) r USING (k)) s
+[{"$1":2,"$2":1,"$3":null,"$4":9}]
+
+> SELECT $1, $2, $3 FROM (SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a)) s
+[{"$1":1,"$2":10,"$3":100}]

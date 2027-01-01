@@ -49,6 +49,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, operand};
+use crate::bitwise;
 use crate::coerce;
 use crate::comparisons;
 use crate::ltz;
@@ -197,7 +198,10 @@ impl ExprPlanner for Planner {
             _ if floats => (cast(a, DataType::Float64), cast(b, DataType::Float64)),
             Typing::Number((p, s)) => {
                 let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
-                (cast(a, ty.clone()), cast(b, ty))
+                (
+                    bitwise::common_cast(a, ty.clone(), schema)?,
+                    bitwise::common_cast(b, ty, schema)?,
+                )
             }
             _ => {
                 // The scale is known, so each can have the type of the result.
