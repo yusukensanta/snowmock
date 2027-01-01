@@ -57,7 +57,8 @@ USE ROLE REC_ROLE_A;
 SELECT * FROM r_t;
 
 -- case: rights.secondary_roles
--- A statement that the secondary roles allow: reading may, CREATE may not.
+-- Secondary roles on, which are all roles of the user, the owner's among them:
+-- reading may borrow from them, CREATE may not.
 GRANT USAGE ON DATABASE REC_DB TO ROLE REC_ROLE_B;
 GRANT USAGE, CREATE TABLE ON SCHEMA REC_DB.S_RIGHTS_OF_THE_OWNER TO ROLE REC_ROLE_B;
 USE ROLE REC_ROLE_A;
