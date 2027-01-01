@@ -92,7 +92,7 @@ The representation and the reasons for it are in [ADR 0012](../adr/0012-semi-str
 
 ## Differences
 
-- **A written `NULL` as the index of an `ARRAY`** (`GET(a, NULL)`, `a[NULL]`) is NULL here and `001841` on Snowflake. There a NULL from a column is NULL too, and the engine doesn't tell the two apart once it has put a constant in the column's place (recorded 2027-01-01, #1716).
+- **A written `NULL` as the index of an `ARRAY`** (`GET(a, NULL)`, `a[NULL]`) is NULL here and `001841` on Snowflake. There a NULL from a column is NULL too, and the engine doesn't tell the two apart once it has put a constant in the column's place (recorded 2027-01-01, #1716). A `REAL` bind is a plain number here ([binds](../compatibility.md)), so as a key it is an index, where a `FLOAT` is a name.
 - `AS_INTEGER` and `AS_TIMESTAMP_*` take an untyped `NULL`, which Snowflake refuses when it is written (`001007`): a driver's bound `NULL` looks the same here (#1300). A binary, a time, a timestamp or a `UUID` as the argument of one of the other `AS_…` functions wasn't recorded, and is `001044` here.
 - A whole number of a column with a scale is an `INTEGER` for `TYPEOF` once it is stored: `(1), (1.25)` into a `VARIANT` column. Snowflake says `DECIMAL` for both (recorded 2026-12-26).
 - **A double of 1e300 and the like in a message.** `PARSE_JSON('1.5e300')::NUMBER(9,0)` shows `1.5e+300`, Snowflake `1.5000000000000001e+300`.
