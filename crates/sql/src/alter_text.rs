@@ -131,7 +131,7 @@ pub(crate) fn check(
             let tokens = Tokens::of(c.text());
             return match words {
                 0 => Ok(()),
-                _ => Err(tokens.unexpected(&[tokens.from_end(words)])),
+                _ => Err(tokens.unexpected(&[tokens.back_from_end(words)])),
             };
         }
         Some(_) => return Ok(()),

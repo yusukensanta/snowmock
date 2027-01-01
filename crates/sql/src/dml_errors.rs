@@ -131,7 +131,7 @@ impl Tokens {
     }
 
     /// Where the `back`th token from the end is, past any `;` there.
-    pub(crate) fn from_end(&self, back: usize) -> usize {
+    pub(crate) fn back_from_end(&self, back: usize) -> usize {
         let last = self.0.iter().rposition(|t| t.token != Token::SemiColon);
         last.map_or(0, |at| (at + 1).saturating_sub(back))
     }

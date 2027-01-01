@@ -1131,7 +1131,7 @@ fn check_behind_body(c: &Cursor<'_>) -> SfResult<()> {
     let tokens = crate::dml_errors::Tokens::of(c.text);
     let at = match words {
         1 => tokens.end(),
-        _ => tokens.from_end(words - 1),
+        _ => tokens.back_from_end(words - 1),
     };
     Err(tokens.unexpected(&[at]))
 }
