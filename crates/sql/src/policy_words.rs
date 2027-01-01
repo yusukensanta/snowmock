@@ -1,5 +1,4 @@
-//! What stands behind the body of a policy that is only kept as text: an aggregation,
-//! projection, join, privacy or storage lifecycle policy (#1456, recorded 2027-01-01):
+//! What stands behind the body of a new policy (#1456, #1716, recorded 2027-01-01):
 //!
 //! ```text
 //! -> <body> [[WITH] KEY = value [[,] KEY = value]...] [[WITH] TAG (...)]
@@ -17,6 +16,84 @@ use crate::tag_words::{at_end, is_property, value};
 
 /// What a storage lifecycle policy has besides its comment.
 const ARCHIVE: [&str; 2] = ["ARCHIVE_FOR_DAYS", "ARCHIVE_TIER"];
+
+/// The words that go on no expression and begin no clause of a policy.
+const STRAY: [&str; 15] = [
+    "AGGREGATION",
+    "ALLOWED_VALUES",
+    "CALLED",
+    "CHANGE_TRACKING",
+    "CLUSTER",
+    "COPY",
+    "EXECUTE",
+    "IMMUTABLE",
+    "INCREMENT",
+    "LANGUAGE",
+    "NOORDER",
+    "ORDER",
+    "START",
+    "STRICT",
+    "VOLATILE",
+];
+
+/// The words that ask for an operand behind them, so that what follows is a name.
+const BEFORE_A_NAME: [&str; 20] = [
+    "ALL", "AND", "ANY", "BETWEEN", "BY", "CASE", "DISTINCT", "ELSE", "FROM", "ILIKE", "IN",
+    "INTERVAL", "IS", "LIKE", "NOT", "OR", "SELECT", "THEN", "WHEN", "WHERE",
+];
+
+/// `001003` for a comma or one of those words behind a body that is whole without
+/// it. Anything else that can't be read stays, as part of the body.
+fn stray(mut c: Cursor<'_>) -> SfResult<()> {
+    while c.peek().is_some_and(|token| *token != Token::Arrow) {
+        c.pos += 1;
+    }
+    c.pos += 1;
+    let from = c.pos;
+    let mut depth = 0_usize;
+    let mut operand = false;
+    while let Some(token) = c.peek() {
+        let last = matches!(c.peek_at(1), None | Some(Token::SemiColon));
+        // `case` or `not` alone can be read as a name, and so be a whole body.
+        let suspect = depth == 0
+            && c.pos > from
+            && !operand
+            && match token {
+                Token::Comma => true,
+                Token::Number(..) => last,
+                _ => c.word_at(0).is_some_and(|word| match word.as_str() {
+                    "WITH" => last,
+                    // Only as the words of a clause: else they can be names.
+                    "AT" => c.peek_at(1) == Some(&Token::LParen),
+                    "NOT" | "RETURNS" => c.word_at(1).as_deref() == Some("NULL"),
+                    "ROW" => c.word_at(1).as_deref() == Some("ACCESS"),
+                    "COMMENT" => matches!(c.peek_at(1), Some(Token::SingleQuotedString(_))),
+                    word => STRAY.contains(&word),
+                }),
+            };
+        if suspect && is_whole_expression(&c.written_between(from, c.pos)) {
+            // A word that isn't reserved is taken for the key of a property, so
+            // what is wrong is what stands behind it.
+            let reserved = ["INCREMENT", "NOT", "ORDER", "ROW", "START"];
+            if c.word_at(0)
+                .is_some_and(|w| !reserved.contains(&w.as_str()))
+            {
+                c.pos += 1;
+            }
+            return Err(c.unexpected_or_end());
+        }
+        operand = c
+            .word_at(0)
+            .is_some_and(|word| BEFORE_A_NAME.contains(&word.as_str()));
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c.pos += 1;
+    }
+    Ok(())
+}
 
 /// Goes to where what follows the body begins: a `WITH`, `TAG (` or `KEY =` outside
 /// brackets in front of which the body is a whole expression, the last such place, so
@@ -71,18 +148,20 @@ fn behind_body(c: &mut Cursor<'_>) -> bool {
 
 /// Fails for what Snowflake's grammar has no place for behind the body, then for a
 /// property written twice, one that the policy doesn't have, and a comment that is no
-/// text. A body that isn't found to end is left as it is; one with
-/// only words behind it is `generic.rs`'s to refuse.
+/// text. A body that isn't found to end is left as it is, but for a [`stray`] word;
+/// one with only words behind it is `generic.rs`'s to refuse.
 ///
 /// # Errors
 /// `001003`; `001424`; `001420`; `001008`.
 pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
+    stray(c.clone())?;
     if !behind_body(&mut c) {
         return Ok(());
     }
     let mut seen = BTreeSet::new();
     let (mut twice, mut unknown, mut not_text) = (None, Vec::new(), None);
     let archives = ty.name == "STORAGE LIFECYCLE POLICY";
+    let exempts = matches!(ty.name, "MASKING POLICY" | "ROW ACCESS POLICY");
     while !at_end(&c) {
         let _ = c.eat(&["WITH"]);
         if c.eat(&["TAG"]) {
@@ -97,7 +176,10 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
             if !seen.insert(key.clone()) {
                 twice.get_or_insert_with(|| written.clone());
             }
-            if !(key == "COMMENT" || archives && ARCHIVE.contains(&key.as_str())) {
+            if !(key == "COMMENT"
+                || archives && ARCHIVE.contains(&key.as_str())
+                || exempts && key == "EXEMPT_OTHER_POLICIES")
+            {
                 unknown.push(written.clone());
             }
             c.pos += 2;
@@ -126,7 +208,8 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if let Some(key) = twice {
         return Err(SfError::new(
             "001424",
-            "42601",
+            // Recorded for these two; the others have the state they had.
+            if exempts { "22023" } else { "42601" },
             format!("SQL compilation error:\nduplicate property '{key}';"),
         ));
     }
