@@ -703,3 +703,48 @@ snowmock: ERR 100051 22012 Division by zero
 
 > select count(*) from l_s
 [{"COUNT(*)":0}]
+
+> create or replace table l_t (id int)
+ok
+
+> create or replace table l_k (id int)
+ok
+
+> create or replace stream l_s on table l_t append_only = true
+ok
+
+> insert into l_t values (1), (2)
+[{"#rows inserted":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n as select * from l_gs
+ERR 91901 01000 Base table '~L_GONE' dropped, cannot read from stream 'L_GS' in line 1 position 34.
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into l_k select id from l_s
+[{"#rows inserted":2}]
+
+> create table l_n as select system$stream_has_data(id::varchar) h from l_t
+ERR 1015 22023 SQL compilation error:
+argument 1 to function SYSTEM$STREAM_HAS_DATA needs to be constant, found 'CAST(L_T.ID AS VARCHAR(134217728))'
+snowmock: ERR 1015 22023 SQL compilation error:
+argument 1 to function SYSTEM$STREAM_HAS_DATA needs to be constant, found 'snowmock_cast_varchar("ID", 134217728, false)'
+
+> rollback
+[{"status":"Statement executed successfully."}]
+
+> select count(*) from l_s
+[{"COUNT(*)":2}]
