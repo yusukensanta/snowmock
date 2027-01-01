@@ -30,7 +30,12 @@ fn behind_body(c: &mut Cursor<'_>) -> bool {
     while let Some(token) = c.peek() {
         let starts = depth == 0
             && c.word_at(0).is_some_and(|word| match word.as_str() {
-                "WITH" => true,
+                // Not `TIMESTAMP WITH TIME ZONE`, whose words no `=` follows.
+                "WITH" => {
+                    matches!(c.peek_at(1), None | Some(Token::SemiColon))
+                        || c.word_at(1).as_deref() == Some("TAG")
+                        || c.peek_at(2) == Some(&Token::Eq)
+                }
                 "TAG" => c.peek_at(1) == Some(&Token::LParen),
                 key => KEYS.contains(&key) && c.peek_at(1) == Some(&Token::Eq),
             });

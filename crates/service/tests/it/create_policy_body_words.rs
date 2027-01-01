@@ -134,6 +134,8 @@ fn what_stands_behind_a_property() {
         "create or replace storage lifecycle policy d.public.s as (comment string) returns boolean -> comment = 'x'",
         "create or replace storage lifecycle policy d.public.s as (comment string, b boolean) returns boolean -> b and comment = 'x' comment = 'c'",
         "create or replace storage lifecycle policy d.public.s as (comment string) returns boolean -> case when comment = 'x' then true else false end",
+        "create or replace storage lifecycle policy d.public.s as (d date) returns boolean -> d < '2020-01-01'::timestamp with time zone",
+        "create or replace storage lifecycle policy d.public.s as (d date) returns boolean -> d < '2020-01-01'::timestamp with local time zone and d > '2000-01-01' comment = 'c'",
     ] {
         assert!(svc.execute(&token, sql).is_ok(), "{sql}");
     }
