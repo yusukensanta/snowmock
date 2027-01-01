@@ -96,6 +96,7 @@ mod pivot_names;
 mod positions_in_functions;
 mod prior_brackets;
 mod qualify;
+mod ranking_digits;
 mod recorded;
 mod recorded_calls;
 mod recorded_dates;

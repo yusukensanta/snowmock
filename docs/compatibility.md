@@ -88,6 +88,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` are `001003`, as on Snowflake, which has no savepoints (recorded 2026-12-26, #871).
 - `END` and `ABORT` are no statements, as on Snowflake: `001003` (recorded 2027-01-01). Up to v0.25.0 they committed and rolled back, also the caller's transaction from a block (#1641).
 - `EXECUTE IMMEDIATE` of a text with an empty statement before another one is `001003`, as on Snowflake; up to v0.25.0 it ran (#1618).
+- `ROW_NUMBER`, `RANK`, `DENSE_RANK` and `NTILE` are `NUMBER(18,0)` in what is computed from them too, as on Snowflake (#1594): `ROW_NUMBER() OVER (…) + 1` is a `NUMBER(19,0)`; up to v0.25.0 it was a `NUMBER(38,0)`, and `-ROW_NUMBER() OVER (…)` was `SNOWMOCK-0001`.
 - `COUNT(DISTINCT a, b)` counts the combinations without a NULL (recorded 2026-12-26, #720). A `TIMESTAMP_TZ` counts by its instant (#918); with a random value among them it fails with `SNOWMOCK-0001`. Up to v0.14.13 `COUNT(DISTINCT x)` of a `FLOAT` counted `0` and `-0` as two, and both kinds of NaN.
 - `COUNT(DISTINCT *)` fails with `000002`, as on Snowflake (recorded 2026-12-26, #780). Up to v0.14.13 it returned 1.
 - `DESCRIBE TABLE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA` show a column default as Snowflake writes it, for the common forms ([catalog](internals/catalog.md), #798). Up to v0.14.13 they showed it as written; tables created before keep that text.
