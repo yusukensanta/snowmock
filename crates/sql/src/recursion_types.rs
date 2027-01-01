@@ -12,8 +12,6 @@ use sqlparser::ast::{
     BinaryOperator, Cte, Expr, ObjectNamePart, Query, SelectItem, SetExpr, Statement, TableFactor,
     Value, VisitorMut,
 };
-use sqlparser::dialect::SnowflakeDialect;
-use sqlparser::parser::Parser;
 
 use crate::limits;
 use crate::print::{quoted_name, sql_text};
@@ -30,12 +28,7 @@ pub fn retype_recursion(
     ty: &str,
     anchor: bool,
 ) -> Option<String> {
-    let mut statements = Parser::new(&SnowflakeDialect {})
-        .with_recursion_limit(2500)
-        .try_with_sql(sql)
-        .ok()?
-        .parse_statements()
-        .ok()?;
+    let mut statements = crate::time_travel::read_again(sql)?;
     let [statement] = statements.as_mut_slice() else {
         return None;
     };
@@ -156,12 +149,7 @@ pub fn widen_wildcard_anchor(
 }
 
 fn query_of(sql: &str) -> Option<Query> {
-    let mut statements = Parser::new(&SnowflakeDialect {})
-        .with_recursion_limit(2500)
-        .try_with_sql(sql)
-        .ok()?
-        .parse_statements()
-        .ok()?;
+    let mut statements = crate::time_travel::read_again(sql)?;
     match (statements.pop()?, statements.is_empty()) {
         (Statement::Query(query), true) => Some(*query),
         _ => None,

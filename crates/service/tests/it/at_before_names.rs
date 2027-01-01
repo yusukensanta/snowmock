@@ -26,8 +26,12 @@ fn a_column_named_at_keeps_its_header() {
     };
     for sql in [
         "create database d",
-        "create table t (at int, before int)",
+        "create table t (at int, before int, zed int)",
         "insert into t (at, before) values (1, 2)",
+        "create table at (at int)",
+        "create table before (before int)",
+        "create table zed (zed int)",
+        "create table d2 (at date)",
     ] {
         header(sql);
     }
@@ -42,4 +46,34 @@ fn a_column_named_at_keeps_its_header() {
         "AT.AT + 1|BEFORE"
     );
     assert_eq!(header("select before.at before from t before"), "BEFORE");
+    // The text of a name stays in every place, as with any other name.
+    for sql in [
+        "select all {} + 1 from t",
+        "select count(all {}) from t",
+        "select {} is distinct from 1 from t",
+        "select 1 is distinct from {} from t",
+        "select 'a' rlike {}::varchar from t",
+        "select (select max({}) from {})",
+        "select exists(select 1 from {} where {} = 2)",
+        "select (select at {} from t)",
+        "select (select {}.at from t {})",
+        "select (select {}.at from t {}) + 1, 2 + 3",
+        "select {}.at + 1 from t {} union all select 1.5",
+        "select * from (select {}.at from t {} union select '5') {}",
+        "select count(distinct {}.at, {}.before) from t {}",
+        "with recursive r as (select {}.at n from t {} union all select r.n + 1.5 from r join t {} \
+         on r.n < 3) select * from r {}",
+    ] {
+        for name in ["at", "before"] {
+            let other = header(&sql.replace("{}", "zed"));
+            let other = other.replace("ZED", &name.to_uppercase());
+            assert_eq!(header(&sql.replace("{}", name)), other, "{sql}");
+        }
+    }
+    header("create view v (x) as select at.at from t at");
+    assert_eq!(header("select * from v before"), "X");
+    header("create view w as select before.at, before.zed + 1 as more from t before");
+    assert_eq!(header("select * from w at"), "AT|MORE");
+    let read = "select \"EXTRACT(YEAR FROM AT)\" from (select extract(year from at) from d2)";
+    header(read);
 }

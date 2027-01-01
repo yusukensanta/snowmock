@@ -1,66 +1,52 @@
 //! `AT` and `BEFORE` behind a table: the Time Travel clauses, and two words that
 //! can be an alias there (recorded 2027-01-01, `docs/internals/time-travel.md`).
 
-use sqlparser::ast::{Expr, FunctionArg, FunctionArgOperator, FunctionArguments, Ident};
+use sqlparser::ast::{Expr, FunctionArg, FunctionArgOperator, FunctionArguments, Ident, Statement};
+use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::{Token, TokenWithSpan};
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 /// What a version can be chosen by. `VERSION` is read and then refused.
 const KEYS: [&str; 5] = ["OFFSET", "STATEMENT", "STREAM", "TIMESTAMP", "VERSION"];
 
-/// The words behind which a value or a name begins, and no alias.
-const BEFORE_A_VALUE: [&str; 21] = [
-    "AND", "AS", "BETWEEN", "BY", "CASE", "DISTINCT", "ELSE", "ESCAPE", "HAVING", "ILIKE", "IN",
-    "IS", "LIKE", "NOT", "ON", "OR", "QUALIFY", "SELECT", "THEN", "WHEN", "WHERE",
-];
-
-/// Makes a name of `AT` or `BEFORE` where an alias can stand and no bracket
-/// follows: the parser takes the word for the start of a clause there. The
-/// tokens stay where they are, so the places in an error are those of the text.
-/// A column of that name is left as it is written, as its text can be a header.
+/// Makes plain names of the words `AT` and `BEFORE` that no bracket follows: the
+/// parser takes each behind a table for the start of a clause. Only what the
+/// parser knows of the word changes, not its text, which can be in a header.
 pub(crate) fn names(tokens: &mut [TokenWithSpan]) {
-    let clause = |token: &Token| {
-        matches!(token, Token::Word(w)
-            if w.quote_style.is_none() && matches!(w.keyword, Keyword::AT | Keyword::BEFORE))
-    };
-    let mut ended = false;
     for at in 0..tokens.len() {
-        let token = &tokens[at].token;
-        if matches!(token, Token::Whitespace(_)) {
+        let Token::Word(word) = &tokens[at].token else {
             continue;
-        }
-        // Whether a table or a value can end here.
-        let ends = match token {
-            Token::RParen => true,
-            Token::Word(w) => {
-                w.quote_style.is_some()
-                    || !BEFORE_A_VALUE
-                        .iter()
-                        .any(|b| w.value.eq_ignore_ascii_case(b))
-            }
-            _ => false,
         };
-        let can_be_alias = std::mem::replace(&mut ended, ends);
-        if !can_be_alias || !clause(token) {
+        if !matches!(word.keyword, Keyword::AT | Keyword::BEFORE) {
             continue;
         }
-        let mut behind = tokens[at + 1..]
+        let next = tokens[at + 1..]
             .iter()
             .map(|t| &t.token)
-            .filter(|t| !matches!(t, Token::Whitespace(_)));
-        let next = behind.next();
+            .find(|t| !matches!(t, Token::Whitespace(_)));
         // `AT TIME ZONE` is an operator of the parser.
         let other = matches!(next, Some(Token::LParen))
             || matches!(next, Some(Token::Word(w)) if w.keyword == Keyword::TIME);
-        if other {
-            continue;
-        }
-        if let Token::Word(word) = &mut tokens[at].token {
-            word.value = word.value.to_ascii_uppercase();
-            word.quote_style = Some('"');
+        if !other && let Token::Word(word) = &mut tokens[at].token {
             word.keyword = Keyword::NoKeyword;
         }
     }
+}
+
+/// The statements of a text that this crate wrote from a parsed one, in which
+/// an alias `at` stands as it was written.
+pub(crate) fn read_again(sql: &str) -> Option<Vec<Statement>> {
+    let dialect = SnowflakeDialect {};
+    let mut tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .ok()?;
+    names(&mut tokens);
+    Parser::new(&dialect)
+        .with_recursion_limit(2500)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .ok()
 }
 
 /// The word of a clause, which the parser reads as a call, unless it is
