@@ -10,6 +10,7 @@
 //! - `NULLIFZERO` keeps the type of its argument. A string has to be a number.
 //! - `SQUARE` is a `FLOAT`.
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -186,7 +187,8 @@ fn as_float(value: Expr) -> Expr {
 fn zero_if_null(value: Expr, schema: &DFSchema) -> Result<Expr> {
     check_numbers("ZEROIFNULL", std::slice::from_ref(&value), schema)?;
     if value.type_of(schema)?.is_null() {
-        return Ok(lit(ScalarValue::Decimal128(Some(0), 2, 0)));
+        let zero = ScalarValue::Decimal128(Some(0), 2, 0);
+        return Ok(unread(std::slice::from_ref(&value), zero));
     }
     let number = arith::operand(&value, schema).and_then(arith::Operand::fixed);
     let value = match number {
