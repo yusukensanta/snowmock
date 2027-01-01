@@ -15,7 +15,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray, Decimal128Array, PrimitiveArray};
 use arrow::compute::{try_binary, try_unary};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Float64Type, Int64Type};
-use datafusion::common::{DFSchema, plan_err};
+use datafusion::common::DFSchema;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
@@ -25,7 +25,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::int_args::{format_g, sf};
-use crate::{args, arith};
+use crate::{args, arith, float_args};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Op {
@@ -132,6 +132,14 @@ impl Checked {
             tries,
             aliases,
             signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+
+    /// How many arguments it takes.
+    fn arity(&self) -> usize {
+        match self.op {
+            Op::Log | Op::Power | Op::Divide | Op::Div0 | Op::Modulo => 2,
+            _ => 1,
         }
     }
 
@@ -266,24 +274,12 @@ impl ScalarUDFImpl for Checked {
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        let arity = if matches!(
-            self.op,
-            Op::Log | Op::Power | Op::Divide | Op::Div0 | Op::Modulo
-        ) {
-            2
-        } else {
-            1
-        };
-        let known = |ty: &DataType| ty.is_numeric() || ty.is_string() || ty.is_null();
-        if types.len() != arity || !types.iter().all(known) {
-            return plan_err!("{} of {types:?}", self.name().to_uppercase());
-        }
         let ty = if self.op == Op::Factorial {
             DataType::Int64
         } else {
             DataType::Float64
         };
-        Ok(vec![ty; arity])
+        Ok(float_args::read_as(types, self.arity(), &ty))
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
@@ -296,6 +292,7 @@ impl ScalarUDFImpl for Checked {
 
     /// A remainder is `NOT NULL` when its operands are, as `%` is. The others may be `NULL`.
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        float_args::check(self.name(), self.arity(), &args)?;
         let strict = self.op == Op::Modulo && !self.tries;
         let nullable = !strict || args.arg_fields.iter().any(|f| f.is_nullable());
         let types: Vec<DataType> = args
