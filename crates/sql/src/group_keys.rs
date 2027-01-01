@@ -128,16 +128,6 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
     Ok(())
 }
 
-/// The function that stands for a key that names an aggregate: the engine
-/// checks the columns of the statement before it is refused.
-pub const REFUSED_KEY: &str = "snowmock_group_by_error_key";
-
-/// `000979` for the key that Snowflake names `shown`.
-#[must_use]
-pub fn not_a_group_key(shown: &str) -> SfError {
-    not_a_key(shown)
-}
-
 /// What begins the name of a column that stands for an error in a `GROUP BY`.
 const GROUP_BY_ERROR: &str = "snowmock_group_by_error_";
 
@@ -145,20 +135,38 @@ const GROUP_BY_ERROR: &str = "snowmock_group_by_error_";
 /// no table has, last, so that the engine reports what it can't find first.
 fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem], from: &[TableWithJoins]) {
     // What the other keys group by, for the column of a window item.
-    let grouped: Vec<Expr> = by
-        .iter()
+    let mut plain = Vec::new();
+    for key in by.iter() {
+        match key {
+            Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets) => {
+                plain.extend(sets.iter().flatten());
+            }
+            key => plain.push(key),
+        }
+    }
+    let grouped: Vec<Expr> = plain
+        .into_iter()
         .filter_map(|key| match at_position(key, items) {
             Ok(Some(item)) => Some(item.clone()),
             Ok(None) => Some(key.clone()),
             Err(_) => None,
         })
         .collect();
+    // A number that names no item comes before any column.
+    let no_item = by.iter().any(
+        |key| matches!(at_position(key, items), Err(bad) if !bad.aggregate && bad.window.is_none()),
+    );
     let mut errors = Vec::new();
-    let mut aggregates = Vec::new();
     by.retain(|key| match at_position(key, items) {
+        // Beside an aggregate position, Snowflake reports a column that isn't
+        // grouped first.
+        // A number that names no item speaks for the statement.
+        Err(bad) if bad.aggregate && no_item => false,
         Err(bad) if bad.aggregate => {
-            let shown = Value::SingleQuotedString(bad.shown);
-            aggregates.push(crate::query::call(REFUSED_KEY, vec![Expr::value(shown)]));
+            errors.push(match plain_ungrouped(items, &grouped, from) {
+                Some(column) => stand_in("001104", &column),
+                None => stand_in("000979", &bad.shown),
+            });
             false
         }
         Err(bad) => {
@@ -202,8 +210,38 @@ fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem], from: &[TableWithJoins]
         *by = kept;
         errors.push(stand_in("000980", &sets.to_string()));
     }
-    by.append(&mut aggregates);
     by.append(&mut errors);
+}
+
+fn is_date_part(expr: &Expr) -> bool {
+    let parts = [
+        "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+    ];
+    matches!(expr, Expr::Identifier(id)
+        if id.quote_style.is_none() && parts.iter().any(|p| id.value.eq_ignore_ascii_case(p)))
+}
+
+/// The first column that isn't grouped in the items that have no aggregate,
+/// window function or subquery.
+fn plain_ungrouped(
+    items: &[SelectItem],
+    grouped: &[Expr],
+    from: &[TableWithJoins],
+) -> Option<String> {
+    items.iter().find_map(|item| {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+        else {
+            return None;
+        };
+        let mut reads = Reads::default();
+        let _ = Visit::visit(expr, &mut reads);
+        let aliased = matches!(item, SelectItem::ExprWithAlias { alias, .. }
+            if grouped.iter().any(|key| matches!(key, Expr::Identifier(id) if id.value == alias.value)));
+        if reads.aggregate || reads.window || reads.query || aliased || grouped.contains(expr) {
+            return None;
+        }
+        ungrouped_column(item, grouped, from)
+    })
 }
 
 /// The first column that `item` reads and `grouped` doesn't have, as Snowflake
@@ -237,13 +275,20 @@ fn ungrouped_column(
         },
         _ => None,
     };
+    // A subquery's columns are its own.
+    let mut reads = Reads::default();
+    let _ = Visit::visit(item, &mut reads);
+    if reads.query {
+        return None;
+    }
     let found = crate::walk::visit_expressions(item, |expr| {
         let column = match expr {
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => last(expr),
             _ => None,
         };
         match column {
-            Some(column) if !grouped.contains(&column) => {
+            // A date part, as in `DATEDIFF(day, …)`, isn't a column.
+            Some(column) if !grouped.contains(&column) && !is_date_part(expr) => {
                 let of = match expr {
                     Expr::CompoundIdentifier(parts) => parts
                         .iter()
@@ -298,6 +343,14 @@ pub fn group_by_error(missing: &str) -> Option<SfError> {
     let shown = String::from_utf8(bytes).ok()?;
     match code {
         "000979" => Some(not_a_key(&shown)),
+        "001104" => Some(SfError::new(
+            "001104",
+            "42601",
+            format!(
+                "SQL compilation error: error line 0 at position -1\n\
+                 '{shown}' in select clause is neither an aggregate nor in the group by clause."
+            ),
+        )),
         "000980" => Some(SfError::new(
             "000980",
             "42601",

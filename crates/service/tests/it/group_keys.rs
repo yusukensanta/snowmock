@@ -336,6 +336,31 @@ fn keys_that_snowflake_refuses() {
             "select i, count(*) from t group by 2, 5".to_owned(),
             not_a_key("5"),
         ),
+        // Also beside grouping sets, and where nothing reads the result.
+        (
+            "select count(*) from t group by 1, rollup(a)".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select a, count(*) from t group by rollup(a), 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "explain select count(*) from t group by 1".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "with x as (select count(*) c from t group by 1) select 1".to_owned(),
+            not_a_key("C"),
+        ),
+        (
+            "select i + 1, count(*) from t group by i + 1, 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select i as k, count(*) from t group by k, 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
         // A window item is named by its first column that isn't grouped.
         (
             "select i, sum(i) over () from t group by 2".to_owned(),
