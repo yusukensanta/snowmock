@@ -86,6 +86,8 @@ Options of `COPY INTO <location>`: `FILE_FORMAT`, `HEADER`, `SINGLE`, `OVERWRITE
 
 ## Differences
 
+- **What `CREATE STAGE` and `CREATE FILE FORMAT` take** (`stage_words.rs`, #1716, recorded 2027-01-01): `[WITH] KEY = value`, a comma only between two, and tags for a stage. Anything else is `001003`, an unknown property `001420`, a bad value `001008`, an unknown option `001006`, an option of another file type `002135`. A file format with a comment and nothing else is `002029`, also the one that `GET_DDL` writes for a `CSV` format with a comment and default options, which Snowflake refuses too. Up to v0.26.0 all of these ran. Differences: a tag that doesn't exist isn't looked for (`002003`), and an option of `JSON`, `PARQUET` and so on that another type doesn't have is taken, except those of `CSV`.
+
 - **A refused word of `PARALLEL` or `SOURCE_COMPRESSION`** is quoted in upper case. Snowflake quotes a refused `OVERWRITE` as written; these two aren't recorded.
 - **`PUT … SOURCE_COMPRESSION = rar`** is `001008`; Snowflake's server takes the statement, and the driver then fails.
 - **Lists of options nest 50 deep at most** (`SNOWMOCK-0001`), in any statement about a stage and in a query of staged files; up to v0.21.0 a long enough statement stopped the server (#1329). Snowflake refuses an unknown nested option as `invalid parameter` (2026-12-30).
