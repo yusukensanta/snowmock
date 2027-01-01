@@ -107,6 +107,7 @@ mod properties_behind_with;
 mod qualify;
 mod ranking_digits;
 mod recorded;
+mod recorded_bulk;
 mod recorded_calls;
 mod recorded_dates;
 mod recorded_functions;

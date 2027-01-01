@@ -1,0 +1,11 @@
+aggregates 388
+binary 1075
+casts 334
+dates 35
+ddl 894
+formats 144
+mixed 241
+more 200
+operators 705
+unary 803
+windows 42
