@@ -49,6 +49,19 @@ fn null_beside_a_number_a_string_or_a_variant() {
         run("select v / null, s / null from t").rows[0],
         vec![Value::Null; 2]
     );
+    // Two expressions that are alike but for the column stay two keys.
+    run("create table u (s varchar, t varchar, v variant)");
+    run("insert into u select 'a', 'b', to_variant('c')");
+    let keys =
+        run("select s + null, t + null, v + null from u group by s + null, t + null, v + null");
+    assert_eq!(keys.rows[0], vec![Value::Null; 3]);
+    run("select s / null, t / null, v % null from u group by all");
+    // `-NULL` is a number, so a string column refuses it as a default.
+    run("create table d (n number default -null)");
+    for ty in ["varchar", "boolean", "variant"] {
+        let sql = format!("create table e (a {ty} default -null)");
+        svc.execute(&token, &sql).unwrap_err();
+    }
     // What stays: beside a number a string is read, and a VARIANT too.
     for sql in ["select s + 1 from t", "select v / 1 from t"] {
         svc.execute(&token, sql).unwrap_err();

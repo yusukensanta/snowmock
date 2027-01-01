@@ -461,8 +461,9 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     let is_null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.data_type().is_null());
     let is_variant = |e: &Expr| semi(e, schema) == Some(Kind::Variant);
     if is_null(left) && is_variant(right) || is_variant(left) && is_null(right) {
-        *left = lit(ScalarValue::Float64(None));
-        *right = lit(ScalarValue::Float64(None));
+        // As a string, which the arithmetic then reads beside `NULL` (`arith.rs`).
+        read_variant(left, As::Text, schema);
+        read_variant(right, As::Text, schema);
         return;
     }
     let of_left = read_variant(left, As::Float, schema);

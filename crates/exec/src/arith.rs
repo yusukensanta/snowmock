@@ -666,15 +666,22 @@ fn type_name(operand: Operand) -> String {
     }
 }
 
-/// Both sides as a `FLOAT` `NULL`, if one is `NULL` and the other a string: Snowflake
-/// doesn't read the string then (recorded 2027-01-01, #1716).
+/// Both sides as `FLOAT`s, if one is `NULL` and the other a string: Snowflake reads no
+/// number from the string then (recorded 2027-01-01, #1716). The string stays in a cast
+/// that can't fail, so that `s + NULL` and `u + NULL` remain two expressions.
 fn beside_null(left: &Expr, right: &Expr, schema: &DFSchema) -> Option<(Expr, Expr)> {
     let ty = |e: &Expr| e.type_of(schema).ok();
     let is_null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.data_type().is_null());
     let is_string = |e: &Expr| ty(e).is_some_and(|t| is_text(&t));
-    let either = is_null(left) && is_string(right) || is_string(left) && is_null(right);
     let null = || lit(ScalarValue::Float64(None));
-    either.then(|| (null(), null()))
+    let read = |e: &Expr| Expr::TryCast(TryCast::new(Box::new(e.clone()), DataType::Float64));
+    if is_null(left) && is_string(right) {
+        Some((null(), read(right)))
+    } else if is_string(left) && is_null(right) {
+        Some((read(left), null()))
+    } else {
+        None
+    }
 }
 
 /// Converts a string literal operand to a number, as Snowflake does, and
