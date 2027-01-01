@@ -1,0 +1,1620 @@
+IFF(id = 1, i, i) => ["3","-","-2"] NUMBER(38,0)
+IFF(id = 1, i, n) => ["3.00","-","-0.05"] NUMBER(38,2)
+IFF(id = 1, i, f) => ["3","-","-1.5"] FLOAT
+IFF(id = 1, i, s) => ERR 100038 22018 Numeric value '' is not recognized
+IFF(id = 1, i, z) => ["3.00000","-","-3.00000"] NUMBER(38,5)
+IFF(id = 1, i, bo) => ["true","-","false"] BOOLEAN
+IFF(id = 1, i, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(38,0)]
+IFF(id = 1, i, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(38,0)]
+IFF(id = 1, i, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(38,0)]
+IFF(id = 1, i, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(38,0)]
+IFF(id = 1, i, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(38,0)]
+IFF(id = 1, i, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(38,0)]
+IFF(id = 1, i, v) => ["3","-","abc"] VARIANT
+IFF(id = 1, i, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(38,0)]
+IFF(id = 1, i, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(38,0)]
+IFF(id = 1, n, i) => ["12.50","-","-2.00"] NUMBER(38,2)
+IFF(id = 1, n, n) => ["12.50","-","-0.05"] NUMBER(10,2)
+IFF(id = 1, n, f) => ["12.5","-","-1.5"] FLOAT
+IFF(id = 1, n, s) => ERR 100038 22018 Numeric value '' is not recognized
+IFF(id = 1, n, z) => ["12.50000","-","-3.00000"] NUMBER(18,5)
+IFF(id = 1, n, bo) => ["true","-","false"] BOOLEAN
+IFF(id = 1, n, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(10,2)]
+IFF(id = 1, n, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(10,2)]
+IFF(id = 1, n, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(10,2)]
+IFF(id = 1, n, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(10,2)]
+IFF(id = 1, n, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(10,2)]
+IFF(id = 1, n, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(10,2)]
+IFF(id = 1, n, v) => ["12.5","-","abc"] VARIANT
+IFF(id = 1, n, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(10,2)]
+IFF(id = 1, n, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(10,2)]
+IFF(id = 1, f, i) => ["0.5","-","-2"] FLOAT
+IFF(id = 1, f, n) => ["0.5","-","-0.050000000000000003"] FLOAT
+IFF(id = 1, f, f) => ["0.5","-","-1.5"] FLOAT
+IFF(id = 1, f, s) => ERR 100038 22018 Numeric value '' is not recognized
+IFF(id = 1, f, z) => ["0.5","-","-3"] FLOAT
+IFF(id = 1, f, bo) => ["true","-","false"] BOOLEAN
+IFF(id = 1, f, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [FLOAT]
+IFF(id = 1, f, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [FLOAT]
+IFF(id = 1, f, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [FLOAT]
+IFF(id = 1, f, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [FLOAT]
+IFF(id = 1, f, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [FLOAT]
+IFF(id = 1, f, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [FLOAT]
+IFF(id = 1, f, v) => ["0.5","-","abc"] VARIANT
+IFF(id = 1, f, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [FLOAT]
+IFF(id = 1, f, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [FLOAT]
+IFF(id = 1, s, i) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+IFF(id = 1, s, n) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+IFF(id = 1, s, f) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+IFF(id = 1, s, s) => ["Hello, World","-",""] VARCHAR(20)
+IFF(id = 1, s, z) => ["Hello, World","-","-3"] VARCHAR(20)
+IFF(id = 1, s, bo) => ["Hello, World","-","false"] VARCHAR(134217728)
+IFF(id = 1, s, d) => ERR 100040 22007 Date 'Hello, World' is not recognized
+IFF(id = 1, s, t) => ERR 100108 22007 Time 'Hello, World' is not recognized
+IFF(id = 1, s, ntz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+IFF(id = 1, s, ltz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+IFF(id = 1, s, tz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+IFF(id = 1, s, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(20)]
+IFF(id = 1, s, v) => ["Hello, World","-","abc"] VARCHAR(134217728)
+IFF(id = 1, s, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(20)]
+IFF(id = 1, s, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(20)]
+IFF(id = 1, z, i) => ["12.50000","-","-2.00000"] NUMBER(38,5)
+IFF(id = 1, z, n) => ["12.50000","-","-0.05000"] NUMBER(18,5)
+IFF(id = 1, z, f) => ["12.5","-","-1.5"] FLOAT
+IFF(id = 1, z, s) => ["12.5","-",""] VARCHAR(20)
+IFF(id = 1, z, z) => ["12.5","-","-3"] VARCHAR(10)
+IFF(id = 1, z, bo) => ["12.5","-","false"] VARCHAR(134217728)
+IFF(id = 1, z, d) => ERR 100040 22007 Date '12.5' is not recognized
+IFF(id = 1, z, t) => ERR 100108 22007 Time '12.5' is not recognized
+IFF(id = 1, z, ntz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+IFF(id = 1, z, ltz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+IFF(id = 1, z, tz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+IFF(id = 1, z, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(10)]
+IFF(id = 1, z, v) => ["12.5","-","abc"] VARCHAR(134217728)
+IFF(id = 1, z, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(10)]
+IFF(id = 1, z, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(10)]
+IFF(id = 1, bo, i) => ["true","-","true"] BOOLEAN
+IFF(id = 1, bo, n) => ["true","-","true"] BOOLEAN
+IFF(id = 1, bo, f) => ["true","-","true"] BOOLEAN
+IFF(id = 1, bo, s) => ERR 100037 22018 Boolean value '' is not recognized
+IFF(id = 1, bo, z) => ERR 100037 22018 Boolean value '-3' is not recognized
+IFF(id = 1, bo, bo) => ["true","-","false"] BOOLEAN
+IFF(id = 1, bo, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BOOLEAN]
+IFF(id = 1, bo, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BOOLEAN]
+IFF(id = 1, bo, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BOOLEAN]
+IFF(id = 1, bo, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BOOLEAN]
+IFF(id = 1, bo, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BOOLEAN]
+IFF(id = 1, bo, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [BOOLEAN]
+IFF(id = 1, bo, v) => ERR 100071 22000 Failed to cast variant value "abc" to BOOLEAN
+IFF(id = 1, bo, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BOOLEAN]
+IFF(id = 1, bo, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BOOLEAN]
+IFF(id = 1, d, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [DATE]
+IFF(id = 1, d, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [DATE]
+IFF(id = 1, d, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [DATE]
+IFF(id = 1, d, s) => ERR 100040 22007 Date '' is not recognized
+IFF(id = 1, d, z) => ["2024-02-29","-","1969-12-31"] DATE
+IFF(id = 1, d, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [DATE]
+IFF(id = 1, d, d) => ["2024-02-29","-","1969-12-31"] DATE
+IFF(id = 1, d, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [DATE]
+IFF(id = 1, d, ntz) => ["2024-02-29 00:00:00.000","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+IFF(id = 1, d, ltz) => ["2024-02-29 00:00:00.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, d, tz) => ["2024-02-29 00:00:00.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, d, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [DATE]
+IFF(id = 1, d, v) => ERR 100071 22000 Failed to cast variant value "abc" to DATE
+IFF(id = 1, d, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [DATE]
+IFF(id = 1, d, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [DATE]
+IFF(id = 1, t, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIME(9)]
+IFF(id = 1, t, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIME(9)]
+IFF(id = 1, t, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIME(9)]
+IFF(id = 1, t, s) => ERR 100108 22007 Time '' is not recognized
+IFF(id = 1, t, z) => ["13:45:06","-","23:59:57"] TIME(9)
+IFF(id = 1, t, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIME(9)]
+IFF(id = 1, t, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [TIME(9)]
+IFF(id = 1, t, t) => ["13:45:06","-","00:00:00"] TIME(9)
+IFF(id = 1, t, ntz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+IFF(id = 1, t, ltz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+IFF(id = 1, t, tz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+IFF(id = 1, t, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIME(9)]
+IFF(id = 1, t, v) => ERR 100071 22000 Failed to cast variant value "abc" to TIME
+IFF(id = 1, t, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIME(9)]
+IFF(id = 1, t, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIME(9)]
+IFF(id = 1, ntz, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ntz, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ntz, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ntz, s) => ERR 100035 22007 Timestamp '' is not recognized
+IFF(id = 1, ntz, z) => ["2024-02-29 13:45:06.789","-","1969-12-31 23:59:57.000"] TIMESTAMP_NTZ(9)
+IFF(id = 1, ntz, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ntz, d) => ["2024-02-29 13:45:06.789","-","1969-12-31 00:00:00.000"] TIMESTAMP_NTZ(9)
+IFF(id = 1, ntz, t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ntz, ntz) => ["2024-02-29 13:45:06.789","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+IFF(id = 1, ntz, ltz) => ["2024-02-29 13:45:06.789 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, ntz, tz) => ["2024-02-29 13:45:06.789 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, ntz, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ntz, v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+IFF(id = 1, ntz, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ntz, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_NTZ(9)]
+IFF(id = 1, ltz, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_LTZ(9)]
+IFF(id = 1, ltz, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_LTZ(9)]
+IFF(id = 1, ltz, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_LTZ(9)]
+IFF(id = 1, ltz, s) => ERR 100035 22007 Timestamp '' is not recognized
+IFF(id = 1, ltz, z) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 15:59:57.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, ltz, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_LTZ(9)]
+IFF(id = 1, ltz, d) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, ltz, t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+IFF(id = 1, ltz, ntz) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 23:59:59.999 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, ltz, ltz) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, ltz, tz) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, ltz, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_LTZ(9)]
+IFF(id = 1, ltz, v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+IFF(id = 1, ltz, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_LTZ(9)]
+IFF(id = 1, ltz, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_LTZ(9)]
+IFF(id = 1, tz, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_TZ(9)]
+IFF(id = 1, tz, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_TZ(9)]
+IFF(id = 1, tz, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_TZ(9)]
+IFF(id = 1, tz, s) => ERR 100035 22007 Timestamp '' is not recognized
+IFF(id = 1, tz, z) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 23:59:57.000 Z"] TIMESTAMP_TZ(9)
+IFF(id = 1, tz, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_TZ(9)]
+IFF(id = 1, tz, d) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, tz, t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+IFF(id = 1, tz, ntz) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 23:59:59.999 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, tz, ltz) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, tz, tz) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, tz, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_TZ(9)]
+IFF(id = 1, tz, v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+IFF(id = 1, tz, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_TZ(9)]
+IFF(id = 1, tz, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_TZ(9)]
+IFF(id = 1, bi, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [BINARY(8)]
+IFF(id = 1, bi, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [BINARY(8)]
+IFF(id = 1, bi, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [BINARY(8)]
+IFF(id = 1, bi, s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [BINARY(8)]
+IFF(id = 1, bi, z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [BINARY(8)]
+IFF(id = 1, bi, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [BINARY(8)]
+IFF(id = 1, bi, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BINARY(8)]
+IFF(id = 1, bi, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BINARY(8)]
+IFF(id = 1, bi, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BINARY(8)]
+IFF(id = 1, bi, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BINARY(8)]
+IFF(id = 1, bi, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BINARY(8)]
+IFF(id = 1, bi, bi) => ["48656C6C6F","-",""] BINARY(8)
+IFF(id = 1, bi, v) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.V' of type [VARIANT] into expected type [BINARY(8)]
+IFF(id = 1, bi, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BINARY(8)]
+IFF(id = 1, bi, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BINARY(8)]
+IFF(id = 1, v, i) => ["7","-","-2"] VARIANT
+IFF(id = 1, v, n) => ["7","-","-0.05"] VARIANT
+IFF(id = 1, v, f) => ["7","-","-1.5"] VARIANT
+IFF(id = 1, v, s) => ["7","-",""] VARCHAR(134217728)
+IFF(id = 1, v, z) => ["7","-","-3"] VARCHAR(134217728)
+IFF(id = 1, v, bo) => ["7","-","false"] VARIANT
+IFF(id = 1, v, d) => ERR 100071 22000 Failed to cast variant value 7 to DATE
+IFF(id = 1, v, t) => ERR 100071 22000 Failed to cast variant value 7 to TIME
+IFF(id = 1, v, ntz) => ["1969-12-31 16:00:07.000","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+IFF(id = 1, v, ltz) => ["1969-12-31 16:00:07.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, v, tz) => ["1969-12-31 16:00:07.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, v, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARIANT]
+IFF(id = 1, v, v) => ["7","-","abc"] VARIANT
+IFF(id = 1, v, o) => ["7","-","{}"] VARIANT
+IFF(id = 1, v, a) => ["7","-","[]"] VARIANT
+IFF(id = 1, o, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [OBJECT]
+IFF(id = 1, o, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [OBJECT]
+IFF(id = 1, o, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [OBJECT]
+IFF(id = 1, o, s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [OBJECT]
+IFF(id = 1, o, z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [OBJECT]
+IFF(id = 1, o, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [OBJECT]
+IFF(id = 1, o, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [OBJECT]
+IFF(id = 1, o, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [OBJECT]
+IFF(id = 1, o, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [OBJECT]
+IFF(id = 1, o, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [OBJECT]
+IFF(id = 1, o, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [OBJECT]
+IFF(id = 1, o, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [OBJECT]
+IFF(id = 1, o, v) => ERR 100071 22000 Failed to cast variant value "abc" to OBJECT
+IFF(id = 1, o, o) => ["{\"a\":1,\"b\":[1,2]}","-","{}"] OBJECT
+IFF(id = 1, o, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [OBJECT]
+IFF(id = 1, a, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [ARRAY]
+IFF(id = 1, a, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [ARRAY]
+IFF(id = 1, a, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [ARRAY]
+IFF(id = 1, a, s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [ARRAY]
+IFF(id = 1, a, z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [ARRAY]
+IFF(id = 1, a, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [ARRAY]
+IFF(id = 1, a, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [ARRAY]
+IFF(id = 1, a, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [ARRAY]
+IFF(id = 1, a, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [ARRAY]
+IFF(id = 1, a, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [ARRAY]
+IFF(id = 1, a, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [ARRAY]
+IFF(id = 1, a, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [ARRAY]
+IFF(id = 1, a, v) => ["[3,1,2,null]","-","[\"abc\"]"] ARRAY
+IFF(id = 1, a, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [ARRAY]
+IFF(id = 1, a, a) => ["[3,1,2,null]","-","[]"] ARRAY
+IFF(id = 1, NULL, i) => ["-","-","-2"] NUMBER(38,0)
+IFF(id = 1, NULL, n) => ["-","-","-0.05"] NUMBER(10,2)
+IFF(id = 1, NULL, f) => ["-","-","-1.5"] FLOAT
+IFF(id = 1, NULL, s) => ["-","-",""] VARCHAR(134217728)
+IFF(id = 1, NULL, z) => ["-","-","-3"] VARCHAR(134217728)
+IFF(id = 1, NULL, bo) => ["-","-","false"] BOOLEAN
+IFF(id = 1, NULL, d) => ["-","-","1969-12-31"] DATE
+IFF(id = 1, NULL, t) => ["-","-","00:00:00"] TIME(9)
+IFF(id = 1, NULL, ntz) => ["-","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+IFF(id = 1, NULL, ltz) => ["-","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, NULL, tz) => ["-","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, NULL, bi) => ["-","-",""] BINARY(8)
+IFF(id = 1, NULL, v) => ["-","-","abc"] VARIANT
+IFF(id = 1, NULL, o) => ["-","-","{}"] OBJECT
+IFF(id = 1, NULL, a) => ["-","-","[]"] ARRAY
+IFF(id = 1, '12', i) => ["12","-","-2"] NUMBER(38,0)
+IFF(id = 1, '12', n) => ["12.00","-","-0.05"] NUMBER(10,2)
+IFF(id = 1, '12', f) => ["12","-","-1.5"] FLOAT
+IFF(id = 1, '12', s) => ["12","-",""] VARCHAR(20)
+IFF(id = 1, '12', z) => ["12","-","-3"] VARCHAR(10)
+IFF(id = 1, '12', bo) => ["12","-","false"] VARCHAR(134217728)
+IFF(id = 1, '12', d) => ["1970-01-01","-","1969-12-31"] DATE
+IFF(id = 1, '12', t) => ["00:00:12","-","00:00:00"] TIME(9)
+IFF(id = 1, '12', ntz) => ["1970-01-01 00:00:12.000","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+IFF(id = 1, '12', ltz) => ["1969-12-31 16:00:12.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+IFF(id = 1, '12', tz) => ["1970-01-01 00:00:12.000 Z","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+IFF(id = 1, '12', bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(2)]
+IFF(id = 1, '12', v) => ["12","-","abc"] VARCHAR(134217728)
+IFF(id = 1, '12', o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(2)]
+IFF(id = 1, '12', a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(2)]
+IFF(id = 1, 1.50, i) => ["1.5","-","-2.0"] NUMBER(38,1)
+IFF(id = 1, 1.50, n) => ["1.50","-","-0.05"] NUMBER(10,2)
+IFF(id = 1, 1.50, f) => ["1.5","-","-1.5"] FLOAT
+IFF(id = 1, 1.50, s) => ERR 100038 22018 Numeric value '' is not recognized
+IFF(id = 1, 1.50, z) => ["1.50000","-","-3.00000"] NUMBER(18,5)
+IFF(id = 1, 1.50, bo) => ["true","-","false"] BOOLEAN
+IFF(id = 1, 1.50, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(2,1)]
+IFF(id = 1, 1.50, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(2,1)]
+IFF(id = 1, 1.50, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(2,1)]
+IFF(id = 1, 1.50, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(2,1)]
+IFF(id = 1, 1.50, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(2,1)]
+IFF(id = 1, 1.50, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(2,1)]
+IFF(id = 1, 1.50, v) => ["1.5","-","abc"] VARIANT
+IFF(id = 1, 1.50, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(2,1)]
+IFF(id = 1, 1.50, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN i ELSE i END => ["3","-","-2"] NUMBER(38,0)
+CASE WHEN id = 1 THEN i ELSE n END => ["3.00","-","-0.05"] NUMBER(38,2)
+CASE WHEN id = 1 THEN i ELSE f END => ["3","-","-1.5"] FLOAT
+CASE WHEN id = 1 THEN i ELSE s END => ERR 100038 22018 Numeric value '' is not recognized
+CASE WHEN id = 1 THEN i ELSE z END => ["3.00000","-","-3.00000"] NUMBER(38,5)
+CASE WHEN id = 1 THEN i ELSE bo END => ["true","-","false"] BOOLEAN
+CASE WHEN id = 1 THEN i ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN i ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN i ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN i ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN i ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN i ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN i ELSE v END => ["3","-","abc"] VARIANT
+CASE WHEN id = 1 THEN i ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN i ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(38,0)]
+CASE WHEN id = 1 THEN n ELSE i END => ["12.50","-","-2.00"] NUMBER(38,2)
+CASE WHEN id = 1 THEN n ELSE n END => ["12.50","-","-0.05"] NUMBER(10,2)
+CASE WHEN id = 1 THEN n ELSE f END => ["12.5","-","-1.5"] FLOAT
+CASE WHEN id = 1 THEN n ELSE s END => ERR 100038 22018 Numeric value '' is not recognized
+CASE WHEN id = 1 THEN n ELSE z END => ["12.50000","-","-3.00000"] NUMBER(18,5)
+CASE WHEN id = 1 THEN n ELSE bo END => ["true","-","false"] BOOLEAN
+CASE WHEN id = 1 THEN n ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN n ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN n ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN n ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN n ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN n ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN n ELSE v END => ["12.5","-","abc"] VARIANT
+CASE WHEN id = 1 THEN n ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN n ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(10,2)]
+CASE WHEN id = 1 THEN f ELSE i END => ["0.5","-","-2"] FLOAT
+CASE WHEN id = 1 THEN f ELSE n END => ["0.5","-","-0.050000000000000003"] FLOAT
+CASE WHEN id = 1 THEN f ELSE f END => ["0.5","-","-1.5"] FLOAT
+CASE WHEN id = 1 THEN f ELSE s END => ERR 100038 22018 Numeric value '' is not recognized
+CASE WHEN id = 1 THEN f ELSE z END => ["0.5","-","-3"] FLOAT
+CASE WHEN id = 1 THEN f ELSE bo END => ["true","-","false"] BOOLEAN
+CASE WHEN id = 1 THEN f ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [FLOAT]
+CASE WHEN id = 1 THEN f ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [FLOAT]
+CASE WHEN id = 1 THEN f ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [FLOAT]
+CASE WHEN id = 1 THEN f ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [FLOAT]
+CASE WHEN id = 1 THEN f ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [FLOAT]
+CASE WHEN id = 1 THEN f ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [FLOAT]
+CASE WHEN id = 1 THEN f ELSE v END => ["0.5","-","abc"] VARIANT
+CASE WHEN id = 1 THEN f ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [FLOAT]
+CASE WHEN id = 1 THEN f ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [FLOAT]
+CASE WHEN id = 1 THEN s ELSE i END => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE n END => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE f END => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE s END => ["Hello, World","-",""] VARCHAR(20)
+CASE WHEN id = 1 THEN s ELSE z END => ["Hello, World","-","-3"] VARCHAR(20)
+CASE WHEN id = 1 THEN s ELSE bo END => ["Hello, World","-","false"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN s ELSE d END => ERR 100040 22007 Date 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE t END => ERR 100108 22007 Time 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE ntz END => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE ltz END => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE tz END => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+CASE WHEN id = 1 THEN s ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(20)]
+CASE WHEN id = 1 THEN s ELSE v END => ["Hello, World","-","abc"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN s ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(20)]
+CASE WHEN id = 1 THEN s ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(20)]
+CASE WHEN id = 1 THEN z ELSE i END => ["12.50000","-","-2.00000"] NUMBER(38,5)
+CASE WHEN id = 1 THEN z ELSE n END => ["12.50000","-","-0.05000"] NUMBER(18,5)
+CASE WHEN id = 1 THEN z ELSE f END => ["12.5","-","-1.5"] FLOAT
+CASE WHEN id = 1 THEN z ELSE s END => ["12.5","-",""] VARCHAR(20)
+CASE WHEN id = 1 THEN z ELSE z END => ["12.5","-","-3"] VARCHAR(10)
+CASE WHEN id = 1 THEN z ELSE bo END => ["12.5","-","false"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN z ELSE d END => ERR 100040 22007 Date '12.5' is not recognized
+CASE WHEN id = 1 THEN z ELSE t END => ERR 100108 22007 Time '12.5' is not recognized
+CASE WHEN id = 1 THEN z ELSE ntz END => ERR 100035 22007 Timestamp '12.5' is not recognized
+CASE WHEN id = 1 THEN z ELSE ltz END => ERR 100035 22007 Timestamp '12.5' is not recognized
+CASE WHEN id = 1 THEN z ELSE tz END => ERR 100035 22007 Timestamp '12.5' is not recognized
+CASE WHEN id = 1 THEN z ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(10)]
+CASE WHEN id = 1 THEN z ELSE v END => ["12.5","-","abc"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN z ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(10)]
+CASE WHEN id = 1 THEN z ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(10)]
+CASE WHEN id = 1 THEN bo ELSE i END => ["true","-","true"] BOOLEAN
+CASE WHEN id = 1 THEN bo ELSE n END => ["true","-","true"] BOOLEAN
+CASE WHEN id = 1 THEN bo ELSE f END => ["true","-","true"] BOOLEAN
+CASE WHEN id = 1 THEN bo ELSE s END => ERR 100037 22018 Boolean value '' is not recognized
+CASE WHEN id = 1 THEN bo ELSE z END => ERR 100037 22018 Boolean value '-3' is not recognized
+CASE WHEN id = 1 THEN bo ELSE bo END => ["true","-","false"] BOOLEAN
+CASE WHEN id = 1 THEN bo ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN bo ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN bo ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN bo ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN bo ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN bo ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN bo ELSE v END => ERR 100071 22000 Failed to cast variant value "abc" to BOOLEAN
+CASE WHEN id = 1 THEN bo ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN bo ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BOOLEAN]
+CASE WHEN id = 1 THEN d ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [DATE]
+CASE WHEN id = 1 THEN d ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [DATE]
+CASE WHEN id = 1 THEN d ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [DATE]
+CASE WHEN id = 1 THEN d ELSE s END => ERR 100040 22007 Date '' is not recognized
+CASE WHEN id = 1 THEN d ELSE z END => ["2024-02-29","-","1969-12-31"] DATE
+CASE WHEN id = 1 THEN d ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [DATE]
+CASE WHEN id = 1 THEN d ELSE d END => ["2024-02-29","-","1969-12-31"] DATE
+CASE WHEN id = 1 THEN d ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [DATE]
+CASE WHEN id = 1 THEN d ELSE ntz END => ["2024-02-29 00:00:00.000","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+CASE WHEN id = 1 THEN d ELSE ltz END => ["2024-02-29 00:00:00.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN d ELSE tz END => ["2024-02-29 00:00:00.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN d ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [DATE]
+CASE WHEN id = 1 THEN d ELSE v END => ERR 100071 22000 Failed to cast variant value "abc" to DATE
+CASE WHEN id = 1 THEN d ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [DATE]
+CASE WHEN id = 1 THEN d ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [DATE]
+CASE WHEN id = 1 THEN t ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN t ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN t ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN t ELSE s END => ERR 100108 22007 Time '' is not recognized
+CASE WHEN id = 1 THEN t ELSE z END => ["13:45:06","-","23:59:57"] TIME(9)
+CASE WHEN id = 1 THEN t ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN t ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN t ELSE t END => ["13:45:06","-","00:00:00"] TIME(9)
+CASE WHEN id = 1 THEN t ELSE ntz END => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN t ELSE ltz END => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN t ELSE tz END => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN t ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN t ELSE v END => ERR 100071 22000 Failed to cast variant value "abc" to TIME
+CASE WHEN id = 1 THEN t ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN t ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIME(9)]
+CASE WHEN id = 1 THEN ntz ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ntz ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ntz ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ntz ELSE s END => ERR 100035 22007 Timestamp '' is not recognized
+CASE WHEN id = 1 THEN ntz ELSE z END => ["2024-02-29 13:45:06.789","-","1969-12-31 23:59:57.000"] TIMESTAMP_NTZ(9)
+CASE WHEN id = 1 THEN ntz ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ntz ELSE d END => ["2024-02-29 13:45:06.789","-","1969-12-31 00:00:00.000"] TIMESTAMP_NTZ(9)
+CASE WHEN id = 1 THEN ntz ELSE t END => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ntz ELSE ntz END => ["2024-02-29 13:45:06.789","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+CASE WHEN id = 1 THEN ntz ELSE ltz END => ["2024-02-29 13:45:06.789 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN ntz ELSE tz END => ["2024-02-29 13:45:06.789 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN ntz ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ntz ELSE v END => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+CASE WHEN id = 1 THEN ntz ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ntz ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_NTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE s END => ERR 100035 22007 Timestamp '' is not recognized
+CASE WHEN id = 1 THEN ltz ELSE z END => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 15:59:57.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN ltz ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE d END => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN ltz ELSE t END => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE ntz END => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 23:59:59.999 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN ltz ELSE ltz END => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN ltz ELSE tz END => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN ltz ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE v END => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+CASE WHEN id = 1 THEN ltz ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN ltz ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_LTZ(9)]
+CASE WHEN id = 1 THEN tz ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN tz ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN tz ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN tz ELSE s END => ERR 100035 22007 Timestamp '' is not recognized
+CASE WHEN id = 1 THEN tz ELSE z END => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 23:59:57.000 Z"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN tz ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN tz ELSE d END => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN tz ELSE t END => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN tz ELSE ntz END => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 23:59:59.999 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN tz ELSE ltz END => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN tz ELSE tz END => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN tz ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN tz ELSE v END => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+CASE WHEN id = 1 THEN tz ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN tz ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_TZ(9)]
+CASE WHEN id = 1 THEN bi ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE s END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE z END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE bi END => ["48656C6C6F","-",""] BINARY(8)
+CASE WHEN id = 1 THEN bi ELSE v END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.V' of type [VARIANT] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN bi ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BINARY(8)]
+CASE WHEN id = 1 THEN v ELSE i END => ["7","-","-2"] VARIANT
+CASE WHEN id = 1 THEN v ELSE n END => ["7","-","-0.05"] VARIANT
+CASE WHEN id = 1 THEN v ELSE f END => ["7","-","-1.5"] VARIANT
+CASE WHEN id = 1 THEN v ELSE s END => ["7","-",""] VARCHAR(134217728)
+CASE WHEN id = 1 THEN v ELSE z END => ["7","-","-3"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN v ELSE bo END => ["7","-","false"] VARIANT
+CASE WHEN id = 1 THEN v ELSE d END => ERR 100071 22000 Failed to cast variant value 7 to DATE
+CASE WHEN id = 1 THEN v ELSE t END => ERR 100071 22000 Failed to cast variant value 7 to TIME
+CASE WHEN id = 1 THEN v ELSE ntz END => ["1969-12-31 16:00:07.000","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+CASE WHEN id = 1 THEN v ELSE ltz END => ["1969-12-31 16:00:07.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN v ELSE tz END => ["1969-12-31 16:00:07.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN v ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARIANT]
+CASE WHEN id = 1 THEN v ELSE v END => ["7","-","abc"] VARIANT
+CASE WHEN id = 1 THEN v ELSE o END => ["7","-","{}"] VARIANT
+CASE WHEN id = 1 THEN v ELSE a END => ["7","-","[]"] VARIANT
+CASE WHEN id = 1 THEN o ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE s END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE z END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [OBJECT]
+CASE WHEN id = 1 THEN o ELSE v END => ERR 100071 22000 Failed to cast variant value "abc" to OBJECT
+CASE WHEN id = 1 THEN o ELSE o END => ["{\"a\":1,\"b\":[1,2]}","-","{}"] OBJECT
+CASE WHEN id = 1 THEN o ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [OBJECT]
+CASE WHEN id = 1 THEN a ELSE i END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE n END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE f END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE s END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE z END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE bo END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE v END => ["[3,1,2,null]","-","[\"abc\"]"] ARRAY
+CASE WHEN id = 1 THEN a ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [ARRAY]
+CASE WHEN id = 1 THEN a ELSE a END => ["[3,1,2,null]","-","[]"] ARRAY
+CASE WHEN id = 1 THEN NULL ELSE i END => ["-","-","-2"] NUMBER(38,0)
+CASE WHEN id = 1 THEN NULL ELSE n END => ["-","-","-0.05"] NUMBER(10,2)
+CASE WHEN id = 1 THEN NULL ELSE f END => ["-","-","-1.5"] FLOAT
+CASE WHEN id = 1 THEN NULL ELSE s END => ["-","-",""] VARCHAR(134217728)
+CASE WHEN id = 1 THEN NULL ELSE z END => ["-","-","-3"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN NULL ELSE bo END => ["-","-","false"] BOOLEAN
+CASE WHEN id = 1 THEN NULL ELSE d END => ["-","-","1969-12-31"] DATE
+CASE WHEN id = 1 THEN NULL ELSE t END => ["-","-","00:00:00"] TIME(9)
+CASE WHEN id = 1 THEN NULL ELSE ntz END => ["-","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+CASE WHEN id = 1 THEN NULL ELSE ltz END => ["-","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN NULL ELSE tz END => ["-","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN NULL ELSE bi END => ["-","-",""] BINARY(8)
+CASE WHEN id = 1 THEN NULL ELSE v END => ["-","-","abc"] VARIANT
+CASE WHEN id = 1 THEN NULL ELSE o END => ["-","-","{}"] OBJECT
+CASE WHEN id = 1 THEN NULL ELSE a END => ["-","-","[]"] ARRAY
+CASE WHEN id = 1 THEN '12' ELSE i END => ["12","-","-2"] NUMBER(38,0)
+CASE WHEN id = 1 THEN '12' ELSE n END => ["12.00","-","-0.05"] NUMBER(10,2)
+CASE WHEN id = 1 THEN '12' ELSE f END => ["12","-","-1.5"] FLOAT
+CASE WHEN id = 1 THEN '12' ELSE s END => ["12","-",""] VARCHAR(20)
+CASE WHEN id = 1 THEN '12' ELSE z END => ["12","-","-3"] VARCHAR(10)
+CASE WHEN id = 1 THEN '12' ELSE bo END => ["12","-","false"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN '12' ELSE d END => ["1970-01-01","-","1969-12-31"] DATE
+CASE WHEN id = 1 THEN '12' ELSE t END => ["00:00:12","-","00:00:00"] TIME(9)
+CASE WHEN id = 1 THEN '12' ELSE ntz END => ["1970-01-01 00:00:12.000","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+CASE WHEN id = 1 THEN '12' ELSE ltz END => ["1969-12-31 16:00:12.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+CASE WHEN id = 1 THEN '12' ELSE tz END => ["1970-01-01 00:00:12.000 Z","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+CASE WHEN id = 1 THEN '12' ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(2)]
+CASE WHEN id = 1 THEN '12' ELSE v END => ["12","-","abc"] VARCHAR(134217728)
+CASE WHEN id = 1 THEN '12' ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(2)]
+CASE WHEN id = 1 THEN '12' ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(2)]
+CASE WHEN id = 1 THEN 1.50 ELSE i END => ["1.5","-","-2.0"] NUMBER(38,1)
+CASE WHEN id = 1 THEN 1.50 ELSE n END => ["1.50","-","-0.05"] NUMBER(10,2)
+CASE WHEN id = 1 THEN 1.50 ELSE f END => ["1.5","-","-1.5"] FLOAT
+CASE WHEN id = 1 THEN 1.50 ELSE s END => ERR 100038 22018 Numeric value '' is not recognized
+CASE WHEN id = 1 THEN 1.50 ELSE z END => ["1.50000","-","-3.00000"] NUMBER(18,5)
+CASE WHEN id = 1 THEN 1.50 ELSE bo END => ["true","-","false"] BOOLEAN
+CASE WHEN id = 1 THEN 1.50 ELSE d END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN 1.50 ELSE t END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN 1.50 ELSE ntz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN 1.50 ELSE ltz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN 1.50 ELSE tz END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN 1.50 ELSE bi END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN 1.50 ELSE v END => ["1.5","-","abc"] VARIANT
+CASE WHEN id = 1 THEN 1.50 ELSE o END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(2,1)]
+CASE WHEN id = 1 THEN 1.50 ELSE a END => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(2,1)]
+COALESCE(i, i) => ["3","-","-2"] NUMBER(38,0)
+COALESCE(i, n) => ["3.00","-","-2.00"] NUMBER(38,2)
+COALESCE(i, f) => ["3","-","-2"] FLOAT
+COALESCE(i, s) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+COALESCE(i, z) => ["3.00000","-","-2.00000"] NUMBER(38,5)
+COALESCE(i, bo) => ["true","-","true"] BOOLEAN
+COALESCE(i, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(38,0)]
+COALESCE(i, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(38,0)]
+COALESCE(i, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(38,0)]
+COALESCE(i, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(38,0)]
+COALESCE(i, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(38,0)]
+COALESCE(i, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(38,0)]
+COALESCE(i, v) => ["3","-","-2"] VARIANT
+COALESCE(i, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(38,0)]
+COALESCE(i, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(38,0)]
+COALESCE(n, i) => ["12.50","-","-0.05"] NUMBER(38,2)
+COALESCE(n, n) => ["12.50","-","-0.05"] NUMBER(10,2)
+COALESCE(n, f) => ["12.5","-","-0.050000000000000003"] FLOAT
+COALESCE(n, s) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+COALESCE(n, z) => ["12.50000","-","-0.05000"] NUMBER(18,5)
+COALESCE(n, bo) => ["true","-","true"] BOOLEAN
+COALESCE(n, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(10,2)]
+COALESCE(n, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(10,2)]
+COALESCE(n, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(10,2)]
+COALESCE(n, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(10,2)]
+COALESCE(n, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(10,2)]
+COALESCE(n, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(10,2)]
+COALESCE(n, v) => ["12.5","-","-0.05"] VARIANT
+COALESCE(n, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(10,2)]
+COALESCE(n, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(10,2)]
+COALESCE(f, i) => ["0.5","-","-1.5"] FLOAT
+COALESCE(f, n) => ["0.5","-","-1.5"] FLOAT
+COALESCE(f, f) => ["0.5","-","-1.5"] FLOAT
+COALESCE(f, s) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+COALESCE(f, z) => ["0.5","-","-1.5"] FLOAT
+COALESCE(f, bo) => ["true","-","true"] BOOLEAN
+COALESCE(f, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [FLOAT]
+COALESCE(f, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [FLOAT]
+COALESCE(f, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [FLOAT]
+COALESCE(f, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [FLOAT]
+COALESCE(f, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [FLOAT]
+COALESCE(f, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [FLOAT]
+COALESCE(f, v) => ["0.5","-","-1.5"] VARIANT
+COALESCE(f, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [FLOAT]
+COALESCE(f, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [FLOAT]
+COALESCE(s, i) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+COALESCE(s, n) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+COALESCE(s, f) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+COALESCE(s, s) => ["Hello, World","-",""] VARCHAR(20)
+COALESCE(s, z) => ["Hello, World","-",""] VARCHAR(20)
+COALESCE(s, bo) => ["Hello, World","-",""] VARCHAR(134217728)
+COALESCE(s, d) => ERR 100040 22007 Date 'Hello, World' is not recognized
+COALESCE(s, t) => ERR 100108 22007 Time 'Hello, World' is not recognized
+COALESCE(s, ntz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+COALESCE(s, ltz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+COALESCE(s, tz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+COALESCE(s, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(20)]
+COALESCE(s, v) => ["Hello, World","-",""] VARCHAR(134217728)
+COALESCE(s, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(20)]
+COALESCE(s, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(20)]
+COALESCE(z, i) => ["12.50000","-","-3.00000"] NUMBER(38,5)
+COALESCE(z, n) => ["12.50000","-","-3.00000"] NUMBER(18,5)
+COALESCE(z, f) => ["12.5","-","-3"] FLOAT
+COALESCE(z, s) => ["12.5","-","-3"] VARCHAR(20)
+COALESCE(z, z) => ["12.5","-","-3"] VARCHAR(10)
+COALESCE(z, bo) => ["12.5","-","-3"] VARCHAR(134217728)
+COALESCE(z, d) => ERR 100040 22007 Date '12.5' is not recognized
+COALESCE(z, t) => ERR 100108 22007 Time '12.5' is not recognized
+COALESCE(z, ntz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+COALESCE(z, ltz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+COALESCE(z, tz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+COALESCE(z, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(10)]
+COALESCE(z, v) => ["12.5","-","-3"] VARCHAR(134217728)
+COALESCE(z, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(10)]
+COALESCE(z, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(10)]
+COALESCE(bo, i) => ["true","-","false"] BOOLEAN
+COALESCE(bo, n) => ["true","-","false"] BOOLEAN
+COALESCE(bo, f) => ["true","-","false"] BOOLEAN
+COALESCE(bo, s) => ERR 100037 22018 Boolean value 'Hello, World' is not recognized
+COALESCE(bo, z) => ERR 100037 22018 Boolean value '12.5' is not recognized
+COALESCE(bo, bo) => ["true","-","false"] BOOLEAN
+COALESCE(bo, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BOOLEAN]
+COALESCE(bo, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BOOLEAN]
+COALESCE(bo, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BOOLEAN]
+COALESCE(bo, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BOOLEAN]
+COALESCE(bo, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BOOLEAN]
+COALESCE(bo, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [BOOLEAN]
+COALESCE(bo, v) => ERR 100071 22000 Failed to cast variant value 7 to BOOLEAN
+COALESCE(bo, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BOOLEAN]
+COALESCE(bo, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BOOLEAN]
+COALESCE(d, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [DATE]
+COALESCE(d, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [DATE]
+COALESCE(d, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [DATE]
+COALESCE(d, s) => ERR 100040 22007 Date 'Hello, World' is not recognized
+COALESCE(d, z) => ERR 100040 22007 Date '12.5' is not recognized
+COALESCE(d, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [DATE]
+COALESCE(d, d) => ["2024-02-29","-","1969-12-31"] DATE
+COALESCE(d, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [DATE]
+COALESCE(d, ntz) => ["2024-02-29 00:00:00.000","-","1969-12-31 00:00:00.000"] TIMESTAMP_NTZ(9)
+COALESCE(d, ltz) => ["2024-02-29 00:00:00.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+COALESCE(d, tz) => ["2024-02-29 00:00:00.000 -0800","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+COALESCE(d, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [DATE]
+COALESCE(d, v) => ERR 100071 22000 Failed to cast variant value 7 to DATE
+COALESCE(d, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [DATE]
+COALESCE(d, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [DATE]
+COALESCE(t, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIME(9)]
+COALESCE(t, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIME(9)]
+COALESCE(t, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIME(9)]
+COALESCE(t, s) => ERR 100108 22007 Time 'Hello, World' is not recognized
+COALESCE(t, z) => ERR 100108 22007 Time '12.5' is not recognized
+COALESCE(t, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIME(9)]
+COALESCE(t, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [TIME(9)]
+COALESCE(t, t) => ["13:45:06","-","00:00:00"] TIME(9)
+COALESCE(t, ntz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+COALESCE(t, ltz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+COALESCE(t, tz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+COALESCE(t, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIME(9)]
+COALESCE(t, v) => ERR 100071 22000 Failed to cast variant value 7 to TIME
+COALESCE(t, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIME(9)]
+COALESCE(t, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIME(9)]
+COALESCE(ntz, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_NTZ(9)]
+COALESCE(ntz, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_NTZ(9)]
+COALESCE(ntz, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_NTZ(9)]
+COALESCE(ntz, s) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+COALESCE(ntz, z) => ERR 100035 22007 Timestamp '12.5' is not recognized
+COALESCE(ntz, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_NTZ(9)]
+COALESCE(ntz, d) => ["2024-02-29 13:45:06.789","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+COALESCE(ntz, t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+COALESCE(ntz, ntz) => ["2024-02-29 13:45:06.789","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+COALESCE(ntz, ltz) => ["2024-02-29 13:45:06.789 -0800","-","1969-12-31 23:59:59.999 -0800"] TIMESTAMP_LTZ(9)
+COALESCE(ntz, tz) => ["2024-02-29 13:45:06.789 -0800","-","1969-12-31 23:59:59.999 -0800"] TIMESTAMP_TZ(9)
+COALESCE(ntz, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_NTZ(9)]
+COALESCE(ntz, v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+COALESCE(ntz, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_NTZ(9)]
+COALESCE(ntz, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_NTZ(9)]
+COALESCE(ltz, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_LTZ(9)]
+COALESCE(ltz, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_LTZ(9)]
+COALESCE(ltz, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_LTZ(9)]
+COALESCE(ltz, s) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+COALESCE(ltz, z) => ERR 100035 22007 Timestamp '12.5' is not recognized
+COALESCE(ltz, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_LTZ(9)]
+COALESCE(ltz, d) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+COALESCE(ltz, t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+COALESCE(ltz, ntz) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+COALESCE(ltz, ltz) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+COALESCE(ltz, tz) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+COALESCE(ltz, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_LTZ(9)]
+COALESCE(ltz, v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+COALESCE(ltz, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_LTZ(9)]
+COALESCE(ltz, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_LTZ(9)]
+COALESCE(tz, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_TZ(9)]
+COALESCE(tz, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_TZ(9)]
+COALESCE(tz, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_TZ(9)]
+COALESCE(tz, s) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+COALESCE(tz, z) => ERR 100035 22007 Timestamp '12.5' is not recognized
+COALESCE(tz, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_TZ(9)]
+COALESCE(tz, d) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+COALESCE(tz, t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+COALESCE(tz, ntz) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+COALESCE(tz, ltz) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+COALESCE(tz, tz) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+COALESCE(tz, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_TZ(9)]
+COALESCE(tz, v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+COALESCE(tz, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_TZ(9)]
+COALESCE(tz, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_TZ(9)]
+COALESCE(bi, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [BINARY(8)]
+COALESCE(bi, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [BINARY(8)]
+COALESCE(bi, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [BINARY(8)]
+COALESCE(bi, s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [BINARY(8)]
+COALESCE(bi, z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [BINARY(8)]
+COALESCE(bi, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [BINARY(8)]
+COALESCE(bi, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BINARY(8)]
+COALESCE(bi, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BINARY(8)]
+COALESCE(bi, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BINARY(8)]
+COALESCE(bi, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BINARY(8)]
+COALESCE(bi, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BINARY(8)]
+COALESCE(bi, bi) => ["48656C6C6F","-",""] BINARY(8)
+COALESCE(bi, v) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.V' of type [VARIANT] into expected type [BINARY(8)]
+COALESCE(bi, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BINARY(8)]
+COALESCE(bi, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BINARY(8)]
+COALESCE(v, i) => ["7","-","abc"] VARIANT
+COALESCE(v, n) => ["7","-","abc"] VARIANT
+COALESCE(v, f) => ["7","-","abc"] VARIANT
+COALESCE(v, s) => ["7","-","abc"] VARCHAR(134217728)
+COALESCE(v, z) => ["7","-","abc"] VARCHAR(134217728)
+COALESCE(v, bo) => ["7","-","abc"] VARIANT
+COALESCE(v, d) => ERR 100071 22000 Failed to cast variant value 7 to DATE
+COALESCE(v, t) => ERR 100071 22000 Failed to cast variant value 7 to TIME
+COALESCE(v, ntz) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+COALESCE(v, ltz) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+COALESCE(v, tz) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+COALESCE(v, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARIANT]
+COALESCE(v, v) => ["7","-","abc"] VARIANT
+COALESCE(v, o) => ["7","-","abc"] VARIANT
+COALESCE(v, a) => ["7","-","abc"] VARIANT
+COALESCE(o, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [OBJECT]
+COALESCE(o, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [OBJECT]
+COALESCE(o, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [OBJECT]
+COALESCE(o, s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [OBJECT]
+COALESCE(o, z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [OBJECT]
+COALESCE(o, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [OBJECT]
+COALESCE(o, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [OBJECT]
+COALESCE(o, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [OBJECT]
+COALESCE(o, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [OBJECT]
+COALESCE(o, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [OBJECT]
+COALESCE(o, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [OBJECT]
+COALESCE(o, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [OBJECT]
+COALESCE(o, v) => ERR 100071 22000 Failed to cast variant value 7 to OBJECT
+COALESCE(o, o) => ["{\"a\":1,\"b\":[1,2]}","-","{}"] OBJECT
+COALESCE(o, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [OBJECT]
+COALESCE(a, i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [ARRAY]
+COALESCE(a, n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [ARRAY]
+COALESCE(a, f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [ARRAY]
+COALESCE(a, s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [ARRAY]
+COALESCE(a, z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [ARRAY]
+COALESCE(a, bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [ARRAY]
+COALESCE(a, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [ARRAY]
+COALESCE(a, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [ARRAY]
+COALESCE(a, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [ARRAY]
+COALESCE(a, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [ARRAY]
+COALESCE(a, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [ARRAY]
+COALESCE(a, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [ARRAY]
+COALESCE(a, v) => ["[3,1,2,null]","-","[]"] ARRAY
+COALESCE(a, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [ARRAY]
+COALESCE(a, a) => ["[3,1,2,null]","-","[]"] ARRAY
+COALESCE(NULL, i) => ["3","-","-2"] NUMBER(38,0)
+COALESCE(NULL, n) => ["12.50","-","-0.05"] NUMBER(10,2)
+COALESCE(NULL, f) => ["0.5","-","-1.5"] FLOAT
+COALESCE(NULL, s) => ["Hello, World","-",""] VARCHAR(134217728)
+COALESCE(NULL, z) => ["12.5","-","-3"] VARCHAR(134217728)
+COALESCE(NULL, bo) => ["true","-","false"] BOOLEAN
+COALESCE(NULL, d) => ["2024-02-29","-","1969-12-31"] DATE
+COALESCE(NULL, t) => ["13:45:06","-","00:00:00"] TIME(9)
+COALESCE(NULL, ntz) => ["2024-02-29 13:45:06.789","-","1969-12-31 23:59:59.999"] TIMESTAMP_NTZ(9)
+COALESCE(NULL, ltz) => ["2024-07-01 23:30:00.000 -0700","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_LTZ(9)
+COALESCE(NULL, tz) => ["2024-02-29 13:45:06.789 +0530","-","1969-12-31 00:00:00.000 -0800"] TIMESTAMP_TZ(9)
+COALESCE(NULL, bi) => ["48656C6C6F","-",""] BINARY(8)
+COALESCE(NULL, v) => ["7","-","abc"] VARIANT
+COALESCE(NULL, o) => ["{\"a\":1,\"b\":[1,2]}","-","{}"] OBJECT
+COALESCE(NULL, a) => ["[3,1,2,null]","-","[]"] ARRAY
+COALESCE('12', i) => ["12","12","12"] NUMBER(38,0)
+COALESCE('12', n) => ["12.00","12.00","12.00"] NUMBER(10,2)
+COALESCE('12', f) => ["12","12","12"] FLOAT
+COALESCE('12', s) => ["12","12","12"] VARCHAR(20)
+COALESCE('12', z) => ["12","12","12"] VARCHAR(10)
+COALESCE('12', bo) => ["12","12","12"] VARCHAR(134217728)
+COALESCE('12', d) => ["1970-01-01","1970-01-01","1970-01-01"] DATE
+COALESCE('12', t) => ["00:00:12","00:00:12","00:00:12"] TIME(9)
+COALESCE('12', ntz) => ["1970-01-01 00:00:12.000","1970-01-01 00:00:12.000","1970-01-01 00:00:12.000"] TIMESTAMP_NTZ(9)
+COALESCE('12', ltz) => ["1969-12-31 16:00:12.000 -0800","1969-12-31 16:00:12.000 -0800","1969-12-31 16:00:12.000 -0800"] TIMESTAMP_LTZ(9)
+COALESCE('12', tz) => ["1970-01-01 00:00:12.000 Z","1970-01-01 00:00:12.000 Z","1970-01-01 00:00:12.000 Z"] TIMESTAMP_TZ(9)
+COALESCE('12', bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(2)]
+COALESCE('12', v) => ["12","12","12"] VARCHAR(134217728)
+COALESCE('12', o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(2)]
+COALESCE('12', a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(2)]
+COALESCE(1.50, i) => ["1.5","1.5","1.5"] NUMBER(38,1)
+COALESCE(1.50, n) => ["1.50","1.50","1.50"] NUMBER(10,2)
+COALESCE(1.50, f) => ["1.5","1.5","1.5"] FLOAT
+COALESCE(1.50, s) => ["1.50000","1.50000","1.50000"] NUMBER(18,5)
+COALESCE(1.50, z) => ["1.50000","1.50000","1.50000"] NUMBER(18,5)
+COALESCE(1.50, bo) => ["true","true","true"] BOOLEAN
+COALESCE(1.50, d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(2,1)]
+COALESCE(1.50, t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(2,1)]
+COALESCE(1.50, ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(2,1)]
+COALESCE(1.50, ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(2,1)]
+COALESCE(1.50, tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(2,1)]
+COALESCE(1.50, bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(2,1)]
+COALESCE(1.50, v) => ["1.5","1.5","1.5"] VARIANT
+COALESCE(1.50, o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(2,1)]
+COALESCE(1.50, a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(2,1)]
+i IN (i) => ["true","-","true"] BOOLEAN
+i IN (n) => ["false","-","false"] BOOLEAN
+i IN (f) => ["false","-","false"] BOOLEAN
+i IN (s) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+i IN (z) => ["false","-","false"] BOOLEAN
+i IN (bo) => ["true","-","false"] BOOLEAN
+i IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(38,0)]
+i IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(38,0)]
+i IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(38,0)]
+i IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(38,0)]
+i IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(38,0)]
+i IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(38,0)]
+i IN (v) => ["false","-","false"] BOOLEAN
+i IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(38,0)]
+i IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(38,0)]
+n IN (i) => ["false","-","false"] BOOLEAN
+n IN (n) => ["true","-","true"] BOOLEAN
+n IN (f) => ["false","-","false"] BOOLEAN
+n IN (s) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+n IN (z) => ["true","-","false"] BOOLEAN
+n IN (bo) => ["true","-","false"] BOOLEAN
+n IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(10,2)]
+n IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(10,2)]
+n IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(10,2)]
+n IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(10,2)]
+n IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(10,2)]
+n IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(10,2)]
+n IN (v) => ["false","-","false"] BOOLEAN
+n IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(10,2)]
+n IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(10,2)]
+f IN (i) => ["false","-","false"] BOOLEAN
+f IN (n) => ["false","-","false"] BOOLEAN
+f IN (f) => ["true","-","true"] BOOLEAN
+f IN (s) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+f IN (z) => ["false","-","false"] BOOLEAN
+f IN (bo) => ["true","-","false"] BOOLEAN
+f IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [FLOAT]
+f IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [FLOAT]
+f IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [FLOAT]
+f IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [FLOAT]
+f IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [FLOAT]
+f IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [FLOAT]
+f IN (v) => ["false","-","false"] BOOLEAN
+f IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [FLOAT]
+f IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [FLOAT]
+s IN (i) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+s IN (n) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+s IN (f) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+s IN (s) => ["true","-","true"] BOOLEAN
+s IN (z) => ["false","-","false"] BOOLEAN
+s IN (bo) => ["false","-","false"] BOOLEAN
+s IN (d) => ERR 100040 22007 Date 'Hello, World' is not recognized
+s IN (t) => ERR 100108 22007 Time 'Hello, World' is not recognized
+s IN (ntz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+s IN (ltz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+s IN (tz) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+s IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(20)]
+s IN (v) => ["false","-","false"] BOOLEAN
+s IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(20)]
+s IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(20)]
+z IN (i) => ["false","-","false"] BOOLEAN
+z IN (n) => ["true","-","false"] BOOLEAN
+z IN (f) => ["false","-","false"] BOOLEAN
+z IN (s) => ["false","-","false"] BOOLEAN
+z IN (z) => ["true","-","true"] BOOLEAN
+z IN (bo) => ["false","-","false"] BOOLEAN
+z IN (d) => ERR 100040 22007 Date '12.5' is not recognized
+z IN (t) => ERR 100108 22007 Time '12.5' is not recognized
+z IN (ntz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+z IN (ltz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+z IN (tz) => ERR 100035 22007 Timestamp '12.5' is not recognized
+z IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(10)]
+z IN (v) => ["false","-","false"] BOOLEAN
+z IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(10)]
+z IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(10)]
+bo IN (i) => ["true","-","false"] BOOLEAN
+bo IN (n) => ["true","-","false"] BOOLEAN
+bo IN (f) => ["true","-","false"] BOOLEAN
+bo IN (s) => ERR 100037 22018 Boolean value 'Hello, World' is not recognized
+bo IN (z) => ERR 100037 22018 Boolean value '12.5' is not recognized
+bo IN (bo) => ["true","-","true"] BOOLEAN
+bo IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BOOLEAN]
+bo IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BOOLEAN]
+bo IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BOOLEAN]
+bo IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BOOLEAN]
+bo IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BOOLEAN]
+bo IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [BOOLEAN]
+bo IN (v) => ERR 100071 22000 Failed to cast variant value 7 to BOOLEAN
+bo IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BOOLEAN]
+bo IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BOOLEAN]
+d IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [DATE]
+d IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [DATE]
+d IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [DATE]
+d IN (s) => ERR 100040 22007 Date 'Hello, World' is not recognized
+d IN (z) => ERR 100040 22007 Date '12.5' is not recognized
+d IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [DATE]
+d IN (d) => ["true","-","true"] BOOLEAN
+d IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [DATE]
+d IN (ntz) => ["false","-","false"] BOOLEAN
+d IN (ltz) => ["false","-","true"] BOOLEAN
+d IN (tz) => ["false","-","true"] BOOLEAN
+d IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [DATE]
+d IN (v) => ERR 100071 22000 Failed to cast variant value 7 to DATE
+d IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [DATE]
+d IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [DATE]
+t IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIME(9)]
+t IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIME(9)]
+t IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIME(9)]
+t IN (s) => ERR 100108 22007 Time 'Hello, World' is not recognized
+t IN (z) => ERR 100108 22007 Time '12.5' is not recognized
+t IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIME(9)]
+t IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [TIME(9)]
+t IN (t) => ["true","-","true"] BOOLEAN
+t IN (ntz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+t IN (ltz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+t IN (tz) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+t IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIME(9)]
+t IN (v) => ERR 100071 22000 Failed to cast variant value 7 to TIME
+t IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIME(9)]
+t IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIME(9)]
+ntz IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_NTZ(9)]
+ntz IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_NTZ(9)]
+ntz IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_NTZ(9)]
+ntz IN (s) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+ntz IN (z) => ERR 100035 22007 Timestamp '12.5' is not recognized
+ntz IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_NTZ(9)]
+ntz IN (d) => ["false","-","false"] BOOLEAN
+ntz IN (t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+ntz IN (ntz) => ["true","-","true"] BOOLEAN
+ntz IN (ltz) => ["false","-","false"] BOOLEAN
+ntz IN (tz) => ["false","-","false"] BOOLEAN
+ntz IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_NTZ(9)]
+ntz IN (v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+ntz IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_NTZ(9)]
+ntz IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_NTZ(9)]
+ltz IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_LTZ(9)]
+ltz IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_LTZ(9)]
+ltz IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_LTZ(9)]
+ltz IN (s) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+ltz IN (z) => ERR 100035 22007 Timestamp '12.5' is not recognized
+ltz IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_LTZ(9)]
+ltz IN (d) => ["false","-","true"] BOOLEAN
+ltz IN (t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+ltz IN (ntz) => ["false","-","false"] BOOLEAN
+ltz IN (ltz) => ["true","-","true"] BOOLEAN
+ltz IN (tz) => ["false","-","true"] BOOLEAN
+ltz IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_LTZ(9)]
+ltz IN (v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+ltz IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_LTZ(9)]
+ltz IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_LTZ(9)]
+tz IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_TZ(9)]
+tz IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_TZ(9)]
+tz IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_TZ(9)]
+tz IN (s) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+tz IN (z) => ERR 100035 22007 Timestamp '12.5' is not recognized
+tz IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_TZ(9)]
+tz IN (d) => ["false","-","true"] BOOLEAN
+tz IN (t) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+tz IN (ntz) => ["false","-","false"] BOOLEAN
+tz IN (ltz) => ["false","-","true"] BOOLEAN
+tz IN (tz) => ["true","-","true"] BOOLEAN
+tz IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_TZ(9)]
+tz IN (v) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+tz IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_TZ(9)]
+tz IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_TZ(9)]
+bi IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [BINARY(8)]
+bi IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [BINARY(8)]
+bi IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [BINARY(8)]
+bi IN (s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [BINARY(8)]
+bi IN (z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [BINARY(8)]
+bi IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [BINARY(8)]
+bi IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BINARY(8)]
+bi IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BINARY(8)]
+bi IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BINARY(8)]
+bi IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BINARY(8)]
+bi IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BINARY(8)]
+bi IN (bi) => ["true","-","true"] BOOLEAN
+bi IN (v) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.V' of type [VARIANT] into expected type [BINARY(8)]
+bi IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BINARY(8)]
+bi IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BINARY(8)]
+v IN (i) => ["false","-","false"] BOOLEAN
+v IN (n) => ["false","-","false"] BOOLEAN
+v IN (f) => ["false","-","false"] BOOLEAN
+v IN (s) => ["false","-","false"] BOOLEAN
+v IN (z) => ["false","-","false"] BOOLEAN
+v IN (bo) => ["false","-","false"] BOOLEAN
+v IN (d) => ERR 100071 22000 Failed to cast variant value 7 to DATE
+v IN (t) => ERR 100071 22000 Failed to cast variant value 7 to TIME
+v IN (ntz) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+v IN (ltz) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+v IN (tz) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+v IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARIANT]
+v IN (v) => ["true","-","true"] BOOLEAN
+v IN (o) => ["false","-","false"] BOOLEAN
+v IN (a) => ["false","-","false"] BOOLEAN
+o IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [OBJECT]
+o IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [OBJECT]
+o IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [OBJECT]
+o IN (s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [OBJECT]
+o IN (z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [OBJECT]
+o IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [OBJECT]
+o IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [OBJECT]
+o IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [OBJECT]
+o IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [OBJECT]
+o IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [OBJECT]
+o IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [OBJECT]
+o IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [OBJECT]
+o IN (v) => ERR 100071 22000 Failed to cast variant value 7 to OBJECT
+o IN (o) => ["true","-","true"] BOOLEAN
+o IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [OBJECT]
+a IN (i) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [ARRAY]
+a IN (n) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [ARRAY]
+a IN (f) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [ARRAY]
+a IN (s) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [ARRAY]
+a IN (z) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [ARRAY]
+a IN (bo) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [ARRAY]
+a IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [ARRAY]
+a IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [ARRAY]
+a IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [ARRAY]
+a IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [ARRAY]
+a IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [ARRAY]
+a IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [ARRAY]
+a IN (v) => ["false","-","false"] BOOLEAN
+a IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [ARRAY]
+a IN (a) => ["true","-","true"] BOOLEAN
+NULL IN (i) => ["-","-","-"] BOOLEAN
+NULL IN (n) => ["-","-","-"] BOOLEAN
+NULL IN (f) => ["-","-","-"] BOOLEAN
+NULL IN (s) => ["-","-","-"] BOOLEAN
+NULL IN (z) => ["-","-","-"] BOOLEAN
+NULL IN (bo) => ["-","-","-"] BOOLEAN
+NULL IN (d) => ["-","-","-"] BOOLEAN
+NULL IN (t) => ["-","-","-"] BOOLEAN
+NULL IN (ntz) => ["-","-","-"] BOOLEAN
+NULL IN (ltz) => ["-","-","-"] BOOLEAN
+NULL IN (tz) => ["-","-","-"] BOOLEAN
+NULL IN (bi) => ["-","-","-"] BOOLEAN
+NULL IN (v) => ["-","-","-"] BOOLEAN
+NULL IN (o) => ["-","-","-"] BOOLEAN
+NULL IN (a) => ["-","-","-"] BOOLEAN
+'12' IN (i) => ["false","-","false"] BOOLEAN
+'12' IN (n) => ["false","-","false"] BOOLEAN
+'12' IN (f) => ["false","-","false"] BOOLEAN
+'12' IN (s) => ["false","-","false"] BOOLEAN
+'12' IN (z) => ["false","-","false"] BOOLEAN
+'12' IN (bo) => ["false","-","false"] BOOLEAN
+'12' IN (d) => ["false","-","false"] BOOLEAN
+'12' IN (t) => ["false","-","false"] BOOLEAN
+'12' IN (ntz) => ["false","-","false"] BOOLEAN
+'12' IN (ltz) => ["false","-","false"] BOOLEAN
+'12' IN (tz) => ["false","-","false"] BOOLEAN
+'12' IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(2)]
+'12' IN (v) => ["false","-","false"] BOOLEAN
+'12' IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(2)]
+'12' IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(2)]
+1.50 IN (i) => ["false","-","false"] BOOLEAN
+1.50 IN (n) => ["false","-","false"] BOOLEAN
+1.50 IN (f) => ["false","-","false"] BOOLEAN
+1.50 IN (s) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+1.50 IN (z) => ["false","-","false"] BOOLEAN
+1.50 IN (bo) => ["true","-","false"] BOOLEAN
+1.50 IN (d) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(2,1)]
+1.50 IN (t) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(2,1)]
+1.50 IN (ntz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(2,1)]
+1.50 IN (ltz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(2,1)]
+1.50 IN (tz) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(2,1)]
+1.50 IN (bi) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(2,1)]
+1.50 IN (v) => ["false","-","false"] BOOLEAN
+1.50 IN (o) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(2,1)]
+1.50 IN (a) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(2,1)]
+ARRAY_CONSTRUCT(i, i) => ["[3,3]","[undefined,undefined]","[-2,-2]"] ARRAY
+ARRAY_CONSTRUCT(i, n) => ["[3,12.5]","[undefined,undefined]","[-2,-0.05]"] ARRAY
+ARRAY_CONSTRUCT(i, f) => ["[3,5.000000000000000e-01]","[undefined,undefined]","[-2,-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(i, s) => ["[3,\"Hello, World\"]","[undefined,undefined]","[-2,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(i, z) => ["[3,\"12.5\"]","[undefined,undefined]","[-2,\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(i, bo) => ["[3,true]","[undefined,undefined]","[-2,false]"] ARRAY
+ARRAY_CONSTRUCT(i, d) => ["[3,\"2024-02-29\"]","[undefined,undefined]","[-2,\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(i, t) => ["[3,\"13:45:06\"]","[undefined,undefined]","[-2,\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(i, ntz) => ["[3,\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[-2,\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(i, ltz) => ["[3,\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[-2,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(i, tz) => ["[3,\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[-2,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(i, bi) => ["[3,\"48656C6C6F\"]","[undefined,undefined]","[-2,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(i, v) => ["[3,7]","[undefined,undefined]","[-2,\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(i, o) => ["[3,{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[-2,{}]"] ARRAY
+ARRAY_CONSTRUCT(i, a) => ["[3,[3,1,2,null]]","[undefined,undefined]","[-2,[]]"] ARRAY
+ARRAY_CONSTRUCT(n, i) => ["[12.5,3]","[undefined,undefined]","[-0.05,-2]"] ARRAY
+ARRAY_CONSTRUCT(n, n) => ["[12.5,12.5]","[undefined,undefined]","[-0.05,-0.05]"] ARRAY
+ARRAY_CONSTRUCT(n, f) => ["[12.5,5.000000000000000e-01]","[undefined,undefined]","[-0.05,-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(n, s) => ["[12.5,\"Hello, World\"]","[undefined,undefined]","[-0.05,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(n, z) => ["[12.5,\"12.5\"]","[undefined,undefined]","[-0.05,\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(n, bo) => ["[12.5,true]","[undefined,undefined]","[-0.05,false]"] ARRAY
+ARRAY_CONSTRUCT(n, d) => ["[12.5,\"2024-02-29\"]","[undefined,undefined]","[-0.05,\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(n, t) => ["[12.5,\"13:45:06\"]","[undefined,undefined]","[-0.05,\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(n, ntz) => ["[12.5,\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[-0.05,\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(n, ltz) => ["[12.5,\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[-0.05,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(n, tz) => ["[12.5,\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[-0.05,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(n, bi) => ["[12.5,\"48656C6C6F\"]","[undefined,undefined]","[-0.05,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(n, v) => ["[12.5,7]","[undefined,undefined]","[-0.05,\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(n, o) => ["[12.5,{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[-0.05,{}]"] ARRAY
+ARRAY_CONSTRUCT(n, a) => ["[12.5,[3,1,2,null]]","[undefined,undefined]","[-0.05,[]]"] ARRAY
+ARRAY_CONSTRUCT(f, i) => ["[5.000000000000000e-01,3]","[undefined,undefined]","[-1.500000000000000e+00,-2]"] ARRAY
+ARRAY_CONSTRUCT(f, n) => ["[5.000000000000000e-01,12.5]","[undefined,undefined]","[-1.500000000000000e+00,-0.05]"] ARRAY
+ARRAY_CONSTRUCT(f, f) => ["[5.000000000000000e-01,5.000000000000000e-01]","[undefined,undefined]","[-1.500000000000000e+00,-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(f, s) => ["[5.000000000000000e-01,\"Hello, World\"]","[undefined,undefined]","[-1.500000000000000e+00,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(f, z) => ["[5.000000000000000e-01,\"12.5\"]","[undefined,undefined]","[-1.500000000000000e+00,\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(f, bo) => ["[5.000000000000000e-01,true]","[undefined,undefined]","[-1.500000000000000e+00,false]"] ARRAY
+ARRAY_CONSTRUCT(f, d) => ["[5.000000000000000e-01,\"2024-02-29\"]","[undefined,undefined]","[-1.500000000000000e+00,\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(f, t) => ["[5.000000000000000e-01,\"13:45:06\"]","[undefined,undefined]","[-1.500000000000000e+00,\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(f, ntz) => ["[5.000000000000000e-01,\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[-1.500000000000000e+00,\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(f, ltz) => ["[5.000000000000000e-01,\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[-1.500000000000000e+00,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(f, tz) => ["[5.000000000000000e-01,\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[-1.500000000000000e+00,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(f, bi) => ["[5.000000000000000e-01,\"48656C6C6F\"]","[undefined,undefined]","[-1.500000000000000e+00,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(f, v) => ["[5.000000000000000e-01,7]","[undefined,undefined]","[-1.500000000000000e+00,\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(f, o) => ["[5.000000000000000e-01,{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[-1.500000000000000e+00,{}]"] ARRAY
+ARRAY_CONSTRUCT(f, a) => ["[5.000000000000000e-01,[3,1,2,null]]","[undefined,undefined]","[-1.500000000000000e+00,[]]"] ARRAY
+ARRAY_CONSTRUCT(s, i) => ["[\"Hello, World\",3]","[undefined,undefined]","[\"\",-2]"] ARRAY
+ARRAY_CONSTRUCT(s, n) => ["[\"Hello, World\",12.5]","[undefined,undefined]","[\"\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(s, f) => ["[\"Hello, World\",5.000000000000000e-01]","[undefined,undefined]","[\"\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(s, s) => ["[\"Hello, World\",\"Hello, World\"]","[undefined,undefined]","[\"\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(s, z) => ["[\"Hello, World\",\"12.5\"]","[undefined,undefined]","[\"\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(s, bo) => ["[\"Hello, World\",true]","[undefined,undefined]","[\"\",false]"] ARRAY
+ARRAY_CONSTRUCT(s, d) => ["[\"Hello, World\",\"2024-02-29\"]","[undefined,undefined]","[\"\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(s, t) => ["[\"Hello, World\",\"13:45:06\"]","[undefined,undefined]","[\"\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(s, ntz) => ["[\"Hello, World\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(s, ltz) => ["[\"Hello, World\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(s, tz) => ["[\"Hello, World\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(s, bi) => ["[\"Hello, World\",\"48656C6C6F\"]","[undefined,undefined]","[\"\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(s, v) => ["[\"Hello, World\",7]","[undefined,undefined]","[\"\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(s, o) => ["[\"Hello, World\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"\",{}]"] ARRAY
+ARRAY_CONSTRUCT(s, a) => ["[\"Hello, World\",[3,1,2,null]]","[undefined,undefined]","[\"\",[]]"] ARRAY
+ARRAY_CONSTRUCT(z, i) => ["[\"12.5\",3]","[undefined,undefined]","[\"-3\",-2]"] ARRAY
+ARRAY_CONSTRUCT(z, n) => ["[\"12.5\",12.5]","[undefined,undefined]","[\"-3\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(z, f) => ["[\"12.5\",5.000000000000000e-01]","[undefined,undefined]","[\"-3\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(z, s) => ["[\"12.5\",\"Hello, World\"]","[undefined,undefined]","[\"-3\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(z, z) => ["[\"12.5\",\"12.5\"]","[undefined,undefined]","[\"-3\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(z, bo) => ["[\"12.5\",true]","[undefined,undefined]","[\"-3\",false]"] ARRAY
+ARRAY_CONSTRUCT(z, d) => ["[\"12.5\",\"2024-02-29\"]","[undefined,undefined]","[\"-3\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(z, t) => ["[\"12.5\",\"13:45:06\"]","[undefined,undefined]","[\"-3\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(z, ntz) => ["[\"12.5\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"-3\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(z, ltz) => ["[\"12.5\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"-3\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(z, tz) => ["[\"12.5\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"-3\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(z, bi) => ["[\"12.5\",\"48656C6C6F\"]","[undefined,undefined]","[\"-3\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(z, v) => ["[\"12.5\",7]","[undefined,undefined]","[\"-3\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(z, o) => ["[\"12.5\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"-3\",{}]"] ARRAY
+ARRAY_CONSTRUCT(z, a) => ["[\"12.5\",[3,1,2,null]]","[undefined,undefined]","[\"-3\",[]]"] ARRAY
+ARRAY_CONSTRUCT(bo, i) => ["[true,3]","[undefined,undefined]","[false,-2]"] ARRAY
+ARRAY_CONSTRUCT(bo, n) => ["[true,12.5]","[undefined,undefined]","[false,-0.05]"] ARRAY
+ARRAY_CONSTRUCT(bo, f) => ["[true,5.000000000000000e-01]","[undefined,undefined]","[false,-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(bo, s) => ["[true,\"Hello, World\"]","[undefined,undefined]","[false,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, z) => ["[true,\"12.5\"]","[undefined,undefined]","[false,\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, bo) => ["[true,true]","[undefined,undefined]","[false,false]"] ARRAY
+ARRAY_CONSTRUCT(bo, d) => ["[true,\"2024-02-29\"]","[undefined,undefined]","[false,\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, t) => ["[true,\"13:45:06\"]","[undefined,undefined]","[false,\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, ntz) => ["[true,\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[false,\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, ltz) => ["[true,\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[false,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, tz) => ["[true,\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[false,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, bi) => ["[true,\"48656C6C6F\"]","[undefined,undefined]","[false,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, v) => ["[true,7]","[undefined,undefined]","[false,\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(bo, o) => ["[true,{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[false,{}]"] ARRAY
+ARRAY_CONSTRUCT(bo, a) => ["[true,[3,1,2,null]]","[undefined,undefined]","[false,[]]"] ARRAY
+ARRAY_CONSTRUCT(d, i) => ["[\"2024-02-29\",3]","[undefined,undefined]","[\"1969-12-31\",-2]"] ARRAY
+ARRAY_CONSTRUCT(d, n) => ["[\"2024-02-29\",12.5]","[undefined,undefined]","[\"1969-12-31\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(d, f) => ["[\"2024-02-29\",5.000000000000000e-01]","[undefined,undefined]","[\"1969-12-31\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(d, s) => ["[\"2024-02-29\",\"Hello, World\"]","[undefined,undefined]","[\"1969-12-31\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(d, z) => ["[\"2024-02-29\",\"12.5\"]","[undefined,undefined]","[\"1969-12-31\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(d, bo) => ["[\"2024-02-29\",true]","[undefined,undefined]","[\"1969-12-31\",false]"] ARRAY
+ARRAY_CONSTRUCT(d, d) => ["[\"2024-02-29\",\"2024-02-29\"]","[undefined,undefined]","[\"1969-12-31\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(d, t) => ["[\"2024-02-29\",\"13:45:06\"]","[undefined,undefined]","[\"1969-12-31\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(d, ntz) => ["[\"2024-02-29\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"1969-12-31\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(d, ltz) => ["[\"2024-02-29\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"1969-12-31\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(d, tz) => ["[\"2024-02-29\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"1969-12-31\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(d, bi) => ["[\"2024-02-29\",\"48656C6C6F\"]","[undefined,undefined]","[\"1969-12-31\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(d, v) => ["[\"2024-02-29\",7]","[undefined,undefined]","[\"1969-12-31\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(d, o) => ["[\"2024-02-29\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"1969-12-31\",{}]"] ARRAY
+ARRAY_CONSTRUCT(d, a) => ["[\"2024-02-29\",[3,1,2,null]]","[undefined,undefined]","[\"1969-12-31\",[]]"] ARRAY
+ARRAY_CONSTRUCT(t, i) => ["[\"13:45:06\",3]","[undefined,undefined]","[\"00:00:00\",-2]"] ARRAY
+ARRAY_CONSTRUCT(t, n) => ["[\"13:45:06\",12.5]","[undefined,undefined]","[\"00:00:00\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(t, f) => ["[\"13:45:06\",5.000000000000000e-01]","[undefined,undefined]","[\"00:00:00\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(t, s) => ["[\"13:45:06\",\"Hello, World\"]","[undefined,undefined]","[\"00:00:00\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(t, z) => ["[\"13:45:06\",\"12.5\"]","[undefined,undefined]","[\"00:00:00\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(t, bo) => ["[\"13:45:06\",true]","[undefined,undefined]","[\"00:00:00\",false]"] ARRAY
+ARRAY_CONSTRUCT(t, d) => ["[\"13:45:06\",\"2024-02-29\"]","[undefined,undefined]","[\"00:00:00\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(t, t) => ["[\"13:45:06\",\"13:45:06\"]","[undefined,undefined]","[\"00:00:00\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(t, ntz) => ["[\"13:45:06\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"00:00:00\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(t, ltz) => ["[\"13:45:06\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"00:00:00\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(t, tz) => ["[\"13:45:06\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"00:00:00\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(t, bi) => ["[\"13:45:06\",\"48656C6C6F\"]","[undefined,undefined]","[\"00:00:00\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(t, v) => ["[\"13:45:06\",7]","[undefined,undefined]","[\"00:00:00\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(t, o) => ["[\"13:45:06\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"00:00:00\",{}]"] ARRAY
+ARRAY_CONSTRUCT(t, a) => ["[\"13:45:06\",[3,1,2,null]]","[undefined,undefined]","[\"00:00:00\",[]]"] ARRAY
+ARRAY_CONSTRUCT(ntz, i) => ["[\"2024-02-29 13:45:06.789\",3]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",-2]"] ARRAY
+ARRAY_CONSTRUCT(ntz, n) => ["[\"2024-02-29 13:45:06.789\",12.5]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(ntz, f) => ["[\"2024-02-29 13:45:06.789\",5.000000000000000e-01]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(ntz, s) => ["[\"2024-02-29 13:45:06.789\",\"Hello, World\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, z) => ["[\"2024-02-29 13:45:06.789\",\"12.5\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, bo) => ["[\"2024-02-29 13:45:06.789\",true]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",false]"] ARRAY
+ARRAY_CONSTRUCT(ntz, d) => ["[\"2024-02-29 13:45:06.789\",\"2024-02-29\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, t) => ["[\"2024-02-29 13:45:06.789\",\"13:45:06\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, ntz) => ["[\"2024-02-29 13:45:06.789\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, ltz) => ["[\"2024-02-29 13:45:06.789\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, tz) => ["[\"2024-02-29 13:45:06.789\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, bi) => ["[\"2024-02-29 13:45:06.789\",\"48656C6C6F\"]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, v) => ["[\"2024-02-29 13:45:06.789\",7]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(ntz, o) => ["[\"2024-02-29 13:45:06.789\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",{}]"] ARRAY
+ARRAY_CONSTRUCT(ntz, a) => ["[\"2024-02-29 13:45:06.789\",[3,1,2,null]]","[undefined,undefined]","[\"1969-12-31 23:59:59.999\",[]]"] ARRAY
+ARRAY_CONSTRUCT(ltz, i) => ["[\"2024-07-01 23:30:00.000 -0700\",3]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",-2]"] ARRAY
+ARRAY_CONSTRUCT(ltz, n) => ["[\"2024-07-01 23:30:00.000 -0700\",12.5]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(ltz, f) => ["[\"2024-07-01 23:30:00.000 -0700\",5.000000000000000e-01]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(ltz, s) => ["[\"2024-07-01 23:30:00.000 -0700\",\"Hello, World\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, z) => ["[\"2024-07-01 23:30:00.000 -0700\",\"12.5\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, bo) => ["[\"2024-07-01 23:30:00.000 -0700\",true]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",false]"] ARRAY
+ARRAY_CONSTRUCT(ltz, d) => ["[\"2024-07-01 23:30:00.000 -0700\",\"2024-02-29\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, t) => ["[\"2024-07-01 23:30:00.000 -0700\",\"13:45:06\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, ntz) => ["[\"2024-07-01 23:30:00.000 -0700\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, ltz) => ["[\"2024-07-01 23:30:00.000 -0700\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, tz) => ["[\"2024-07-01 23:30:00.000 -0700\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, bi) => ["[\"2024-07-01 23:30:00.000 -0700\",\"48656C6C6F\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, v) => ["[\"2024-07-01 23:30:00.000 -0700\",7]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(ltz, o) => ["[\"2024-07-01 23:30:00.000 -0700\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",{}]"] ARRAY
+ARRAY_CONSTRUCT(ltz, a) => ["[\"2024-07-01 23:30:00.000 -0700\",[3,1,2,null]]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",[]]"] ARRAY
+ARRAY_CONSTRUCT(tz, i) => ["[\"2024-02-29 13:45:06.789 +0530\",3]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",-2]"] ARRAY
+ARRAY_CONSTRUCT(tz, n) => ["[\"2024-02-29 13:45:06.789 +0530\",12.5]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(tz, f) => ["[\"2024-02-29 13:45:06.789 +0530\",5.000000000000000e-01]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(tz, s) => ["[\"2024-02-29 13:45:06.789 +0530\",\"Hello, World\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, z) => ["[\"2024-02-29 13:45:06.789 +0530\",\"12.5\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, bo) => ["[\"2024-02-29 13:45:06.789 +0530\",true]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",false]"] ARRAY
+ARRAY_CONSTRUCT(tz, d) => ["[\"2024-02-29 13:45:06.789 +0530\",\"2024-02-29\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, t) => ["[\"2024-02-29 13:45:06.789 +0530\",\"13:45:06\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, ntz) => ["[\"2024-02-29 13:45:06.789 +0530\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, ltz) => ["[\"2024-02-29 13:45:06.789 +0530\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, tz) => ["[\"2024-02-29 13:45:06.789 +0530\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, bi) => ["[\"2024-02-29 13:45:06.789 +0530\",\"48656C6C6F\"]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, v) => ["[\"2024-02-29 13:45:06.789 +0530\",7]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(tz, o) => ["[\"2024-02-29 13:45:06.789 +0530\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",{}]"] ARRAY
+ARRAY_CONSTRUCT(tz, a) => ["[\"2024-02-29 13:45:06.789 +0530\",[3,1,2,null]]","[undefined,undefined]","[\"1969-12-31 00:00:00.000 -0800\",[]]"] ARRAY
+ARRAY_CONSTRUCT(bi, i) => ["[\"48656C6C6F\",3]","[undefined,undefined]","[\"\",-2]"] ARRAY
+ARRAY_CONSTRUCT(bi, n) => ["[\"48656C6C6F\",12.5]","[undefined,undefined]","[\"\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(bi, f) => ["[\"48656C6C6F\",5.000000000000000e-01]","[undefined,undefined]","[\"\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(bi, s) => ["[\"48656C6C6F\",\"Hello, World\"]","[undefined,undefined]","[\"\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, z) => ["[\"48656C6C6F\",\"12.5\"]","[undefined,undefined]","[\"\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, bo) => ["[\"48656C6C6F\",true]","[undefined,undefined]","[\"\",false]"] ARRAY
+ARRAY_CONSTRUCT(bi, d) => ["[\"48656C6C6F\",\"2024-02-29\"]","[undefined,undefined]","[\"\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, t) => ["[\"48656C6C6F\",\"13:45:06\"]","[undefined,undefined]","[\"\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, ntz) => ["[\"48656C6C6F\",\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, ltz) => ["[\"48656C6C6F\",\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, tz) => ["[\"48656C6C6F\",\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, bi) => ["[\"48656C6C6F\",\"48656C6C6F\"]","[undefined,undefined]","[\"\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, v) => ["[\"48656C6C6F\",7]","[undefined,undefined]","[\"\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(bi, o) => ["[\"48656C6C6F\",{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"\",{}]"] ARRAY
+ARRAY_CONSTRUCT(bi, a) => ["[\"48656C6C6F\",[3,1,2,null]]","[undefined,undefined]","[\"\",[]]"] ARRAY
+ARRAY_CONSTRUCT(v, i) => ["[7,3]","[undefined,undefined]","[\"abc\",-2]"] ARRAY
+ARRAY_CONSTRUCT(v, n) => ["[7,12.5]","[undefined,undefined]","[\"abc\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT(v, f) => ["[7,5.000000000000000e-01]","[undefined,undefined]","[\"abc\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(v, s) => ["[7,\"Hello, World\"]","[undefined,undefined]","[\"abc\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(v, z) => ["[7,\"12.5\"]","[undefined,undefined]","[\"abc\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(v, bo) => ["[7,true]","[undefined,undefined]","[\"abc\",false]"] ARRAY
+ARRAY_CONSTRUCT(v, d) => ["[7,\"2024-02-29\"]","[undefined,undefined]","[\"abc\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(v, t) => ["[7,\"13:45:06\"]","[undefined,undefined]","[\"abc\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(v, ntz) => ["[7,\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[\"abc\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(v, ltz) => ["[7,\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[\"abc\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(v, tz) => ["[7,\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[\"abc\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(v, bi) => ["[7,\"48656C6C6F\"]","[undefined,undefined]","[\"abc\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT(v, v) => ["[7,7]","[undefined,undefined]","[\"abc\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(v, o) => ["[7,{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[\"abc\",{}]"] ARRAY
+ARRAY_CONSTRUCT(v, a) => ["[7,[3,1,2,null]]","[undefined,undefined]","[\"abc\",[]]"] ARRAY
+ARRAY_CONSTRUCT(o, i) => ["[{\"a\":1,\"b\":[1,2]},3]","[undefined,undefined]","[{},-2]"] ARRAY
+ARRAY_CONSTRUCT(o, n) => ["[{\"a\":1,\"b\":[1,2]},12.5]","[undefined,undefined]","[{},-0.05]"] ARRAY
+ARRAY_CONSTRUCT(o, f) => ["[{\"a\":1,\"b\":[1,2]},5.000000000000000e-01]","[undefined,undefined]","[{},-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(o, s) => ["[{\"a\":1,\"b\":[1,2]},\"Hello, World\"]","[undefined,undefined]","[{},\"\"]"] ARRAY
+ARRAY_CONSTRUCT(o, z) => ["[{\"a\":1,\"b\":[1,2]},\"12.5\"]","[undefined,undefined]","[{},\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(o, bo) => ["[{\"a\":1,\"b\":[1,2]},true]","[undefined,undefined]","[{},false]"] ARRAY
+ARRAY_CONSTRUCT(o, d) => ["[{\"a\":1,\"b\":[1,2]},\"2024-02-29\"]","[undefined,undefined]","[{},\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(o, t) => ["[{\"a\":1,\"b\":[1,2]},\"13:45:06\"]","[undefined,undefined]","[{},\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(o, ntz) => ["[{\"a\":1,\"b\":[1,2]},\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[{},\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(o, ltz) => ["[{\"a\":1,\"b\":[1,2]},\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[{},\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(o, tz) => ["[{\"a\":1,\"b\":[1,2]},\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[{},\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(o, bi) => ["[{\"a\":1,\"b\":[1,2]},\"48656C6C6F\"]","[undefined,undefined]","[{},\"\"]"] ARRAY
+ARRAY_CONSTRUCT(o, v) => ["[{\"a\":1,\"b\":[1,2]},7]","[undefined,undefined]","[{},\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(o, o) => ["[{\"a\":1,\"b\":[1,2]},{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[{},{}]"] ARRAY
+ARRAY_CONSTRUCT(o, a) => ["[{\"a\":1,\"b\":[1,2]},[3,1,2,null]]","[undefined,undefined]","[{},[]]"] ARRAY
+ARRAY_CONSTRUCT(a, i) => ["[[3,1,2,null],3]","[undefined,undefined]","[[],-2]"] ARRAY
+ARRAY_CONSTRUCT(a, n) => ["[[3,1,2,null],12.5]","[undefined,undefined]","[[],-0.05]"] ARRAY
+ARRAY_CONSTRUCT(a, f) => ["[[3,1,2,null],5.000000000000000e-01]","[undefined,undefined]","[[],-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(a, s) => ["[[3,1,2,null],\"Hello, World\"]","[undefined,undefined]","[[],\"\"]"] ARRAY
+ARRAY_CONSTRUCT(a, z) => ["[[3,1,2,null],\"12.5\"]","[undefined,undefined]","[[],\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(a, bo) => ["[[3,1,2,null],true]","[undefined,undefined]","[[],false]"] ARRAY
+ARRAY_CONSTRUCT(a, d) => ["[[3,1,2,null],\"2024-02-29\"]","[undefined,undefined]","[[],\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(a, t) => ["[[3,1,2,null],\"13:45:06\"]","[undefined,undefined]","[[],\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(a, ntz) => ["[[3,1,2,null],\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[[],\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(a, ltz) => ["[[3,1,2,null],\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[[],\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(a, tz) => ["[[3,1,2,null],\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[[],\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(a, bi) => ["[[3,1,2,null],\"48656C6C6F\"]","[undefined,undefined]","[[],\"\"]"] ARRAY
+ARRAY_CONSTRUCT(a, v) => ["[[3,1,2,null],7]","[undefined,undefined]","[[],\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(a, o) => ["[[3,1,2,null],{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[[],{}]"] ARRAY
+ARRAY_CONSTRUCT(a, a) => ["[[3,1,2,null],[3,1,2,null]]","[undefined,undefined]","[[],[]]"] ARRAY
+ARRAY_CONSTRUCT(NULL, i) => ["[undefined,3]","[undefined,undefined]","[undefined,-2]"] ARRAY
+ARRAY_CONSTRUCT(NULL, n) => ["[undefined,12.5]","[undefined,undefined]","[undefined,-0.05]"] ARRAY
+ARRAY_CONSTRUCT(NULL, f) => ["[undefined,5.000000000000000e-01]","[undefined,undefined]","[undefined,-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(NULL, s) => ["[undefined,\"Hello, World\"]","[undefined,undefined]","[undefined,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, z) => ["[undefined,\"12.5\"]","[undefined,undefined]","[undefined,\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, bo) => ["[undefined,true]","[undefined,undefined]","[undefined,false]"] ARRAY
+ARRAY_CONSTRUCT(NULL, d) => ["[undefined,\"2024-02-29\"]","[undefined,undefined]","[undefined,\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, t) => ["[undefined,\"13:45:06\"]","[undefined,undefined]","[undefined,\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, ntz) => ["[undefined,\"2024-02-29 13:45:06.789\"]","[undefined,undefined]","[undefined,\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, ltz) => ["[undefined,\"2024-07-01 23:30:00.000 -0700\"]","[undefined,undefined]","[undefined,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, tz) => ["[undefined,\"2024-02-29 13:45:06.789 +0530\"]","[undefined,undefined]","[undefined,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, bi) => ["[undefined,\"48656C6C6F\"]","[undefined,undefined]","[undefined,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, v) => ["[undefined,7]","[undefined,undefined]","[undefined,\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(NULL, o) => ["[undefined,{\"a\":1,\"b\":[1,2]}]","[undefined,undefined]","[undefined,{}]"] ARRAY
+ARRAY_CONSTRUCT(NULL, a) => ["[undefined,[3,1,2,null]]","[undefined,undefined]","[undefined,[]]"] ARRAY
+ARRAY_CONSTRUCT('12', i) => ["[\"12\",3]","[\"12\",undefined]","[\"12\",-2]"] ARRAY
+ARRAY_CONSTRUCT('12', n) => ["[\"12\",12.5]","[\"12\",undefined]","[\"12\",-0.05]"] ARRAY
+ARRAY_CONSTRUCT('12', f) => ["[\"12\",5.000000000000000e-01]","[\"12\",undefined]","[\"12\",-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT('12', s) => ["[\"12\",\"Hello, World\"]","[\"12\",undefined]","[\"12\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT('12', z) => ["[\"12\",\"12.5\"]","[\"12\",undefined]","[\"12\",\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT('12', bo) => ["[\"12\",true]","[\"12\",undefined]","[\"12\",false]"] ARRAY
+ARRAY_CONSTRUCT('12', d) => ["[\"12\",\"2024-02-29\"]","[\"12\",undefined]","[\"12\",\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT('12', t) => ["[\"12\",\"13:45:06\"]","[\"12\",undefined]","[\"12\",\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT('12', ntz) => ["[\"12\",\"2024-02-29 13:45:06.789\"]","[\"12\",undefined]","[\"12\",\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT('12', ltz) => ["[\"12\",\"2024-07-01 23:30:00.000 -0700\"]","[\"12\",undefined]","[\"12\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT('12', tz) => ["[\"12\",\"2024-02-29 13:45:06.789 +0530\"]","[\"12\",undefined]","[\"12\",\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT('12', bi) => ["[\"12\",\"48656C6C6F\"]","[\"12\",undefined]","[\"12\",\"\"]"] ARRAY
+ARRAY_CONSTRUCT('12', v) => ["[\"12\",7]","[\"12\",undefined]","[\"12\",\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT('12', o) => ["[\"12\",{\"a\":1,\"b\":[1,2]}]","[\"12\",undefined]","[\"12\",{}]"] ARRAY
+ARRAY_CONSTRUCT('12', a) => ["[\"12\",[3,1,2,null]]","[\"12\",undefined]","[\"12\",[]]"] ARRAY
+ARRAY_CONSTRUCT(1.50, i) => ["[1.5,3]","[1.5,undefined]","[1.5,-2]"] ARRAY
+ARRAY_CONSTRUCT(1.50, n) => ["[1.5,12.5]","[1.5,undefined]","[1.5,-0.05]"] ARRAY
+ARRAY_CONSTRUCT(1.50, f) => ["[1.5,5.000000000000000e-01]","[1.5,undefined]","[1.5,-1.500000000000000e+00]"] ARRAY
+ARRAY_CONSTRUCT(1.50, s) => ["[1.5,\"Hello, World\"]","[1.5,undefined]","[1.5,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, z) => ["[1.5,\"12.5\"]","[1.5,undefined]","[1.5,\"-3\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, bo) => ["[1.5,true]","[1.5,undefined]","[1.5,false]"] ARRAY
+ARRAY_CONSTRUCT(1.50, d) => ["[1.5,\"2024-02-29\"]","[1.5,undefined]","[1.5,\"1969-12-31\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, t) => ["[1.5,\"13:45:06\"]","[1.5,undefined]","[1.5,\"00:00:00\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, ntz) => ["[1.5,\"2024-02-29 13:45:06.789\"]","[1.5,undefined]","[1.5,\"1969-12-31 23:59:59.999\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, ltz) => ["[1.5,\"2024-07-01 23:30:00.000 -0700\"]","[1.5,undefined]","[1.5,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, tz) => ["[1.5,\"2024-02-29 13:45:06.789 +0530\"]","[1.5,undefined]","[1.5,\"1969-12-31 00:00:00.000 -0800\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, bi) => ["[1.5,\"48656C6C6F\"]","[1.5,undefined]","[1.5,\"\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, v) => ["[1.5,7]","[1.5,undefined]","[1.5,\"abc\"]"] ARRAY
+ARRAY_CONSTRUCT(1.50, o) => ["[1.5,{\"a\":1,\"b\":[1,2]}]","[1.5,undefined]","[1.5,{}]"] ARRAY
+ARRAY_CONSTRUCT(1.50, a) => ["[1.5,[3,1,2,null]]","[1.5,undefined]","[1.5,[]]"] ARRAY
+DECODE(i, i, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(i, n, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(i, f, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(i, s, 1, 0) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+DECODE(i, z, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(i, bo, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(i, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(38,0)]
+DECODE(i, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(38,0)]
+DECODE(i, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(38,0)]
+DECODE(i, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(38,0)]
+DECODE(i, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(38,0)]
+DECODE(i, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(38,0)]
+DECODE(i, v, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(i, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(38,0)]
+DECODE(i, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(38,0)]
+DECODE(n, i, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(n, n, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(n, f, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(n, s, 1, 0) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+DECODE(n, z, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(n, bo, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(n, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(10,2)]
+DECODE(n, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(10,2)]
+DECODE(n, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(10,2)]
+DECODE(n, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(10,2)]
+DECODE(n, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(10,2)]
+DECODE(n, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(10,2)]
+DECODE(n, v, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(n, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(10,2)]
+DECODE(n, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(10,2)]
+DECODE(f, i, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(f, n, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(f, f, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(f, s, 1, 0) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+DECODE(f, z, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(f, bo, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(f, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [FLOAT]
+DECODE(f, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [FLOAT]
+DECODE(f, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [FLOAT]
+DECODE(f, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [FLOAT]
+DECODE(f, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [FLOAT]
+DECODE(f, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [FLOAT]
+DECODE(f, v, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(f, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [FLOAT]
+DECODE(f, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [FLOAT]
+DECODE(s, i, 1, 0) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+DECODE(s, n, 1, 0) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+DECODE(s, f, 1, 0) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+DECODE(s, s, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(s, z, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(s, bo, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(s, d, 1, 0) => ERR 100040 22007 Date 'Hello, World' is not recognized
+DECODE(s, t, 1, 0) => ERR 100108 22007 Time 'Hello, World' is not recognized
+DECODE(s, ntz, 1, 0) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+DECODE(s, ltz, 1, 0) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+DECODE(s, tz, 1, 0) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+DECODE(s, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(20)]
+DECODE(s, v, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(s, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(20)]
+DECODE(s, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(20)]
+DECODE(z, i, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(z, n, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(z, f, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(z, s, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(z, z, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(z, bo, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(z, d, 1, 0) => ERR 100040 22007 Date '12.5' is not recognized
+DECODE(z, t, 1, 0) => ERR 100108 22007 Time '12.5' is not recognized
+DECODE(z, ntz, 1, 0) => ERR 100035 22007 Timestamp '12.5' is not recognized
+DECODE(z, ltz, 1, 0) => ERR 100035 22007 Timestamp '12.5' is not recognized
+DECODE(z, tz, 1, 0) => ERR 100035 22007 Timestamp '12.5' is not recognized
+DECODE(z, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(10)]
+DECODE(z, v, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(z, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(10)]
+DECODE(z, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(10)]
+DECODE(bo, i, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(bo, n, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(bo, f, 1, 0) => ["1","1","0"] NUMBER(1,0)
+DECODE(bo, s, 1, 0) => ERR 100037 22018 Boolean value 'Hello, World' is not recognized
+DECODE(bo, z, 1, 0) => ERR 100037 22018 Boolean value '12.5' is not recognized
+DECODE(bo, bo, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(bo, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BOOLEAN]
+DECODE(bo, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BOOLEAN]
+DECODE(bo, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BOOLEAN]
+DECODE(bo, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BOOLEAN]
+DECODE(bo, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BOOLEAN]
+DECODE(bo, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [BOOLEAN]
+DECODE(bo, v, 1, 0) => ERR 100071 22000 Failed to cast variant value 7 to BOOLEAN
+DECODE(bo, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BOOLEAN]
+DECODE(bo, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BOOLEAN]
+DECODE(d, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [DATE]
+DECODE(d, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [DATE]
+DECODE(d, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [DATE]
+DECODE(d, s, 1, 0) => ERR 100040 22007 Date 'Hello, World' is not recognized
+DECODE(d, z, 1, 0) => ERR 100040 22007 Date '12.5' is not recognized
+DECODE(d, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [DATE]
+DECODE(d, d, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(d, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [DATE]
+DECODE(d, ntz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(d, ltz, 1, 0) => ["0","1","1"] NUMBER(1,0)
+DECODE(d, tz, 1, 0) => ["0","1","1"] NUMBER(1,0)
+DECODE(d, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [DATE]
+DECODE(d, v, 1, 0) => ERR 100071 22000 Failed to cast variant value 7 to DATE
+DECODE(d, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [DATE]
+DECODE(d, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [DATE]
+DECODE(t, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIME(9)]
+DECODE(t, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIME(9)]
+DECODE(t, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIME(9)]
+DECODE(t, s, 1, 0) => ERR 100108 22007 Time 'Hello, World' is not recognized
+DECODE(t, z, 1, 0) => ERR 100108 22007 Time '12.5' is not recognized
+DECODE(t, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIME(9)]
+DECODE(t, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [TIME(9)]
+DECODE(t, t, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(t, ntz, 1, 0) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+DECODE(t, ltz, 1, 0) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+DECODE(t, tz, 1, 0) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+DECODE(t, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIME(9)]
+DECODE(t, v, 1, 0) => ERR 100071 22000 Failed to cast variant value 7 to TIME
+DECODE(t, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIME(9)]
+DECODE(t, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIME(9)]
+DECODE(ntz, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_NTZ(9)]
+DECODE(ntz, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_NTZ(9)]
+DECODE(ntz, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_NTZ(9)]
+DECODE(ntz, s, 1, 0) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+DECODE(ntz, z, 1, 0) => ERR 100035 22007 Timestamp '12.5' is not recognized
+DECODE(ntz, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_NTZ(9)]
+DECODE(ntz, d, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(ntz, t, 1, 0) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]
+DECODE(ntz, ntz, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(ntz, ltz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(ntz, tz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(ntz, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_NTZ(9)]
+DECODE(ntz, v, 1, 0) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+DECODE(ntz, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_NTZ(9)]
+DECODE(ntz, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_NTZ(9)]
+DECODE(ltz, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_LTZ(9)]
+DECODE(ltz, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_LTZ(9)]
+DECODE(ltz, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_LTZ(9)]
+DECODE(ltz, s, 1, 0) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+DECODE(ltz, z, 1, 0) => ERR 100035 22007 Timestamp '12.5' is not recognized
+DECODE(ltz, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_LTZ(9)]
+DECODE(ltz, d, 1, 0) => ["0","1","1"] NUMBER(1,0)
+DECODE(ltz, t, 1, 0) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]
+DECODE(ltz, ntz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(ltz, ltz, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(ltz, tz, 1, 0) => ["0","1","1"] NUMBER(1,0)
+DECODE(ltz, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_LTZ(9)]
+DECODE(ltz, v, 1, 0) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+DECODE(ltz, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_LTZ(9)]
+DECODE(ltz, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_LTZ(9)]
+DECODE(tz, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [TIMESTAMP_TZ(9)]
+DECODE(tz, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [TIMESTAMP_TZ(9)]
+DECODE(tz, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [TIMESTAMP_TZ(9)]
+DECODE(tz, s, 1, 0) => ERR 100035 22007 Timestamp 'Hello, World' is not recognized
+DECODE(tz, z, 1, 0) => ERR 100035 22007 Timestamp '12.5' is not recognized
+DECODE(tz, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [TIMESTAMP_TZ(9)]
+DECODE(tz, d, 1, 0) => ["0","1","1"] NUMBER(1,0)
+DECODE(tz, t, 1, 0) => ERR 1010 42846 SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_TZ(9)]
+DECODE(tz, ntz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(tz, ltz, 1, 0) => ["0","1","1"] NUMBER(1,0)
+DECODE(tz, tz, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(tz, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [TIMESTAMP_TZ(9)]
+DECODE(tz, v, 1, 0) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+DECODE(tz, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [TIMESTAMP_TZ(9)]
+DECODE(tz, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [TIMESTAMP_TZ(9)]
+DECODE(bi, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [BINARY(8)]
+DECODE(bi, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [BINARY(8)]
+DECODE(bi, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [BINARY(8)]
+DECODE(bi, s, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [BINARY(8)]
+DECODE(bi, z, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [BINARY(8)]
+DECODE(bi, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [BINARY(8)]
+DECODE(bi, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [BINARY(8)]
+DECODE(bi, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [BINARY(8)]
+DECODE(bi, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [BINARY(8)]
+DECODE(bi, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [BINARY(8)]
+DECODE(bi, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [BINARY(8)]
+DECODE(bi, bi, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(bi, v, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.V' of type [VARIANT] into expected type [BINARY(8)]
+DECODE(bi, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [BINARY(8)]
+DECODE(bi, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [BINARY(8)]
+DECODE(v, i, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(v, n, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(v, f, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(v, s, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(v, z, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(v, bo, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(v, d, 1, 0) => ERR 100071 22000 Failed to cast variant value 7 to DATE
+DECODE(v, t, 1, 0) => ERR 100071 22000 Failed to cast variant value 7 to TIME
+DECODE(v, ntz, 1, 0) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_NTZ
+DECODE(v, ltz, 1, 0) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_LTZ
+DECODE(v, tz, 1, 0) => ERR 100071 22000 Failed to cast variant value "abc" to TIMESTAMP_TZ
+DECODE(v, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARIANT]
+DECODE(v, v, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(v, o, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(v, a, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(o, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [OBJECT]
+DECODE(o, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [OBJECT]
+DECODE(o, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [OBJECT]
+DECODE(o, s, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [OBJECT]
+DECODE(o, z, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [OBJECT]
+DECODE(o, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [OBJECT]
+DECODE(o, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [OBJECT]
+DECODE(o, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [OBJECT]
+DECODE(o, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [OBJECT]
+DECODE(o, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [OBJECT]
+DECODE(o, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [OBJECT]
+DECODE(o, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [OBJECT]
+DECODE(o, v, 1, 0) => ERR 100071 22000 Failed to cast variant value 7 to OBJECT
+DECODE(o, o, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(o, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [OBJECT]
+DECODE(a, i, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.I' of type [NUMBER(38,0)] into expected type [ARRAY]
+DECODE(a, n, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.N' of type [NUMBER(10,2)] into expected type [ARRAY]
+DECODE(a, f, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.F' of type [FLOAT] into expected type [ARRAY]
+DECODE(a, s, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.S' of type [VARCHAR(20)] into expected type [ARRAY]
+DECODE(a, z, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.Z' of type [VARCHAR(10)] into expected type [ARRAY]
+DECODE(a, bo, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BO' of type [BOOLEAN] into expected type [ARRAY]
+DECODE(a, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [ARRAY]
+DECODE(a, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [ARRAY]
+DECODE(a, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [ARRAY]
+DECODE(a, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [ARRAY]
+DECODE(a, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [ARRAY]
+DECODE(a, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [ARRAY]
+DECODE(a, v, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(a, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [ARRAY]
+DECODE(a, a, 1, 0) => ["1","1","1"] NUMBER(1,0)
+DECODE(NULL, i, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, n, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, f, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, s, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, z, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, bo, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, d, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, t, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, ntz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, ltz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, tz, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, bi, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, v, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, o, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE(NULL, a, 1, 0) => ["0","1","0"] NUMBER(1,0)
+DECODE('12', i, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', n, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', f, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', s, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', z, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', bo, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', d, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', t, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', ntz, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', ltz, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', tz, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [VARCHAR(2)]
+DECODE('12', v, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE('12', o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [VARCHAR(2)]
+DECODE('12', a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [VARCHAR(2)]
+DECODE(1.50, i, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE(1.50, n, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE(1.50, f, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE(1.50, s, 1, 0) => ERR 100038 22018 Numeric value 'Hello, World' is not recognized
+DECODE(1.50, z, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE(1.50, bo, 1, 0) => ["1","0","0"] NUMBER(1,0)
+DECODE(1.50, d, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.D' of type [DATE] into expected type [NUMBER(2,1)]
+DECODE(1.50, t, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.T' of type [TIME(9)] into expected type [NUMBER(2,1)]
+DECODE(1.50, ntz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.NTZ' of type [TIMESTAMP_NTZ(9)] into expected type [NUMBER(2,1)]
+DECODE(1.50, ltz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.LTZ' of type [TIMESTAMP_LTZ(9)] into expected type [NUMBER(2,1)]
+DECODE(1.50, tz, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.TZ' of type [TIMESTAMP_TZ(9)] into expected type [NUMBER(2,1)]
+DECODE(1.50, bi, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.BI' of type [BINARY(8)] into expected type [NUMBER(2,1)]
+DECODE(1.50, v, 1, 0) => ["0","0","0"] NUMBER(1,0)
+DECODE(1.50, o, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.O' of type [OBJECT] into expected type [NUMBER(2,1)]
+DECODE(1.50, a, 1, 0) => ERR 1038 22023 SQL compilation error:\nCan not convert parameter 'B.A' of type [ARRAY] into expected type [NUMBER(2,1)]
