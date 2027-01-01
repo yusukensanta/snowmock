@@ -102,6 +102,8 @@ fn a_table_takes_and_refuses_the_words_as_snowflake_does() {
         "alter table t set comment = 'a' comment = 'b', change_tracking = true;",
         "alter table if exists t set enable_schema_evolution = TRUE data_retention_time_in_days = 1 data_retention_time_in_days = 0",
         "alter table t set error_logging = false stage_file_format = (type = csv)",
+        "alter table t set data_retention_time_in_days = null",
+        "alter table t set enable_data_compaction = true",
         "alter table if exists nosuch set comment = x",
     ] {
         run(sql);
