@@ -76,8 +76,8 @@ const SUBQUERY: &str = "\u{1d}SUBQUERY";
 /// isn't supported.
 pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
     // The parser drops a `CONNECT_BY_ROOT` in front of a `*`.
-    if root_of_star(sql) {
-        return Err(syntax("CONNECT BY has no CONNECT_BY_ROOT of *"));
+    if let Some(error) = root_of_star(sql) {
+        return Err(error);
     }
     // The rewrite moves and repeats parts of the statement, so each `?` gets its
     // number while they are in the order of the text.
@@ -93,10 +93,10 @@ pub(crate) fn rewrite(statement: &mut Statement, sql: &str) -> SfResult<()> {
     rewrite.error.map_or(Ok(()), Err)
 }
 
-/// Whether `CONNECT_BY_ROOT` stands in front of a `*` that is all the columns,
-/// which Snowflake refuses (recorded 2026-12-31). In `connect_by_root * 2` the
-/// `*` multiplies.
-fn root_of_star(sql: &str) -> bool {
+/// What Snowflake fails a `CONNECT_BY_ROOT` in front of a `*` with, where that
+/// `*` is all the columns (recorded 2026-12-31 and 2027-01-01). In
+/// `connect_by_root * 2` the `*` multiplies.
+fn root_of_star(sql: &str) -> Option<SfError> {
     const WORD: &str = "CONNECT_BY_ROOT";
     // Few statements have the word, and only they are read into tokens.
     let written = sql.as_bytes().windows(WORD.len());
@@ -104,31 +104,73 @@ fn root_of_star(sql: &str) -> bool {
         .into_iter()
         .any(|w| w.eq_ignore_ascii_case(WORD.as_bytes()))
     {
-        return false;
+        return None;
     }
-    let Ok(mut tokens) = Tokenizer::new(sql).tokenize() else {
-        return false;
-    };
+    let mut tokens = Tokenizer::new(sql).tokenize().ok()?;
     tokens.retain(|token| !matches!(token, Token::Whitespace(_)));
-    tokens.iter().enumerate().any(|(at, token)| {
-        let root = matches!(token, Token::Word(w)
-            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(WORD));
-        // Behind the names of a qualified `*`.
-        let mut star = at + 1;
-        while matches!(tokens.get(star), Some(Token::Word(_)))
-            && tokens.get(star + 1) == Some(&Token::Period)
-        {
-            star += 2;
-        }
-        root && tokens.get(star) == Some(&Token::Mul)
-            && match tokens.get(star + 1) {
-                None | Some(Token::Comma | Token::RParen | Token::SemiColon) => true,
-                Some(Token::Word(w)) => {
-                    w.quote_style.is_none() && w.value.eq_ignore_ascii_case("FROM")
-                }
-                _ => false,
+    let is = |token: Option<&Token>, word: &str| {
+        matches!(token, Some(Token::Word(w))
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    };
+    let of_star = || syntax("CONNECT BY has no CONNECT_BY_ROOT of *");
+    (0..tokens.len())
+        .filter(|at| is(tokens.get(*at), WORD))
+        .find_map(|at| {
+            // `(*)` makes it a call, of a function that there isn't.
+            if tokens.get(at + 1..at + 4) == Some(&[Token::LParen, Token::Mul, Token::RParen]) {
+                return Some(SfError::new(
+                    "002139",
+                    "02000",
+                    format!("SQL compilation error:\nUnknown function {WORD}."),
+                ));
             }
-    })
+            // Behind the names of a qualified `*`.
+            let mut star = at + 1;
+            while matches!(tokens.get(star), Some(Token::Word(_)))
+                && tokens.get(star + 1) == Some(&Token::Period)
+            {
+                star += 2;
+            }
+            if tokens.get(star) != Some(&Token::Mul) {
+                return None;
+            }
+            let next = tokens.get(star + 1);
+            let ends = matches!(
+                next,
+                None | Some(Token::Comma | Token::RParen | Token::SemiColon)
+            ) || is(next, "FROM");
+            // Options are a wildcard's only where an item of a SELECT list
+            // starts: elsewhere the `*` multiplies a column `CONNECT_BY_ROOT`.
+            let item = at.checked_sub(1).is_some_and(|before| {
+                let before = tokens.get(before);
+                before == Some(&Token::Comma)
+                    || ["SELECT", "DISTINCT", "ALL"]
+                        .iter()
+                        .any(|word| is(before, word))
+            });
+            // What an option lists: a name or a bracket.
+            let listed = match tokens.get(star + 2) {
+                Some(Token::LParen) => true,
+                after @ Some(Token::Word(_)) => !is(after, "FROM") && !is(after, "AS"),
+                _ => false,
+            };
+            let excludes = item && is(next, "EXCLUDE") && listed;
+            let options = excludes
+                || item && (is(next, "REPLACE") || is(next, "RENAME")) && listed
+                || item
+                    && is(next, "ILIKE")
+                    && matches!(tokens.get(star + 2), Some(Token::SingleQuotedString(_)));
+            // Without a table's name the `*` before `EXCLUDE` multiplies a
+            // column `CONNECT_BY_ROOT` by a column `EXCLUDE`.
+            if excludes && star == at + 1 {
+                return Some(SfError::new(
+                    "000904",
+                    "42000",
+                    format!("SQL compilation error:\ninvalid identifier '{WORD}'"),
+                ));
+            }
+            (ends || options).then(of_star)
+        })
 }
 
 /// Without `CONNECT BY`, an item that is `CONNECT_BY_ROOT` of a column is that
