@@ -1,13 +1,12 @@
 //! Snowflake's answers to some 20,000 generated statements, run again here. The
 //! files and their form are described in `tests/recorded_bulk/README.md`.
 //!
-//! `known.txt` says how many lines of a file snowmock answers differently. More
-//! than that is an error.
+//! `known.txt` says how many lines of a file snowmock answers differently. Another
+//! number is an error, also a smaller one, or the next mistake would hide in it.
 
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use snowmock_core::{Timestamp, Value, VirtualClock};
@@ -23,7 +22,7 @@ const THREADS: usize = 4;
 #[derive(Debug, PartialEq)]
 enum Answer {
     /// The values by row, and the type.
-    Values(Vec<String>, String),
+    Values(Vec<Option<String>>, String),
     Error(String, String),
     Ok,
 }
@@ -60,11 +59,27 @@ impl Answer {
             (Self::Error(..), _) => "answered",
             (_, Self::Error(..)) => "refused",
             (Self::Values(a, t), Self::Values(b, _))
-                if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b, t)) =>
+                if a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(a, b)| same_value(a.as_ref(), b.as_ref(), t)) =>
+            {
+                "type"
+            }
+            (Self::Values(_, t), Self::Values(_, u))
+                if t.split('(').next() != u.split('(').next() =>
             {
                 "type"
             }
             _ => "value",
+        }
+    }
+
+    /// For a call whose value is up to chance: the type only.
+    fn without_values(self) -> Self {
+        match self {
+            Self::Values(_, ty) => Self::Values(Vec::new(), ty),
+            other => other,
         }
     }
 
@@ -73,12 +88,16 @@ impl Answer {
         let Self::Values(values, ty) = self else {
             return self;
         };
-        let sort = |text: String| match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
-            Ok(mut items) => {
-                items.sort_by_key(ToString::to_string);
-                serde_json::to_string(&items).unwrap()
-            }
-            Err(_) => text,
+        let sort = |text: Option<String>| {
+            Some(
+                match serde_json::from_str::<Vec<serde_json::Value>>(text.as_ref()?) {
+                    Ok(mut items) => {
+                        items.sort_by_key(ToString::to_string);
+                        serde_json::to_string(&items).unwrap()
+                    }
+                    Err(_) => text?,
+                },
+            )
         };
         Self::Values(values.into_iter().map(sort).collect(), ty)
     }
@@ -86,7 +105,11 @@ impl Answer {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Values(a, t), Self::Values(b, u)) => {
-                t == u && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b, t))
+                t == u
+                    && a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(a, b)| same_value(a.as_ref(), b.as_ref(), t))
             }
             _ => self == other,
         }
@@ -94,12 +117,17 @@ impl Answer {
 }
 
 /// Two floats are the same when they differ in the last digits only.
-fn same_value(a: &str, b: &str, ty: &str) -> bool {
+fn same_value(a: Option<&String>, b: Option<&String>, ty: &str) -> bool {
     if a == b {
         return true;
     }
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
     match (ty, a.parse::<f64>(), b.parse::<f64>()) {
-        ("FLOAT", Ok(a), Ok(b)) => (a - b).abs() <= 1e-14 * a.abs().max(b.abs()),
+        ("FLOAT", Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => {
+            (a - b).abs() <= 1e-14 * a.abs().max(b.abs())
+        }
         _ => false,
     }
 }
@@ -126,30 +154,30 @@ fn answer(svc: &Service, token: &str, file: &str, call: &str) -> Answer {
     let run = |sql: &str| {
         svc.execute(token, sql).map_err(|e| {
             let code = e.error.code.trim_start_matches('0').to_string();
-            Answer::Error(code, e.error.sqlstate.to_string())
+            Answer::Error(code, e.error.sqlstate.clone())
         })
     };
     if file == "ddl" {
         return run(call).map_or_else(|e| e, |_| Answer::Ok);
     }
-    let order = if file == "aggregates" {
-        ""
-    } else {
-        " order by id"
-    };
     let values = || {
-        let ty = type_of(
-            run(&format!("select {call} r from b"))?.columns[0]
-                .ty
-                .clone(),
-        );
-        let out = run(&format!("select ({call})::varchar r from b{order}"))?;
-        let text = |row: &Vec<Value>| match &row[0] {
-            Value::Null => "-".into(),
-            Value::Text(text) => text.to_string(),
-            other => format!("{other:?}"),
+        let ty = type_of(run(&format!("select {call} r from b"))?.columns[0].ty);
+        // The whole value: a cast to text cuts a second's fraction and a VARIANT's type.
+        let text = match ty.split('(').next().unwrap() {
+            "TIME" => "to_char(r, 'HH24:MI:SS.FF9')",
+            "TIMESTAMP_NTZ" => "to_char(r, 'YYYY-MM-DD HH24:MI:SS.FF9')",
+            "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => "to_char(r, 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')",
+            "VARIANT" => "typeof(r) || ' ' || to_json(r)",
+            _ => "r::varchar",
         };
-        Ok(Answer::Values(out.rows.iter().map(text).collect(), ty))
+        let id = if file == "aggregates" { "1" } else { "id" };
+        let sql = format!("select {text} from (select {id} id, {call} r from b) order by id");
+        let values = run(&sql)?.rows.into_iter().map(|row| match &row[0] {
+            Value::Null => None,
+            Value::Text(text) => Some(text.clone()),
+            other => Some(format!("{other:?}")),
+        });
+        Ok(Answer::Values(values.collect(), ty))
     };
     values().unwrap_or_else(|e| e)
 }
@@ -171,6 +199,13 @@ fn differences(file: &str, lines: &[&str]) -> Vec<(&'static str, String)> {
         let mut recorded = Answer::recorded(recorded);
         if call.contains("DISTINCT ") || call.starts_with("ARRAY_UNIQUE_AGG") {
             (got, recorded) = (got.sorted(), recorded.sorted());
+        }
+        // Any row's value is right.
+        if ["ANY_VALUE(", "MODE(", "LISTAGG(DISTINCT"]
+            .iter()
+            .any(|f| call.starts_with(f))
+        {
+            (got, recorded) = (got.without_values(), recorded.without_values());
         }
         if !got.same(&recorded) {
             let kind = recorded.kind(&got);
@@ -208,21 +243,13 @@ fn replay(file: &str, text: &str) {
         .lines()
         .find_map(|l| l.strip_prefix(file)?.trim().parse::<usize>().ok())
         .unwrap();
-    let mut message = String::new();
-    if wrong.len() != known {
-        write!(
-            message,
-            "{file}: {} of {} lines differ, and known.txt says {known}. Run with SNOWMOCK_RECORDED=print \
-             on both versions to see which; write the number there if it fell.",
-            wrong.len(),
-            lines.len()
-        )
-        .unwrap();
-    }
-    assert!(wrong.len() <= known, "{message}");
-    if !message.is_empty() {
-        eprintln!("{message}");
-    }
+    assert!(
+        wrong.len() == known,
+        "{file}: {} of {} lines differ, and known.txt says {known}. Run with SNOWMOCK_RECORDED=print before \
+         and after the change to see which. Write the number there when no new one is among them.",
+        wrong.len(),
+        lines.len()
+    );
 }
 
 macro_rules! files {
