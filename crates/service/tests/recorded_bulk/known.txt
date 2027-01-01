@@ -6,6 +6,6 @@ ddl 894
 formats 144
 mixed 241
 more 193
-operators 702
+operators 686
 unary 602
 windows 41
