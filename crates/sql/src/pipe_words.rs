@@ -70,6 +70,13 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     refuse_words_behind(&c, |copy| {
         matches!(crate::stage::compile(copy), Some(Ok(_)))
     })?;
+    if unloads(&c) {
+        return Err(SfError::new(
+            "002076",
+            "42601",
+            "SQL compilation error:\nInvalid query block: TOK_UNLOAD.",
+        ));
+    }
     // Of several, Snowflake names the first by the alphabet.
     let first = unknown.iter().min_by_key(|key| key.to_ascii_uppercase());
     if let Some(key) = first {
@@ -82,6 +89,12 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
             format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
         ))
     })
+}
+
+/// Whether the `COPY` that is next writes to a stage or to a URL.
+fn unloads(c: &Cursor<'_>) -> bool {
+    let target = c.written_between(c.pos + 2, c.pos + 3);
+    c.word_at(1).as_deref() == Some("INTO") && target.starts_with(['@', '\''])
 }
 
 /// The value that is next, where the property `key` doesn't take it. Snowflake fails
