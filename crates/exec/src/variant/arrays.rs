@@ -28,6 +28,8 @@ use snowmock_core::{SfError, SfResult, SfType};
 
 use super::compare::key;
 use super::flatten::wrong_type;
+use crate::as_text::to_text;
+
 use super::functions::{convertible, is_binary, json_type, values_of_scale};
 use super::json::{self, Duplicates, Json, Number};
 use super::typed::Typed;
@@ -1033,8 +1035,18 @@ impl ScalarUDFImpl for Function {
             .args
             .iter()
             .zip(&args.arg_fields)
-            .map(|(a, field)| {
-                let column = values_of_scale(&a.to_array(rows)?, scale_of(field));
+            .enumerate()
+            .map(|(place, (a, field))| {
+                let mut column = a.to_array(rows)?;
+                // JSON writes `12.5` for a `12.50`, and a text has each digit
+                // of the scale (recorded 2027-01-01, #1716).
+                let is_key =
+                    place > 0 && matches!(self.spec().name, "object_delete" | "object_pick");
+                let is_text = is_key || matches!(self.takes(place), Text);
+                if is_text && column.data_type().is_decimal() {
+                    column = to_text(&column)?;
+                }
+                let column = values_of_scale(&column, scale_of(field));
                 Ok(column.map_err(sf)?.into_iter())
             })
             .collect::<Result<Vec<_>>>()?;
