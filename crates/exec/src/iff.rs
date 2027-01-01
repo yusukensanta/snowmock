@@ -199,8 +199,8 @@ impl ExprPlanner for Planner {
             Typing::Number((p, s)) => {
                 let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
                 (
-                    bitwise::common_cast(a, ty.clone()),
-                    bitwise::common_cast(b, ty),
+                    bitwise::common_cast(a, ty.clone(), schema)?,
+                    bitwise::common_cast(b, ty, schema)?,
                 )
             }
             _ => {

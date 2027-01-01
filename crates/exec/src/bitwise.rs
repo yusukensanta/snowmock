@@ -16,15 +16,15 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Decimal128Array};
 use arrow::compute::cast;
 use arrow::compute::kernels::cast_utils::parse_decimal;
-use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
+use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, Metadata};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Distinct, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, TryCast, Values, Volatility,
+    Cast, ColumnarValue, Distinct, Expr, ExprSchemable as _, LogicalPlan, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast, Values, Volatility,
 };
 use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::SfError;
@@ -197,15 +197,39 @@ fn wide(args: &[Expr], input: Option<&LogicalPlan>) -> u8 {
     })
 }
 
-/// On the field of a cast that a conditional adds to bring its number results to one
-/// type, which is not one that the statement wrote.
-const COMMON: &str = "snowmock.common";
+/// The name of the field of a cast that a conditional adds to bring its number results
+/// to one type, which is not one that the statement wrote. Only [`int_casts`] reads it,
+/// and takes it away.
+const COMMON: &str = "snowmock_common";
 
 /// `value`, a result of a conditional, as `ty`, the type that they share.
-pub(crate) fn common_cast(value: Expr, ty: DataType) -> Expr {
-    let metadata = std::collections::HashMap::from([(COMMON.to_string(), String::new())]);
-    let field = Field::new("", ty, true).with_metadata(metadata);
+pub(crate) fn common_cast(value: Expr, ty: DataType, schema: &DFSchema) -> Result<Expr> {
+    let (_, source) = value.to_field(schema)?;
+    Ok(marked_cast(value, ty, source.metadata().clone()))
+}
+
+/// The cast of [`common_cast`]. The engine takes the metadata of the result from a named
+/// field, so it has that of the value, as the result of a plain cast does.
+fn marked_cast(value: Expr, ty: DataType, metadata: Metadata) -> Expr {
+    let field = Field::new(COMMON, ty, true).with_metadata(metadata);
     Expr::Cast(Cast::new_from_field(Box::new(value), Arc::new(field)))
+}
+
+/// `plan` with plain casts in place of those of [`common_cast`].
+fn unmarked(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|node| {
+        map_named(node, |expr| {
+            expr.transform_up(|expr| {
+                Ok(match expr {
+                    Expr::Cast(c) if c.field.name() == COMMON => {
+                        Transformed::yes(Expr::Cast(Cast::new(c.expr, c.field.data_type().clone())))
+                    }
+                    other => Transformed::no(other),
+                })
+            })
+        })
+    })
+    .map(|t| t.data)
 }
 
 /// Gives the results of the conditional `expr` 38 digits where one of them has them now:
@@ -231,8 +255,10 @@ fn widen_common(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
         _ => return Ok(false),
     };
     let narrow = |e: &Expr| match e {
-        Expr::Cast(c) if c.field.metadata().contains_key(COMMON) => match c.field.data_type() {
-            DataType::Decimal128(p, s) if *p < arith::MAX_PRECISION => Some((c.expr.clone(), *s)),
+        Expr::Cast(c) if c.field.name() == COMMON => match c.field.data_type() {
+            DataType::Decimal128(p, s) if *p < arith::MAX_PRECISION => {
+                Some((c.expr.clone(), *s, c.field.metadata().clone()))
+            }
             _ => None,
         },
         _ => None,
@@ -240,7 +266,7 @@ fn widen_common(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     let mut full = false;
     for result in &results {
         let value = match result {
-            Expr::Cast(c) if c.field.metadata().contains_key(COMMON) => c.expr.as_ref(),
+            Expr::Cast(c) if c.field.name() == COMMON => c.expr.as_ref(),
             other => other,
         };
         let ty = value.type_of(schema)?;
@@ -248,9 +274,9 @@ fn widen_common(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
     }
     let mut changed = false;
     for result in &mut results {
-        if full && let Some((value, scale)) = narrow(result) {
+        if full && let Some((value, scale, metadata)) = narrow(result) {
             let ty = DataType::Decimal128(arith::MAX_PRECISION, scale);
-            **result = common_cast(*value, ty);
+            **result = marked_cast(*value, ty, metadata);
             changed = true;
         }
     }
@@ -269,7 +295,7 @@ pub(crate) fn int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
         Ok(TreeNodeRecursion::Continue)
     })?;
     if recursive {
-        return Ok(plan);
+        return unmarked(plan);
     }
     let mut widened = false;
     let marked = plan.transform_up_with_subqueries(|node| {
@@ -300,7 +326,7 @@ pub(crate) fn int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
         }
         Ok(node)
     })?;
-    Ok(marked.data)
+    unmarked(marked.data)
 }
 
 /// `values` with the types of its first row in the columns of numbers, which the

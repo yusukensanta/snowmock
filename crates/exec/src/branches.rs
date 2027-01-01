@@ -150,16 +150,16 @@ fn float_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<DataType>> 
 }
 
 /// `case` with its number branches cast to `ty`.
-fn cast_branches(case: Case, ty: &DataType) -> Case {
-    let to = |e: Box<Expr>| Box::new(bitwise::common_cast(*e, ty.clone()));
-    Case::new(
+fn cast_branches(case: Case, ty: &DataType, schema: &DFSchema) -> Result<Case> {
+    let to = |e: Box<Expr>| bitwise::common_cast(*e, ty.clone(), schema).map(Box::new);
+    Ok(Case::new(
         case.expr,
         case.when_then_expr
             .into_iter()
-            .map(|(w, t)| (w, to(t)))
-            .collect(),
-        case.else_expr.map(to),
-    )
+            .map(|(w, t)| Ok((w, to(t)?)))
+            .collect::<Result<_>>()?,
+        case.else_expr.map(to).transpose()?,
+    ))
 }
 
 impl Planner {
@@ -221,7 +221,7 @@ impl Planner {
             None => float_type(&branches, schema)?,
         };
         let case = match (ty, case) {
-            (Some(ty), Expr::Case(c)) => Expr::Case(cast_branches(c, &ty)),
+            (Some(ty), Expr::Case(c)) => Expr::Case(cast_branches(c, &ty, schema)?),
             // The scale is known, so each branch can have the type of the result.
             (None, Expr::Case(mut case)) => {
                 let thens = case.when_then_expr.iter_mut();
@@ -300,7 +300,7 @@ impl Planner {
                 // `NULLIF` compares, and returns, the type of `IFF` (recorded 2026-12-31, #1550).
                 let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
                 for a in &mut expr.args {
-                    *a = bitwise::common_cast(a.clone(), ty.clone());
+                    *a = bitwise::common_cast(a.clone(), ty.clone(), schema)?;
                 }
             }
         }
@@ -432,7 +432,7 @@ impl ExprPlanner for Planner {
         };
         if let Some(ty) = ty {
             for a in &mut args[skip..] {
-                *a = bitwise::common_cast(a.clone(), ty.clone());
+                *a = bitwise::common_cast(a.clone(), ty.clone(), schema)?;
             }
         }
         ltz::to_one_type(

@@ -194,7 +194,7 @@ fn zero_if_null(value: Expr, schema: &DFSchema) -> Result<Expr> {
             let precision = precision.max(scale + 2).min(MAX_PRECISION);
             let scale = i8::try_from(scale).unwrap_or(0);
             let ty = DataType::Decimal128(precision, scale);
-            bitwise::common_cast(value, ty)
+            bitwise::common_cast(value, ty, schema)?
         }
         None => as_float(value),
     };

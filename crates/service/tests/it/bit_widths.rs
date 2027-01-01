@@ -206,3 +206,39 @@ fn a_conditional_of_a_widened_bit_function() {
         assert_eq!(of(expr), Value::text(format!("NUMBER({want})")), "{expr}");
     }
 }
+
+/// What marks a conditional's casts for the widening stays out of the plan's types.
+#[test]
+fn a_conditional_without_a_bit_function_is_as_any_column() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    };
+    run("create database d");
+    run("create table t (a int, b number(5,0))");
+    run("insert into t values (7, 3), (null, 4), (1, null)");
+    run("create view u as select coalesce(b, 0) x from t union all select b from t");
+    for sql in [
+        "select x from (select coalesce(b, 0) x from t union select b from t) order by 1",
+        "select distinct x from (select iff(true, b, 0) x from t union all select b from t)",
+        "select sum(x) from (select b x from t union all select nvl(b, 0) from t)",
+        "select x, count(*) from (select zeroifnull(b) x from t union all select 1) group by x",
+        "select max(x) from (select nvl2(a, b, 0) x from t union all select 1)",
+        "select sum(x) from u",
+        "with recursive r(n) as (select coalesce(1, 0) union all \
+         select coalesce(n + 1, 0) from r where n < 4) select sum(n) from r",
+        "with recursive r(n) as (select 1::number(38,0) union all \
+         select iff(true, n + 1, 0) from r where n < 4) select * from r order by 1",
+    ] {
+        run(sql);
+    }
+}
