@@ -1837,6 +1837,28 @@ fn ceil_floor(expr: &mut Expr) {
             *expr = call("position", args);
             return;
         }
+        // Nor for `SUBSTR`. In quotes, or the engine's parser makes this form of it again.
+        Expr::Substring {
+            expr: text,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let taken = |e: &mut Box<Expr>| {
+                std::mem::replace(e.as_mut(), Expr::Value(sqlparser::ast::Value::Null.into()))
+            };
+            let mut args = vec![taken(text)];
+            args.extend(substring_from.as_mut().map(taken));
+            args.extend(substring_for.as_mut().map(taken));
+            let mut substr = call("substr", args);
+            if let Expr::Function(f) = &mut substr
+                && let [ObjectNamePart::Identifier(name)] = f.name.0.as_mut_slice()
+            {
+                name.quote_style = Some('"');
+            }
+            *expr = substr;
+            return;
+        }
         _ => return,
     };
     let scale = match field {

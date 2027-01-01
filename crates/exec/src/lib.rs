@@ -21,6 +21,7 @@ mod alias_columns;
 mod all_of_one;
 mod apart;
 mod args;
+mod argument_types;
 mod arith;
 mod arith_chains;
 mod as_text;
@@ -1263,6 +1264,7 @@ fn context(
     planners.insert(0, Arc::new(tz_compare::Planner::new(&time.time_zone)));
     planners.insert(0, Arc::new(stamp_guard::Planner));
     let config = configured(&mut planners, arguments);
+    planners.insert(0, Arc::new(argument_types::Planner));
     let builder = SessionStateBuilder::new()
         .with_config(config)
         .with_expr_planners(planners)
