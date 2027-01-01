@@ -47,6 +47,8 @@ NOT_REC = re.compile(r"\brec(?:_|\d)\w*", re.IGNORECASE)
 IS_REC = re.compile(r"REC_[A-Z][A-Z0-9_]*")
 OWNER = re.compile(r"\bOWNER_ROLE\b")
 USER = re.compile(r"\bTHE_USER\b")
+# What the warehouse of a run may use in a month, should nobody stop it.
+CREDITS = 2
 ROLES = ("REC_ROLE_A", "REC_ROLE_B")
 SYSTEM = {
     "ACCOUNTADMIN", "ORGADMIN", "GLOBALORGADMIN", "PUBLIC", "SECURITYADMIN", "SYSADMIN", "USERADMIN",
@@ -213,8 +215,8 @@ class Play:
             self.start(name)
         return self.sessions[name]
 
-    def runner(self, session: str, sql: str, why: str, must: bool = False) -> None:
-        """A statement of the runner itself. Recorded only when it fails."""
+    def runner(self, session: str, sql: str, why: str, must: bool = False) -> bool:
+        """A statement of the runner itself, and whether it succeeded. Recorded only when it fails."""
         outcome = run_statement(self.session(session).conn, self.sql(sql))
         if "error" in outcome:
             self.counts["runner_errors"] += 1
@@ -222,6 +224,7 @@ class Play:
             say(f"  runner statement failed ({why}): {sql}: {self.names.clean(outcome['error']['message'])}")
             if must:
                 raise RuntimeError(f"cannot continue: {why} failed")
+        return "error" not in outcome
 
     def start(self, name: str) -> None:
         self.runner(name, "ALTER SESSION SET TIMEZONE = 'UTC'", "fixed session time zone")
@@ -323,7 +326,7 @@ MADE = re.compile(
 
 def drops_of(text: str, prefix: str) -> dict[str, str]:
     """DROP statements, by what they drop, for all that the statements in `text` can make outside the run's database."""
-    made = {("WAREHOUSE", "REC_WH"), ("DATABASE", "REC_DB"), *(("ROLE", role) for role in ROLES if role in text)}
+    made = {("WAREHOUSE", "REC_WH"), ("DATABASE", "REC_DB"), ("RESOURCE MONITOR", "REC_RM"), *(("ROLE", role) for role in ROLES if role in text)}
     for m in MADE.finditer(text):
         made.add((re.sub(r"\s+", " ", m[1] or m[3]), m[2] or m[4]))
     order = list(KINDS)
@@ -452,6 +455,13 @@ def main() -> int:
                     play.session(name)
                 make: Callable[[str], None] = lambda sql: play.runner("a", sql, "what the cases need", must=True)
                 make("CREATE WAREHOUSE REC_WH WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE")
+                # A task or an alert would keep the warehouse up for ever if this process were killed.
+                limit = f"CREATE RESOURCE MONITOR REC_RM WITH CREDIT_QUOTA = {CREDITS} TRIGGERS ON 100 PERCENT DO SUSPEND_IMMEDIATE"
+                if not (
+                    play.runner("a", limit, "a limit on the credits")
+                    and play.runner("a", "ALTER WAREHOUSE REC_WH SET RESOURCE_MONITOR = REC_RM", "a limit on the credits")
+                ):
+                    say("The warehouse has no limit on its credits. The run goes on: watch that it ends.")
                 make("CREATE DATABASE REC_DB")
                 for role in ROLES:
                     if role in text:

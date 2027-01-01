@@ -234,7 +234,10 @@ uv run scripts/record/milestones.py m4 --connection trial    # writes recordings
 **If the process is killed or the computer goes off**, nothing is dropped, and a
 task of `m6` that runs every ten seconds keeps the warehouse up at about one credit
 an hour. The run prints the `DROP` statements with its real names before it makes
-anything: keep them, and run them at once.
+anything: keep them, and run them at once. A resource monitor of the run
+(`REC_RM`) suspends `REC_WH` at 2 credits a month; only `ACCOUNTADMIN` can make
+one, and a run without it says so and goes on. `SHOW WAREHOUSES` names it in the
+row of `REC_WH`, which an account without a monitor doesn't.
 
 The times are estimates from the same statements run one by one, not from a run
 of the script. The higher numbers for `m6` are for a run in which no task, alert or
