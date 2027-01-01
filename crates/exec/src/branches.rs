@@ -34,6 +34,7 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::{Fixed, Operand, operand};
+use crate::bitwise;
 use crate::boolean_numbers;
 use crate::date_compare;
 use crate::format_funcs;
@@ -150,7 +151,7 @@ fn float_type(branches: &[Expr], schema: &DFSchema) -> Result<Option<DataType>> 
 
 /// `case` with its number branches cast to `ty`.
 fn cast_branches(case: Case, ty: &DataType) -> Case {
-    let to = |e: Box<Expr>| Box::new(cast(*e, ty.clone()));
+    let to = |e: Box<Expr>| Box::new(bitwise::common_cast(*e, ty.clone()));
     Case::new(
         case.expr,
         case.when_then_expr
@@ -299,7 +300,7 @@ impl Planner {
                 // `NULLIF` compares, and returns, the type of `IFF` (recorded 2026-12-31, #1550).
                 let ty = DataType::Decimal128(p, i8::try_from(s).unwrap_or(0));
                 for a in &mut expr.args {
-                    *a = cast(a.clone(), ty.clone());
+                    *a = bitwise::common_cast(a.clone(), ty.clone());
                 }
             }
         }
@@ -431,7 +432,7 @@ impl ExprPlanner for Planner {
         };
         if let Some(ty) = ty {
             for a in &mut args[skip..] {
-                *a = cast(a.clone(), ty.clone());
+                *a = bitwise::common_cast(a.clone(), ty.clone());
             }
         }
         ltz::to_one_type(

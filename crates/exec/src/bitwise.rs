@@ -197,6 +197,66 @@ fn wide(args: &[Expr], input: Option<&LogicalPlan>) -> u8 {
     })
 }
 
+/// On the field of a cast that a conditional adds to bring its number results to one
+/// type, which is not one that the statement wrote.
+const COMMON: &str = "snowmock.common";
+
+/// `value`, a result of a conditional, as `ty`, the type that they share.
+pub(crate) fn common_cast(value: Expr, ty: DataType) -> Expr {
+    let metadata = std::collections::HashMap::from([(COMMON.to_string(), String::new())]);
+    let field = Field::new("", ty, true).with_metadata(metadata);
+    Expr::Cast(Cast::new_from_field(Box::new(value), Arc::new(field)))
+}
+
+/// Gives the results of the conditional `expr` 38 digits where one of them has them now:
+/// they were brought to one type before the bit function among them was widened
+/// (recorded 2027-01-01, #1599).
+fn widen_common(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    let mut results: Vec<&mut Expr> = match expr {
+        Expr::Case(case) => {
+            let thens = case
+                .when_then_expr
+                .iter_mut()
+                .map(|(_, then)| then.as_mut());
+            thens.chain(case.else_expr.as_deref_mut()).collect()
+        }
+        Expr::ScalarFunction(f)
+            if matches!(
+                f.func.name(),
+                "coalesce" | "nvl" | "nvl2" | "nullif" | "snowmock_zero_if_null"
+            ) =>
+        {
+            f.args.iter_mut().collect()
+        }
+        _ => return Ok(false),
+    };
+    let narrow = |e: &Expr| match e {
+        Expr::Cast(c) if c.field.metadata().contains_key(COMMON) => match c.field.data_type() {
+            DataType::Decimal128(p, s) if *p < arith::MAX_PRECISION => Some((c.expr.clone(), *s)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut full = false;
+    for result in &results {
+        let value = match result {
+            Expr::Cast(c) if c.field.metadata().contains_key(COMMON) => c.expr.as_ref(),
+            other => other,
+        };
+        let ty = value.type_of(schema)?;
+        full |= matches!(ty, DataType::Decimal128(arith::MAX_PRECISION, _));
+    }
+    let mut changed = false;
+    for result in &mut results {
+        if full && let Some((value, scale)) = narrow(result) {
+            let ty = DataType::Decimal128(arith::MAX_PRECISION, scale);
+            **result = common_cast(*value, ty);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// `plan` with what [`wide`] says of each bit function. A wider result changes
 /// the types that are planned, so this is done while the statement is planned,
 /// not by [`Widths`], which keeps them.
@@ -222,8 +282,11 @@ pub(crate) fn int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
             expr.transform_up(|expr| {
                 let mut expr = of_int_casts(expr, input.as_ref(), &mut widened);
                 // The arithmetic over a widened result, also in the nodes above.
-                if widened && let Expr::ScalarFunction(call) = &mut expr.data {
-                    expr.transformed |= arith::widen(call, &schema);
+                if widened {
+                    expr.transformed |= widen_common(&mut expr.data, &schema)?;
+                    if let Expr::ScalarFunction(call) = &mut expr.data {
+                        expr.transformed |= arith::widen(call, &schema);
+                    }
                 }
                 Ok(expr)
             })

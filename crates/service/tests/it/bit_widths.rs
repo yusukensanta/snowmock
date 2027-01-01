@@ -166,3 +166,43 @@ fn arithmetic_over_a_widened_bit_function() {
     let narrow = of("select system$typeof(bitxor(a, 3) + 1) from (select 7::number(5,0) a)");
     assert_eq!(narrow, Value::text("NUMBER(6,0)"));
 }
+
+/// A conditional that returns such a bit function has its 38 digits too (#1599, recorded
+/// 2027-01-01). A cast that the statement wrote keeps its own.
+#[test]
+fn a_conditional_of_a_widened_bit_function() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let of = |expr: &str| {
+        let sql = format!("select system$typeof({expr}) from (select '7'::int a)");
+        let result = svc.execute(&token, &sql);
+        result.unwrap_or_else(|e| panic!("{sql}: {e:?}")).rows[0][0].clone()
+    };
+    for (expr, want) in [
+        ("iff(true, bitxor(a, 3), 0)", "38,0"),
+        ("case when a > 0 then 0 else bitxor(a, 3) end", "38,0"),
+        ("coalesce(bitxor(a, 3), 0)", "38,0"),
+        ("nvl(0, bitxor(a, 3))", "38,0"),
+        ("nvl2(a, bitxor(a, 3), 0)", "38,0"),
+        ("decode(a, 7, bitxor(a, 3), 0)", "38,0"),
+        ("zeroifnull(bitxor(a, 3))", "38,0"),
+        ("nullif(bitxor(a, 3), 0)", "38,0"),
+        ("iff(true, bitxor(a, 3), 1.55)", "38,2"),
+        ("iff(true, iff(true, bitxor(a, 3), 0), 1)", "38,0"),
+        ("iff(true, bitxor(a, 3), 0) + 1", "38,0"),
+        (
+            "case when a > 0 then bitxor(a, 3)::number(10, 0) else 0 end",
+            "10,0",
+        ),
+        ("iff(true, bitxor(length('abc'), 3), 0)", "18,0"),
+    ] {
+        assert_eq!(of(expr), Value::text(format!("NUMBER({want})")), "{expr}");
+    }
+}
