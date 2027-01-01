@@ -161,6 +161,7 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
             break;
         }
         if c.eat(&["COPY", "GRANTS"]) {
+            after_comma = false;
             continue;
         }
         if seen.is_empty() {

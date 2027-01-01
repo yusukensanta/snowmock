@@ -43,6 +43,7 @@ fn what_still_runs() {
         "with tag (d.s.g = 'v') warehouse = w",
         "tag (d.s.g = 'v') warehouse = w",
         "copy grants warehouse = w",
+        "warehouse = w, copy grants",
     ] {
         assert_eq!(run(clauses), "ok", "{clauses}");
     }
