@@ -182,6 +182,15 @@ impl<'a> Cursor<'a> {
         self.text
     }
 
+    /// `001003` at the next token, or at the end of the statement.
+    pub(crate) fn unexpected_or_end(&self) -> SfError {
+        if self.done() {
+            let tokens = crate::dml_errors::Tokens::of(self.text);
+            return tokens.unexpected(&[tokens.end()]);
+        }
+        self.unexpected()
+    }
+
     /// `001003` at the next token.
     pub(crate) fn unexpected(&self) -> SfError {
         let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
@@ -1105,6 +1114,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     // The syntax comes before what a property is.
     if ty.name == "TAG" {
         crate::tag_words::check(c.clone(), ty)?;
+    }
+    if ty.name == "PIPE" {
+        crate::pipe_words::check(c.clone(), ty)?;
     }
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
@@ -2050,6 +2062,10 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         // renamed (recorded 2027-01-01, #1654).
         if ty.name == "STREAM" && !matches!(c.word_at(0).as_deref(), Some("SET" | "UNSET")) {
             return Err(no_such_alter(c.text, ty.name));
+        }
+        // Nor is a pipe or a secret renamed (recorded 2027-01-01, #1660).
+        if matches!(ty.name, "PIPE" | "SECRET") && c.word_at(0).as_deref() == Some("RENAME") {
+            return Err(c.unexpected());
         }
         let has_text = ty.name == "TAG" || is_policy(ty);
         let text = has_text.then(|| text_alter(c, is_policy(ty))).flatten();

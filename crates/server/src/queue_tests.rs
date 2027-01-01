@@ -34,7 +34,11 @@ impl Server {
             1_700_000_000_000_000,
         )));
         let service = Arc::new(Service::with_catalog(Arc::clone(&clock) as _, catalog));
-        let app = crate::router(Arc::clone(&service));
+        // Every request gets the answer of its statement: one that is held for as long
+        // as a server holds it is answered as in progress, which is a success, and a
+        // busy machine takes that long (#1643). `run` ends a test that hangs.
+        let never = Duration::from_hours(24);
+        let app = crate::router_answering_within(Arc::clone(&service), never);
         Self {
             clock,
             service,
@@ -105,10 +109,12 @@ fn run(test: impl Future<Output = ()>) {
         .max_blocking_threads(2)
         .build()
         .unwrap();
-    runtime.block_on(async {
-        let in_time = tokio::time::timeout(Duration::from_secs(120), test).await;
-        assert!(in_time.is_ok(), "statements that wait for each other");
-    });
+    let in_time =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(120), test).await });
+    // Dropping the runtime would wait for the statements that run, which may be the
+    // ones that wait for each other.
+    runtime.shutdown_background();
+    assert!(in_time.is_ok(), "statements that wait for each other");
 }
 
 /// A statement that is large for its text.
