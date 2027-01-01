@@ -326,14 +326,17 @@ fn ungrouped_column(
     let grouped: Vec<String> = grouped.iter().filter_map(last).collect();
     // The one table's name, for a column written without it.
     let table = match from {
-        [TableWithJoins { relation, joins }] if joins.is_empty() => match relation {
-            TableFactor::Table {
-                name: of, alias, ..
-            } => match alias {
-                Some(alias) => Some(name(&alias.name)),
-                None => of.0.last().and_then(|part| part.as_ident()).map(name),
+        [
+            TableWithJoins {
+                relation:
+                    TableFactor::Table {
+                        name: of, alias, ..
+                    },
+                joins,
             },
-            _ => None,
+        ] if joins.is_empty() => match alias {
+            Some(alias) => Some(name(&alias.name)),
+            None => of.0.last().and_then(|part| part.as_ident()).map(name),
         },
         _ => None,
     };
@@ -535,6 +538,7 @@ fn not_a_key(shown: &str) -> SfError {
 
 /// What an expression reads beyond its own row.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // one flag for each thing seen
 struct Reads {
     query: bool,
     window: bool,
