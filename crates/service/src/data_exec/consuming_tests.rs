@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use snowmock_catalog::{MetadataStore, SqliteStore, StreamRead, StreamRows};
+use snowmock_catalog::{
+    Added, History, MetadataStore, Partitions, SqliteStore, StreamRead, StreamRows,
+};
 use snowmock_core::{Timestamp, Value};
 
 use super::replaced_tests::{before_the_write, race, wait};
@@ -246,6 +248,55 @@ fn another_server_is_first() {
     f.run("insert into C_FIRST values (3)");
     f.run("insert into C_FIRST_K select id from C_FIRST_S");
     assert_eq!(ids(&f, "C_FIRST_K"), [3]);
+    drop(f);
+    let _ = std::fs::remove_file(&file);
+}
+
+/// Another server changes a table that an overwrite reads, after this one has looked at it
+/// for the last time. Then nothing is written or consumed, and the statement starts again.
+#[test]
+fn another_server_changes_a_table_of_a_multi_table_overwrite() {
+    let name = format!("snowmock-consumed-multi-{}.sqlite3", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_file(&file);
+    let store = Arc::new(SqliteStore::open(&file).unwrap());
+    let f = with_tables(Fixture::over(store), "C_MULTI");
+    f.then("create table C_MULTI_L (id int)");
+    f.then("insert into C_MULTI_L values (20)");
+    f.then("create stream C_MULTI_LS on table C_MULTI_L append_only = true");
+    f.then("insert into C_MULTI_K values (10)");
+    let schema = f.run("select current_database(), current_schema()").rows[0].clone();
+    let [Value::Text(d), Value::Text(s)] = &schema[..] else {
+        panic!("{schema:?}")
+    };
+    let (d, s, path) = (d.clone(), s.clone(), file.clone());
+    let empty = move || {
+        let other = SqliteStore::open(&path).unwrap();
+        let nothing = Partitions::Replace {
+            expected: None,
+            parts: Vec::new(),
+            added: Added::all(&[]),
+        };
+        let table = (d.as_str(), s.as_str(), "C_MULTI_K");
+        let history = History::Add(Vec::new());
+        assert!(other.write_table(table, nothing, history).unwrap());
+    };
+    before_the_write("C_MULTI_L was checked", 0, Box::new(empty));
+    f.run("begin");
+    f.run(
+        "insert overwrite all into C_MULTI_L into C_MULTI_K \
+         select id from C_MULTI_L union all select id from C_MULTI_K \
+         union all select id from C_MULTI_S",
+    );
+    assert_eq!(ids(&f, "C_MULTI_L"), [1, 2, 20]);
+    assert_eq!(ids(&f, "C_MULTI_K"), [1, 2, 20]);
+    f.run("rollback");
+    assert_eq!(ids(&f, "C_MULTI_L"), [20]);
+    assert_eq!(ids(&f, "C_MULTI_K"), [0; 0]);
+    assert_eq!(ids(&f, "C_MULTI_S"), [1, 2]);
+    // What the first attempt had written is in no stream either.
+    f.run("insert into C_MULTI_L values (21)");
+    assert_eq!(ids(&f, "C_MULTI_LS"), [21]);
     drop(f);
     let _ = std::fs::remove_file(&file);
 }

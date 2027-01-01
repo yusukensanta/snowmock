@@ -335,7 +335,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`CREATE STORAGE INTEGRATION`](https://docs.snowflake.com/en/sql-reference/sql/create-storage-integration) | Stored only |
 | [`CREATE STORAGE INTEGRATION (Postgres Internal Storage)`](https://docs.snowflake.com/en/sql-reference/sql/create-storage-integration-postgres-internal) | Not supported |
 | [`CREATE STORAGE LIFECYCLE POLICY`](https://docs.snowflake.com/en/sql-reference/sql/create-storage-lifecycle-policy) | Stored only |
-| [`CREATE STREAM`](https://docs.snowflake.com/en/sql-reference/sql/create-stream) | Stored only |
+| [`CREATE STREAM`](https://docs.snowflake.com/en/sql-reference/sql/create-stream) | Emulated |
 | [`CREATE STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/create-streamlit) | Stored only |
 | [`CREATE TABLE`](https://docs.snowflake.com/en/sql-reference/sql/create-table) | Emulated |
 | [`CREATE TAG`](https://docs.snowflake.com/en/sql-reference/sql/create-tag) | Stored only |
