@@ -287,6 +287,11 @@ impl Rule {
         }
     }
 
+    /// Whether the session has a format that a text is read as `to` in.
+    pub(crate) fn reads_in_a_format(&self, to: &DataType) -> bool {
+        Target::of(to).is_some_and(|target| self.formats.input(target).is_some())
+    }
+
     /// `value` as text in the session's format, if it has one for its type.
     fn written(&self, value: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
         let ty = value.type_of(schema)?;
