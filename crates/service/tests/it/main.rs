@@ -159,6 +159,7 @@ mod text_beside_numbers;
 mod text_compared;
 mod text_numbers;
 mod timestamp_tz_columns;
+mod to_char_length;
 mod to_char_of_null;
 mod try_cast_sources;
 mod typed_texts;
