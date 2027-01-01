@@ -102,15 +102,16 @@ fn a_median_of_integers_is_a_number() {
 #[test]
 fn a_count_has_its_digits_where_the_type_counts() {
     let (svc, token) = session();
-    // Recorded on Snowflake 2026-12-31: neither runs there.
-    for (sql, expected) in [
-        ("select case when length(s) then 1 end from t", "001038"),
-        (
-            "select * from (select length(s) n, ascii(s) m from t) unpivot (v for k in (n, m))",
-            "001090",
-        ),
+    // Snowflake refuses this with `001090` too (recorded 2026-12-31).
+    let sql = "select * from (select length(s) n, ascii(s) m from t) unpivot (v for k in (n, m))";
+    let found = svc.execute(&token, sql).map_err(|e| e.error.code.clone());
+    assert_eq!(found.err().as_deref(), Some("001090"), "{sql}");
+    // It refuses a number as the condition of a `CASE` (`001038`), but runs one
+    // on a later clause of a `MERGE`; both ran here before the count had digits.
+    for sql in [
+        "select case when length(s) then 1 end from t",
+        "merge into t using (select 'x' k) u on false when not matched and length(u.k) then insert (s) values (u.k)",
     ] {
-        let found = svc.execute(&token, sql).map_err(|e| e.error.code.clone());
-        assert_eq!(found.err().as_deref(), Some(expected), "{sql}");
+        svc.execute(&token, sql).map_err(|e| e.error).expect(sql);
     }
 }

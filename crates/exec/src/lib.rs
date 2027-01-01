@@ -1637,7 +1637,6 @@ async fn plan_marking(
     }
     state.execution_props_mut().query_execution_start_time = start;
     hidden_checks::check(&plan).map_err(|e| engine_error(&e))?;
-    boolean_casts::refuse_number_conditions(&plan).map_err(|e| engine_error(&e))?;
     let plan = passes(plan, time, columns, &types).map_err(|e| engine_error(&e))?;
     // Rows take the values of a sequence in their order only one partition at
     // a time, and a `COPY` (which lists what it takes) reads its files in order:
