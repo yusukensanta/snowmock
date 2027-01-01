@@ -112,6 +112,7 @@ fn a_count_has_its_digits_where_the_type_counts() {
         "select case when length(s) then 1 end from t",
         "merge into t using (select 'x' k) u on false when not matched and length(u.k) then insert (s) values (u.k)",
     ] {
-        svc.execute(&token, sql).map_err(|e| e.error).expect(sql);
+        let found = svc.execute(&token, sql).map_err(|e| e.error.code.clone());
+        assert_eq!(found.err(), None, "{sql}");
     }
 }

@@ -147,16 +147,16 @@ fn between(between: &Between, schema: &DFSchema) -> Result<Option<Expr>> {
 /// `BOOLEAN`, and reads its own integers so by itself. Snowflake refuses the
 /// `CASE` (`001038`), but runs such a condition on a later clause of a
 /// `MERGE`, which is a `CASE` here (recorded 2026-12-31).
-fn conditions(case: &mut Case, schema: &DFSchema) -> Result<bool> {
+fn conditions(case: &mut Case, schema: &DFSchema) -> bool {
     let mut changed = false;
     for (condition, _) in &mut case.when_then_expr {
-        let ty = condition.type_of(schema)?;
-        if matches!(ty, DataType::Decimal128(_, 0)) {
+        // A comparison of types that a later step reads has no type yet.
+        if let Ok(ty @ DataType::Decimal128(_, 0)) = condition.type_of(schema) {
             read(condition, &ty);
             changed = true;
         }
     }
-    Ok(changed)
+    changed
 }
 
 /// `expr` itself with its comparisons read so.
@@ -175,7 +175,7 @@ fn expression(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                 let whens = c.when_then_expr.iter_mut().map(|(when, _)| when.as_mut());
                 list(std::iter::once(value.as_mut()).chain(whens), schema)?
             }
-            None => conditions(c, schema)?,
+            None => conditions(c, schema),
         },
         Expr::InSubquery(InSubquery {
             expr, subquery: q, ..
