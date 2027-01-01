@@ -2029,7 +2029,7 @@
 - { id: 'sql.desc_specification', kind: command, name: 'DESCRIBE SPECIFICATION', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-specification', level: L0, crate: null }
 - { id: 'sql.desc_stage', kind: command, name: 'DESCRIBE STAGE', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-stage', level: L2, crate: snowmock-catalog, internals_note: docs/internals/stages.md }
 - { id: 'sql.desc_storage_lifecycle_policy', kind: command, name: 'DESCRIBE STORAGE LIFECYCLE POLICY', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-storage-lifecycle-policy', level: L1, crate: snowmock-catalog }
-- { id: 'sql.desc_stream', kind: command, name: 'DESCRIBE STREAM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-stream', level: L1, crate: snowmock-catalog }
+- { id: 'sql.desc_stream', kind: command, name: 'DESCRIBE STREAM', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-stream', level: L2, crate: snowmock-catalog, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.desc_streamlit', kind: command, name: 'DESCRIBE STREAMLIT', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-streamlit', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_task', kind: command, name: 'DESCRIBE TASK', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-task', level: L1, crate: snowmock-catalog }
 - { id: 'sql.desc_task_graph', kind: command, name: 'DESCRIBE TASK GRAPH', docs: 'https://docs.snowflake.com/en/sql-reference/sql/desc-task-graph', level: L1, crate: snowmock-catalog }
@@ -2353,7 +2353,7 @@
 - { id: 'sql.show_stages', kind: command, name: 'SHOW STAGES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-stages', level: L2, crate: snowmock-catalog, internals_note: docs/internals/stages.md }
 - { id: 'sql.show_storage_lifecycle_policies', kind: command, name: 'SHOW STORAGE LIFECYCLE POLICIES', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-storage-lifecycle-policies', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_streamlits', kind: command, name: 'SHOW STREAMLITS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-streamlits', level: L1, crate: snowmock-catalog }
-- { id: 'sql.show_streams', kind: command, name: 'SHOW STREAMS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-streams', level: L1, crate: snowmock-catalog }
+- { id: 'sql.show_streams', kind: command, name: 'SHOW STREAMS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-streams', level: L2, crate: snowmock-catalog, internals_note: docs/internals/micro-partitions.md }
 - { id: 'sql.show_tags', kind: command, name: 'SHOW TAGS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-tags', level: L2, crate: snowmock-catalog, internals_note: docs/internals/generic-objects.md }
 - { id: 'sql.show_task_graphs', kind: command, name: 'SHOW TASK GRAPHS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-task-graphs', level: L1, crate: snowmock-catalog }
 - { id: 'sql.show_tasks', kind: command, name: 'SHOW TASKS', docs: 'https://docs.snowflake.com/en/sql-reference/sql/show-tasks', level: L1, crate: snowmock-catalog }

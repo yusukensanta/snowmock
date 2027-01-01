@@ -9,7 +9,7 @@ use super::server::{Server, number_of, take_write_lock};
 use super::{HIDDEN, PARTITION_COLUMNS, exists, read_partitions, sql_err};
 use crate::object::ObjectKey;
 use crate::partition::PartitionMeta;
-use crate::stream_log::{Added, StreamId, StreamRead, StreamRows};
+use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
 /// The triggers run in an older version too, which has no log: SQLite keeps
 /// them in the file. This version puts the counter back ([`Count`]).
@@ -861,6 +861,36 @@ pub(super) fn settle_moves(
     }
     sources.into_iter().try_for_each(|id| purge(conn, id))?;
     Ok(left)
+}
+
+/// The offset of a stream, from before any open transaction moved it.
+pub(super) fn offset(conn: &Connection, name: [&str; 3]) -> SfResult<Option<StreamOffset>> {
+    let Some(stream) = stream_id(conn, name)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT s.database, s.schema, s.tbl, \
+                ifnull((SELECT moved_on FROM temp.stream_moves WHERE stream = o.stream \
+                        ORDER BY id LIMIT 1), o.moved_on) \
+         FROM stream_offsets o JOIN stream_sources s ON s.id = o.source WHERE o.stream = ?1",
+        [stream],
+        |r| {
+            let table: [Option<String>; 3] = [r.get(0)?, r.get(1)?, r.get(2)?];
+            let table = match table {
+                // One under the name of a dropped schema or database is dropped.
+                [Some(d), Some(s), Some(t)] if !d.starts_with(HIDDEN) && !s.starts_with(HIDDEN) => {
+                    Some([d, s, t])
+                }
+                _ => None,
+            };
+            Ok(StreamOffset {
+                table,
+                moved_on: Timestamp::from_micros(r.get(3)?),
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))
 }
 
 /// What the stream has to give, up to the position `until`. One that an open

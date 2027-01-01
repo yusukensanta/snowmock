@@ -90,6 +90,17 @@ pub enum StreamRows {
     },
 }
 
+/// The offset of a stream, as `SHOW STREAMS` needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamOffset {
+    /// The name its table has now (database, schema, table); `None` when the
+    /// table was dropped or replaced.
+    pub table: Option<[String; 3]>,
+    /// When the offset was set: at `CREATE STREAM`, or by the last statement
+    /// that consumed it and was committed.
+    pub moved_on: Timestamp,
+}
+
 /// A stream: another one of its name is made at another time, and one that is
 /// renamed keeps its time.
 #[derive(Debug, Clone, PartialEq, Eq)]

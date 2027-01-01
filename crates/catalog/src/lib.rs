@@ -37,7 +37,7 @@ pub use object_types::{ObjectType, Scope, Verb};
 pub use partition::{ColumnStats, PartitionMeta};
 pub use sqlite::SqliteStore;
 pub use store::{DroppedVersion, MetadataStore, TextChange};
-pub use stream_log::{Added, StreamId, StreamRead, StreamRows};
+pub use stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
 /// Conformance tests every [`MetadataStore`] must pass, run against each implementation.
 #[cfg(test)]

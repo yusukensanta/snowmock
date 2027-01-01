@@ -187,6 +187,27 @@ pub fn stream_source(definition: &str) -> Result<StreamSource, Clause> {
     })
 }
 
+/// The mode of a stream as `SHOW STREAMS` names it: `APPEND_ONLY`,
+/// `INSERT_ONLY` or `DEFAULT`.
+#[must_use]
+pub fn stream_mode(definition: &str) -> &'static str {
+    let read = with_cursor(definition, |mut c| {
+        let mut mode = "DEFAULT";
+        while !c.done() {
+            let on = c.peek_at(1) == Some(&Token::Eq)
+                && matches!(c.peek_at(2), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("TRUE"));
+            match c.word_at(0).as_deref() {
+                Some("APPEND_ONLY") if on => mode = "APPEND_ONLY",
+                Some("INSERT_ONLY") if on => mode = "INSERT_ONLY",
+                _ => {}
+            }
+            c.pos += 1;
+        }
+        Ok(mode)
+    });
+    read.unwrap_or("DEFAULT")
+}
+
 /// What a stream is on, as `TABLE`, `VIEW`, `STAGE`, `EXTERNAL TABLE` and the like,
 /// and its name, whatever stands behind it. `None` for another kind of source and for
 /// a `CREATE STREAM` without one.

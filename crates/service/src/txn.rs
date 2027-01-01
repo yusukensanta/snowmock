@@ -25,8 +25,8 @@ use snowmock_catalog::model::not_to_restore;
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
     Added, CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
-    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamId, StreamRead, StreamRows,
-    Table,
+    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamId, StreamOffset,
+    StreamRead, StreamRows, Table,
 };
 use snowmock_core::cancel::commit;
 use snowmock_core::engine_locks::Held;
@@ -1036,6 +1036,9 @@ impl MetadataStore for Recording<'_> {
         commit()?;
         let _writes = Writes::hold()?;
         self.inner.start_stream(stream, table, at)
+    }
+    fn stream_offset(&self, stream: &ObjectKey) -> SfResult<Option<StreamOffset>> {
+        self.inner.stream_offset(stream)
     }
     fn stream_rows(
         &self,

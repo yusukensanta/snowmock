@@ -39,7 +39,7 @@ use crate::stage_exec::check_stage_change;
 use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
 
-mod stream_source;
+pub(crate) mod stream_source;
 mod unchanged;
 mod view_rules;
 
@@ -1265,6 +1265,9 @@ impl CatalogExec<'_> {
                     .store
                     .object(&key)?
                     .ok_or_else(|| does_not_exist(&ty.display_name(), &key.qualified()))?;
+                if ty.name == "STREAM" {
+                    return Ok(Output::show(self.stream_output(&[object])?));
+                }
                 if ty.name == "TASK" {
                     return Ok(Output::show(self.task_output(&[object])?));
                 }
@@ -1504,7 +1507,7 @@ impl CatalogExec<'_> {
     /// completed, which `GET_DDL` then refuses.
     fn refers(&self, kind: &str, definition: Option<&str>) -> Option<String> {
         let names = match kind {
-            "STREAM" => vec![snowmock_sql::stream_source(definition?).ok()?.name],
+            "STREAM" => vec![snowmock_sql::stream_target(definition?)?.1],
             "TASK" => snowmock_sql::task_clauses(definition?).ok()?.after,
             _ => return None,
         };
@@ -1529,6 +1532,10 @@ impl CatalogExec<'_> {
                 "Unsupported feature 'SHOW DATABASE ROLES'; use 'SHOW DATABASE ROLES IN DATABASE \
                  <database_name>' instead.",
             ));
+        }
+        if ty.name == "STREAM" {
+            let streams = self.listed_streams(scope, filter)?;
+            return Ok(Output::show(self.stream_output(&streams)?));
         }
         let (database, schema) = match ty.scope {
             Scope::Account => (None, None),
