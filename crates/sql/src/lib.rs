@@ -115,6 +115,7 @@ pub use stream::unsupported_target as unsupported_stream_target;
 mod table_query;
 mod tag_words;
 mod task;
+mod task_words;
 mod transaction;
 mod types;
 mod unkept;

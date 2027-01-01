@@ -1062,9 +1062,13 @@ pub(crate) fn takes_property(ty: &ObjectType, key: &str, altering: bool) -> bool
     }
     let known = PROPERTIES.iter().find(|(kind, _)| *kind == ty.name);
     // Those of an account are refused in another way, or taken.
-    let parameter = !is_policy(ty)
-        && (parameters::find(&key).is_some() || OTHER_PARAMETERS.contains(&key.as_str()));
+    let parameter = !is_policy(ty) && is_parameter(&key);
     known.is_none_or(|(_, known)| known.contains(&key.as_str())) || parameter
+}
+
+/// Whether `key` is a parameter, which Snowflake doesn't call an unknown property.
+pub(crate) fn is_parameter(key: &str) -> bool {
+    parameters::find(key).is_some() || OTHER_PARAMETERS.contains(&key)
 }
 
 pub(crate) fn unknown_property(ty: &ObjectType, key: &str) -> SfError {
@@ -1117,6 +1121,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     }
     if ty.name == "PIPE" {
         crate::pipe_words::check(c.clone(), ty)?;
+    }
+    if ty.name == "TASK" {
+        crate::task_words::check(c.clone(), ty)?;
     }
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
