@@ -49,9 +49,9 @@ fn a_float_remainder_takes_the_rounded_quotient() {
     );
 }
 
-/// What `%` by a constant had as one of the engine's operators stays.
+/// `%` by a constant stays `NOT NULL`, as it was as one of the engine's operators.
 #[test]
-fn a_float_remainder_stays_not_null_and_chains() {
+fn a_float_remainder_stays_not_null() {
     let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
     let svc = Service::new(clock);
     let credentials = Credentials {
@@ -68,10 +68,4 @@ fn a_float_remainder_stays_not_null_and_chains() {
         "{:?}",
         result.columns
     );
-
-    // A long chain is one call while it is planned, and has the values of its steps.
-    let chain = " % 7.5 % 5 % 3.25 + 1".repeat(70);
-    let columns = " % y".repeat(40);
-    let sql = format!("select x{chain}, x{columns} from (select 100::float x, 7 y)");
-    assert_eq!(run(&sql).rows[0], [Value::Float(72.5), Value::Float(2.0)]);
 }

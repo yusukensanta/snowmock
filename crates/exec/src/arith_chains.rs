@@ -38,7 +38,6 @@ use datafusion::logical_expr::{
 };
 
 use crate::arith::{self, Fixed};
-use crate::domains;
 use crate::ltz::{input_schema, map_named};
 use crate::nan;
 use crate::typing::TypeOf as _;
@@ -61,16 +60,6 @@ enum Step {
         /// Whether its left side is a number of another type, the result of the step before.
         reads_fixed: bool,
     },
-    /// The function of a `FLOAT`'s `%` ([`domains`]).
-    Remainder(Arc<ScalarUDF>),
-}
-
-/// `value` without the cast that [`double`] puts around it.
-fn read(value: &Expr) -> &Expr {
-    match value {
-        Expr::Cast(cast) if *cast.field.data_type() == DataType::Float64 => &cast.expr,
-        value => value,
-    }
 }
 
 /// `value` as a `FLOAT`, which has the same name.
@@ -82,7 +71,7 @@ impl Step {
     fn ty(&self) -> Result<DataType> {
         match self {
             Step::Fixed(_, fixed) => arith::decimal(*fixed),
-            Step::Float { .. } | Step::Remainder(_) => Ok(DataType::Float64),
+            Step::Float { .. } => Ok(DataType::Float64),
         }
     }
 
@@ -97,10 +86,6 @@ impl Step {
             Step::Float { op, reads_fixed } => {
                 let left = if reads_fixed { double(left) } else { left };
                 nan::one_of(binary_expr(left, op, right))
-            }
-            Step::Remainder(func) => {
-                let args = vec![double(left), double(right)];
-                Expr::ScalarFunction(ScalarFunction::new_udf(func, args))
             }
         }
     }
@@ -157,9 +142,6 @@ pub(crate) fn joined(plan: LogicalPlan) -> Result<LogicalPlan> {
 fn before(expr: &Expr) -> Option<&Expr> {
     match expr {
         Expr::ScalarFunction(call) if arith::call_type(call).is_some() => call.args.first(),
-        Expr::ScalarFunction(call) if domains::is_modulo(call.name()) => {
-            call.args.first().map(read)
-        }
         Expr::BinaryExpr(b) if is_arithmetic(b.op) => Some(&b.left),
         _ => None,
     }
@@ -193,13 +175,6 @@ fn steps_in(expr: &Expr, schema: &DFSchema) -> Option<Vec<Step>> {
     let mut steps = Vec::new();
     for part in parts.into_iter().rev() {
         let step = match part {
-            Expr::ScalarFunction(call) if domains::is_modulo(call.name()) => {
-                let right = call.args.get(1)?.type_of(schema).ok()?;
-                if !is_number(&left) || !is_number(&right) {
-                    return None;
-                }
-                Step::Remainder(Arc::clone(&call.func))
-            }
             Expr::ScalarFunction(call) => {
                 Step::Fixed(Arc::clone(&call.func), arith::call_type(call)?)
             }
@@ -247,12 +222,8 @@ fn one_call(mut expr: Expr, mut steps: Vec<Step>) -> Expr {
         args.push(match step {
             Step::Fixed(..) => right,
             Step::Float { .. } => double(right),
-            Step::Remainder(_) => read(&right).clone(),
         });
-        expr = match step {
-            Step::Remainder(_) => read(&left).clone(),
-            _ => left,
-        };
+        expr = left;
     }
     args.push(match steps.last() {
         Some(Step::Float { .. }) => double(expr),
@@ -334,7 +305,7 @@ impl ScalarUDFImpl for Chain {
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
         let mut name = String::new();
         for step in self.steps.iter().rev() {
-            if let Step::Fixed(func, _) | Step::Remainder(func) = step {
+            if let Step::Fixed(func, _) = step {
                 write!(name, "{}(", func.name())?;
             }
         }
@@ -350,11 +321,6 @@ impl ScalarUDFImpl for Chain {
                     for digits in type_args(*fixed) {
                         write!(name, ",{}", lit(digits).schema_name())?;
                     }
-                    name.push(')');
-                }
-                Step::Remainder(_) => {
-                    name.push(',');
-                    arith::write_arg(&mut name, arg)?;
                     name.push(')');
                 }
                 Step::Float { op, .. } => {
@@ -381,8 +347,7 @@ impl ScalarUDFImpl for Chain {
     /// A `NULL` in an operation on `FLOAT`s makes the chain `NULL`, whatever the other
     /// operands are: the engine does so with its operators, and doesn't evaluate them.
     fn simplify(&self, args: Vec<Expr>, _: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let is_double =
-            |step: Option<&Step>| matches!(step, Some(Step::Float { .. } | Step::Remainder(_)));
+        let is_double = |step: Option<&Step>| matches!(step, Some(Step::Float { .. }));
         // The first operand is of the first step too.
         let is_null = args.iter().enumerate().any(|(at, arg)| {
             is_double(self.steps.get(at.saturating_sub(1)))
@@ -409,19 +374,6 @@ impl ScalarUDFImpl for Chain {
                 Step::Fixed(func, fixed) => (func, *fixed),
                 Step::Float { op, .. } => {
                     value = computed(*op, value, right, args.number_rows)?;
-                    field = result;
-                    continue;
-                }
-                Step::Remainder(func) => {
-                    let double = |value: ColumnarValue| value.cast_to(&DataType::Float64, None);
-                    let arg = Arc::new(Field::new("", DataType::Float64, result.is_nullable()));
-                    value = func.invoke_with_args(ScalarFunctionArgs {
-                        args: vec![double(value)?, double(right)?],
-                        arg_fields: vec![Arc::clone(&arg), arg],
-                        number_rows: args.number_rows,
-                        return_field: Arc::clone(&result),
-                        config_options: Arc::clone(&args.config_options),
-                    })?;
                     field = result;
                     continue;
                 }
