@@ -1155,6 +1155,7 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     }
     check_properties(ty, &c.written_text())?;
     if is_policy(ty) {
+        crate::policy_words::check(c.clone(), ty)?;
         check_behind_body(c)?;
     } else if BODY_POLICIES.contains(&ty.name) {
         crate::policy_words::check(c.clone(), ty)?;
