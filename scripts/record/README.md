@@ -227,6 +227,7 @@ uv run scripts/record/milestones.py m4 --connection trial    # writes recordings
 | Run | Statements | Takes about | Credits, about |
 | --- | --- | --- | --- |
 | `m4`: standard streams, retention, isolation, locks | 560 | 10 minutes | 0.2 |
+| `m5`: missing privileges, owner's rights, masking, row access, tags, `SHOW GRANTS` | 670 | 12 minutes | 0.3 |
 
 The times are estimates from the same statements run one by one, not from a run
 of the script.
@@ -255,7 +256,7 @@ name are looked for and not replaced, since `MAX` is a name too.
 `seconds` in a line says how long the statement took.
 
 The cases run against snowmock too (`--host 127.0.0.1 --out …`), and
-`record.py --compare` reads the two files.
+`record.py --compare` reads the two files. There, `--quick` takes no wait.
 
 ### What is in the output
 

@@ -237,7 +237,8 @@ class Play:
         name = statement.options.get("session", "a")
         session = self.session(name)
         session.wait()
-        time.sleep(float(statement.options.get("wait", 0)))
+        if not self.args.quick:
+            time.sleep(float(statement.options.get("wait", 0)))
         if "background" in statement.options:
             session.running = threading.Thread(target=self.answer, args=(case, statement, name, session.conn), daemon=True)
             session.running.start()
@@ -247,7 +248,7 @@ class Play:
     def answer(self, case: Case, statement: Statement, name: str, conn: Any) -> None:
         sql = self.sql(statement.sql)
         started = time.monotonic()
-        limit = float(statement.options.get("until", 0))
+        limit = 0.0 if self.args.quick else float(statement.options.get("until", 0))
         while True:
             outcome = run_statement(conn, sql)
             found = "error" in outcome or outcome["result"]["rows"]
@@ -370,6 +371,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="list the cases; connects nowhere")
     parser.add_argument("--connection", metavar="NAME", help="connection in connections.toml, as for record.py")
     parser.add_argument("--host", help="host of a running snowmock; given, no Snowflake account is used")
+    parser.add_argument("--quick", action="store_true", help="with --host: take no wait and try once, to see that every statement is sent")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--protocol", choices=("http", "https"), default="http")
     parser.add_argument("--statement-timeout", type=int, default=120, metavar="SECONDS")
@@ -385,6 +387,8 @@ def main() -> int:
     if args.dry_run:
         dry_run(files)
         return 0
+    if args.quick and not args.host:
+        parser.error("--quick is for a local snowmock: on an account the waits are what is recorded")
     if args.host and not args.out:
         parser.error("--out is required with --host (recordings/ is for answers of a real account)")
     path = args.out or REPO / "recordings" / f"{dt.datetime.now(dt.UTC):%Y-%m-%d}-{args.milestone}.jsonl"
