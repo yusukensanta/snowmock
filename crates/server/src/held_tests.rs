@@ -28,7 +28,9 @@ impl Server {
         let clock = VirtualClock::starting_at(Timestamp::from_micros(1_700_000_000_000_000));
         let service = Arc::new(Service::new(Arc::new(clock.clone())));
         let app = crate::router_answering_within(Arc::clone(&service), Duration::ZERO);
-        let direct = crate::router(Arc::clone(&service));
+        // Never answered as in progress, also on a busy machine (#1643).
+        let never = Duration::from_hours(24);
+        let direct = crate::router_answering_within(Arc::clone(&service), never);
         Self {
             clock,
             service,
