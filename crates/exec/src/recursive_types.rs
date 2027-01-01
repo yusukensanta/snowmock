@@ -25,7 +25,7 @@ use datafusion::common::internal_err;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema};
 use datafusion::datasource::cte_worktable::CteWorkTable;
-use datafusion::datasource::provider_as_source;
+use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, LogicalPlan, Projection, RecursiveQuery, ReturnFieldArgs,
@@ -82,7 +82,12 @@ pub(crate) fn typed(tag: &Arc<ScalarUDF>, query: RecursiveQuery) -> Result<Recur
 /// operation of integers is a decimal, say): an array of another type than
 /// declared panics (#1669).
 fn as_anchor(step: &Arc<LogicalPlan>, name: &str, anchor: &DFSchema) -> Result<Arc<LogicalPlan>> {
-    let reads = |scan: &TableScan| scan.table_name.table().eq_ignore_ascii_case(name);
+    // The work table itself: the step may read a table of that name too.
+    let reads = |scan: &TableScan| {
+        scan.table_name.table().eq_ignore_ascii_case(name)
+            && source_as_provider(&scan.source)
+                .is_ok_and(|p| p.downcast_ref::<CteWorkTable>().is_some())
+    };
     let retyped = step.as_ref().clone().transform_up(|node| match node {
         LogicalPlan::TableScan(scan) if reads(&scan) => {
             let declared = scan.source.schema();

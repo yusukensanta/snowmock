@@ -162,3 +162,27 @@ fn wildcard_anchor_of_a_table_or_view_keeps_its_types() {
         assert_eq!(answer(&svc, &token, &sql).0, types, "{sql}");
     }
 }
+
+/// A table that the step reads under the CTE's own name, by its full name,
+/// is not the CTE and keeps its columns.
+#[test]
+fn a_table_of_the_name_of_the_cte_is_left_alone() {
+    let (svc, token) = service();
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table emp (id int, boss number(10,0), pay number(10,2))",
+        "insert into emp select 1, null, 1 union all select 2, 1, 2",
+    ] {
+        answer(&svc, &token, sql);
+    }
+    let sql = "with recursive emp as (\
+               select id, boss from d.public.emp x where boss is null \
+               union all select c.id, c.boss from emp p join d.public.emp c on c.boss = p.id) \
+               select id from emp order by id";
+    assert_eq!(answer(&svc, &token, sql).1, ["1", "2"]);
+    let sql = "with recursive emp as (select 1 id, 'x' nm \
+               union all select c.id, p.nm from emp p join d.public.emp c on c.boss = p.id) \
+               select id from emp order by id";
+    assert_eq!(answer(&svc, &token, sql).1, ["1", "2"]);
+}
