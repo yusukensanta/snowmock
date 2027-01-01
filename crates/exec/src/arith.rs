@@ -39,6 +39,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
+use crate::int_args::is_text;
 use crate::{arith_chains, domains, iff, int_args, ltz, timestamp_tz};
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
@@ -147,6 +148,16 @@ pub(crate) const MAX_PRECISION: u8 = snowmock_core::types::MAX_NUMBER_PRECISION;
 
 /// The result type of `l op r`, each operand `None` for `NULL`.
 fn result_type(op: Op, l: Option<Fixed>, r: Option<Fixed>) -> Fixed {
+    // Beside `NULL`, a sum keeps the other side's places and doesn't count its
+    // digits before the point (recorded 2027-01-01, #1716).
+    if let (Op::Add | Op::Subtract, Some((precision, scale)), None)
+    | (Op::Add | Op::Subtract, None, Some((precision, scale))) = (op, l, r)
+    {
+        return ((precision.max(NULL_TYPE.0) + 1).min(MAX_PRECISION), scale);
+    }
+    if op == Op::Modulo && l.is_none() && r.is_none() {
+        return (2, 0);
+    }
     let (l, r) = if op == Op::Modulo {
         (l.or(r), r.or(l))
     } else {
@@ -271,6 +282,9 @@ impl Planner {
 
     fn plan(&self, op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result<Planned> {
         check_dates(op, &left, &right, schema)?;
+        if let Some((left, right)) = beside_null(&left, &right, schema) {
+            return Ok(Planned::Engine(left, right));
+        }
         let (left, right) = read_string_columns(left, right, schema);
         let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
             Converted::Planned(planned) => {
@@ -650,6 +664,17 @@ fn type_name(operand: Operand) -> String {
         Operand::Null => "NUMBER(18,0)".into(),
         Operand::Number((p, s)) => format!("NUMBER({p},{s})"),
     }
+}
+
+/// Both sides as a `FLOAT` `NULL`, if one is `NULL` and the other a string: Snowflake
+/// doesn't read the string then (recorded 2027-01-01, #1716).
+fn beside_null(left: &Expr, right: &Expr, schema: &DFSchema) -> Option<(Expr, Expr)> {
+    let ty = |e: &Expr| e.type_of(schema).ok();
+    let is_null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.data_type().is_null());
+    let is_string = |e: &Expr| ty(e).is_some_and(|t| is_text(&t));
+    let either = is_null(left) && is_string(right) || is_string(left) && is_null(right);
+    let null = || lit(ScalarValue::Float64(None));
+    either.then(|| (null(), null()))
 }
 
 /// Converts a string literal operand to a number, as Snowflake does, and

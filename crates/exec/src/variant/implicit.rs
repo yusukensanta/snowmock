@@ -456,6 +456,15 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     if temporal(left) || temporal(right) {
         return;
     }
+    // Beside `NULL` a `VARIANT` isn't read, so one that is no number doesn't fail
+    // (recorded 2027-01-01, #1716).
+    let is_null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.data_type().is_null());
+    let is_variant = |e: &Expr| semi(e, schema) == Some(Kind::Variant);
+    if is_null(left) && is_variant(right) || is_variant(left) && is_null(right) {
+        *left = lit(ScalarValue::Float64(None));
+        *right = lit(ScalarValue::Float64(None));
+        return;
+    }
     let of_left = read_variant(left, As::Float, schema);
     let of_right = read_variant(right, As::Float, schema);
     for (side, other) in [(left, of_right), (right, of_left)] {
