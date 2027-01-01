@@ -27,6 +27,7 @@ use datafusion::logical_expr::{
 use snowmock_core::{SfError, SfResult, SfType};
 
 use super::compare::key;
+use super::flatten::wrong_type;
 use super::functions::{convertible, is_binary, json_type, values_of_scale};
 use super::json::{self, Duplicates, Json, Number};
 use super::typed::Typed;
@@ -212,6 +213,24 @@ pub(super) fn arity(name: &str, expected: usize, got: usize) -> SfError {
             name.to_ascii_uppercase()
         ),
     )
+}
+
+/// `001007` for a function that reads a `VARIANT` alone. An untyped NULL stays
+/// taken: a driver's bound NULL is one too.
+fn variant_only(name: &str, args: &ReturnFieldArgs) -> Option<DataFusionError> {
+    const ONLY: [&str; 4] = [
+        "as_integer",
+        "as_timestamp_ntz",
+        "as_timestamp_ltz",
+        "as_timestamp_tz",
+    ];
+    let value = args.arg_fields.first()?.data_type();
+    if !ONLY.contains(&name) || *value == DataType::Null || Kind::of(value) == Some(Kind::Variant) {
+        return None;
+    }
+    let constant = args.scalar_arguments.first().copied().flatten();
+    let parameter = format!("{}(variantValue...)", name.to_ascii_uppercase());
+    Some(wrong_type(value, constant, &parameter))
 }
 
 /// `001044`: a call with an argument of a type that the function doesn't take.
@@ -983,6 +1002,9 @@ impl ScalarUDFImpl for Function {
         }
         if got > spec.takes.len() && !spec.repeats {
             return Err(sf(arity(spec.name, spec.takes.len(), got)));
+        }
+        if let Some(error) = variant_only(spec.name, &args) {
+            return Err(error);
         }
         let fits = args
             .arg_fields
