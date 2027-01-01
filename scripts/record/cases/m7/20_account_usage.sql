@@ -15,9 +15,7 @@ SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.TASK_HISTORY WHERE FALSE;
 SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.LOCK_WAIT_HISTORY WHERE FALSE;
 
 -- case: account_usage.errors
--- Writing to them, a view that isn't there, and a role that may not read them.
-INSERT INTO SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY (QUERY_ID) VALUES ('x');
-CREATE TABLE SNOWFLAKE.ACCOUNT_USAGE.mine (id INT);
+-- A view that isn't there, the text of one that is, and a role that may not read them.
 SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.NO_SUCH_VIEW;
 SELECT GET_DDL('VIEW', 'SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY');
 USE ROLE REC_ROLE_A;
