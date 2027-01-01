@@ -415,7 +415,6 @@ fn a_timestamp_can_be_of_every_year() {
             "-1-12-31 04:07:02.000 -0752",
         ),
         ("'12/31/9999'::timestamp_ntz", "9999-12-31 00:00:00.000"),
-        ("try_to_timestamp_ntz('10000-01-01')", "NULL"),
         (
             "'9999-12-31'::date::timestamp_ntz",
             "9999-12-31 00:00:00.000",
@@ -1623,4 +1622,78 @@ fn a_time_zone_is_converted_near_the_end_of_the_range() {
     let sql = "select convert_timezone('UTC', 'Asia/Tokyo', \
                '2262-04-11 23:00:00'::timestamp_ntz)::varchar";
     assert_eq!(rows(&s, sql).unwrap(), ["2262-04-12 08:00:00.000"]);
+}
+
+/// A literal text of a year after 9999 is a timestamp, as a `DATE` of it is (recorded
+/// 2027-01-01, #1600). A column of such texts is not.
+#[test]
+fn a_literal_of_a_year_after_9999_is_a_timestamp() {
+    let s = session();
+    for (sql, want) in [
+        (
+            "try_to_timestamp('10000-01-01')",
+            "10000-01-01 00:00:00.000",
+        ),
+        (
+            "try_to_timestamp_ntz('99999-12-31 23:59:59.123456789')",
+            "99999-12-31 23:59:59.123",
+        ),
+        ("try_to_timestamp('10000-1-1')", "10000-01-01 00:00:00.000"),
+        (
+            "try_to_timestamp(' 010000-01-01')",
+            "10000-01-01 00:00:00.000",
+        ),
+        (
+            "try_to_timestamp('10000-01-01T10:11:12+02:00')",
+            "10000-01-01 10:11:12.000",
+        ),
+        (
+            "try_to_timestamp_tz('10000-01-01 10:11:12 +02:00')",
+            "10000-01-01 10:11:12.000 +0200",
+        ),
+        (
+            "try_to_timestamp_ltz('10000-07-01 10:11:12')",
+            "10000-07-01 10:11:12.000 -0700",
+        ),
+        (
+            "try_cast('10000-01-01' as timestamp)",
+            "10000-01-01 00:00:00.000",
+        ),
+        ("to_timestamp('10000-01-01')", "10000-01-01 00:00:00.000"),
+        ("'10000-01-01'::timestamp", "10000-01-01 00:00:00.000"),
+        (
+            "'10000-01-01'::timestamp_ltz",
+            "10000-01-01 00:00:00.000 -0800",
+        ),
+        // Neither of these is one on Snowflake.
+        ("try_to_timestamp('10000-01-01 ')", "NULL"),
+        ("try_to_timestamp('-1-01-01')", "NULL"),
+        ("try_to_timestamp('10000-02-30')", "NULL"),
+    ] {
+        let sql = format!("select ({sql})::varchar");
+        assert_eq!(rows(&s, &sql).unwrap(), [want], "{sql}");
+    }
+    // The text that an error shows is the one that was written.
+    for text in ["10000-02-30", "20240115-1011", "10000000-01-01"] {
+        for ty in ["timestamp", "timestamp_ltz", "timestamp_tz"] {
+            let sql = format!("select '{text}'::{ty}");
+            let error = rows(&s, &sql).unwrap_err();
+            let want = format!("Timestamp '{text}' is not recognized");
+            assert_eq!(error.message, want, "{sql}");
+        }
+    }
+    let column = "select try_to_timestamp(x)::varchar from \
+                  (select '10000-01-01' x union all select '2024-01-01') order by 1";
+    assert_eq!(
+        rows(&s, column).unwrap(),
+        ["2024-01-01 00:00:00.000", "NULL"]
+    );
+    // A format of the session reads its own text, which can look like such a year.
+    let format = "alter session set timestamp_input_format = 'YYYYMM-DD'";
+    rows(&s, format).unwrap();
+    for sql in ["'202401-15'::timestamp", "try_to_timestamp('202401-15')"] {
+        let sql = format!("select ({sql})::varchar");
+        let got = rows(&s, &sql).unwrap();
+        assert_eq!(got, ["2024-01-15 00:00:00.000"], "{sql}");
+    }
 }
