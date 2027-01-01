@@ -451,9 +451,8 @@ impl Transaction {
                 format!(", so what they have of stream {stay} stays consumed")
             };
             why.push(format!(
-                "ROLLBACK of changes to {} after another session changed the same rows \
-                 or hid the table behind a temporary one; the transaction has ended and \
-                 these changes are kept{stay}",
+                "ROLLBACK of changes to {} after another session changed the same rows; \
+                 the transaction has ended and these changes are kept{stay}",
                 kept.join(", ")
             ));
         }
@@ -517,21 +516,28 @@ impl Transaction {
             // It can have been renamed. A table that is gone, or another one
             // of its name, is left alone.
             let written = (d.as_str(), s.as_str(), t.as_str());
-            let Some(found) = sequence::table_now(store, written, created_on)? else {
+            let mut of = store;
+            let mut found = sequence::table_now(of, written, created_on)?;
+            // One that was renamed to the name of a temporary table is behind
+            // it: a `ROLLBACK` takes its rows back too (recorded 2027-01-01).
+            if let (None, false, Some(behind)) = (&found, temporary, store.permanent_store()) {
+                of = behind;
+                found = sequence::table_now(of, written, created_on)?;
+            }
+            let Some(found) = found else {
                 // Dropped or replaced meanwhile: `UNDROP` must not bring the
                 // changes back.
                 let mut mixed = false;
-                let dropped =
-                    store.amend_dropped(written, created_on, &mut |version| match change
-                        .reverted(&version.partitions, &version.loads)
-                    {
-                        Some((partitions, loads)) => {
-                            version.partitions = partitions;
-                            version.loads = loads;
-                        }
-                        None => mixed = true,
-                    })?;
-                if mixed || (!dropped && hidden(store, created_on)?) {
+                store.amend_dropped(written, created_on, &mut |version| match change
+                    .reverted(&version.partitions, &version.loads)
+                {
+                    Some((partitions, loads)) => {
+                        version.partitions = partitions;
+                        version.loads = loads;
+                    }
+                    None => mixed = true,
+                })?;
+                if mixed {
                     keep([d, s, t]);
                 } else {
                     undone.extend_from_slice(&change.logged);
@@ -540,8 +546,8 @@ impl Transaction {
             };
             let (d, s, t) = (found.database, found.schema, found.name);
             let table = (d.as_str(), s.as_str(), t.as_str());
-            let current = store.partitions(table)?;
-            let loads = store.loads(table)?;
+            let current = of.partitions(table)?;
+            let loads = of.loads(table)?;
             let Some((partitions, left)) = change.reverted(&current, &loads) else {
                 keep([&d, &s, &t]);
                 continue;
@@ -557,7 +563,7 @@ impl Transaction {
             } else {
                 History::Replace(left)
             };
-            if store.write_table(table, partitions, history)? {
+            if of.write_table(table, partitions, history)? {
                 undone.extend_from_slice(&change.logged);
             } else {
                 keep([&d, &s, &t]);
@@ -565,18 +571,6 @@ impl Transaction {
         }
         Ok(undone)
     }
-}
-
-/// Whether a temporary table of the session hides the table made at
-/// `created_on`.
-fn hidden(store: &dyn MetadataStore, created_on: Timestamp) -> SfResult<bool> {
-    for database in store.databases()? {
-        let hidden = store.hidden_tables(&database.name)?;
-        if hidden.iter().any(|(t, _)| t.created_on == created_on) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// The metadata store as a session's statements see it: every call goes to
@@ -891,6 +885,9 @@ impl MetadataStore for Recording<'_> {
     }
     fn hidden_objects(&self, kind: &str, database: &str) -> SfResult<Vec<CatalogObject>> {
         self.temporary.hidden(self.inner, kind, database)
+    }
+    fn permanent_store(&self) -> Option<&dyn MetadataStore> {
+        Some(self.inner)
     }
     fn permanent_grants(&self) -> SfResult<Vec<snowmock_catalog::Grant>> {
         self.inner.grants()
@@ -1558,10 +1555,10 @@ mod tests {
         assert_eq!(ids(&f, "a"), Vec::<Vec<String>>::new());
     }
 
-    /// A table that a temporary one hides can't be reached: that is an error,
-    /// not a change left behind without one.
+    /// A table that got the name of a temporary one is behind it, and is undone
+    /// there.
     #[test]
-    fn rollback_says_that_a_hidden_table_keeps_its_changes() {
+    fn rollback_reaches_a_table_that_a_temporary_one_hides() {
         let f = Fixture::new();
         let other = Fixture::login(&f.svc);
         f.clock.advance_micros(1);
@@ -1574,7 +1571,10 @@ mod tests {
         f.run("begin");
         f.run("insert into a values (4)");
         f.run_as(&other, "alter table a rename to b");
-        assert_eq!(f.error("rollback").code, "SNOWMOCK-0001");
+        f.run("rollback");
+        assert!(f.run("select id from b").is_empty(), "the temporary one");
+        f.run("drop table b");
+        assert_eq!(f.run("select id from b").len(), 1);
     }
 
     /// The files a transaction loaded leave the history of the renamed table.

@@ -1662,6 +1662,8 @@ impl CatalogExec<'_> {
             "002003" if error.message.contains("'SNOWFLAKE.") => Ok(()),
             // Snowflake has a table of this name everywhere.
             "002003" if error.message.contains(".DUAL'") => Ok(()),
+            // A text as the value of `OBJECT_AGG` (recorded 2027-01-01, #1300).
+            "001044" if error.message.contains(crate::catalog_exec::OF_OBJECT_AGG) => Err(error),
             "000002" | "000008" | "000904" | "000947" | "002003" | "002139" | "002141"
             | "002150" | "002142" | "002143" | "002210" | "090206" | "090209" => Err(error),
             _ => Ok(()),

@@ -42,6 +42,7 @@ use crate::{Column, SessionContext};
 pub(crate) mod stream_source;
 mod unchanged;
 mod view_rules;
+pub(crate) use view_rules::OF_OBJECT_AGG;
 
 /// Every database gets this schema when it is created.
 const PUBLIC: &str = "PUBLIC";
