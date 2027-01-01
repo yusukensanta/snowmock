@@ -156,7 +156,7 @@ fn concat(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
-/// `null` in place of a call of `args`, which aren't read. Those that hold an aggregate
+/// `null`, or another constant, in place of a call of `args`, which aren't read. Those that hold an aggregate
 /// or a window function stay in the plan: they decide which rows there are, and the
 /// engine looks for them only after the planners. A column doesn't stay, so it can be
 /// missing in the `GROUP BY`, as on Snowflake in `TRUNC(s, NULL)` (recorded 2027-01-01,

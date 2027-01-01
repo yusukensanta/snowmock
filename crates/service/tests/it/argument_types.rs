@@ -379,6 +379,15 @@ fn an_aggregate_beside_a_null_stays_one() {
         "datediff(day, max(d), null)",
         "date_trunc(null, max(d))",
         "last_day(max(d), null)",
+        "abs(round(max(i), null))",
+        "abs(max(null))",
+        "sign(max(null))",
+        "ceil(trunc(max(i), null))",
+        "floor(max(null), 1)",
+        "nullifzero(zeroifnull(trunc(max(i), null)))",
+        "to_date(trunc(max(i), null), 'YYYY')",
+        "to_timestamp(trunc(max(i), null), 'YYYY')",
+        "try_to_date(trunc(max(i), null), 'YYYY')",
     ] {
         for condition in ["", " where false"] {
             let out = run(&format!("select {call} from t{condition}"));
