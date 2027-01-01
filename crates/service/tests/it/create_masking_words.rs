@@ -41,6 +41,17 @@ fn a_policy_takes_and_refuses_the_words_as_snowflake_does() {
         svc.execute(&token, &sql)
             .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
     }
+    // Names that are words of another statement, behind words that ask for a name.
+    for sql in [
+        "create or replace masking policy n as (v varchar, language varchar) returns varchar -> \
+         case language when 'ja' then v else '*' end",
+        "create or replace row access policy r as (strict boolean) returns boolean -> not strict",
+        "create or replace row access policy r as (copy boolean) returns boolean -> \
+         copy is null and not copy",
+    ] {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    }
     for (body, code) in [
         ("v ,", "001003"),
         ("v 1", "001003"),

@@ -36,6 +36,12 @@ const STRAY: [&str; 15] = [
     "VOLATILE",
 ];
 
+/// The words that ask for an operand behind them, so that what follows is a name.
+const BEFORE_A_NAME: [&str; 20] = [
+    "ALL", "AND", "ANY", "BETWEEN", "BY", "CASE", "DISTINCT", "ELSE", "FROM", "ILIKE", "IN",
+    "INTERVAL", "IS", "LIKE", "NOT", "OR", "SELECT", "THEN", "WHEN", "WHERE",
+];
+
 /// `001003` for a comma or one of those words behind a body that is whole without
 /// it. Anything else that can't be read stays, as part of the body.
 fn stray(mut c: Cursor<'_>) -> SfResult<()> {
@@ -45,10 +51,13 @@ fn stray(mut c: Cursor<'_>) -> SfResult<()> {
     c.pos += 1;
     let from = c.pos;
     let mut depth = 0_usize;
+    let mut operand = false;
     while let Some(token) = c.peek() {
         let last = matches!(c.peek_at(1), None | Some(Token::SemiColon));
+        // `case` or `not` alone can be read as a name, and so be a whole body.
         let suspect = depth == 0
             && c.pos > from
+            && !operand
             && match token {
                 Token::Comma => true,
                 Token::Number(..) => last,
@@ -73,6 +82,9 @@ fn stray(mut c: Cursor<'_>) -> SfResult<()> {
             }
             return Err(c.unexpected_or_end());
         }
+        operand = c
+            .word_at(0)
+            .is_some_and(|word| BEFORE_A_NAME.contains(&word.as_str()));
         match token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
