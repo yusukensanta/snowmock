@@ -119,6 +119,17 @@ fn a_table_takes_and_refuses_the_words_as_snowflake_does() {
     ] {
         run(sql);
     }
+    // The settings of a CTAS are kept.
+    let out = run("show tables like 'c6' in schema d.public");
+    for column in ["change_tracking", "enable_schema_evolution"] {
+        let at = out.columns.iter().position(|c| c.name == column).unwrap();
+        let on = if column == "change_tracking" {
+            "ON"
+        } else {
+            "Y"
+        };
+        assert_eq!(out.rows[0][at], Value::Text(on.into()), "{column}");
+    }
     let comment = |name: &str| {
         let out = run(&format!(
             "select comment from d.information_schema.tables where table_name = '{name}' \
@@ -137,7 +148,18 @@ fn a_table_takes_and_refuses_the_words_as_snowflake_does() {
     ] {
         assert_eq!(comment(name), Value::Text(expected.into()), "{name}");
     }
+    // A long way from the key to the word, and the last of two settings.
+    run(&format!(
+        "create or replace table c8 (a int) comment = /* {} */ long",
+        "x".repeat(70_000)
+    ));
+    assert_eq!(comment("C8"), Value::Text("LONG".into()));
     run("create stream s on table t");
+    run("alter table t set change_tracking = false change_tracking = true");
+    assert_eq!(
+        code("create table e (a int); update t set comment = 1"),
+        "000008"
+    );
     for (sql, expected) in [
         ("alter table t set nonsense = 1", "001420"),
         (

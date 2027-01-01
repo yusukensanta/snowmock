@@ -190,10 +190,15 @@ pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
     if pairs.iter().any(|(k, _)| !PROPERTIES.contains(&k.as_str())) {
         return None;
     }
-    let mut changes = Vec::new();
+    let mut changes: Vec<TableChange> = Vec::new();
     for (key, value) in &pairs {
         match change(key, value) {
-            Ok(found) => changes.extend(found),
+            Ok(Some(found)) => {
+                // Of a property written twice, the last counts.
+                changes.retain(|c| std::mem::discriminant(c) != std::mem::discriminant(&found));
+                changes.push(found);
+            }
+            Ok(None) => {}
             Err(e) => return Some(Err(e)),
         }
     }
@@ -283,8 +288,9 @@ fn setting(sql: &str, written: &[&TokenWithSpan]) -> SfResult<Option<Edit>> {
             };
             // From the `=` on, in the room it had if it fits there.
             let text = format!("='{}'", text.replace('\\', "\\\\").replace('\'', "''"));
-            let width = end - key_end;
-            Ok(Some((key_end, end, format!("{text:>width$}"))))
+            // By hand: a format width has a limit, and panics above it.
+            let blanks = " ".repeat((end - key_end).saturating_sub(text.len()));
+            Ok(Some((key_end, end, blanks + &text)))
         }
         "ERROR_LOGGING" => match flag(&tokens) {
             Some(false) => blank,
@@ -341,7 +347,8 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
             Some(Token::RParen) => depth = depth.saturating_sub(1),
             _ => {}
         }
-        if depth == 0 && is(at, "AS") {
+        // Another statement isn't this one's to read.
+        if depth == 0 && (is(at, "AS") || token(at) == Some(&Token::SemiColon)) {
             break;
         }
         source |= depth == 0 && (is(at, "LIKE") || is(at, "CLONE"));
