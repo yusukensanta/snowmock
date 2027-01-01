@@ -558,3 +558,120 @@ fn like_all_and_a_difference_of_dates_are_no_cells() {
         assert_eq!(run(&svc, &token, &sql), code, "{sql}");
     }
 }
+
+/// Recorded 2027-01-01 (#1585): a list takes no written number made a text by a format,
+/// and no written text read as a number by one.
+#[test]
+fn a_number_format_is_no_cell() {
+    let (svc, token) = session();
+    for sql in ["create database d", "create table t (s varchar)"] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for (cell, shown) in [
+        ("to_char(12, '99')", "TO_CHAR(12, '99')"),
+        ("to_varchar(12, '99')", "TO_CHAR(12, '99')"),
+        ("to_char(0, '99')", "TO_CHAR(0, '99')"),
+        ("to_char(1 + 1, '99')", "TO_CHAR(1 + 1, '99')"),
+        ("to_char('5'::int, '99')", "TO_CHAR('5'::INT, '99')"),
+        (
+            "to_char(1.5::float, 'FM99.0')",
+            "TO_CHAR(1.5::FLOAT, 'FM99.0')",
+        ),
+        (
+            "to_char(-1.5::number(5,2), '99.9')",
+            "TO_CHAR(-1.5::number(5, 2), '99.9')",
+        ),
+        ("to_number('12', '99')", "TO_NUMBER('12', '99')"),
+        ("to_decimal('12', '99')", "TO_NUMBER('12', '99')"),
+        (
+            "to_numeric('12', '99', 10, 0)",
+            "TO_NUMBER('12', '99', 10, 0)",
+        ),
+        ("to_number('abc', '99')", "TO_NUMBER('abc', '99')"),
+        ("try_to_number('12', '99')", "TRY_TO_NUMBER('12', '99')"),
+        ("try_to_decimal('12', '99')", "TRY_TO_NUMBER('12', '99')"),
+        ("try_to_numeric('12', '99')", "TRY_TO_NUMBER('12', '99')"),
+        ("to_double('12', '99')", "TO_DOUBLE('12', '99')"),
+        ("try_to_double('12', '99')", "TRY_TO_DOUBLE('12', '99')"),
+        ("abs(to_number('12', '99'))", "TO_NUMBER('12', '99')"),
+        // `TM9` is the format that a number has without one; a `FLOAT` is refused
+        // with it as without, and another form of it as any format.
+        ("to_char(5.5::float, 'TM9')", "TO_CHAR(5.5::FLOAT, 'TM9')"),
+        (
+            "to_char(1.5::float + 1, 'tm9')",
+            "TO_CHAR(1.5::FLOAT + 1, 'tm9')",
+        ),
+        (
+            "to_char(-'5'::double, 'TM9')",
+            "TO_CHAR(-'5'::DOUBLE, 'TM9')",
+        ),
+        ("to_char(5, ' TM9')", "TO_CHAR(5, ' TM9')"),
+        ("to_char(5, 'TM9 ')", "TO_CHAR(5, 'TM9 ')"),
+        ("to_char(5, 'FMTM9')", "TO_CHAR(5, 'FMTM9')"),
+        ("to_char(5, 'TM')", "TO_CHAR(5, 'TM')"),
+        ("to_char(5, 'TME')", "TO_CHAR(5, 'TME')"),
+        ("to_number('12', 'TM9')", "TO_NUMBER('12', 'TM9')"),
+        ("to_char('inf'::float, '99')", "TO_CHAR('inf'::FLOAT, '99')"),
+        ("to_double('12', 'TM9')", "TO_DOUBLE('12', 'TM9')"),
+    ] {
+        let sql = format!("select * from values ({cell})");
+        let error = svc.execute(&token, &sql).err().unwrap().error;
+        assert_eq!(error.code, "002014", "{sql}");
+        let shown = format!("[{shown}]");
+        assert!(error.message.contains(&shown), "{sql}: {}", error.message);
+    }
+    for sql in [
+        "select * from values (to_char(12))",
+        "select * from values (to_char(5, 'TM9'))",
+        "select * from values (to_char(5, 'tm9'))",
+        "select * from values (to_varchar(-5, 'Tm9'))",
+        "select * from values (to_char(5.5, 'TM9'))",
+        "select * from values (to_char(1 + 2, 'TM9'))",
+        "select * from values (to_char('5'::int, 'TM9'))",
+        "select * from values (to_char(1.5::float::number(10, 2), 'TM9'))",
+        "select * from values (to_char(1e0, 'TM9'))",
+        "insert into t values (to_char(5, 'TM9'))",
+        "select * from values (to_char(try_cast('abc' as int), '99'))",
+        // No number has these texts, and a `FLOAT` does.
+        "select * from values (to_char(try_cast('nan' as number), '99'))",
+        "select * from values (to_char(try_cast('inf' as int), '99'))",
+        "select * from values (to_char(try_cast('-Infinity' as number(10,2)) + 1, '99'))",
+        "select * from values (to_char(try_cast('abc' as number(10,2)) + 1, '99'))",
+        "select * from values (to_char(null::number, '99'))",
+        "select * from values (to_char(nullif(1, 1), '99'))",
+        "select * from values (to_char(12, '99' || null))",
+        "select * from values (to_char(current_date, 'YYYY'))",
+        "select * from values (to_char('2026-01-02'::date, 'YYYY'))",
+        "select * from values (to_number(null::varchar, '99'))",
+        "select * from values (to_number('1.5', 10, 2))",
+        "select * from values (to_decimal('12', 10, 0))",
+        "select * from values (to_date('01-2026-02', 'DD-YYYY-MM'))",
+        "select * from values (iff(false, to_char(12, '99'), 'x'))",
+        "select * from values (coalesce('1', to_char(12, '99')))",
+        "select to_char(12, '99'), to_number('12', '99')",
+    ] {
+        let code = run(&svc, &token, sql);
+        assert!(!code.starts_with("00"), "{sql}: {code}");
+    }
+}
+
+/// With a format, arguments that don't fit fail as outside a list (#1585).
+#[test]
+fn a_format_with_arguments_that_do_not_fit_is_no_002014() {
+    let (svc, token) = session();
+    for cell in [
+        "to_char(12, '99', 'x')",
+        "to_double('12', '99', 1)",
+        "to_number('12', '99', 10, 0, 1)",
+        "to_number('12', '99', 50, 0)",
+        "to_number('12', '99', 10, 20)",
+    ] {
+        let listed = run(&svc, &token, &format!("select * from values ({cell})"));
+        assert_ne!(listed, "002014", "{cell}");
+        assert_eq!(
+            listed,
+            run(&svc, &token, &format!("select {cell}")),
+            "{cell}"
+        );
+    }
+}

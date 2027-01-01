@@ -686,14 +686,161 @@ fn is_whole(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is written as a number: digits, a cast of a number or of a number's
+/// text to a number type, or the sum, difference or product of such. A `TRY_CAST` of
+/// other text is `NULL`.
+fn is_written_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: e,
+        } => is_written_number(e),
+        Expr::Value(v) => matches!(v.value, Value::Number(..)),
+        Expr::Cast {
+            data_type, expr, ..
+        } => {
+            // `NaN` and infinity are `FLOAT`s only.
+            is_number_type(data_type)
+                && (is_number_text(expr, is_float_type(data_type)) || is_written_number(expr))
+        }
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply,
+            right,
+        } => is_written_number(left) && is_written_number(right),
+        _ => false,
+    }
+}
+
+fn is_number_type(data_type: &DataType) -> bool {
+    let name = data_type.to_string().to_ascii_uppercase();
+    let name = name.split('(').next().unwrap_or_default();
+    matches!(
+        name,
+        "NUMBER"
+            | "NUMERIC"
+            | "DECIMAL"
+            | "INT"
+            | "INTEGER"
+            | "BIGINT"
+            | "SMALLINT"
+            | "TINYINT"
+            | "BYTEINT"
+            | "FLOAT"
+            | "FLOAT4"
+            | "FLOAT8"
+            | "DOUBLE"
+            | "DOUBLE PRECISION"
+            | "REAL"
+    )
+}
+
+/// Whether the written number `expr` is a `FLOAT`: a cast to one, or computed of one.
+fn is_written_float(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: e,
+        } => is_written_float(e),
+        Expr::Cast { data_type, .. } => is_float_type(data_type),
+        Expr::BinaryOp { left, right, .. } => is_written_float(left) || is_written_float(right),
+        _ => false,
+    }
+}
+
+/// Whether the format is `TM9`, in any case: the one that a number has without a format.
+fn is_default_format(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_default_format(e),
+        Expr::Value(v) => matches!(&v.value,
+            Value::SingleQuotedString(format) if format.eq_ignore_ascii_case("TM9")),
+        _ => false,
+    }
+}
+
+fn is_float_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Float(_)
+            | DataType::Float4
+            | DataType::Float8
+            | DataType::Double(_)
+            | DataType::DoublePrecision
+            | DataType::Real
+    )
+}
+
+/// Whether `expr` is a number's text; of `NaN` or infinity only where `float` takes them.
+fn is_number_text(expr: &Expr, float: bool) -> bool {
+    matches!(expr, Expr::Value(v) if matches!(&v.value,
+        Value::SingleQuotedString(text)
+            if text.trim().parse::<f64>().is_ok_and(|number| float || number.is_finite())))
+}
+
+fn is_written_text(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_written_text(e),
+        Expr::Value(v) => matches!(v.value, Value::SingleQuotedString(_)),
+        _ => false,
+    }
+}
+
+/// The name that the message gives a conversion between numbers and texts by a format,
+/// if `name` of these arguments is one that the list takes not (recorded 2027-01-01).
+/// With arguments that don't fit, the call fails for those, as elsewhere.
+fn by_format(name: &str, args: &[&Expr]) -> Option<&'static str> {
+    let shown = match name {
+        "TO_CHAR" | "TO_VARCHAR" => "TO_CHAR",
+        "TO_NUMBER" | "TO_DECIMAL" | "TO_NUMERIC" => "TO_NUMBER",
+        "TRY_TO_NUMBER" | "TRY_TO_DECIMAL" | "TRY_TO_NUMERIC" => "TRY_TO_NUMBER",
+        "TO_DOUBLE" => "TO_DOUBLE",
+        "TRY_TO_DOUBLE" => "TRY_TO_DOUBLE",
+        _ => return None,
+    };
+    let [value, format, digits @ ..] = args else {
+        return None;
+    };
+    let written = if shown == "TO_CHAR" {
+        // With `TM9` only a `FLOAT` is refused, as without a format.
+        is_written_number(value) && (!is_default_format(format) || is_written_float(value))
+    } else {
+        is_written_text(value)
+    };
+    // The precision and the scale of a number.
+    let fits = match digits {
+        [] => true,
+        _ if !shown.ends_with("NUMBER") => false,
+        [precision] => whole(precision).is_some_and(|p| (1..=38).contains(&p)),
+        [precision, scale] => whole(precision)
+            .zip(whole(scale))
+            .is_some_and(|(p, s)| (1..=38).contains(&p) && s < p),
+        _ => false,
+    };
+    (written && is_written_text(format) && fits).then_some(shown)
+}
+
+fn whole(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Number(text, _) => text.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// How the message shows `expr`, if the list takes it not.
 fn refused(expr: &Expr, folded: bool) -> Option<String> {
     if let Expr::Function(f) = expr {
         let name = name_of(f)?;
         let args = arguments(f);
+        let converted = by_format(&name, &args).filter(|_| !folded);
         let no = match name.as_str() {
             name if GENERATORS.contains(&name) => true,
             _ if folded => false,
+            _ if converted.is_some() => true,
             "ROUND" | "TRUNC" | "TRUNCATE" => rounds(false, &args),
             name if !shape::fits(name, &args) => false,
             name if WITH_NULL_TOO.contains(&name) => true,
@@ -703,6 +850,7 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
         return no.then(|| {
             // Snowflake shows the name in capitals and the strings as written.
             let mut shown = f.clone();
+            let name = converted.map_or(name, String::from);
             shown.name = ObjectName::from(vec![Ident::new(name)]);
             shown.to_string()
         });

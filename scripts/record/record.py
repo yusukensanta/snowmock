@@ -54,6 +54,8 @@ class Statement:
     unordered: bool = False
     # Place in the case: "03", or "03.02" for the second column of a split SELECT.
     number: str = ""
+    # `name=value` marks, which only milestones.py knows.
+    options: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -124,18 +126,20 @@ def split_select_list(sql: str) -> list[str]:
     return items if len(items) > 1 and all(items) else []
 
 
-def parse_case_file(path: Path) -> list[Case]:
+def parse_case_file(path: Path, options: frozenset[str] = frozenset()) -> list[Case]:
     """Splits a case file into cases and statements.
 
     Between statements, `-- case: <id>` starts a case, `--@ <flag> ...` marks
     the next statement, and any other comment is a note for the reader. A
     statement ends at a `;` that is outside quotes, `$$` bodies and comments.
     A SELECT that is only a list of expressions becomes one statement per
-    expression unless it is marked `--@ together`.
+    expression unless it is marked `--@ together`. `options` are the marks
+    with a value (`--@ session=b`) that the caller understands.
     """
     text = path.read_text(encoding="utf-8")
     cases: list[Case] = []
     pending: set[str] = set()
+    values: dict[str, str] = {}
     i, n, line = 0, len(text), 1
 
     def fail(msg: str, at: int) -> CaseFileError:
@@ -155,14 +159,17 @@ def parse_case_file(path: Path) -> list[Case]:
                 case_id = comment[5:].strip()
                 if not CASE_ID.match(case_id):
                     raise fail(f"bad case id {case_id!r} (want lower case words joined by dots)", line)
-                if pending:
+                if pending or values:
                     raise fail("--@ flags must be directly before a statement", line)
                 cases.append(Case(case_id, path.name, line))
             elif comment.startswith("@"):
-                flags = set(comment[1:].split())
-                if not flags or flags - FLAGS:
-                    raise fail(f"unknown flag in {comment!r} (known: {sorted(FLAGS)})", line)
+                words = comment[1:].split()
+                given = dict(w.split("=", 1) for w in words if "=" in w)
+                flags = {w for w in words if "=" not in w}
+                if not words or flags - FLAGS or given.keys() - options:
+                    raise fail(f"unknown flag in {comment!r} (known: {sorted(FLAGS | options)})", line)
                 pending |= flags
+                values |= given
             i = end
             continue
         # A statement starts here.
@@ -212,15 +219,16 @@ def parse_case_file(path: Path) -> list[Case]:
         marks = {"volatile": "volatile" in pending, "unordered": "unordered" in pending}
         case = cases[-1]
         case.count += 1
-        items = [] if "together" in pending else split_select_list(sql)
+        # A statement with options is one step of a play of several sessions.
+        items = [] if "together" in pending or values else split_select_list(sql)
         if items:
             for part, item in enumerate(items, start=1):
                 case.statements.append(Statement(f"SELECT {item}", start_line, number=f"{case.count:02d}.{part:02d}", **marks))
         else:
-            case.statements.append(Statement(sql, start_line, number=f"{case.count:02d}", **marks))
-        pending = set()
+            case.statements.append(Statement(sql, start_line, number=f"{case.count:02d}", options=values, **marks))
+        pending, values = set(), {}
 
-    if pending:
+    if pending or values:
         raise CaseFileError(f"{path.name}: --@ flags at the end of the file mark no statement")
     for case in cases:
         if not case.statements:
@@ -228,16 +236,16 @@ def parse_case_file(path: Path) -> list[Case]:
     return cases
 
 
-def load_cases(round_no: int, only: list[str]) -> dict[str, list[Case]]:
-    """Returns {file name: cases} for a round, in file-name order."""
-    directory = CASES / f"round{round_no}"
+def load_cases(name: str, only: list[str], options: frozenset[str] = frozenset()) -> dict[str, list[Case]]:
+    """Returns {file name: cases} for a directory of cases/, in file-name order."""
+    directory = CASES / name
     files = sorted(directory.glob("*.sql"))
     if not files:
         raise CaseFileError(f"no case files in {directory}")
     seen: dict[str, str] = {}
     out: dict[str, list[Case]] = {}
     for path in files:
-        cases = parse_case_file(path)
+        cases = parse_case_file(path, options)
         for case in cases:
             if case.id in seen:
                 raise CaseFileError(f"case id {case.id} is in both {seen[case.id]} and {path.name}")
@@ -822,7 +830,7 @@ def main() -> int:
         return compare(*args.compare, ignore)
 
     try:
-        files = load_cases(args.round, args.only)
+        files = load_cases(f"round{args.round}", args.only)
     except CaseFileError as exc:
         sys.exit(f"error: {exc}")
     if args.dry_run:
