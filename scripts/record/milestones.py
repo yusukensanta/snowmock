@@ -56,6 +56,8 @@ SYSTEM = {
 PRIVATE_COLUMNS = {
     "client_ip", "ip_address", "session_id", "user_id", "login_name", "email", "first_name", "last_name", "display_name",
     "client_environment", "authn_event_id", "login_event_id", "session", "scope",
+    # A path in the storage of the cloud, which says the region.
+    "stage_location", "file_name",
 }  # fmt: skip
 IP = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
 ID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.IGNORECASE)
@@ -237,7 +239,8 @@ class Play:
         name = statement.options.get("session", "a")
         session = self.session(name)
         session.wait()
-        time.sleep(float(statement.options.get("wait", 0)))
+        if not self.args.quick:
+            time.sleep(float(statement.options.get("wait", 0)))
         if "background" in statement.options:
             session.running = threading.Thread(target=self.answer, args=(case, statement, name, session.conn), daemon=True)
             session.running.start()
@@ -247,7 +250,7 @@ class Play:
     def answer(self, case: Case, statement: Statement, name: str, conn: Any) -> None:
         sql = self.sql(statement.sql)
         started = time.monotonic()
-        limit = float(statement.options.get("until", 0))
+        limit = 0.0 if self.args.quick else float(statement.options.get("until", 0))
         while True:
             outcome = run_statement(conn, sql)
             found = "error" in outcome or outcome["result"]["rows"]
@@ -310,10 +313,28 @@ def ignore_signals() -> None:
         signal.signal(name, lambda *_: None)
 
 
+# The objects outside the run's database, and the column of SHOW that has the name. Warehouses first: they cost.
+KINDS = {"WAREHOUSE": 0, "DATABASE": 1, "ROLE": 1, "USER": 0, "RESOURCE MONITOR": 0, "INTEGRATION": 0}
+MADE = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+|NOTIFICATION\s+)?(WAREHOUSE|DATABASE|ROLE|USER|RESOURCE\s+MONITOR|INTEGRATION)\s+(REC_\w+)"
+    r"|\bALTER\s+(WAREHOUSE|DATABASE|ROLE)\s+REC_\w+\s+RENAME\s+TO\s+(REC_\w+)"
+)
+
+
+def drops_of(text: str, prefix: str) -> dict[str, str]:
+    """DROP statements, by what they drop, for all that the statements in `text` can make outside the run's database."""
+    made = {("WAREHOUSE", "REC_WH"), ("DATABASE", "REC_DB"), *(("ROLE", role) for role in ROLES if role in text)}
+    for m in MADE.finditer(text):
+        made.add((re.sub(r"\s+", " ", m[1] or m[3]), m[2] or m[4]))
+    order = list(KINDS)
+    names = sorted(made, key=lambda one: (order.index(one[0]), one[1]))
+    return {f"{kind} {name}": f"DROP {kind} IF EXISTS {REC.sub(prefix, name)}" for kind, name in names}
+
+
 def made_by(conn: Any, prefix: str) -> tuple[list[str], list[str]]:
     """DROP statements for everything in the account that carries the name of this run, and the kinds that can't be listed."""
     drops, unlisted = [], []
-    for kind, column in (("DATABASE", 1), ("WAREHOUSE", 0), ("ROLE", 1), ("USER", 0)):
+    for kind, column in KINDS.items():
         cursor = conn.cursor()
         try:
             rows = cursor.execute(f"SHOW {kind}S LIKE '{prefix}%'").fetchall()
@@ -333,7 +354,7 @@ def close(conn: Any) -> None:
         pass
 
 
-def clean_up(args: argparse.Namespace, prefix: str, owner: str, first: Any) -> bool:
+def clean_up(args: argparse.Namespace, prefix: str, owner: str, first: Any, known: dict[str, str]) -> bool:
     """Drops what the run made, on a new connection, or on the first one when nobody can log in any more."""
     for again in (True, False):
         conn = first
@@ -343,17 +364,15 @@ def clean_up(args: argparse.Namespace, prefix: str, owner: str, first: Any) -> b
             run_statement(conn, "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120, LOCK_TIMEOUT = 60")
             scalar(conn, f"USE ROLE {quoted(owner)}")
             drops, unlisted = made_by(conn, prefix)
-            # What every run makes is known without a list. Roles and users of a case aren't.
-            drops += [f"DROP {kind} IF EXISTS {prefix}_{name}" for kind, name in (("DATABASE", "DB"), ("WAREHOUSE", "WH")) if kind in unlisted]
-            drops += [f"DROP ROLE IF EXISTS {role.replace('REC', prefix, 1)}" for role in ROLES if "ROLE" in unlisted]
+            drops += [sql for what, sql in known.items() if what.rpartition(" ")[0] in unlisted]
             for sql in drops:
                 try:
                     scalar(conn, sql)
                 except Exception as e:  # noqa: BLE001  the others must still be dropped
                     say(f"`{sql}` failed: {getattr(e, 'errno', type(e).__name__)}")
-            # No case makes a user unless a role without rights can: that kind may stay unlisted.
+            # The others are made only if a role without rights can, and were dropped by name.
             left, unlisted = made_by(conn, prefix)
-            if not left and not set(unlisted) - {"USER"}:
+            if not left and not {"WAREHOUSE", "DATABASE", "ROLE"} & set(unlisted):
                 return True
         except Exception as e:  # noqa: BLE001  what is left must still be printed
             say(f"clean-up failed ({type(e).__name__})")
@@ -370,6 +389,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="list the cases; connects nowhere")
     parser.add_argument("--connection", metavar="NAME", help="connection in connections.toml, as for record.py")
     parser.add_argument("--host", help="host of a running snowmock; given, no Snowflake account is used")
+    parser.add_argument("--quick", action="store_true", help="with --host: take no wait and try once, to see that every statement is sent")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--protocol", choices=("http", "https"), default="http")
     parser.add_argument("--statement-timeout", type=int, default=120, metavar="SECONDS")
@@ -385,6 +405,8 @@ def main() -> int:
     if args.dry_run:
         dry_run(files)
         return 0
+    if args.quick and not args.host:
+        parser.error("--quick is for a local snowmock: on an account the waits are what is recorded")
     if args.host and not args.out:
         parser.error("--out is required with --host (recordings/ is for answers of a real account)")
     path = args.out or REPO / "recordings" / f"{dt.datetime.now(dt.UTC):%Y-%m-%d}-{args.milestone}.jsonl"
@@ -409,7 +431,12 @@ def main() -> int:
     version = scalar(first, "SELECT CURRENT_VERSION()")
     text = "\n".join(s.sql for cases in files.values() for c in cases for s in c.statements)
     complete = False
-    say(f"Everything this run makes in the account is named {prefix}_... and dropped at the end.")
+    known = drops_of(text, prefix)
+    say(
+        f"Everything this run makes in the account is named {prefix}_... and dropped at the end.",
+        "If this process is killed, run these at once. Until then a task or an alert can keep the warehouse running:",
+        *(f"{sql};" for sql in known.values()),
+    )
     with path.open("x", encoding="utf-8") as out:
         play = Play(args, out, names, owner, user)
         play.sessions["a"] = Session(first)
@@ -451,7 +478,7 @@ def main() -> int:
             idle = [s.conn for s in play.sessions.values() if not (s.running and s.running.is_alive())]
             for conn in idle if play.lost < LOST_LIMIT else []:
                 run_statement(conn, "ROLLBACK")
-            dropped = clean_up(args, prefix, owner, first)
+            dropped = clean_up(args, prefix, owner, first, known)
             for conn in idle:
                 close(conn)
             play.write({"kind": "summary", **play.counts, "complete": complete, "dropped": dropped})
@@ -459,9 +486,8 @@ def main() -> int:
     if play.leaks:
         say(f"\n!!! Names of the account are left in {len(play.leaks)} lines. Do not commit the file before you looked at:", *play.leaks[:50])
     if not dropped:
-        say(
-            "\n!!! Not everything was dropped. Look for the names and drop them:\n"
-            + "".join(f"    SHOW {kind} LIKE '{prefix}%';\n" for kind in ("DATABASES", "WAREHOUSES", "ROLES", "USERS")))
+        say("\n!!! Not everything was dropped. Run these, and look for other names:", *(f"{sql};" for sql in known.values()))
+        say("", *(f"SHOW {kind}S LIKE '{prefix}%';" for kind in KINDS))
     return 0 if complete and dropped and not play.leaks else 2
 
 
