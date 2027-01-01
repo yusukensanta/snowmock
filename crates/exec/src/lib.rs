@@ -74,6 +74,7 @@ mod formats;
 mod generator;
 mod grand_totals;
 mod group_keys;
+mod group_refusal;
 mod guard;
 mod guarded_filter;
 mod hash;
@@ -1156,6 +1157,7 @@ fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> Session
         .with_analyzer_rule(Arc::new(on_subqueries::Rule))
         .with_analyzer_rule(Arc::new(nan::Rule::new()))
         .with_analyzer_rule(Arc::new(grand_totals::NoRows))
+        .with_analyzer_rule(Arc::new(group_refusal::Refuse))
         .with_analyzer_rule(Arc::new(stamp_guard::Rule))
         .with_analyzer_rule(Arc::new(bitwise::Widths))
 }
@@ -1489,6 +1491,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     SessionContext::register_udf(ctx, group_keys::function());
+    SessionContext::register_udf(ctx, group_refusal::function());
     SessionContext::register_udaf(ctx, average::function());
     SessionContext::register_udaf(ctx, sum::function(sum::Use::Total));
     SessionContext::register_udaf(ctx, count::function());

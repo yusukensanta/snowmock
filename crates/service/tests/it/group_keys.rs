@@ -272,6 +272,12 @@ fn keys_that_snowflake_refuses() {
              number of grouping sets allowed (128)\n"
         )
     };
+    let not_grouped = |column: &str| {
+        format!(
+            "ERR 001104 SQL compilation error: error line 0 at position -1\n'{column}' in \
+             select clause is neither an aggregate nor in the group by clause."
+        )
+    };
     let missing_column =
         "ERR 000904 SQL compilation error: error line 0 at position 0\ninvalid identifier 'NOPE'";
     let cube = "cube(i, a, v, i, a, v, i, a)";
@@ -304,6 +310,44 @@ fn keys_that_snowflake_refuses() {
         (
             "select (select count(*) from n group by 2) from t".to_owned(),
             not_a_key("2"),
+        ),
+        // A column that isn't grouped comes before an aggregate position.
+        (
+            "select i, count(*) from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "select count(*), i from t group by 1".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "select i, a, count(*) from t group by 3, i".to_owned(),
+            not_grouped("T.A"),
+        ),
+        (
+            "create table c as select i, count(*) n from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "insert into n select i, count(*) from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "select i, count(*) from t group by 2, 5".to_owned(),
+            not_a_key("5"),
+        ),
+        // A window item is named by its first column that isn't grouped.
+        (
+            "select i, sum(i) over () from t group by 2".to_owned(),
+            not_a_key("T.I"),
+        ),
+        (
+            "select a, sum(i) over () from t group by 2".to_owned(),
+            not_a_key("T.I"),
+        ),
+        (
+            "select i, row_number() over (order by i) from t group by 2".to_owned(),
+            not_a_key("T.I"),
         ),
         // What isn't found comes first.
         (

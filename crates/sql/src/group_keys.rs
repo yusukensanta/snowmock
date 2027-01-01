@@ -117,7 +117,7 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
             if all {
                 *by = named;
             }
-            refuse_keys(by, items);
+            refuse_keys(by, items, &select.from);
         }
         SetExpr::SetOperation { left, right, .. } => {
             positions_of(left)?;
@@ -128,16 +128,45 @@ fn positions_of(of: &mut SetExpr) -> SfResult<()> {
     Ok(())
 }
 
+/// The function that stands for a key that names an aggregate: the engine
+/// checks the columns of the statement before it is refused.
+pub const REFUSED_KEY: &str = "snowmock_group_by_error_key";
+
+/// `000979` for the key that Snowflake names `shown`.
+#[must_use]
+pub fn not_a_group_key(shown: &str) -> SfError {
+    not_a_key(shown)
+}
+
 /// What begins the name of a column that stands for an error in a `GROUP BY`.
 const GROUP_BY_ERROR: &str = "snowmock_group_by_error_";
 
 /// Puts in the place of the keys that Snowflake refuses a column of a name that
 /// no table has, last, so that the engine reports what it can't find first.
-fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem]) {
+fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem], from: &[TableWithJoins]) {
+    // What the other keys group by, for the column of a window item.
+    let grouped: Vec<Expr> = by
+        .iter()
+        .filter_map(|key| match at_position(key, items) {
+            Ok(Some(item)) => Some(item.clone()),
+            Ok(None) => Some(key.clone()),
+            Err(_) => None,
+        })
+        .collect();
     let mut errors = Vec::new();
+    let mut aggregates = Vec::new();
     by.retain(|key| match at_position(key, items) {
+        Err(bad) if bad.aggregate => {
+            let shown = Value::SingleQuotedString(bad.shown);
+            aggregates.push(crate::query::call(REFUSED_KEY, vec![Expr::value(shown)]));
+            false
+        }
         Err(bad) => {
-            errors.push(stand_in("000979", &bad.shown));
+            let column = bad.window.as_ref().and_then(|_| {
+                let position = key.to_string().parse::<usize>().ok()?;
+                ungrouped_column(items.get(position.checked_sub(1)?)?, &grouped, from)
+            });
+            errors.push(stand_in("000979", column.as_deref().unwrap_or(&bad.shown)));
             false
         }
         Ok(_) => true,
@@ -173,7 +202,69 @@ fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem]) {
         *by = kept;
         errors.push(stand_in("000980", &sets.to_string()));
     }
+    by.append(&mut aggregates);
     by.append(&mut errors);
+}
+
+/// The first column that `item` reads and `grouped` doesn't have, as Snowflake
+/// names it (`T.D`): what it reports of a window function.
+fn ungrouped_column(
+    item: &SelectItem,
+    grouped: &[Expr],
+    from: &[TableWithJoins],
+) -> Option<String> {
+    let (SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) = item
+    else {
+        return None;
+    };
+    let name = |ident: &Ident| crate::query::column_name(&ident.value).to_owned();
+    let last = |expr: &Expr| match expr {
+        Expr::Identifier(id) => Some(name(id)),
+        Expr::CompoundIdentifier(parts) => parts.last().map(name),
+        _ => None,
+    };
+    let grouped: Vec<String> = grouped.iter().filter_map(last).collect();
+    // The one table's name, for a column written without it.
+    let table = match from {
+        [TableWithJoins { relation, joins }] if joins.is_empty() => match relation {
+            TableFactor::Table {
+                name: of, alias, ..
+            } => match alias {
+                Some(alias) => Some(name(&alias.name)),
+                None => of.0.last().and_then(|part| part.as_ident()).map(name),
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let found = crate::walk::visit_expressions(item, |expr| {
+        let column = match expr {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => last(expr),
+            _ => None,
+        };
+        match column {
+            Some(column) if !grouped.contains(&column) => {
+                let of = match expr {
+                    Expr::CompoundIdentifier(parts) => parts
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .map(name)
+                        .or_else(|| table.clone()),
+                    _ => table.clone(),
+                };
+                ControlFlow::Break(match of {
+                    Some(of) => format!("{of}.{column}"),
+                    None => column,
+                })
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    });
+    match found {
+        ControlFlow::Break(column) => Some(column),
+        ControlFlow::Continue(()) => None,
+    }
 }
 
 /// A column that stands for the error `code` about `shown`.
@@ -227,6 +318,8 @@ fn is_number(key: &Expr) -> bool {
 struct BadPosition {
     /// What Snowflake's message names.
     shown: String,
+    /// Whether the item is an aggregate.
+    aggregate: bool,
     /// The item, when it is a window function.
     window: Option<String>,
 }
@@ -269,6 +362,7 @@ fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> Result<Option<&'a Exp
     };
     let no_item = || BadPosition {
         shown: format!("{sign}{number}"),
+        aggregate: false,
         window: None,
     };
     if at == 0 || !sign.is_empty() {
@@ -294,6 +388,7 @@ fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> Result<Option<&'a Exp
     if reads.window {
         return Err(BadPosition {
             shown: item.to_string(),
+            aggregate: false,
             window: Some(item.to_string()),
         });
     }
@@ -309,6 +404,7 @@ fn at_position<'a>(key: &Expr, items: &'a [SelectItem]) -> Result<Option<&'a Exp
                 }
                 _ => item.to_string(),
             },
+            aggregate: true,
             window: None,
         });
     }
