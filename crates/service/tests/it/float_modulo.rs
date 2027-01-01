@@ -48,3 +48,30 @@ fn a_float_remainder_takes_the_rounded_quotient() {
         ]
     );
 }
+
+/// What `%` by a constant had as one of the engine's operators stays.
+#[test]
+fn a_float_remainder_stays_not_null_and_chains() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql).unwrap();
+
+    let result = run("select 7::float % 2, mod(7::float, 2)");
+    assert!(
+        result.columns.iter().all(|c| !c.nullable),
+        "{:?}",
+        result.columns
+    );
+
+    // A long chain is one call while it is planned, and has the values of its steps.
+    let chain = " % 7.5 % 5 % 3.25 + 1".repeat(70);
+    let columns = " % y".repeat(40);
+    let sql = format!("select x{chain}, x{columns} from (select 100::float x, 7 y)");
+    assert_eq!(run(&sql).rows[0], [Value::Float(72.5), Value::Float(2.0)]);
+}

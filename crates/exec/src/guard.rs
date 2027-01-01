@@ -1521,9 +1521,12 @@ pub(crate) fn own_class(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> (Class
     } else if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
         // `ReadZulu` adds the one after the conditions are in place, and the engine sees
         // the second as a range ([`lazy::ranges`]). The others are operators again by then.
-        moved |= !["snowmock_zulu", STAMP_CAST, TRY_STAMP_CAST, BETWEEN, LISTED]
+        // A `%` by a constant was an operator, and stays where it was written.
+        let stays = ["snowmock_zulu", STAMP_CAST, TRY_STAMP_CAST, BETWEEN, LISTED]
             .contains(&call.name())
-            && !chains::is_name(call.name());
+            || chains::is_name(call.name())
+            || domains::is_modulo(call.name()) && call.args().get(1).is_some_and(nonzero);
+        moved |= !stays;
         call_class(call, schema)
     } else if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         use Operator::{
@@ -1657,7 +1660,7 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
         "power" if literal(1).is_some_and(is_whole) => Class::Plain,
         "split_part" if call.args().get(2).is_some_and(nonzero) => Class::Text,
         // With a divisor that isn't zero it has a remainder for every number.
-        "snowmock_float_modulo" if call.args().get(1).is_some_and(nonzero) => Class::Plain,
+        name if domains::is_modulo(name) && call.args().get(1).is_some_and(nonzero) => Class::Plain,
         "snowmock_divide" | "snowmock_divide_cut" | "snowmock_modulo" | "split_part" => {
             Class::Domain
         },
