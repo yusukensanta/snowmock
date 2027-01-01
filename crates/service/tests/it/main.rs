@@ -42,6 +42,7 @@ mod copy_order;
 mod create_event_table_words;
 mod create_options;
 mod create_or_alter;
+mod create_pipe_words;
 mod create_tag_words;
 mod ctas_mixed;
 mod date_compare;
