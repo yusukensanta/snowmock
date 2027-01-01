@@ -166,3 +166,113 @@ fn arithmetic_over_a_widened_bit_function() {
     let narrow = of("select system$typeof(bitxor(a, 3) + 1) from (select 7::number(5,0) a)");
     assert_eq!(narrow, Value::text("NUMBER(6,0)"));
 }
+
+/// A conditional that returns such a bit function has its 38 digits too (#1599, recorded
+/// 2027-01-01). A cast that the statement wrote keeps its own.
+#[test]
+fn a_conditional_of_a_widened_bit_function() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let of = |expr: &str| {
+        let sql = format!("select system$typeof({expr}) from (select '7'::int a)");
+        let result = svc.execute(&token, &sql);
+        result.unwrap_or_else(|e| panic!("{sql}: {e:?}")).rows[0][0].clone()
+    };
+    for (expr, want) in [
+        ("iff(true, bitxor(a, 3), 0)", "38,0"),
+        ("case when a > 0 then 0 else bitxor(a, 3) end", "38,0"),
+        ("coalesce(bitxor(a, 3), 0)", "38,0"),
+        ("nvl(0, bitxor(a, 3))", "38,0"),
+        ("nvl2(a, bitxor(a, 3), 0)", "38,0"),
+        ("decode(a, 7, bitxor(a, 3), 0)", "38,0"),
+        ("zeroifnull(bitxor(a, 3))", "38,0"),
+        ("nullif(bitxor(a, 3), 0)", "38,0"),
+        ("iff(true, bitxor(a, 3), 1.55)", "38,2"),
+        ("iff(true, iff(true, bitxor(a, 3), 0), 1)", "38,0"),
+        ("iff(true, bitxor(a, 3), 0) + 1", "38,0"),
+        (
+            "case when a > 0 then bitxor(a, 3)::number(10, 0) else 0 end",
+            "10,0",
+        ),
+        ("iff(true, bitxor(length('abc'), 3), 0)", "18,0"),
+    ] {
+        assert_eq!(of(expr), Value::text(format!("NUMBER({want})")), "{expr}");
+    }
+    // What a conditional only tests or compares gives it no digits, beside a bit function
+    // that is widened too.
+    let from = "(select '7'::int a, 2::number(5,0) b, 1::number(38,0) c)";
+    for (expr, want) in [
+        ("nvl2(bitxor(a, 3), b, 0)", "5,0"),
+        ("nvl2(bitxor(a, 3), 1, 0)", "1,0"),
+        ("nvl2(c, b, 0)", "5,0"),
+        ("decode(c, 1, b, 0)", "5,0"),
+        ("decode(b, c, b, 0)", "5,0"),
+        ("case when c > 0 then b else 0 end", "5,0"),
+        ("case c when 1 then b else 0 end", "5,0"),
+        ("case b when c then b else 0 end", "5,0"),
+        ("iff(c > 0, b, 0)", "5,0"),
+        // `NULLIF` has the digits of both.
+        ("nullif(b, bitxor(a, 3))", "38,0"),
+    ] {
+        let sql = format!("select bitxor(a, 3), system$typeof({expr}) from {from}");
+        let result = svc
+            .execute(&token, &sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let want = Value::text(format!("NUMBER({want})"));
+        assert_eq!(result.rows[0][1], want, "{expr}");
+    }
+    // As a branch of a `UNION`, on either side.
+    let widened = "select iff(true, bitxor(a, 3), 0) x from (select '7'::int a)";
+    for sql in [
+        format!("select system$typeof(x) from ({widened} union all select 1) limit 1"),
+        format!("select system$typeof(x) from (select 1 x union all {widened}) limit 1"),
+    ] {
+        let result = svc
+            .execute(&token, &sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(result.rows[0][0], Value::text("NUMBER(38,0)"), "{sql}");
+    }
+}
+
+/// What marks a conditional's casts for the widening stays out of the plan's types.
+#[test]
+fn a_conditional_without_a_bit_function_is_as_any_column() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    };
+    run("create database d");
+    run("create table t (a int, b number(5,0))");
+    run("insert into t values (7, 3), (null, 4), (1, null)");
+    run("create view u as select coalesce(b, 0) x from t union all select b from t");
+    for sql in [
+        "select x from (select coalesce(b, 0) x from t union select b from t) order by 1",
+        "select distinct x from (select iff(true, b, 0) x from t union all select b from t)",
+        "select sum(x) from (select b x from t union all select nvl(b, 0) from t)",
+        "select x, count(*) from (select zeroifnull(b) x from t union all select 1) group by x",
+        "select max(x) from (select nvl2(a, b, 0) x from t union all select 1)",
+        "select sum(x) from u",
+        "with recursive r(n) as (select coalesce(1, 0) union all \
+         select coalesce(n + 1, 0) from r where n < 4) select sum(n) from r",
+        "with recursive r(n) as (select 1::number(38,0) union all \
+         select iff(true, n + 1, 0) from r where n < 4) select * from r order by 1",
+    ] {
+        run(sql);
+    }
+}

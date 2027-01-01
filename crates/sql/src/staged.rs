@@ -1125,7 +1125,10 @@ impl Resolver<'_> {
         }
         // The keys of these joins are shown once, and before the others.
         if merged.natural || merged.using {
-            return None;
+            return match (table, select.from.as_slice()) {
+                (None, [tables]) => self.shown_joined(tables),
+                _ => None,
+            };
         }
         // Beside a `LATERAL` source it can show a field of a location (see
         // `wildcards`): which is told only where there is one location.
@@ -1158,6 +1161,44 @@ impl Resolver<'_> {
             (Some(source), None) => names_of(source),
             _ => None,
         }
+    }
+
+    /// What `*` shows over one join that merges its keys, where the sources and
+    /// the join are as [`joined`] takes them. Over a chain of joins Snowflake
+    /// leaves out a repeated name of a later side (recorded 2027-01-01), which
+    /// isn't counted here.
+    fn shown_joined(&self, tables: &TableWithJoins) -> Option<Vec<String>> {
+        if tables.joins.len() != 1 {
+            return None;
+        }
+        let sources = relations(tables).into_iter().map(|factor| {
+            // The columns of a staged location aren't listed.
+            if is_location(factor) {
+                return None;
+            }
+            let (TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. }) = factor
+            else {
+                return None;
+            };
+            let name = alias
+                .as_ref()
+                .map(|a| a.name.clone())
+                .or_else(|| match factor {
+                    TableFactor::Table { name, .. } => name.0.last()?.as_ident().cloned(),
+                    _ => None,
+                });
+            Some(Source {
+                factor: std::ptr::from_ref(factor),
+                name,
+                table: None,
+                columns: Columns::Known(self.names_of(factor)?),
+                renamed: false,
+                stands_for: false,
+            })
+        });
+        let shown = joined(tables, &sources.collect::<Option<Vec<_>>>()?)?;
+        let shown = shown.into_iter().filter(|column| !column.hidden);
+        Some(shown.map(|column| column.name).collect())
     }
 
     /// The names of all columns of one source, in their order; `None` for every
