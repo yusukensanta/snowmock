@@ -114,7 +114,8 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
 }
 
 /// Fails for a view's definition whose query is no query in any grammar: one
-/// that doesn't start as a query does, or whose brackets don't pair up. Other
+/// that doesn't start as a query does, whose brackets don't pair up, or with
+/// `ORDER SIBLINGS BY`. Other
 /// errors can be grammar that only Snowflake knows, so they show when the view
 /// is read.
 ///
@@ -138,6 +139,18 @@ pub fn check_view_start(definition: &str) -> SfResult<()> {
     let mut tokens = tokens
         .iter()
         .filter(|token| !matches!(token, Token::Whitespace(_)));
+    // `ORDER SIBLINGS BY` is in no query (recorded 2027-01-01, #1269). `ORDER`
+    // is reserved, so the words are no names here.
+    let words: Vec<&Token> = tokens.clone().collect();
+    let keyword = |token: &Token, word: &str| {
+        matches!(token, Token::Word(w)
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    };
+    if words.windows(3).any(|three| {
+        keyword(three[0], "ORDER") && keyword(three[1], "SIBLINGS") && keyword(three[2], "BY")
+    }) {
+        return unexpected("siblings");
+    }
     let mut depth = 0_usize;
     match tokens.next() {
         Some(Token::LParen) => depth = 1,

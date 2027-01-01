@@ -35,6 +35,8 @@ const NO_HIERARCHY: [&str; 5] = ["000979", "001108", "001109", "001123", "002139
 fn no_hierarchy(error: &SfError) -> bool {
     NO_HIERARCHY.contains(&error.code.as_str())
         || (error.code == "001003" && error.message.contains("CONNECT BY"))
+        // `CONNECT_BY_ROOT * EXCLUDE` (recorded 2027-01-01).
+        || (error.code == "000904" && error.message.ends_with("'CONNECT_BY_ROOT'"))
 }
 
 impl CatalogExec<'_> {
