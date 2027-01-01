@@ -243,11 +243,23 @@ fn is_one(value: &Value) -> bool {
     }
 }
 
-/// Whether `expr` is the column `column`, or arithmetic on it.
+/// Whether `expr` is the column `column`, or arithmetic on it, in brackets or
+/// times 1 too.
 fn reads(expr: &Expr, column: &str) -> bool {
     match expr {
         Expr::Identifier(id) => id.value == column,
         Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|id| id.value == column),
+        Expr::Nested(inner) => reads(inner, column),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Multiply,
+            right,
+        } if matches!(&**right, Expr::Value(v) if is_one(&v.value)) => reads(left, column),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Multiply,
+            right,
+        } if matches!(&**left, Expr::Value(v) if is_one(&v.value)) => reads(right, column),
         _ => computes(expr, column),
     }
 }

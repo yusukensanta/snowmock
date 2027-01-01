@@ -232,6 +232,14 @@ fn a_step_computes_a_column_of_a_wildcard_anchor() {
     assert_eq!(columns, ["X NUMBER(38,0)", "Y NUMBER(1,0)"]);
     assert_eq!(rows, ["1,2", "2,2", "3,2"]);
 
+    for step in ["(id)+1", "id*1+1", "1*id+1"] {
+        let sql = format!(
+            "with recursive h as (select * from (select 1 id) union all \
+             select {step} from h where id<3) select * from h order by id"
+        );
+        assert_eq!(answer(&svc, &token, &sql).1, ["1", "2", "3"], "{sql}");
+    }
+
     // A step of more decimal places gives the column its scale.
     let sql = "with recursive h as (select * from (select 1 id) union all \
                select id+0.5 from h where id<3) select * from h order by id";
