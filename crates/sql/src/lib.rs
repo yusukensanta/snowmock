@@ -109,6 +109,7 @@ mod show;
 mod source;
 mod source_names;
 pub mod stage;
+mod stage_words;
 mod staged;
 mod staged_source;
 mod star;
