@@ -787,7 +787,6 @@ pub fn pipe(sql: &str) -> Option<Vec<Link>> {
 /// As above, at the word behind the empty statements, and in a chain at the `;`
 /// of the empty link.
 pub fn empty_statement_first(sql: &str) -> SfResult<()> {
-    let sql = without_leading_comments(sql);
     // What can't be cut into tokens is refused where it is read. A `/*` in the
     // path of a stage begins no comment.
     let read = without_stage_paths(sql);
@@ -809,9 +808,11 @@ pub fn empty_statement_first(sql: &str) -> SfResult<()> {
     Ok(())
 }
 
-/// `sql` from behind the comments that it begins with: Snowflake counts the
-/// places of its error from there. Blanks before a statement without one count.
-fn without_leading_comments(sql: &str) -> &str {
+/// `sql` from behind the comments that it begins with. The `EXECUTE IMMEDIATE`
+/// of a block counts the places of an error from there, and a client's doesn't
+/// (recorded 2027-01-01). Blanks before a text without a comment count.
+#[must_use]
+pub fn without_leading_comments(sql: &str) -> &str {
     let mut rest = sql;
     loop {
         let word = rest.trim_start();
