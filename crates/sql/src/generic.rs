@@ -2107,7 +2107,10 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         // `UNSET TAG` and `UNSET MASKING POLICY` name no property.
         let of_others = has_text && alter_text::names_others(c, ty);
-        let action = if let Some(change) = text {
+        let of_stream = crate::stream::alter(c.clone(), ty);
+        let action = if let Some(change) = of_stream {
+            change?
+        } else if let Some(change) = text {
             ObjectAlter::Text(change)
         } else if c.eat(&["RENAME", "TO"]) {
             let new = name(c, max_parts(ty))?;
@@ -2172,7 +2175,7 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
 }
 
 /// `001003` with two lines, at the type of an `ALTER` and at what comes behind it.
-fn no_such_alter(text: &str, ty: &str) -> SfError {
+pub(crate) fn no_such_alter(text: &str, ty: &str) -> SfError {
     let tokens = crate::dml_errors::Tokens::of(text);
     let at = tokens.find(ty).unwrap_or(1);
     tokens.unexpected(&[at, at + 1])
