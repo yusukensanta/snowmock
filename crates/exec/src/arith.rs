@@ -275,7 +275,7 @@ impl Planner {
         let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
             Converted::Planned(planned) => {
                 return Ok(Planned::Done(match planned {
-                    Expr::BinaryExpr(b) if can_divide_by_zero(op, &b.left, &b.right, schema) => {
+                    Expr::BinaryExpr(b) if needs_float_function(op, &b.left, &b.right, schema) => {
                         domains::float_division(op, *b.left, *b.right)
                     }
                     planned => planned,
@@ -283,7 +283,7 @@ impl Planner {
             }
             Converted::Operands(l, r, tweak) => (l, r, tweak),
         };
-        if can_divide_by_zero(op, &left, &right, schema) {
+        if needs_float_function(op, &left, &right, schema) {
             return Ok(Planned::Done(domains::float_division(op, left, right)));
         }
         if let Some(planned) = date_and_days(op, &left, &right, schema)? {
@@ -334,9 +334,10 @@ impl ExprPlanner for Planner {
     }
 }
 
-/// Whether `left op right` is a division with a `FLOAT` whose divisor can be zero, for which the
-/// engine gives infinity or `NaN`: any but a constant that isn't.
-fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> bool {
+/// Whether `left op right` with a `FLOAT` needs the function of `domains.rs` in place of the
+/// engine's operator. A `/` does where its divisor can be zero, for which the engine gives
+/// infinity or `NaN`. A `%` always does, as the engine's remainder isn't Snowflake's.
+fn needs_float_function(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> bool {
     let ty = |e: &Expr| e.type_of(schema).ok();
     let is_float = |e: &Expr| ty(e).is_some_and(|t| t.is_floating());
     let is_number = |e: &Expr| ty(e).is_some_and(|t| t.is_numeric() || t.is_null());
@@ -348,7 +349,8 @@ fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> b
         && (is_float(left) || is_float(right))
         && is_number(left)
         && is_number(right)
-        && !is_safe
+        // The engine's `%` gives another remainder than Snowflake's.
+        && (op == Op::Modulo || !is_safe)
 }
 
 fn is_finite(value: &ScalarValue) -> bool {
