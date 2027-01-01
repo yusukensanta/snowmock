@@ -49,6 +49,7 @@ mod create_or_alter;
 mod create_pipe_words;
 mod create_policy_body_words;
 mod create_routine_words;
+mod create_stage_words;
 mod create_tag_words;
 mod create_task_words;
 mod create_view_words;

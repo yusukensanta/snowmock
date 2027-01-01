@@ -21,8 +21,9 @@ use crate::tag_words::{at_end, is_property, value};
 /// The properties of a view that are no parameters.
 const PROPERTIES: [&str; 4] = ["CHANGE_TRACKING", "COMMENT", "COPY", "DATA_METRIC_SCHEDULE"];
 
-/// The options of a table that a view can't go together with.
-const OF_TABLES: [&str; 4] = [
+/// The options of a table or a stage that a view can't go together with.
+const OF_TABLES: [&str; 5] = [
+    "AUTO_REFRESH",
     "ENABLE_SCHEMA_EVOLUTION",
     "FILE_FORMAT",
     "STAGE_COPY_OPTIONS",
@@ -126,7 +127,8 @@ pub(crate) fn check(mut c: Cursor<'_>) -> SfResult<()> {
                 }
                 c.pos += 2;
                 if OF_TABLES.contains(&key.as_str()) {
-                    of_tables.get_or_insert(key);
+                    // As written, which is how `auto_refresh` is named (#1728).
+                    of_tables.get_or_insert_with(|| written.clone());
                 } else if !(PROPERTIES.contains(&key.as_str()) || is_parameter(&key)) {
                     unknown.push(written);
                 } else if let Err(e) = check_value(&key, c.peek()) {
