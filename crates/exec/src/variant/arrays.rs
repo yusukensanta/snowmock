@@ -61,6 +61,9 @@ enum Takes {
     OnlyArray,
     Object,
     Variant,
+    /// As [`Self::Variant`], and a number or a boolean, which is made one
+    /// (recorded 2027-01-01, #1300).
+    Converted,
     /// A `VARIANT`, or a number or boolean, but not a string or a date.
     Element,
     Any,
@@ -72,7 +75,7 @@ enum Takes {
 use Gives::{
     Boolean as GivesBoolean, Float, Number as GivesNumber, Own, Place, Semi, Text as GivesText,
 };
-use Takes::{Any, Array, Boolean, Element, Object, OnlyArray, Text, Variant};
+use Takes::{Any, Array, Boolean, Converted, Element, Object, OnlyArray, Text, Variant};
 
 const ARRAY: Gives = Semi(Kind::Array);
 const OBJECT: Gives = Semi(Kind::Object);
@@ -144,20 +147,20 @@ const FUNCTIONS: &[Spec] = &[
     spec("check_json", 1, &[Text], GivesText),
     spec("json_extract_path_text", 2, &[Text, Text], GivesText),
     spec("strip_null_value", 1, &[Variant], VARIANT),
-    spec("as_array", 1, &[Variant], ARRAY),
-    spec("as_object", 1, &[Variant], OBJECT),
-    spec("as_boolean", 1, &[Variant], GivesBoolean),
-    spec("as_varchar", 1, &[Variant], GivesText),
-    spec("as_char", 1, &[Variant], GivesText),
+    spec("as_array", 1, &[Converted], ARRAY),
+    spec("as_object", 1, &[Converted], OBJECT),
+    spec("as_boolean", 1, &[Converted], GivesBoolean),
+    spec("as_varchar", 1, &[Converted], GivesText),
+    spec("as_char", 1, &[Converted], GivesText),
     spec("as_integer", 1, &[Variant], GivesNumber),
-    spec("as_date", 1, &[Variant], Own("DATE")),
-    spec("as_time", 1, &[Variant], Own("TIME")),
+    spec("as_date", 1, &[Converted], Own("DATE")),
+    spec("as_time", 1, &[Converted], Own("TIME")),
     spec("as_timestamp_ntz", 1, &[Variant], Own("TIMESTAMP_NTZ")),
     spec("as_timestamp_ltz", 1, &[Variant], Own("TIMESTAMP_LTZ")),
     spec("as_timestamp_tz", 1, &[Variant], Own("TIMESTAMP_TZ")),
-    spec("as_binary", 1, &[Variant], Own("BINARY")),
-    spec("as_double", 1, &[Variant], Float),
-    spec("as_real", 1, &[Variant], Float),
+    spec("as_binary", 1, &[Converted], Own("BINARY")),
+    spec("as_double", 1, &[Converted], Float),
+    spec("as_real", 1, &[Converted], Float),
 ];
 
 /// The places of the arguments of `name` that it reads as text.
@@ -275,6 +278,9 @@ impl Takes {
             Self::Array | Self::OnlyArray => variant || kind == Some(Kind::Array),
             Self::Object => variant || kind == Some(Kind::Object),
             Self::Variant => variant || kind.is_some(),
+            Self::Converted => {
+                variant || kind.is_some() || t.is_numeric() || *t == DataType::Boolean
+            }
             Self::Element => (json_type(t) && !text) || crate::uuid_type::is_uuid(t),
             Self::Any => convertible(t),
             Self::Text => variant || (convertible(t) && !is_binary(t) && kind.is_none()),
