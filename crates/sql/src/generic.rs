@@ -1145,7 +1145,7 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if is_policy(ty) {
         check_behind_body(c)?;
     } else if BODY_POLICIES.contains(&ty.name) {
-        crate::policy_words::check(c.clone())?;
+        crate::policy_words::check(c.clone(), ty)?;
         refuse_words_behind(c, |text| {
             (text.split_once("->"))
                 .is_some_and(|(_, body)| crate::stored::is_whole_expression(body))

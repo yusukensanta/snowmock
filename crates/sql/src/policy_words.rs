@@ -7,19 +7,21 @@
 
 use std::collections::BTreeSet;
 
+use snowmock_catalog::object_types::ObjectType;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::tokenizer::Token;
 
-use crate::generic::Cursor;
+use crate::generic::{Cursor, unknown_property};
 use crate::stored::is_whole_expression;
 use crate::tag_words::{at_end, is_property, value};
 
-/// The keys that a body is known to end in front of.
-const KEYS: [&str; 3] = ["ARCHIVE_FOR_DAYS", "ARCHIVE_TIER", "COMMENT"];
+/// What a storage lifecycle policy has besides its comment.
+const ARCHIVE: [&str; 2] = ["ARCHIVE_FOR_DAYS", "ARCHIVE_TIER"];
 
-/// Goes to where what follows the body begins: the first `WITH`, `TAG (` or known
-/// property outside brackets in front of which the body is a whole expression. `false`
-/// where there is no such place.
+/// Goes to where what follows the body begins: a `WITH`, `TAG (` or `KEY =` outside
+/// brackets in front of which the body is a whole expression, the last such place, so
+/// that `d::double precision = 1` stays whole. `false` where there is none, or where all
+/// of it is an expression.
 fn behind_body(c: &mut Cursor<'_>) -> bool {
     while c.peek().is_some_and(|token| *token != Token::Arrow) {
         c.pos += 1;
@@ -27,20 +29,21 @@ fn behind_body(c: &mut Cursor<'_>) -> bool {
     c.pos += 1;
     let from = c.pos;
     let mut depth = 0_usize;
+    let mut found = None;
     while let Some(token) = c.peek() {
         let starts = depth == 0
-            && c.word_at(0).is_some_and(|word| match word.as_str() {
+            && match c.word_at(0).as_deref() {
                 // Not `TIMESTAMP WITH TIME ZONE`, whose words no `=` follows.
-                "WITH" => {
+                Some("WITH") => {
                     matches!(c.peek_at(1), None | Some(Token::SemiColon))
                         || c.word_at(1).as_deref() == Some("TAG")
                         || c.peek_at(2) == Some(&Token::Eq)
                 }
-                "TAG" => c.peek_at(1) == Some(&Token::LParen),
-                key => KEYS.contains(&key) && c.peek_at(1) == Some(&Token::Eq),
-            });
+                Some("TAG") if c.peek_at(1) == Some(&Token::LParen) => true,
+                _ => is_property(c),
+            };
         if starts && is_whole_expression(&c.written_between(from, c.pos)) {
-            return true;
+            found = Some(c.pos);
         }
         match token {
             Token::LParen => depth += 1,
@@ -49,33 +52,51 @@ fn behind_body(c: &mut Cursor<'_>) -> bool {
         }
         c.pos += 1;
     }
-    false
+    let end = c.pos - usize::from(c.text().trim_end().ends_with(';'));
+    let Some(found) = found.filter(|_| !is_whole_expression(&c.written_between(from, end))) else {
+        return false;
+    };
+    c.pos = found;
+    true
 }
 
 /// Fails for what Snowflake's grammar has no place for behind the body, then for a
-/// property written twice. A body that isn't found to end is left as it is; one with
+/// property written twice, one that the policy doesn't have, and a comment that is no
+/// text. A body that isn't found to end is left as it is; one with
 /// only words behind it is `generic.rs`'s to refuse.
 ///
 /// # Errors
-/// `001003`; `001424`.
-pub(crate) fn check(mut c: Cursor<'_>) -> SfResult<()> {
+/// `001003`; `001424`; `001420`; `001008`.
+pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if !behind_body(&mut c) {
         return Ok(());
     }
     let mut seen = BTreeSet::new();
-    let mut twice = None;
+    let (mut twice, mut unknown, mut not_text) = (None, Vec::new(), None);
+    let archives = ty.name == "STORAGE LIFECYCLE POLICY";
     while !at_end(&c) {
         let _ = c.eat(&["WITH"]);
         if c.eat(&["TAG"]) {
             c.group_text()?;
+            // Nothing stands behind the tags.
+            if !at_end(&c) {
+                return Err(c.unexpected());
+            }
         } else if is_property(&c) {
             let written = c.peek().map(ToString::to_string).unwrap_or_default();
-            if !seen.insert(written.to_ascii_uppercase()) {
-                twice.get_or_insert(written);
+            let key = written.to_ascii_uppercase();
+            if !seen.insert(key.clone()) {
+                twice.get_or_insert_with(|| written.clone());
+            }
+            if !(key == "COMMENT" || archives && ARCHIVE.contains(&key.as_str())) {
+                unknown.push(written.clone());
             }
             c.pos += 2;
             if at_end(&c) {
                 return Err(c.unexpected_or_end());
+            }
+            if key == "COMMENT" {
+                not_text = not_text.or_else(|| no_text(&c));
             }
             value(&mut c)?;
             if c.peek() == Some(&Token::Comma) {
@@ -93,11 +114,38 @@ pub(crate) fn check(mut c: Cursor<'_>) -> SfResult<()> {
             return Err(c.unexpected_or_end());
         }
     }
-    twice.map_or(Ok(()), |key| {
-        Err(SfError::new(
+    if let Some(key) = twice {
+        return Err(SfError::new(
             "001424",
             "42601",
             format!("SQL compilation error:\nduplicate property '{key}';"),
+        ));
+    }
+    // Of several, Snowflake names the first by the alphabet.
+    if let Some(key) = unknown.iter().min_by_key(|key| key.to_ascii_uppercase()) {
+        return Err(unknown_property(ty, key));
+    }
+    not_text.map_or(Ok(()), |value| {
+        Err(SfError::new(
+            "001008",
+            "22023",
+            format!("SQL compilation error:\ninvalid value [{value}] for parameter 'comment'"),
         ))
     })
+}
+
+/// The value that is next, where it is no text of a comment.
+fn no_text(c: &Cursor<'_>) -> Option<String> {
+    match c.peek()? {
+        Token::Number(number, _) => Some(number.clone()),
+        Token::Word(word)
+            if word.quote_style.is_none()
+                && ["TRUE", "FALSE"]
+                    .iter()
+                    .any(|w| word.value.eq_ignore_ascii_case(w)) =>
+        {
+            Some(word.value.clone())
+        }
+        _ => None,
+    }
 }

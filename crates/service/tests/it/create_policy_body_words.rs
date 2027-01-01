@@ -140,3 +140,57 @@ fn what_stands_behind_a_property() {
         assert!(svc.execute(&token, sql).is_ok(), "{sql}");
     }
 }
+
+/// These policies have a comment, and a storage lifecycle policy its archive, and
+/// nothing stands behind their tags (recorded 2027-01-01).
+#[test]
+fn a_property_that_the_policy_does_not_have() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("policies".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    svc.execute(&token, "create database d").unwrap();
+    let message = |sql: &str| svc.execute(&token, sql).unwrap_err().error.message;
+    for (kind, body) in KINDS {
+        let create = format!("create or replace {kind} d.public.p {body}");
+        let named = kind.to_ascii_uppercase().replace(' ', "_");
+        for (behind, key) in [
+            ("exempt_other_policies = true", "exempt_other_policies"),
+            ("zzz = 1 comment = 'c' aaa = 2", "aaa"),
+            ("comment = 5 Garbage = x", "Garbage"),
+            (
+                "data_retention_time_in_days = 1",
+                "data_retention_time_in_days",
+            ),
+        ] {
+            let want = format!("SQL compilation error:\ninvalid property '{key}' for '{named}'");
+            assert_eq!(
+                message(&format!("{create} {behind}")),
+                want,
+                "{kind} {behind}"
+            );
+        }
+        assert_eq!(
+            message(&format!("{create} comment = true")),
+            "SQL compilation error:\ninvalid value [true] for parameter 'comment'"
+        );
+        let behind_tags = format!("{create} with tag (d.public.g = 'v') comment = 'c'");
+        assert!(
+            message(&behind_tags).contains("unexpected 'comment'"),
+            "{kind}"
+        );
+    }
+    // A type of two words, whose second stands in front of `=`.
+    let sql = "create or replace storage lifecycle policy d.public.s as (d double) returns boolean -> d::double precision = 1.0";
+    for behind in ["", " comment = 'c'"] {
+        assert!(
+            svc.execute(&token, &format!("{sql}{behind}")).is_ok(),
+            "{behind}"
+        );
+    }
+}
