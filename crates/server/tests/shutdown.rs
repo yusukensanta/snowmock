@@ -87,6 +87,9 @@ impl Server {
         let mut command = Command::new(env!("CARGO_BIN_EXE_snowmock"));
         command
             .args(["--host", "127.0.0.1", "--log", "warn"])
+            // Every request gets the answer of its statement: one that is held for
+            // long is answered as in progress, which is a success too (#1643).
+            .args(["--answer-within", "86400"])
             .args(["--port", &port.to_string()])
             .args(["--shutdown-wait", &wait.to_string()])
             .stdout(Stdio::piped());

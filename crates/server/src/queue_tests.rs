@@ -109,10 +109,12 @@ fn run(test: impl Future<Output = ()>) {
         .max_blocking_threads(2)
         .build()
         .unwrap();
-    runtime.block_on(async {
-        let in_time = tokio::time::timeout(Duration::from_secs(120), test).await;
-        assert!(in_time.is_ok(), "statements that wait for each other");
-    });
+    let in_time =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(120), test).await });
+    // Dropping the runtime would wait for the statements that run, which may be the
+    // ones that wait for each other.
+    runtime.shutdown_background();
+    assert!(in_time.is_ok(), "statements that wait for each other");
 }
 
 /// A statement that is large for its text.
