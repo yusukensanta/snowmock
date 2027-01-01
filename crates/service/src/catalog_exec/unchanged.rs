@@ -2,9 +2,11 @@
 //! statement that fails when it is compiled, and a `CREATE` that finds its
 //! object. Any other commits first, also a `DROP ... IF EXISTS` of nothing.
 
+use std::collections::BTreeSet;
+
 use snowmock_catalog::CreateMode;
 use snowmock_core::SfResult;
-use snowmock_sql::{Compiled, DropKind, ObjName};
+use snowmock_sql::{Compiled, DropKind, ObjName, SqlQuery};
 
 use super::{CatalogExec, written_twice};
 use crate::streams::Reads;
@@ -52,19 +54,14 @@ impl CatalogExec<'_> {
                 name,
                 mode,
                 kind,
+                columns,
                 query,
                 ..
             } => {
                 if self.table_stands(name, *mode, *kind)? {
                     return Ok(true);
                 }
-                // It only asks, also about a stream.
-                let reads = self.streams.reads.replace(Reads::Within);
-                let described = self.describe_query(query);
-                self.streams.reads.set(reads);
-                // What the query fails with before it reads a value.
-                let not_compiled = ["000904", "002003", "002027", "002028"];
-                matches!(described, Err(e) if not_compiled.contains(&e.code.as_str()))
+                self.does_not_compile(query, columns)
             }
             Compiled::CreateObject {
                 ty,
@@ -119,6 +116,27 @@ impl CatalogExec<'_> {
             } => !self.is_there(name)?,
             _ => false,
         })
+    }
+
+    /// Whether a `CREATE TABLE ... AS` of `query` with this list of `names`
+    /// fails before it reads a value (recorded 2026-12-31).
+    fn does_not_compile(&self, query: &SqlQuery, names: &[String]) -> bool {
+        // It only asks, also about a stream.
+        let reads = self.streams.reads.replace(Reads::Within);
+        let described = self.describe_query(query);
+        self.streams.reads.set(reads);
+        match described {
+            Ok(query) if names.is_empty() => {
+                let mut seen = BTreeSet::new();
+                !query.columns.iter().all(|c| seen.insert(&c.name))
+            }
+            // A name that stands in the list twice was found before.
+            Ok(query) => names.len() != query.columns.len(),
+            Err(e) => matches!(
+                e.code.as_str(),
+                "000904" | "001015" | "001046" | "002003" | "002027" | "002028" | "091901"
+            ),
+        }
     }
 
     /// Whether a `CREATE TABLE` of `name` leaves what is there: a table or,

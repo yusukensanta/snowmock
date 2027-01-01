@@ -160,7 +160,6 @@ snowmock: ERR 100051 22012 Division by zero
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select count(*) from ~a
 [{"COUNT(*)":1}]
@@ -176,7 +175,6 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > rollback
 [{"status":"Statement executed successfully."}]
@@ -192,7 +190,6 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > insert into ~sink2 select id, v from ~a
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes is not supported by snowmock yet
 
 > select id from ~a order by id
 [{"ID":4}]
@@ -208,14 +205,12 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 [{"ID":6}]
-snowmock: [{"ID":4},{"ID":6}]
 
 > select id from ~b order by id
 [{"ID":3},{"ID":4},{"ID":6}]
 
 > select id from ~sink2 order by id
 [{"ID":1},{"ID":2},{"ID":4}]
-snowmock: [{"ID":1},{"ID":2}]
 
 > update ~sink2 set v = 'x' where id in (select id from ~a)
 [{"#multi-joined rows updated":0,"#rows updated":0}]
@@ -223,7 +218,7 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":4},{"ID":6}]
+snowmock: [{"ID":6}]
 
 > insert into ~t2 values (7,'g')
 [{"#rows inserted":1}]
@@ -234,7 +229,7 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":4},{"ID":6},{"ID":7}]
+snowmock: [{"ID":6},{"ID":7}]
 
 > insert into ~t2 values (8,'h')
 [{"#rows inserted":1}]
@@ -249,11 +244,11 @@ snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~A in a statement that writes i
 
 > select id from ~a order by id
 []
-snowmock: [{"ID":4},{"ID":6},{"ID":7},{"ID":8}]
+snowmock: [{"ID":6},{"ID":7},{"ID":8}]
 
 > select id from ~sink2 order by id
 [{"ID":1},{"ID":2},{"ID":4},{"ID":8}]
-snowmock: [{"ID":1},{"ID":2}]
+snowmock: [{"ID":1},{"ID":2},{"ID":4}]
 
 > create or replace table ~t3 (id int not null, v varchar(10) default 'z')
 ok
@@ -393,7 +388,6 @@ ok
 
 > insert into ~k4 select id, v from ~s4
 [{"#rows inserted":0}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S4 in a statement that writes is not supported by snowmock yet
 
 > select id from ~s4 order by id
 []
@@ -762,7 +756,6 @@ ok
 
 > insert into ~k6 select id, v from ~s6
 [{"#rows inserted":5}]
-snowmock: ERR SNOWMOCK-0001 0A000 reading stream ~S6 in a statement that writes is not supported by snowmock yet
 
 > create or replace table ~x6 (id int)
 ok
@@ -772,7 +765,6 @@ ok
 
 > select count(*) from ~s6
 [{"COUNT(*)":0}]
-snowmock: [{"COUNT(*)":5}]
 
 > create or replace table ~t7 (id int, v varchar)
 ok

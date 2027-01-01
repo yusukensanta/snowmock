@@ -1408,6 +1408,7 @@ impl Service {
         };
         let session = Arc::clone(&closed.session).lock_owned().await;
         if session.life == Life::Broken {
+            session.txn.abandon();
             return Err(SfError::internal("session poisoned"));
         }
         Ok(Some(Closing(session)))
@@ -2392,13 +2393,6 @@ impl Service {
                 }
                 other => grant_exec::run(&mut exec, other, around, mode, &session.account),
             };
-            if ran.is_err() && exec.streams.refused.get() {
-                // What is wrong with the statement itself comes first.
-                let (statement, _) = without_options(snowmock_sql::compile(sql)?);
-                exec.streams.reads.set(streams::Reads::Within);
-                let format = snowmock_sql::ExplainFormat::Text;
-                return exec.explain(format, statement, false).and(ran);
-            }
             // Another statement consumes a stream that this one read.
             let waits_for = ran.is_err().then(|| exec.streams.start_over()).flatten();
             let Some((streams, along)) = waits_for else {

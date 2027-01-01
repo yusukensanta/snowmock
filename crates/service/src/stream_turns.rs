@@ -6,8 +6,11 @@
 //! stream that is free at once, and never waits for one with anything in its hands:
 //! it gives up all that it has, waits for all its streams in one order, and starts
 //! over. Nothing is written before that. Two can't wait for each other then.
+//!
+//! A transaction keeps the streams that it has consumed until it ends. Nobody waits for
+//! that, which can take for ever: a statement that would consume one is refused.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -26,8 +29,16 @@ impl Key {
     }
 }
 
-/// The streams that statements are consuming.
-static TAKEN: Mutex<BTreeSet<Key>> = Mutex::new(BTreeSet::new());
+/// Who consumes a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holder {
+    Statement,
+    /// One that has consumed it and is open.
+    Transaction,
+}
+
+/// The streams that are consumed now.
+static TAKEN: Mutex<BTreeMap<Key, Holder>> = Mutex::new(BTreeMap::new());
 static DONE: Condvar = Condvar::new();
 /// How often a statement that waits looks whether it was cancelled.
 const LOOK: Duration = Duration::from_millis(20);
@@ -37,13 +48,24 @@ const LOOK: Duration = Duration::from_millis(20);
 pub(crate) struct StreamTurn(Key);
 
 impl StreamTurn {
-    /// The stream, if nobody consumes it now.
-    pub(crate) fn try_take(key: &Key) -> Option<Self> {
+    /// The stream, or who consumes it now.
+    pub(crate) fn try_take(key: &Key) -> Result<Self, Holder> {
         let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
-        taken.insert(*key).then(|| Self(*key))
+        if let Some(holder) = taken.get(key) {
+            return Err(*holder);
+        }
+        taken.insert(*key, Holder::Statement);
+        Ok(Self(*key))
     }
 
-    /// Waits for each of `keys`, in their order. Call it with no stream, table
+    /// Keeps the stream for the open transaction that has consumed it.
+    pub(crate) fn keep(&self) {
+        let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.insert(self.0, Holder::Transaction);
+    }
+
+    /// Waits for each of `keys`, in their order, but for those of an open
+    /// transaction: the statement finds them when it starts over. Call it with no stream, table
     /// or turn of a large statement taken.
     ///
     /// # Errors
@@ -52,14 +74,17 @@ impl StreamTurn {
         let mut turns = Vec::with_capacity(keys.len());
         for key in keys {
             let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
-            while taken.contains(&key) {
+            while taken.get(&key) == Some(&Holder::Statement) {
                 cancel::check()?;
                 taken = DONE
                     .wait_timeout(taken, LOOK)
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
-            taken.insert(key);
+            if taken.contains_key(&key) {
+                continue;
+            }
+            taken.insert(key, Holder::Statement);
             drop(taken);
             turns.push(Self(key));
         }

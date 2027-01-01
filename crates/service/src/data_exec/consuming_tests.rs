@@ -307,27 +307,3 @@ fn a_statement_that_waits_after_a_commit() {
         }
     }
 }
-
-/// An `INSERT` in a transaction is refused before it waits for a stream or runs, and an
-/// error of its own comes first.
-#[test]
-fn an_insert_in_a_transaction_is_refused_at_once() {
-    let f = fixture("C_OPEN");
-    f.then("create table C_OPEN_I (n int identity, id int)");
-    let busy = f.busy_stream("C_OPEN_S");
-    f.then("begin");
-    let refused = f.error("insert into C_OPEN_I (id) select id from C_OPEN_S");
-    assert_eq!(refused.code, "SNOWMOCK-0001");
-    for (sql, code) in [
-        ("insert into C_OPEN_K select nosuch from C_OPEN_S", "000904"),
-        ("insert into C_OPEN_K select id, id from C_OPEN_S", "002020"),
-        ("insert into C_NOSUCH select id from C_OPEN_S", "002003"),
-    ] {
-        assert_eq!(f.error(sql).code, code, "{sql}");
-    }
-    f.then("rollback");
-    drop(busy);
-    f.then("insert into C_OPEN_I (id) select 7");
-    let first = f.run("select n from C_OPEN_I").rows;
-    assert!(matches!(first[0][0], Value::Number { unscaled: 1, .. }));
-}

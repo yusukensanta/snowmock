@@ -217,37 +217,259 @@ fn an_offset_is_in_the_data_directory() {
     assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("3", vec![2]));
 }
 
-/// It would have to be taken back by a `ROLLBACK`, which isn't built yet (#1562).
+/// `CREATE TABLE` commits, and is no part of a transaction (recorded).
 #[test]
-fn a_transaction_consumes_nothing_yet() {
+fn a_new_table_is_no_part_of_a_transaction() {
     on_both(|f| {
-        f.run("create table k (id int)");
         f.run("insert into t values (2, 'b')");
         for begin in ["begin", "alter session set autocommit = false"] {
             f.run(begin);
-            for sql in [
-                "insert into k select id from s",
-                "insert overwrite into k select id from s",
-            ] {
-                assert_eq!(f.fails(sql), "SNOWMOCK-0001", "{sql}");
-            }
+            f.run("create or replace table made as select id from s");
             f.run("rollback");
-            assert_eq!(f.log("s"), "2");
+            assert_eq!((f.log("s").as_str(), ids(&f, "made")), ("", vec![2]));
+            f.run("insert into t values (2, 'b')");
+            f.run("commit");
         }
+        f.run("create table k (id int)");
         // One that doesn't compile leaves the transaction as it is.
         f.run("alter session set autocommit = true");
         f.run("begin");
         f.run("insert into k values (7)");
         assert_eq!(
-            f.fails("create table made as select nosuch from s"),
+            f.fails("create table made_not as select nosuch from s"),
             "000904"
         );
         f.run("rollback");
         assert_eq!(ids(&f, "k"), [0; 0]);
-        // A `CREATE TABLE` commits, and is no part of a transaction (recorded).
-        f.run("insert into t values (3, 'c')");
-        f.run("create table made as select id from s");
+    });
+}
+
+/// While it is open the others see the rows and can't consume them: the ADR's table.
+#[test]
+fn another_session_beside_an_open_transaction() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("insert into t values (2, 'b')");
+        let other = login(&f.svc);
+        let consume = "insert into k select id from s";
+        let refused = |sql: &str| f.svc.execute(&other, sql).unwrap_err().error;
+        for (end, left) in [("rollback", "2 3 4"), ("commit", "3 4 4")] {
+            f.run("begin");
+            f.run(consume);
+            assert_eq!(f.log("s"), if end == "commit" { "2 3 4" } else { "2" });
+            for sql in [consume, "create or replace table x as select id from s"] {
+                let e = refused(sql);
+                assert_eq!(e.code, "SNOWMOCK-0001", "{sql}");
+                assert!(e.message.contains("D.PUBLIC.S"), "{}", e.message);
+            }
+            // An `EXPLAIN`, a query and rows for the stream don't wait for it.
+            f.run_as(&other, "explain insert into k select id from s");
+            if end == "rollback" {
+                f.run_as(&other, "insert into t values (3, 'c')");
+            }
+            f.run_as(&other, "insert into t values (4, 'd')");
+            f.run(consume);
+            f.run(end);
+            if end == "rollback" {
+                assert_eq!(f.log("s"), left);
+                assert_eq!(ids(&f, "k"), [0; 0]);
+            } else {
+                assert_eq!(f.log("s"), "4");
+                assert_eq!(ids(&f, "k"), [2, 2, 3, 3, 4, 4]);
+            }
+        }
+        f.run_as(&other, consume);
+        assert_eq!(f.log("s"), "");
+    });
+}
+
+/// Also one that had nothing to give when it was consumed: what comes later is not for
+/// others until the transaction has ended.
+#[test]
+fn an_empty_stream_is_consumed_too() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        let other = login(&f.svc);
+        f.run("begin");
+        f.run("insert into k select id from s");
+        f.run_as(&other, "insert into t values (2, 'b')");
+        let consume = "insert into k select id from s";
+        let e = f.svc.execute(&other, consume).unwrap_err().error;
+        assert_eq!(e.code, "SNOWMOCK-0001");
         f.run("rollback");
-        assert_eq!((f.log("s").as_str(), ids(&f, "made")), ("", vec![2, 3]));
+        f.run_as(&other, consume);
+        assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("", vec![2]));
+    });
+}
+
+/// What another session consumes after the `BEGIN` is gone for the transaction, and so is
+/// what came after it: no row is given twice.
+#[test]
+fn a_transaction_finds_what_another_session_left() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("insert into t values (2, 'b')");
+        let other = login(&f.svc);
+        for end in ["rollback", "commit"] {
+            f.run("begin");
+            f.run_as(&other, "insert into t values (3, 'c')");
+            f.run_as(&other, "insert into k select id from s");
+            f.run_as(&other, "insert into t values (4, 'd')");
+            f.run("insert into k select id + 100 from s");
+            f.run(end);
+            assert_eq!(f.log("s"), "4", "{end}");
+            f.run("insert into k select id from s");
+        }
+        assert_eq!(ids(&f, "k"), [2, 3, 3, 4, 4]);
+    });
+}
+
+/// The end of a transaction is written wholly or not at all, and can be tried again.
+#[test]
+fn an_end_that_fails_leaves_the_transaction_open() {
+    let f = Fixture::on_disk();
+    f.run("create table k (id int)");
+    f.run("insert into t values (2, 'b')");
+    let sqlite = f.sqlite.clone().unwrap();
+    for (end, log, rows) in [("rollback", "2", vec![]), ("commit", "3", vec![2])] {
+        f.run("begin");
+        f.run("insert into k select id from s");
+        f.run("insert into t values (3, 'c')");
+        let mut failed = 0;
+        for nth in 1.. {
+            let refused = || Err(SfError::internal("refused"));
+            sqlite.at_change(nth, refused).unwrap();
+            if f.svc.execute(&f.token, end).is_ok() {
+                break;
+            }
+            failed += 1;
+            assert_eq!(ids(&f, "k"), [2], "{end}, change {nth}");
+            let other = login(&f.svc);
+            let consume = "insert into k select id from s";
+            let e = f.svc.execute(&other, consume).unwrap_err().error;
+            assert_eq!(e.code, "SNOWMOCK-0001", "{end}, change {nth}");
+        }
+        assert!(
+            failed >= 2,
+            "{end}: the rows of the log, and then the offset"
+        );
+        let _ = f.svc.execute(&f.token, "create table hook (id int)");
+        f.run("create or replace table hook (id int)");
+        assert_eq!((f.log("s").as_str(), ids(&f, "k")), (log, rows), "{end}");
+    }
+}
+
+/// The rows that a `ROLLBACK` can't take out of a table stay, so they stay consumed. They
+/// are given back when only another table has them.
+#[test]
+fn a_rollback_that_keeps_the_rows_keeps_the_offset() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("create table l (id int)");
+        f.run("create stream s2 on table t append_only = true");
+        f.run("insert into t values (2, 'b')");
+        let other = login(&f.svc);
+        f.run("begin");
+        f.run("insert into k select id from s");
+        f.run("insert into l select id from s2");
+        f.run_as(&other, "update k set id = 20");
+        let e = f.svc.execute(&f.token, "rollback").unwrap_err().error;
+        assert_eq!(e.code, "SNOWMOCK-0001");
+        assert!(e.message.contains("D.PUBLIC.S stays"), "{}", e.message);
+        assert_eq!((ids(&f, "k"), ids(&f, "l")), (vec![20], vec![]));
+        assert_eq!((f.log("s").as_str(), f.log("s2").as_str()), ("", "2"));
+        f.run("rollback");
+        f.run_as(&other, "insert into l select id from s2");
+        assert_eq!(ids(&f, "l"), [2]);
+    });
+}
+
+/// The same when another session has renamed the stream between two statements that
+/// consume it: whichever table can't be undone, it stays consumed under both names.
+#[test]
+fn a_rollback_after_the_stream_was_renamed() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("create table l (id int)");
+        let other = login(&f.svc);
+        let (mut now, mut next) = ("s", "s9");
+        for rewritten in ["k", "l", ""] {
+            f.run("insert into t values (2, 'b')");
+            f.run("begin");
+            f.run(&format!("insert into k select id from {now}"));
+            f.run_as(&other, &format!("alter stream {now} rename to {next}"));
+            f.run(&format!("insert into l select id from {next}"));
+            if rewritten.is_empty() {
+                f.run("rollback");
+                assert_eq!(f.log(next), "2");
+            } else {
+                f.run_as(&other, &format!("update {rewritten} set id = 20"));
+                assert_eq!(f.fails("rollback"), "SNOWMOCK-0001", "{rewritten}");
+                assert_eq!(f.log(next), "", "{rewritten}");
+            }
+            let rows = ids(&f, "k").len() + ids(&f, "l").len();
+            assert_eq!(rows, usize::from(!rewritten.is_empty()), "{rewritten}");
+            f.run_as(&other, "truncate table k");
+            f.run_as(&other, "truncate table l");
+            std::mem::swap(&mut now, &mut next);
+        }
+    });
+}
+
+/// A session or a block that ends with its transaction open rolls it back, and lets the
+/// stream go. In a block a temporary table is undone too (#1614), or its rows would be
+/// given twice.
+#[test]
+fn a_session_or_a_block_that_ends_gives_the_rows_back() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("create temporary table own (id int)");
+        f.run("insert into t values (2, 'b')");
+        let other = login(&f.svc);
+        f.run_as(&other, "begin");
+        f.run_as(&other, "insert into k select id from s");
+        f.svc.close(&other).unwrap();
+        assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("2", vec![]));
+        let block = "begin begin transaction; insert into own select id from s; end";
+        assert_eq!(f.fails(block), "090232");
+        assert_eq!((f.log("s").as_str(), ids(&f, "own")), ("2", vec![]));
+        f.run("insert into k select id from s");
+        assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("", vec![2]));
+    });
+}
+
+/// A server that stops with a transaction open keeps its rows, and the offset with them.
+#[test]
+fn a_stop_keeps_the_rows_and_the_offset() {
+    let f = Fixture::on_disk();
+    f.run("create table k (id int)");
+    f.run("insert into t values (2, 'b')");
+    f.run("begin");
+    f.run("insert into k select id from s");
+    f.run("insert into t values (3, 'c')");
+    let f = f.stopped();
+    assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("3", vec![2]));
+    f.run("insert into k select id from s");
+    assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("", vec![2, 3]));
+}
+
+/// A stream that is made anew while a transaction has consumed it begins at its own
+/// offset, also after the `ROLLBACK`.
+#[test]
+fn a_stream_that_is_replaced_is_not_put_back() {
+    on_both(|f| {
+        f.run("create table k (id int)");
+        f.run("insert into t values (2, 'b')");
+        let other = login(&f.svc);
+        f.run("begin");
+        f.run("insert into k select id from s");
+        f.run_as(
+            &other,
+            "create or replace stream s on table t append_only = true",
+        );
+        f.run_as(&other, "insert into t values (3, 'c')");
+        f.run_as(&other, "insert into k select id from s");
+        f.run("rollback");
+        assert_eq!((f.log("s").as_str(), ids(&f, "k")), ("", vec![3]));
     });
 }

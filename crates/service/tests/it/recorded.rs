@@ -314,6 +314,7 @@ recorded! {
     append_only_stream_consumed
     append_only_stream_create_table_as
     append_only_stream_reads
+    append_only_stream_transactions
     append_only_streams
     array_compact
     binary
