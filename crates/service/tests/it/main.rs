@@ -18,6 +18,7 @@ mod atomic;
 mod bit_widths;
 mod bitmap_functions;
 mod boolean_comparisons;
+mod boolean_first;
 mod boolean_numbers;
 mod boolean_operands;
 mod boolean_words;
