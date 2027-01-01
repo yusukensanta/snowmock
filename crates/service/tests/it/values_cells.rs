@@ -675,3 +675,79 @@ fn a_format_with_arguments_that_do_not_fit_is_no_002014() {
         );
     }
 }
+
+/// Recorded 2027-01-01 (#1585): a list takes no written `FLOAT` or `BOOLEAN` made a text.
+#[test]
+fn a_float_or_boolean_made_a_text_is_no_cell() {
+    let (svc, token) = session();
+    for sql in ["create database d", "create table t (s varchar)"] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for cell in [
+        "true::varchar",
+        "false::string",
+        "cast(true as char(10))",
+        "to_char(1::boolean)",
+        "'yes'::boolean::varchar",
+        "to_boolean('true')::varchar",
+        "to_boolean(1)::varchar",
+        "(1 = 1)::varchar",
+        "(5 > 3)::varchar",
+        "('a' = 'b')::varchar",
+        "(not true)::varchar",
+        "('a' like 'a')::varchar",
+        "1.5::float::varchar",
+        "cast(1.5 as float)::string",
+        "cast(1 as double)::text",
+        "'nan'::float::varchar",
+        "try_cast('1.5' as float)::varchar",
+        "(-1.5::float)::varchar",
+        "(1.5::float + 1)::varchar",
+        "(2 * 1.5::float)::varchar",
+        "to_double('1.5')::varchar",
+        "to_varchar(1.5::float)",
+        "'a' || true",
+        "'a' || 1.5::float",
+        "concat('a', true)",
+        "length(true::varchar)",
+        "true::varchar is null",
+        "(select true::varchar)",
+    ] {
+        let sql = format!("select * from values ({cell})");
+        assert_eq!(run(&svc, &token, &sql), "002014", "{sql}");
+    }
+    assert_eq!(
+        run(&svc, &token, "insert into t values (true::varchar)"),
+        "002014"
+    );
+    for sql in [
+        "select * from values (1.5::varchar)",
+        "select * from values (to_char(1.50))",
+        "select * from values (to_char(1e0))",
+        "select * from values (12::varchar)",
+        "select * from values (1::int::varchar)",
+        "select * from values (1.5::float::number(10,2)::varchar)",
+        "select * from values (null::float::varchar)",
+        "select * from values (null::boolean::varchar)",
+        "select * from values (try_cast('x' as float)::varchar)",
+        "select * from values (to_char(null::boolean))",
+        "select * from values (iff(false, true::varchar, 'x'))",
+        "select * from values (coalesce('a', true::varchar))",
+        "select * from values (case when false then 'a' || true else 'z' end)",
+        "select * from values (concat(null, true))",
+        "select * from values (true::varchar || null)",
+        "select * from values ((null = 1)::varchar)",
+        "select * from values (1.5::float)",
+        "select * from values (true)",
+        "insert into t values (true)",
+        "select * from values (('a' like 'a' escape null)::varchar)",
+        "select * from values (to_char('a' like 'a' escape null))",
+        "select * from values (true || try_cast('x' as int))",
+        "select * from values (concat(1.5::float, try_cast('x' as int)))",
+        "select * from values (true::varchar = try_cast('x' as int))",
+        "select true::varchar, 'a' || 1.5::float",
+    ] {
+        let code = run(&svc, &token, sql);
+        assert!(!code.starts_with("00"), "{sql}: {code}");
+    }
+}
