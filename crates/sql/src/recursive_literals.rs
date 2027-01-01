@@ -115,7 +115,7 @@ fn cast(expr: &mut Expr, (precision, scale): (u8, u8)) {
 
 /// Casts the alias of the item at `at` to `ty`, which has more places than its number,
 /// where `select` makes a text of it and of nothing computed from it: a cast to a string,
-/// `TO_CHAR` without a format, `||` and `CONCAT`. What is computed from it counts with
+/// `TO_CHAR` without a format, `||`, and what takes a text, such as `LPAD` or `LIKE`. What is computed from it counts with
 /// the number as written. Only without a `FROM`, whose columns would come first.
 fn texts_of_alias(select: &mut Select, at: usize, ty: (u8, u8)) {
     let Some(SelectItem::ExprWithAlias { expr, alias }) = select.projection.get(at) else {
@@ -174,6 +174,39 @@ fn texts_in(node: &mut Expr, as_text: &impl Fn(&mut Expr)) {
                 as_text(right);
             }
             Expr::Function(f) => texts_of_call(f, as_text),
+            // The parser reads these calls and conditions as their own kind.
+            Expr::Substring { expr, .. } => as_text(expr),
+            Expr::Trim {
+                expr,
+                trim_what,
+                trim_characters,
+                ..
+            } => {
+                as_text(expr);
+                if let Some(what) = trim_what {
+                    as_text(what);
+                }
+                trim_characters.iter_mut().flatten().for_each(as_text);
+            }
+            Expr::Position { expr, r#in }
+            | Expr::Like {
+                expr,
+                pattern: r#in,
+                ..
+            }
+            | Expr::ILike {
+                expr,
+                pattern: r#in,
+                ..
+            }
+            | Expr::RLike {
+                expr,
+                pattern: r#in,
+                ..
+            } => {
+                as_text(expr);
+                as_text(r#in);
+            }
             _ => {}
         }
         ControlFlow::Continue(())
@@ -199,22 +232,36 @@ impl Visitor for OwnNames {
     }
 }
 
+/// Where the function `name` takes a text, as the places of its arguments.
+fn text_arguments(name: &str, count: usize) -> &'static [usize] {
+    match name {
+        // All of them; the third of `CHARINDEX` and `POSITION` is a number, which is the
+        // same with places.
+        "CHARINDEX" | "CONCAT" | "CONCAT_WS" | "CONTAINS" | "ENDSWITH" | "LTRIM" | "POSITION"
+        | "REPLACE" | "RTRIM" | "SPLIT" | "STARTSWITH" | "TRANSLATE" | "TRIM" => {
+            &[0, 1, 2, 3, 4, 5, 6, 7]
+        }
+        "INSERT" => &[0, 3],
+        "LPAD" | "RPAD" => &[0, 2],
+        "SPLIT_PART" => &[0, 1],
+        "TO_CHAR" | "TO_VARCHAR" if count == 1 => &[0],
+        "HEX_ENCODE" | "INITCAP" | "LEFT" | "LEN" | "LENGTH" | "LOWER" | "MD5" | "REVERSE"
+        | "RIGHT" | "SHA1" | "SHA2" | "SUBSTR" | "SUBSTRING" | "UPPER" => &[0],
+        _ => &[],
+    }
+}
+
 /// Applies `as_text` to the arguments of which `f` makes a text as they are.
 fn texts_of_call(f: &mut Function, as_text: impl Fn(&mut Expr)) {
     let name = f.name.to_string().to_ascii_uppercase();
     let FunctionArguments::List(list) = &mut f.args else {
         return;
     };
-    let all = match name.as_str() {
-        "CONCAT" => true,
-        "TO_CHAR" | "TO_VARCHAR" => list.args.len() == 1,
-        _ => false,
-    };
-    if !all {
-        return;
-    }
-    for arg in &mut list.args {
-        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
+    let texts = text_arguments(&name, list.args.len());
+    for (at, arg) in list.args.iter_mut().enumerate() {
+        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg
+            && (texts.contains(&at) || name.starts_with("CONCAT"))
+        {
             as_text(e);
         }
     }
