@@ -168,6 +168,7 @@ mod timestamp_scale;
 mod timestamp_tz;
 mod to_boolean;
 mod to_number;
+mod try_casts;
 mod tuple_in;
 mod type_of;
 mod typed_texts;
@@ -1202,6 +1203,7 @@ fn first_planners(time: &StatementTime, date_part: &ScalarUDF) -> Vec<Arc<dyn Ex
     vec![
         Arc::new(format_funcs::Planner::new(time)),
         Arc::new(to_boolean::Planner),
+        Arc::new(try_casts::Planner),
         Arc::new(bool_funcs::Planner),
         Arc::new(comparisons::Planner::new(&time.time_zone)),
         Arc::new(to_number::Planner),
@@ -1380,6 +1382,7 @@ fn register_renamed(ctx: &SessionContext) {
 fn own_scalars() -> impl Iterator<Item = ScalarUDF> {
     text_match::functions()
         .chain(to_boolean::functions())
+        .chain(try_casts::functions())
         .chain(bool_funcs::functions())
         .chain(to_number::functions())
         .chain([number_text::function()])
@@ -1780,7 +1783,7 @@ fn passes(
         .and_then(collecting::prepare)
         .and_then(stored_paths::mark)
         .and_then(ltz::typed_unions)
-        .and_then(stamp_guard::check_try_casts)
+        .and_then(try_casts::check)
         .and_then(uuid_type::rewrite)
         .and_then(|p| variant::rewrite(p, &time.time_zone))
         .and_then(count_tuples::rewrite)
@@ -4918,13 +4921,19 @@ mod tests {
     #[test]
     fn a_number_has_no_try_cast_to_a_timestamp() {
         let engine = Engine::new(PartitionStore::in_memory());
-        for x in ["cast(5 as decimal(5,0))", "5", "cast(5 as double)"] {
+        // A `FLOAT` has no cast to a timestamp under `TRY_CAST` at all (recorded
+        // 2027-01-01, #1716).
+        for (x, code) in [
+            ("cast(5 as decimal(5,0))", "001065"),
+            ("5", "001065"),
+            ("cast(5 as double)", "001007"),
+        ] {
             for cast in [
                 format!("try_cast({x} as timestamp)"),
                 format!("snowmock_timestamp_scale(snowmock_try_to_ltz({x}), 9, true)"),
             ] {
                 let error = engine.query(&format!("select {cast}"), vec![], T0);
-                assert_eq!(error.unwrap_err().code, "001065", "{cast}");
+                assert_eq!(error.unwrap_err().code, code, "{cast}");
             }
         }
     }
