@@ -33,9 +33,11 @@ ok
 
 > show tables history like 'U' in schema snowmock_claude_db.verify_tt
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select "name", "retention_time", "dropped_on" is null as live from table(result_scan('{q11}')) order by "created_on"
 [{"LIVE":false,"name":"U","retention_time":"0"},{"LIVE":false,"name":"U","retention_time":"1"},{"LIVE":false,"name":"U","retention_time":"0"}]
+snowmock: ERR 711 02000 Query {q11} has no result because it failed
 
 > undrop table ~u
 [{"status":"Table U successfully restored."}]
@@ -45,9 +47,11 @@ ok
 
 > show tables history like 'U' in schema snowmock_claude_db.verify_tt
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select "name", "retention_time", "dropped_on" is null as live from table(result_scan('{q15}')) order by "created_on"
 [{"LIVE":false,"name":"U","retention_time":"0"},{"LIVE":true,"name":"U","retention_time":"1"},{"LIVE":false,"name":"U","retention_time":"0"}]
+snowmock: ERR 711 02000 Query {q15} has no result because it failed
 
 > insert into ~u values (7)
 [{"#rows inserted":1}]
@@ -60,9 +64,11 @@ ok
 
 > select * from ~u at (statement => '{q6}')
 [{"ID":5}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~u before (statement => '{q17}')
 [{"ID":5}]
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~u (id int)
 ok
@@ -73,9 +79,11 @@ Object 'U' already exists.
 
 > show tables history like 'U' in schema snowmock_claude_db.verify_tt
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select "name", "retention_time", "dropped_on" is null as live from table(result_scan('{q24}')) order by "created_on"
 [{"LIVE":false,"name":"U","retention_time":"0"},{"LIVE":false,"name":"U","retention_time":"1"},{"LIVE":false,"name":"U","retention_time":"0"},{"LIVE":true,"name":"U","retention_time":"1"}]
+snowmock: ERR 711 02000 Query {q24} has no result because it failed
 
 > create or replace transient table ~ut (id int)
 ok
@@ -91,3 +99,4 @@ ok
 
 > select * from ~ut at (statement => '{q27}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001

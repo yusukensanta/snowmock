@@ -18,15 +18,18 @@ ok
 
 > select * from ~i at (statement => '{q1}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > alter schema snowmock_claude_db.verify_tt set data_retention_time_in_days = 0
 [{"status":"Statement executed successfully."}]
 
 > select * from ~i at (statement => '{q1}')
 ERR 707 02000 Time travel data is not available for table I. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~i1 at (statement => '{q4}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > show tables like 'I%' in schema snowmock_claude_db.verify_tt
 ok
@@ -57,9 +60,11 @@ ok
 
 > show parameters like 'DATA_RETENTION%' in table ~i1
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > show parameters like 'DATA_RETENTION%' in schema snowmock_claude_db.verify_tt
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > alter schema snowmock_claude_db.verify_tt unset data_retention_time_in_days
 [{"status":"Statement executed successfully."}]
@@ -69,3 +74,4 @@ ERR 90025 02000 Table I did not exist or was purged.
 
 > select * from ~i1 at (statement => '{q4}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001

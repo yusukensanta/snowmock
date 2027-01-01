@@ -9,67 +9,91 @@ ok
 
 > create or replace table ~c1 clone ~c at (statement => '{q1}')
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c1
 [{"ID":1,"V":"a"}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C1' does not exist or not authorized.
 
 > create or replace table ~c2 clone ~c before (statement => '{q2}')
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c2
 [{"ID":1,"V":"a"}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C2' does not exist or not authorized.
 
 > create or replace table ~c3 clone ~c at (timestamp => '{t2} +0000'::timestamp_tz)
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c3 order by id
 [{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C3' does not exist or not authorized.
 
 > create or replace table ~c4 clone ~c at (offset => 0)
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c5 clone ~c at (offset => -86400)
 ERR 707 02000 Time travel data is not available for table C. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c5 clone ~c at (offset => 5)
 ERR 2038 22000 SQL compilation error:
 Invalid data type [5] in AT(OFFSET => 5)
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c5 clone ~c at (statement => 'nope')
 ERR 709 02000 Statement nope not found
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c5 clone ~c at (foo => 1)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 97 unexpected 'foo'.
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c5 clone ~nope at (offset => 0)
 ERR 2003 42S02 SQL compilation error:
 Object '~NOPE' does not exist or not authorized.
+snowmock: ERR SNOWMOCK-0001
 
 > create table ~c1 clone ~c at (offset => -86400)
 ERR 2002 42710 SQL compilation error:
 Object '~C1' already exists.
+snowmock: ERR SNOWMOCK-0001
 
 > create table if not exists ~c1 clone ~c at (offset => -86400)
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c1 at (statement => '{q1}')
 ERR 707 02000 Time travel data is not available for table C1. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c1 before (statement => '{q3}')
 ERR 713 22023 Statement {q3} cannot be used to specify time for time travel query.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c1 at (timestamp => '{t2} +0000'::timestamp_tz)
 ERR 707 02000 Time travel data is not available for table C1. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c1 at (statement => '{q3}')
 ERR 713 22023 Statement {q3} cannot be used to specify time for time travel query.
+snowmock: ERR SNOWMOCK-0001
 
 > insert into ~c1 values (9,'c')
 [{"#rows inserted":1}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table '~C1' does not exist or not authorized.
 
 > select * from ~c1 before (statement => '{q21}')
 [{"ID":1,"V":"a"}]
+snowmock: ERR SNOWMOCK-0001
 
 > alter table ~c add column x int default 5
 [{"status":"Statement executed successfully."}]
@@ -82,47 +106,62 @@ ERR 713 22023 Statement {q3} cannot be used to specify time for time travel quer
 
 > create or replace table ~c6 clone ~c at (statement => '{q1}')
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c6
 [{"ID":1,"V":"a"}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C6' does not exist or not authorized.
 
 > describe table ~c6
 ID NUMBER(38,0) null
 V VARCHAR(16777216) null
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table '~C6' does not exist or not authorized.
 
 > select table_name, comment from snowmock_claude_db.information_schema.tables where table_schema = 'VERIFY_TT' and table_name in ('C','C6') order by 1
 [{"COMMENT":"second","TABLE_NAME":"C"},{"COMMENT":"second","TABLE_NAME":"C6"}]
+snowmock: [{"COMMENT":"second","TABLE_NAME":"C"}]
 
 > create or replace transient table ~c7 clone ~c at (statement => '{q1}') copy grants
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace transient table ~c7 clone ~c copy grants at (statement => '{q1}')
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 118 unexpected '('.
 syntax error line 1 at position 129 unexpected '=>'.
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c8 clone ~c at (statement => '{q1}') comment = 'x'
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c8 clone ~c comment = 'x' at (statement => '{q1}')
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 110 unexpected '('.
 syntax error line 1 at position 121 unexpected '=>'.
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c9 as select * from ~c at (statement => '{q1}')
 ok
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c9
 [{"ID":1,"X":5}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C9' does not exist or not authorized.
 
 > create or replace table ~c9 like ~c at (statement => '{q1}')
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 95 unexpected '('.
 syntax error line 1 at position 106 unexpected '=>'.
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c clone ~c at (statement => '{q1}')
 ERR 2002 42710 SQL compilation error:
 Object 'C' already exists.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c
 [{"ID":1,"X":5},{"ID":2,"X":5}]

@@ -7,25 +7,30 @@ ok
 > select * from ~e at ()
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 49 unexpected ')'.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => 0, offset => 0)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 60 unexpected ','.
 syntax error line 1 at position 69 unexpected '=>'.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset -1)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 56 unexpected '-'.
 syntax error line 1 at position 56 unexpected '-'.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset = 0)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 56 unexpected '='.
 syntax error line 1 at position 56 unexpected '='.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (foo => 1)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 53 unexpected '=>'.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at offset => 0
 ERR 1003 42000 SQL compilation error:
@@ -33,42 +38,55 @@ syntax error line 1 at position 55 unexpected '=>'.
 
 > select * from ~e before (offset => -99999999999)
 ERR 707 02000 Time travel data is not available for table E. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => -60*5)
 ERR 707 02000 Time travel data is not available for table E. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => 1-1)
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => -0.0)
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => '0'::int)
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => (select 0))
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (timestamp => (select current_timestamp()))
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (statement => 1)
 ERR 709 02000 Statement null not found
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (statement => null)
 ERR 709 02000 Statement null not found
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (statement => '')
 ERR 709 02000 Statement  not found
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (statement => upper('{q1}'))
 ERR 709 02000 Statement {Q1} not found
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (stream => 'nope')
 ERR 91111 02000 Stream 'nope' not found.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e before (stream => 'nope')
 ERR 91111 02000 Stream 'nope' not found.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => 0) at (offset => 0)
 ERR 1003 42000 SQL compilation error:
@@ -78,22 +96,27 @@ syntax error line 1 at position 73 unexpected '=>'.
 > select * from ~e at (version => 1)
 ERR 2038 22000 SQL compilation error:
 Invalid data type [1] in AT(VERSION => 1)
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~nope at (offset => 0)
 ERR 2003 42S02 SQL compilation error:
 Object '~NOPE' does not exist or not authorized.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~nope at (offset => -86400)
 ERR 2003 42S02 SQL compilation error:
 Object '~NOPE' does not exist or not authorized.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~nope at (foo => 1)
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 56 unexpected '=>'.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~nope at (offset => 5)
 ERR 2003 42S02 SQL compilation error:
 Object '~NOPE' does not exist or not authorized.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from table(generator(rowcount => 1)) at (offset => 0)
 ERR 1003 42000 SQL compilation error:
@@ -107,36 +130,47 @@ syntax error line 1 at position 38 unexpected '=>'.
 
 > select * from snowmock_claude_db.information_schema.tables at (offset => 0) limit 0
 []
+snowmock: ERR SNOWMOCK-0001
 
 > select 1 from ~e at (offset => 0) as x (y)
 [{"1":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select y from ~e at (offset => 0) as x (y)
 [{"Y":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > set tt = 0
 [{"status":"Statement executed successfully."}]
 
 > select * from ~e at (offset => $tt)
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (offset => random())
 ERR 1015 22023 SQL compilation error:
 argument OFFSET to function AT needs to be constant, found 'RANDOM()'
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (timestamp => 'garbage')
 ERR 1015 22023 SQL compilation error:
 argument TIMESTAMP to function AT needs to be constant, found 'CAST('garbage' AS TIMESTAMP_NTZ(9))'
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~e at (timestamp => 'garbage'::timestamp)
 ERR 1015 22023 SQL compilation error:
 argument TIMESTAMP to function AT needs to be constant, found 'CAST('garbage' AS TIMESTAMP_NTZ(9))'
+snowmock: ERR SNOWMOCK-0001
 
 > select at.id from ~e at
 [{"ID":1}]
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error: sql parser error: Expected: (, found: EOF
 
 > select before.id from ~e before
 [{"ID":1}]
+snowmock: ERR 1003 42000 SQL compilation error:
+syntax error: sql parser error: Expected: (, found: EOF
 
 > select id from ~e as at
 [{"ID":1}]

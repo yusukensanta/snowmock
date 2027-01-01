@@ -10,76 +10,97 @@ ok
 > select * from ~o at (offset => 60)
 ERR 2038 22000 SQL compilation error:
 Invalid data type [60] in AT(OFFSET => 60)
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => '-1')
 ERR 2038 22000 SQL compilation error:
 Invalid data type ['-1'] in AT(OFFSET => '-1')
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => -1.5)
 ERR 2038 22000 SQL compilation error:
 Invalid data type [-1.5] in AT(OFFSET => -1.5)
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => -1.0)
 []
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => null)
 ERR 2038 22000 SQL compilation error:
 Invalid data type [null] in AT(OFFSET => null)
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => 'x')
 ERR 2038 22000 SQL compilation error:
 Invalid data type ['x'] in AT(OFFSET => 'x')
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => id)
 ERR 904 42000 SQL compilation error: error line 1 at position 59
 invalid identifier 'ID'
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => true)
 ERR 2038 22000 SQL compilation error:
 Invalid data type [TRUE] in AT(OFFSET => TRUE)
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => -1::float)
 ERR 2038 22000 SQL compilation error:
 Invalid data type [-1.0] in AT(OFFSET => -1.0)
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => abs(0))
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (statement => '{q0}')
 ERR 707 02000 Time travel data is not available for table O. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o before (statement => '{q0}')
 ERR 707 02000 Time travel data is not available for table O. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o before (statement => '{q2}')
 []
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => dateadd(second, 5, current_timestamp()))
 ERR 708 02000 Future data is not yet available for table O.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => dateadd(hour, 5, current_timestamp()))
 ERR 708 02000 Future data is not yet available for table O.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => id)
 ERR 904 42000 SQL compilation error: error line 1 at position 62
 invalid identifier 'ID'
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => true)
 ERR 1007 22023 SQL compilation error:
 invalid type [TO_TIMESTAMP(TRUE)] for parameter 'TO_TIMESTAMP_NTZ'
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => '{t2}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => '{t2}'::timestamp_ltz)
 ERR 708 02000 Future data is not yet available for table O.
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o AT(STATEMENT=>'{q2}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o for system_time as of '{t2}'
 ERR 1003 42000 SQL compilation error:
 syntax error line 1 at position 49 unexpected 'system_time'.
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~sw (id int)
 ok
@@ -92,42 +113,55 @@ ok
 
 > alter table ~o swap with ~sw
 [{"status":"Statement executed successfully."}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (statement => '{q25}')
 [{"ID":10}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~sw at (statement => '{q2}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~sw a, ~o at (statement => '{q25}') b
 [{"ID":1,"ID_1":10}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~sw at (statement => '{q2}') where id in (select id from ~sw at (statement => '{q2}'))
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > insert overwrite into ~sw select * from ~o
 [{"#rows inserted":2}]
+snowmock: [{"#rows inserted":1}]
 
 > select * from ~sw before (statement => '{q32}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > update ~sw set id = (select max(id) from ~sw before (statement => '{q32}'))
 [{"#multi-joined rows updated":0,"#rows updated":2}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~sw
 [{"ID":1},{"ID":1}]
+snowmock: [{"ID":1}]
 
 > select * from ~sw at (statement => '{q34}' || '')
 [{"ID":1},{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~sw at (statement => concat('{q34}', ''))
 [{"ID":1},{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from identifier('~sw') at (statement => '{q2}')
 [{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > select * from ~sw at (offset => 0) b pivot (max(id) for id in (1)) p
 [{"1":1}]
+snowmock: ERR SNOWMOCK-0001
 
 > create or replace view ~swv as select * from ~sw before (statement => '{q34}')
 ok
@@ -139,3 +173,4 @@ ok
 ERR 2037 42601 SQL compilation error:
 Failure during expansion of view 'SWV': SQL compilation error:
 Object '~SW' does not exist or not authorized.
+snowmock: ERR SNOWMOCK-0001
