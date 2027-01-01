@@ -228,18 +228,24 @@ uv run scripts/record/milestones.py m4 --connection trial    # writes recordings
 | --- | --- | --- | --- |
 | `m4`: standard streams, retention, isolation, locks | 560 | 10 minutes | 0.2 |
 | `m5`: missing privileges, owner's rights, masking, row access, tags, `SHOW GRANTS` | 670 | 12 minutes | 0.3 |
-| `m6`: tasks, warehouse states, dynamic tables, alerts | 280 | 30 minutes | 0.6 |
+| `m6`: tasks, warehouse states, dynamic tables, alerts | 280 | 30 minutes, 50 at most | 0.6, 1 at most |
 | `m7`: table functions, query history, columns of `ACCOUNT_USAGE` | 130 | 4 minutes | 0.1 |
 
+**If the process is killed or the computer goes off**, nothing is dropped, and a
+task of `m6` that runs every ten seconds keeps the warehouse up at about one credit
+an hour. The run prints the `DROP` statements with its real names before it makes
+anything: keep them, and run them at once.
+
 The times are estimates from the same statements run one by one, not from a run
-of the script.
+of the script. The higher numbers for `m6` are for a run in which no task, alert or
+refresh comes before its wait is over.
 
 The role of the connection must be allowed to create databases, warehouses and
 roles (`ACCOUNTADMIN`). The run uses an X-Small warehouse of its own, never the
 one of the connection, and changes nothing that it did not make. Everything it
 makes is named `SNOWMOCK_RECORD_<8 random hex digits>_…`; at the end, also after
 Ctrl-C, SIGTERM or an error, it looks for that name among the databases,
-warehouses, roles and users, drops what it finds, and says so if something is
+warehouses, roles, users, resource monitors and integrations, drops what it finds, and says so if something is
 left. Each further session, and the clean-up, signs in again, which a login in the
 browser asks for each time. Close other worksheets first: `SHOW LOCKS`
 and `SHOW TRANSACTIONS` list those of all sessions of the user, with the names of
