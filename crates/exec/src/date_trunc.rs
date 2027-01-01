@@ -32,6 +32,7 @@
 //! value that isn't a date, time or timestamp fails with `002016`, and an
 //! untyped `NULL` value gives a `NULL` `VARCHAR`.
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -398,7 +399,11 @@ impl ExprPlanner for Planner {
         if kind.is_none() && !date_trunc {
             return Ok(PlannerResult::Original(expr));
         }
-        let null = || Ok(PlannerResult::Planned(lit(ScalarValue::Utf8(None))));
+        let null = || {
+            let value = std::slice::from_ref(value);
+            let null = unread(value, ScalarValue::Utf8(None), false);
+            Ok(PlannerResult::Planned(null))
+        };
         let name = match part {
             Expr::Literal(
                 ScalarValue::Utf8(Some(s))

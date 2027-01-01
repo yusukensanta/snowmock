@@ -25,6 +25,7 @@
 //! planned by `int_args.rs`; a literal such as `1.6e0` is a number and takes
 //! the path of a non-constant scale.
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};
@@ -105,7 +106,13 @@ pub(crate) fn plan(
 ) -> Result<Option<Expr>> {
     let null = |e: &Expr| matches!(e, Expr::Literal(v, _) if v.is_null());
     if args.first().is_some_and(null) || raw_scale.is_some_and(null) {
-        return Ok(Some(lit(ScalarValue::Utf8(None))));
+        let first = args.first().into_iter().chain(raw_scale).cloned();
+        let args: Vec<Expr> = first.collect();
+        return Ok(Some(unread(
+            &args,
+            ScalarValue::Utf8(None),
+            func.name() == "round",
+        )));
     }
     let mut args = args.to_vec();
     let Some(first) = args.first() else {

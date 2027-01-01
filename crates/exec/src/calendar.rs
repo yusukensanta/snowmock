@@ -14,6 +14,7 @@
 //! - The slices of `TIME_SLICE` are counted from 1970-01-01, those of weeks
 //!   from the first day of its week.
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -639,7 +640,7 @@ impl ExprPlanner for Planner {
         let planned = self.plan(which, name, &expr.args, schema)?;
         Ok(PlannerResult::Planned(
             // An untyped NULL, which takes the type of what it stands beside.
-            planned.unwrap_or_else(|| lit(ScalarValue::Null)),
+            planned.unwrap_or_else(|| unread(&expr.args, ScalarValue::Null, false)),
         ))
     }
 }

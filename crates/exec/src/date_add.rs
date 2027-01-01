@@ -19,6 +19,7 @@
 //!   the session's zone. A string is read as the other value's type, and two as
 //!   `TIMESTAMP_NTZ`. A `TIME` goes only with a `TIME`.
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -348,7 +349,10 @@ impl ExprPlanner for Planner {
         let [part, first, second] = expr.args.as_slice() else {
             return Err(arity_error(&function, 3, expr.args.len()));
         };
-        let null = || Ok(PlannerResult::Planned(lit(ScalarValue::Utf8(None))));
+        let null = || {
+            let null = unread(&expr.args[1..], ScalarValue::Utf8(None), false);
+            Ok(PlannerResult::Planned(null))
+        };
         let name = match part {
             Expr::Literal(value, _) if value.is_null() => return null(),
             Expr::Literal(value, _) if value.try_as_str().flatten().is_some() => {
