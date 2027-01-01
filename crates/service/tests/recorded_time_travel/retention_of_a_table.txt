@@ -74,8 +74,6 @@ Exceeds maximum allowable retention time (90 day(s)).
 > alter table ~r set data_retention_time_in_days = -1
 ERR 1008 22023 SQL compilation error:
 invalid value [-1] for parameter 'DATA_RETENTION_TIME_IN_DAYS'
-snowmock: ERR 1003 42000 SQL compilation error:
-syntax error: sql parser error: Expected: (, found: data_retention_time_in_days at Line: 1, Column: 48
 
 > alter table ~r set data_retention_time_in_days = 90
 [{"status":"Statement executed successfully."}]

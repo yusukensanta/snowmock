@@ -90,8 +90,6 @@ snowmock: ok
 
 > alter table ~s2 set change_tracking = true
 [{"status":"Statement executed successfully."}]
-snowmock: ERR 1003 42000 SQL compilation error:
-syntax error: sql parser error: Expected: (, found: change_tracking at Line: 1, Column: 49
 
 > create or replace stream ~st9 on table ~s2 at (statement => '{q22}')
 ERR 91930 2F003 SQL compilation error: Change tracking is not enabled or has been missing for the time range requested on table 'S2'.
