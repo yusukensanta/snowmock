@@ -71,11 +71,29 @@ fn type_words(c: &mut Cursor<'_>) {
     {}
 }
 
+/// Past `YEAR TO MONTH`, `DAY(9) TO SECOND(3)` and the like, behind `INTERVAL`.
+fn interval(c: &mut Cursor<'_>) -> SfResult<()> {
+    loop {
+        let _ = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"]
+            .iter()
+            .any(|unit| c.eat(&[unit]));
+        if c.peek() == Some(&Token::LParen) {
+            c.group_text()?;
+        }
+        if !c.eat(&["TO"]) {
+            return Ok(());
+        }
+    }
+}
+
 /// Past the type behind `RETURNS`.
 fn returned(c: &mut Cursor<'_>) -> SfResult<()> {
     if c.eat(&["TABLE"]) {
         c.group_text()?;
         return Ok(());
+    }
+    if c.eat(&["INTERVAL"]) {
+        return interval(c);
     }
     name(c, usize::MAX)?;
     type_words(c);
