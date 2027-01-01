@@ -9,6 +9,7 @@ mod alias_columns;
 mod alter_column;
 mod alter_views;
 mod as_resource;
+mod as_variant_only;
 mod atomic;
 mod bit_widths;
 mod bitmap_functions;
