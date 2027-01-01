@@ -1755,6 +1755,10 @@ impl CatalogExec<'_> {
         action: &ObjectAlter,
         if_exists: bool,
     ) -> SfResult<Output> {
+        // `IF EXISTS` doesn't skip what a network rule can't do (recorded).
+        if if_exists && key.kind == "NETWORK RULE" && matches!(action, ObjectAlter::RenameTo(_)) {
+            return Err(no_new_name());
+        }
         let is_view = key.kind == "VIEW";
         if is_view && let (Some(d), Some(s)) = (&key.database, &key.schema) {
             self.require_database(d)?;
@@ -1795,6 +1799,19 @@ impl CatalogExec<'_> {
         }
         object.properties.append(&mut props);
         Ok(())
+    }
+
+    /// Why a network rule doesn't get the name in `new` (recorded 2027-01-01, #1660):
+    /// what is wrong with that name comes first.
+    fn why_no_new_name(&self, new: &ObjectKey) -> SfResult<SfError> {
+        if let (Some(database), Some(schema)) = (&new.database, &new.schema) {
+            self.require_database(database)?;
+            self.require_schema(database, schema)?;
+        }
+        Ok(match self.store.object(new)? {
+            Some(_) => already_exists(&new.qualified()),
+            None => no_new_name(),
+        })
     }
 
     fn alter_object(
@@ -1847,6 +1864,11 @@ impl CatalogExec<'_> {
                 // Its own name is taken too, as recorded on Snowflake.
                 if object.key == key {
                     return Err(already_exists(&key.qualified()));
+                }
+                // A network rule keeps its name, and says so once the new one
+                // could be had (recorded 2027-01-01, #1660).
+                if key.kind == "NETWORK RULE" {
+                    return Err(self.why_no_new_name(&object.key)?);
                 }
                 typed::rename_view_text(&mut object.properties, &object.key.name);
                 crate::tasks::leave_predecessors(&key, &mut object);
@@ -2642,6 +2664,12 @@ fn left_as_it_was(object: &mut CatalogObject) -> bool {
     let kind = object.key.kind.as_str();
     (kind == "TAG" || typed::POLICIES.contains(&kind))
         && object.properties.remove(typed::AS_WRITTEN).is_some()
+}
+
+/// What Snowflake says to `ALTER NETWORK RULE ... RENAME TO`.
+fn no_new_name() -> SfError {
+    let detail = "Unsupported feature 'renaming NETWORK_RULE'.";
+    SfError::new("000002", "0A000", detail)
 }
 
 /// `SET SECURE` or `UNSET SECURE`.

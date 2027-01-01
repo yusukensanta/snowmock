@@ -112,6 +112,7 @@ mod recursive_or;
 mod recursive_plus;
 mod refused_clauses;
 mod regexp_positions;
+mod rename_refused;
 mod replay;
 mod results;
 mod retention;

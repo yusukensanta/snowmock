@@ -2063,6 +2063,10 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         if ty.name == "STREAM" && !matches!(c.word_at(0).as_deref(), Some("SET" | "UNSET")) {
             return Err(no_such_alter(c.text, ty.name));
         }
+        // Nor is a pipe or a secret renamed (recorded 2027-01-01, #1660).
+        if matches!(ty.name, "PIPE" | "SECRET") && c.word_at(0).as_deref() == Some("RENAME") {
+            return Err(c.unexpected());
+        }
         let has_text = ty.name == "TAG" || is_policy(ty);
         let text = has_text.then(|| text_alter(c, is_policy(ty))).flatten();
         if has_text {
