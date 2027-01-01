@@ -99,6 +99,20 @@ impl Fixture {
         self.run_as(&self.token, sql);
     }
 
+    /// Gives the stream `D.PUBLIC.<from>` the name `to`, in the store.
+    pub(crate) fn rename_stream(&self, from: &str, to: &str) {
+        let key = ObjectKey {
+            kind: "STREAM".into(),
+            database: Some("D".into()),
+            schema: Some("PUBLIC".into()),
+            name: from.to_uppercase(),
+            signature: String::new(),
+        };
+        let mut object = self.catalog.object(&key).unwrap().unwrap();
+        object.key.name = to.to_uppercase();
+        self.catalog.update_object(&key, object).unwrap();
+    }
+
     pub(crate) fn fails(&self, sql: &str) -> String {
         self.svc.execute(&self.token, sql).unwrap_err().error.code
     }

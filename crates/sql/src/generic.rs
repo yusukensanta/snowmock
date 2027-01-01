@@ -2017,6 +2017,11 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         } else {
             String::new()
         };
+        // An `ALTER STREAM` sets or unsets, and there is no other one: no stream is
+        // renamed (recorded 2027-01-01, #1654).
+        if ty.name == "STREAM" && !matches!(c.word_at(0).as_deref(), Some("SET" | "UNSET")) {
+            return Err(no_such_alter(c.text, ty.name));
+        }
         let has_text = ty.name == "TAG" || is_policy(ty);
         let text = has_text.then(|| text_alter(c, is_policy(ty))).flatten();
         if has_text {
@@ -2086,6 +2091,13 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             action,
         })
     })())
+}
+
+/// `001003` with two lines, at the type of an `ALTER` and at what comes behind it.
+fn no_such_alter(text: &str, ty: &str) -> SfError {
+    let tokens = crate::dml_errors::Tokens::of(text);
+    let at = tokens.find(ty).unwrap_or(1);
+    tokens.unexpected(&[at, at + 1])
 }
 
 fn drop(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
