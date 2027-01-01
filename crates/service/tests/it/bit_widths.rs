@@ -205,6 +205,40 @@ fn a_conditional_of_a_widened_bit_function() {
     ] {
         assert_eq!(of(expr), Value::text(format!("NUMBER({want})")), "{expr}");
     }
+    // What a conditional only tests or compares gives it no digits, beside a bit function
+    // that is widened too.
+    let from = "(select '7'::int a, 2::number(5,0) b, 1::number(38,0) c)";
+    for (expr, want) in [
+        ("nvl2(bitxor(a, 3), b, 0)", "5,0"),
+        ("nvl2(bitxor(a, 3), 1, 0)", "1,0"),
+        ("nvl2(c, b, 0)", "5,0"),
+        ("decode(c, 1, b, 0)", "5,0"),
+        ("decode(b, c, b, 0)", "5,0"),
+        ("case when c > 0 then b else 0 end", "5,0"),
+        ("case c when 1 then b else 0 end", "5,0"),
+        ("case b when c then b else 0 end", "5,0"),
+        ("iff(c > 0, b, 0)", "5,0"),
+        // `NULLIF` has the digits of both.
+        ("nullif(b, bitxor(a, 3))", "38,0"),
+    ] {
+        let sql = format!("select bitxor(a, 3), system$typeof({expr}) from {from}");
+        let result = svc
+            .execute(&token, &sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let want = Value::text(format!("NUMBER({want})"));
+        assert_eq!(result.rows[0][1], want, "{expr}");
+    }
+    // As a branch of a `UNION`, on either side.
+    let widened = "select iff(true, bitxor(a, 3), 0) x from (select '7'::int a)";
+    for sql in [
+        format!("select system$typeof(x) from ({widened} union all select 1) limit 1"),
+        format!("select system$typeof(x) from (select 1 x union all {widened}) limit 1"),
+    ] {
+        let result = svc
+            .execute(&token, &sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(result.rows[0][0], Value::text("NUMBER(38,0)"), "{sql}");
+    }
 }
 
 /// What marks a conditional's casts for the widening stays out of the plan's types.

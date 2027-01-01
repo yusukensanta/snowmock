@@ -250,7 +250,9 @@ fn widen_common(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
                 "coalesce" | "nvl" | "nvl2" | "nullif" | "snowmock_zero_if_null"
             ) =>
         {
-            f.args.iter_mut().collect()
+            // `NVL2` tests its first argument and returns one of the others.
+            let tested = usize::from(f.func.name() == "nvl2");
+            f.args.iter_mut().skip(tested).collect()
         }
         _ => return Ok(false),
     };
