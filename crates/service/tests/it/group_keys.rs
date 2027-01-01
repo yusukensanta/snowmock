@@ -361,6 +361,38 @@ fn keys_that_snowflake_refuses() {
             "select i as k, count(*) from t group by k, 2".to_owned(),
             not_a_key("COUNT(*)"),
         ),
+        // A date part, a lambda's parameter and a grouped part aren't columns.
+        (
+            "select datediff(day, '2027-01-01'::date, '2027-01-02'::date), count(*) from t \
+             group by 2"
+                .to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select upper(a), lower(upper(a)), count(*) from t group by 1, 3".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select i as x, x + 1, count(*) from t group by x, 3".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select i + 1, count(*) from t group by (i + 1), 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        // `CREATE VIEW` fails too.
+        (
+            "create view w as select i, count(*) n from t group by 2".to_owned(),
+            not_grouped("T.I"),
+        ),
+        (
+            "create view w as select count(*) n from t group by 1".to_owned(),
+            not_a_key("N"),
+        ),
+        (
+            "create view w as select count(*) n from t group by 3".to_owned(),
+            not_a_key("3"),
+        ),
         // A window item is named by its first column that isn't grouped.
         (
             "select i, sum(i) over () from t group by 2".to_owned(),

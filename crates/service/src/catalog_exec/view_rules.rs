@@ -334,6 +334,8 @@ fn fails_every_read(e: &SfError, sequences: bool) -> bool {
         // nor past `002028`, a name that two columns have (recorded 2026-12-30).
         // `095212` is a `SAMPLE` of a stream (recorded 2026-12-31).
         "002003" | "002211" | "002025" | "002028" | "095212" => true,
+        // A `GROUP BY` that the query can't have (recorded 2027-01-01, #1652).
+        "000979" | "000980" | "001104" => true,
         // A stream whose table is gone, also through a view. One that is only
         // asked about with `SYSTEM$STREAM_HAS_DATA` doesn't count (recorded
         // 2026-12-31).

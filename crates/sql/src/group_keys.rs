@@ -152,6 +152,21 @@ fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem], from: &[TableWithJoins]
             Err(_) => None,
         })
         .collect();
+    // A key that is an alias groups by its item too.
+    let aliased: Vec<Expr> = items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias }
+                if grouped
+                    .iter()
+                    .any(|key| matches!(key, Expr::Identifier(id) if *id == *alias)) =>
+            {
+                Some(expr.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let grouped: Vec<Expr> = grouped.into_iter().chain(aliased).collect();
     // A number that names no item comes before any column.
     let no_item = by.iter().any(
         |key| matches!(at_position(key, items), Err(bad) if !bad.aggregate && bad.window.is_none()),
@@ -213,12 +228,61 @@ fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem], from: &[TableWithJoins]
     by.append(&mut errors);
 }
 
+/// `expr` without what is no ungrouped column: a part that a key groups by, and
+/// the date part of a call such as `DATEDIFF(day, …)`.
+fn without_grouped(expr: &Expr, grouped: &[Expr]) -> Expr {
+    let grouped: Vec<Expr> = grouped.iter().map(alike).collect();
+    let null = || Expr::value(Value::Null);
+    let mut expr = expr.clone();
+    let _ = visit_expressions_mut(&mut expr, |e| {
+        if grouped.contains(&alike(e)) {
+            *e = null();
+        } else if let Expr::Function(function) = e {
+            let name = function.name.to_string().to_ascii_lowercase();
+            if (name.contains("date") || name.contains("time"))
+                && let FunctionArguments::List(list) = &mut function.args
+                && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(first))) =
+                    list.args.first_mut()
+                && matches!(first, Expr::Identifier(_))
+                && is_date_part(first)
+            {
+                *first = null();
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr
+}
+
 fn is_date_part(expr: &Expr) -> bool {
-    let parts = [
-        "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+    const PARTS: [&str; 24] = [
+        "year",
+        "y",
+        "yy",
+        "yyyy",
+        "quarter",
+        "q",
+        "month",
+        "mm",
+        "mon",
+        "week",
+        "wk",
+        "day",
+        "d",
+        "dd",
+        "dayofweek",
+        "dayofyear",
+        "hour",
+        "h",
+        "minute",
+        "mi",
+        "second",
+        "s",
+        "epoch_second",
+        "nanosecond",
     ];
     matches!(expr, Expr::Identifier(id)
-        if id.quote_style.is_none() && parts.iter().any(|p| id.value.eq_ignore_ascii_case(p)))
+        if PARTS.iter().any(|p| id.value.eq_ignore_ascii_case(p)))
 }
 
 /// The first column that isn't grouped in the items that have no aggregate,
@@ -229,15 +293,12 @@ fn plain_ungrouped(
     from: &[TableWithJoins],
 ) -> Option<String> {
     items.iter().find_map(|item| {
-        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
-        else {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
             return None;
         };
         let mut reads = Reads::default();
         let _ = Visit::visit(expr, &mut reads);
-        let aliased = matches!(item, SelectItem::ExprWithAlias { alias, .. }
-            if grouped.iter().any(|key| matches!(key, Expr::Identifier(id) if id.value == alias.value)));
-        if reads.aggregate || reads.window || reads.query || aliased || grouped.contains(expr) {
+        if reads.aggregate || reads.window {
             return None;
         }
         ungrouped_column(item, grouped, from)
@@ -261,6 +322,7 @@ fn ungrouped_column(
         Expr::CompoundIdentifier(parts) => parts.last().map(name),
         _ => None,
     };
+    let item = &without_grouped(item, grouped);
     let grouped: Vec<String> = grouped.iter().filter_map(last).collect();
     // The one table's name, for a column written without it.
     let table = match from {
@@ -275,10 +337,10 @@ fn ungrouped_column(
         },
         _ => None,
     };
-    // A subquery's columns are its own.
+    // A subquery's columns are its own, and a lambda's parameters are none.
     let mut reads = Reads::default();
     let _ = Visit::visit(item, &mut reads);
-    if reads.query {
+    if reads.query || reads.lambda {
         return None;
     }
     let found = crate::walk::visit_expressions(item, |expr| {
@@ -287,8 +349,7 @@ fn ungrouped_column(
             _ => None,
         };
         match column {
-            // A date part, as in `DATEDIFF(day, …)`, isn't a column.
-            Some(column) if !grouped.contains(&column) && !is_date_part(expr) => {
+            Some(column) if !grouped.contains(&column) => {
                 let of = match expr {
                     Expr::CompoundIdentifier(parts) => parts
                         .iter()
@@ -478,6 +539,7 @@ struct Reads {
     query: bool,
     window: bool,
     aggregate: bool,
+    lambda: bool,
 }
 
 impl Visitor for Reads {
@@ -489,6 +551,7 @@ impl Visitor for Reads {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        self.lambda |= matches!(expr, Expr::Lambda(_));
         if let Expr::Function(function) = expr {
             // Two aggregates have a name of snowmock's own by now.
             let renamed = ["snowmock_listagg", "snowmock_percentile_disc"];
