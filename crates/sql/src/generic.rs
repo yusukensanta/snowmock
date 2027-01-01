@@ -1159,6 +1159,15 @@ fn check_block(definition: Option<&str>) -> SfResult<()> {
     Ok(())
 }
 
+/// The text that is kept of what stands behind the properties of a `CREATE`.
+fn definition_of(c: &Cursor<'_>, ty: &ObjectType, as_written: bool) -> Option<String> {
+    (!c.done()).then(|| match ty.name {
+        "TAG" => crate::stored::without_with(c.written_text()),
+        _ if ty.name == "VIEW" || as_written => c.written_text(),
+        _ => c.rest_text(),
+    })
+}
+
 fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
     if c.eat(&["OR", "ALTER", "SEQUENCE"]) {
         return create_or_alter_sequence(c);
@@ -1235,13 +1244,7 @@ fn create(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
                 properties.insert("TAG".to_string(), tag);
             }
         }
-        let definition = (!c.done()).then(|| {
-            if ty.name == "VIEW" || as_written {
-                c.written_text()
-            } else {
-                c.rest_text()
-            }
-        });
+        let definition = definition_of(c, ty, as_written);
         if ty.name == "TASK" {
             task::check_create(c.clone())?;
             check_block(definition.as_deref())?;
@@ -1296,6 +1299,7 @@ fn properties_and_tag(
         tag.get_or_insert(list);
         *c = after;
         let mut more = properties(c)?;
+        properties_behind_with(c, ty.name, &mut more)?;
         without_adaptive(ty.name, &mut more);
         read.extend(more);
     }
@@ -1325,12 +1329,36 @@ fn properties_of(c: &mut Cursor<'_>, ty: &str) -> SfResult<BTreeMap<String, Stri
         || !after.eat(&["WITH"])
         || properties(&mut after).is_err()
     {
-        return properties(c);
+        let mut read = properties(c)?;
+        properties_behind_with(c, ty, &mut read)?;
+        return Ok(read);
     }
     c.pos += 1;
     let mut read = properties(c)?;
     without_adaptive(ty, &mut read);
     Ok(read)
+}
+
+/// Reads the `WITH KEY = value` that can stand anywhere among the properties of these
+/// types, and was lost (#1667, recorded 2027-01-01). Of a property written twice, which
+/// Snowflake refuses, the first stays.
+fn properties_behind_with(
+    c: &mut Cursor<'_>,
+    ty: &str,
+    read: &mut BTreeMap<String, String>,
+) -> SfResult<()> {
+    let takes = matches!(ty, "EVENT TABLE" | "MATERIALIZED VIEW" | "PIPE" | "TAG");
+    while takes
+        && c.word_at(0).as_deref() == Some("WITH")
+        && c.word_at(1).is_some()
+        && c.peek_at(2) == Some(&Token::Eq)
+    {
+        c.pos += 1;
+        for (key, value) in properties(c)? {
+            read.entry(key).or_insert(value);
+        }
+    }
+    Ok(())
 }
 
 /// The types whose `CREATE` is properties, tags and a few clauses of fixed words, and
