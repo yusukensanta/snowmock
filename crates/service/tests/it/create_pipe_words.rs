@@ -101,3 +101,69 @@ fn a_property_that_a_pipe_does_not_have() {
         );
     }
 }
+
+/// What follows `AS` is one `COPY` (recorded 2027-01-01).
+#[test]
+fn a_pipe_is_made_of_a_copy() {
+    let run = session();
+    let from = "create or replace pipe p ".len();
+    for (rest, at, found) in [
+        ("comment = 'c'", "comment = 'c'".len(), "<EOF>"),
+        ("as", "as".len(), "<EOF>"),
+        ("as select 1", "as ".len(), "select"),
+        ("as garbage", "as ".len(), "garbage"),
+        (
+            "as copy into t from @st garbage",
+            "as copy into t from @st garbage".len(),
+            "<EOF>",
+        ),
+        (
+            "as copy into t from @st on_error = continue garbage rubbish",
+            "as copy into t from @st on_error = continue garbage ".len(),
+            "rubbish",
+        ),
+    ] {
+        let want = format!(
+            "001003 SQL compilation error:\nsyntax error line 1 at position {} unexpected '{found}'.",
+            from + at
+        );
+        assert_eq!(run(rest), want, "{rest}");
+    }
+    for rest in [
+        "comment = 'c', as copy into t from @st;",
+        "as copy into t from @st/path/garbage",
+        "as copy into t from (select $1 from @st)",
+        "as copy into t from @st file_format = (type = csv) on_error = skip_file",
+        "as copy into t from @st match_by_column_name = case_insensitive purge = true",
+        "auto_ingest = False comment = abc pipe_execution_paused = null as copy into t from @st",
+    ] {
+        assert_eq!(run(rest), "ok", "{rest}");
+    }
+}
+
+#[test]
+fn a_value_that_a_property_does_not_take() {
+    let run = session();
+    for (clauses, value, key) in [
+        ("auto_ingest = maybe", "maybe", "auto_ingest"),
+        ("AUTO_INGEST = Yes", "Yes", "AUTO_INGEST"),
+        ("auto_ingest = 'true'", "'true'", "auto_ingest"),
+        ("auto_ingest = 1", "1", "auto_ingest"),
+        (
+            "pipe_execution_paused = maybe",
+            "maybe",
+            "PIPE_EXECUTION_PAUSED",
+        ),
+        ("comment = 5", "5", "comment"),
+        ("comment = true", "true", "comment"),
+        ("comment = -1", "-1", "comment"),
+        ("error_integration = 5", "5", "error_integration"),
+        ("auto_ingest = maybe comment = 5", "5", "comment"),
+    ] {
+        assert_eq!(
+            run(&format!("{clauses} {BODY}")),
+            format!("001008 SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
+            "{clauses}"
+        );
+    }
+}
