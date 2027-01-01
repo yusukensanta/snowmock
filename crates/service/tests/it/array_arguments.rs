@@ -73,7 +73,7 @@ fn array_to_string_writes_json_and_no_json_null() {
         ("array_to_string([3, [1,2], [4]], '-')", "3-[1,2]-[4]"),
         ("array_to_string([[]], ',')", "[]"),
         ("array_to_string([null, [1]], ',')", ",[1]"),
-        (r#"array_to_string(['a', {'b':2}], ',')"#, r#"a,{"b":2}"#),
+        ("array_to_string(['a', {'b':2}], ',')", r#"a,{"b":2}"#),
         (
             "array_to_string(array_construct(1, [2,null]), ',')",
             "1,[2,undefined]",
