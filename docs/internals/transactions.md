@@ -31,6 +31,7 @@ A table version is a list of partitions ([micro-partitions](micro-partitions.md)
 
 ## Differences
 
+- There is no `END` or `ABORT` statement, as on Snowflake: both are syntax errors, `001003` (recorded 2027-01-01, #1641). Up to v0.25.0 they committed and rolled back, also the caller's transaction from a block.
 - There are no savepoints, as on Snowflake: `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT` are syntax errors, `001003` (recorded 2026-12-26, #871).
 - **No isolation.** Other sessions see a transaction's changes before it commits, and see them disappear at a `ROLLBACK`. A statement inside a transaction sees what other sessions change meanwhile. Snowflake is read committed.
 - **A clone by another session** ([catalog](catalog.md#create-table--clone)) of a table that an open transaction changed has those changes, and keeps them after a `ROLLBACK`. Snowflake clones committed data only.

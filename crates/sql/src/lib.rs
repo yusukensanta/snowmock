@@ -1098,6 +1098,13 @@ fn without_parser(sql: &str) -> Option<SfResult<Compiled>> {
         .or_else(|| clone::compile(sql))
 }
 
+/// Where the first word `END` or `ABORT` stands in `sql`.
+fn end_or_abort(sql: &str) -> Option<usize> {
+    let tokens = dml_errors::Tokens::of(sql);
+    let found = [tokens.find("END"), tokens.find("ABORT")];
+    found.into_iter().flatten().min()
+}
+
 /// The one statement of a text.
 fn only_one(mut statements: Vec<Statement>) -> SfResult<Statement> {
     if statements.is_empty() {
@@ -1281,6 +1288,17 @@ fn compile_read(sql: &str, schema_options: bool) -> SfResult<Compiled> {
         Statement::Update(update) => return dml::update(update, sql),
         Statement::Truncate(truncate) => return dml::truncate(&truncate),
         merge @ Statement::Merge(_) => return merge::merge(merge, sql),
+        // The parser reads `END` as COMMIT and `ABORT` as ROLLBACK. Snowflake
+        // has neither statement (recorded 2027-01-01, #1641).
+        // Neither word can stand in a `COMMIT` or a `ROLLBACK`, and the text
+        // can begin with empty statements.
+        Statement::Commit { .. }
+        | Statement::Rollback {
+            savepoint: None, ..
+        } if end_or_abort(sql).is_some() => {
+            let at = end_or_abort(sql).unwrap_or(0);
+            return Err(dml_errors::Tokens::of(sql).unexpected(&[at]));
+        }
         // Drivers send COMMIT when a connection's context manager exits.
         Statement::Commit { .. } => return Ok(Compiled::EndTransaction { commit: true }),
         Statement::Rollback {

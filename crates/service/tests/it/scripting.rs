@@ -935,8 +935,9 @@ fn an_empty_statement_stands_before_no_other_in_a_text() {
     refused("  ;  select 1", 1, 5, "select");
     refused("\n; select 1", 2, 2, "select");
     refused(";\nselect 1", 2, 0, "select");
-    refused("/* c */ ; select 1", 1, 2, "select");
-    refused("-- c\n;select 1", 1, 1, "select");
+    // A client's statement counts the comments that its text begins with.
+    refused("/* c */ ; select 1", 1, 10, "select");
+    refused("-- c\n;select 1", 2, 1, "select");
     refused(";;;select 1", 1, 3, "select");
     refused("; rollback; select 1", 1, 2, "rollback");
     refused("; 1", 1, 2, "1");
@@ -950,6 +951,21 @@ fn an_empty_statement_stands_before_no_other_in_a_text() {
     // What looks like a comment in the path of a stage is none.
     refused("list @~/* ->> ; rollback", 1, 14, ";");
     refused("; list @~/*", 1, 2, "list");
+    // A block's `EXECUTE IMMEDIATE` doesn't, but one in its text does (recorded).
+    for (text, line, position) in [
+        ("/* c */ ; select 1", 1, 2),
+        ("-- c\n;select 1", 1, 1),
+        ("execute immediate '/* c */ ; select 1'", 1, 10),
+    ] {
+        let quoted = text.replace('\'', "''");
+        let e = fails(
+            &svc,
+            &token,
+            &format!("begin execute immediate '{quoted}'; end"),
+        );
+        let at = format!("syntax error line {line} at position {position} unexpected 'select'");
+        assert!(e.message.contains(&at), "{text:?}: {}", e.message);
+    }
     // Also in a text that a text runs, and in one from a variable.
     let e = fails(
         &svc,
@@ -995,4 +1011,65 @@ fn an_empty_statement_ends_no_outer_transaction() {
     }
     run(&svc, &token, "rollback");
     assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(0)]]);
+}
+
+/// snowmock read `END` as `COMMIT` and `ABORT` as `ROLLBACK`, which got past
+/// what a block may not do with its caller's transaction (#1641). Snowflake has
+/// neither statement (recorded 2027-01-01).
+#[test]
+fn end_and_abort_are_no_statements() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (i int)");
+    run(&svc, &token, "begin");
+    run(&svc, &token, "insert into t values (1)");
+    let refused = |sql: &str, position: u64, found: &str| {
+        let e = fails(&svc, &token, sql);
+        assert_eq!(
+            (e.code.as_str(), e.sqlstate.as_str()),
+            ("001003", "42000"),
+            "{sql}"
+        );
+        let at = format!("syntax error line 1 at position {position} unexpected '{found}'.");
+        assert!(e.message.contains(&at), "{sql}: {}", e.message);
+    };
+    for word in ["abort", "end"] {
+        for rest in ["", ";", " work", " transaction"] {
+            if word == "abort" && rest == " transaction" {
+                continue;
+            }
+            refused(&format!("{word}{rest}"), 0, word);
+        }
+        refused(&format!("/* c */ {word}"), 8, word);
+        refused(&format!("execute immediate '{word}'"), 0, word);
+        refused(&format!("begin execute immediate '{word}'; end"), 0, word);
+        refused(&format!("select 1 ->> {word}"), 13, word);
+        refused(
+            &format!("begin execute immediate 'select 1 ->> {word}'; end"),
+            13,
+            word,
+        );
+    }
+    refused("ABORT", 0, "ABORT");
+    refused("abort transaction", 0, "abort");
+    // Behind empty statements, which a client's text may begin with.
+    refused("; abort", 2, "abort");
+    refused(";;end", 2, "end");
+    refused("; abort ->> select 1", 2, "abort");
+    // The transaction is as it was.
+    assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(1)]]);
+    run(&svc, &token, "rollback");
+    assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(0)]]);
+    // The word where it ends something else.
+    run(&svc, &token, "begin if (true) then return 1; end if; end");
+    run(
+        &svc,
+        &token,
+        "select case when true then 1 end as \"END\", 2 as \"ABORT\"",
+    );
+    run(
+        &svc,
+        &token,
+        "alter session set abort_detached_query = true",
+    );
+    run(&svc, &token, "; commit");
 }
