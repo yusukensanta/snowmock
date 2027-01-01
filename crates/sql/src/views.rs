@@ -114,8 +114,8 @@ pub fn view_definition(definition: &str) -> SfResult<ViewDefinition> {
 }
 
 /// Fails for a view's definition whose query is no query in any grammar: one
-/// that doesn't start as a query does, whose brackets don't pair up, or with
-/// `ORDER SIBLINGS BY`. Other
+/// that doesn't start as a query does, whose brackets don't pair up, with
+/// `ORDER SIBLINGS BY`, or with a test for a truth value. Other
 /// errors can be grammar that only Snowflake knows, so they show when the view
 /// is read.
 ///
@@ -175,6 +175,12 @@ pub fn check_view_start(definition: &str) -> SfResult<()> {
     }
     if depth > 0 {
         return unexpected("<EOF>");
+    }
+    // `IS TRUE` and the like, which only a view of an earlier version has.
+    if let Ok(statements) = limits::parse(&text) {
+        for statement in &statements {
+            crate::truth_tests::check(statement, &text)?;
+        }
     }
     Ok(())
 }
