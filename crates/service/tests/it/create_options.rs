@@ -109,3 +109,46 @@ fn a_volatile_table_is_temporary() {
     let kind = shown.columns.iter().position(|c| c.name == "kind").unwrap();
     assert_eq!(shown.rows[0][kind], snowmock_core::Value::text("TEMPORARY"));
 }
+
+/// These four take no `WITH`, also not in front of their tags (recorded 2027-01-01).
+#[test]
+fn no_with_for_rules_and_login_policies() {
+    let svc = snowmock_service::Service::new(std::sync::Arc::new(
+        snowmock_core::VirtualClock::starting_at(snowmock_core::Timestamp::from_micros(0)),
+    ));
+    let credentials = snowmock_service::Credentials {
+        account: None,
+        user: Some("with".into()),
+    };
+    let login = svc.login(&credentials, &snowmock_service::RequestedContext::default());
+    let token = login.unwrap().session_token;
+    svc.execute(&token, "create database d").unwrap();
+    let rule = "mode = egress type = host_port value_list = ('example.com:443')";
+    for (kind, properties) in [
+        ("network rule", rule),
+        ("password policy", "password_min_length = 10"),
+        ("session policy", "session_idle_timeout_mins = 30"),
+        ("authentication policy", "comment = 'c'"),
+    ] {
+        let create = format!("create or replace {kind} d.public.x");
+        let sql = format!("{create} {properties} comment = 'with'");
+        if kind != "authentication policy" {
+            assert!(svc.execute(&token, &sql).is_ok(), "{sql}");
+        }
+        for (front, behind) in [
+            ("", "with comment = 'c'"),
+            ("with tag (d.public.g = 'v')", ""),
+            ("", "with"),
+        ] {
+            let sql = format!("{create} {front} {properties} {behind}");
+            let at = sql.find("with").unwrap();
+            assert_eq!(
+                svc.execute(&token, &sql).unwrap_err().error.message,
+                format!(
+                    "SQL compilation error:\nsyntax error line 1 at position {at} unexpected 'with'."
+                ),
+                "{sql}"
+            );
+        }
+    }
+}

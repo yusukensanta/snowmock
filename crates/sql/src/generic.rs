@@ -1141,6 +1141,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
     }
+    if WITHOUT_WITH.contains(&ty.name) {
+        refuse_with(c.clone())?;
+    }
     check_properties(ty, &c.written_text())?;
     if is_policy(ty) {
         check_behind_body(c)?;
@@ -1150,6 +1153,33 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
             (text.split_once("->"))
                 .is_some_and(|(_, body)| crate::stored::is_whole_expression(body))
         })?;
+    }
+    Ok(())
+}
+
+/// The types whose `CREATE` takes no `WITH`, not even in front of tags (recorded
+/// 2027-01-01).
+const WITHOUT_WITH: [&str; 4] = [
+    "AUTHENTICATION POLICY",
+    "NETWORK RULE",
+    "PASSWORD POLICY",
+    "SESSION POLICY",
+];
+
+/// `001003` at a `WITH` outside brackets that is no value.
+fn refuse_with(mut c: Cursor<'_>) -> SfResult<()> {
+    let mut value = false;
+    while let Some(token) = c.peek() {
+        match token {
+            Token::LParen => {
+                c.group_text()?;
+                value = false;
+                continue;
+            }
+            _ if !value && c.word_at(0).as_deref() == Some("WITH") => return Err(c.unexpected()),
+            _ => value = *token == Token::Eq,
+        }
+        c.pos += 1;
     }
     Ok(())
 }
