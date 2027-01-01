@@ -385,6 +385,12 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
     let keys = || Some((key_call(left.clone()), key_call(right.clone())));
     let (variant, other, mirrored) = match (l, r) {
         (None, None) => return Ok(None),
+        // A `VARIANT` on the right of an `ARRAY` or an `OBJECT` is cast to it. On the
+        // left, the two are compared as `VARIANT`s (recorded 2027-01-01, #1716).
+        (Some(a @ (Kind::Array | Kind::Object)), Some(Kind::Variant)) => {
+            let read = to_kind_call(right.clone(), a);
+            return Ok(Some((key_call(left.clone()), key_call(read))));
+        }
         (Some(a), Some(b)) => {
             let known = a == b || a == Kind::Variant || b == Kind::Variant;
             return Ok(known.then(keys).flatten());
@@ -399,7 +405,10 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
     if l.or(r) != Some(Kind::Variant) {
         return Ok(None);
     }
-    let read = if is_text(&to) {
+    // So is one on the right of a `BOOLEAN`.
+    let read = if mirrored && to == DataType::Boolean {
+        As::Boolean.read(variant.clone())
+    } else if is_text(&to) {
         As::Text.read(variant.clone())
     } else if let Some(name) = target(&to).filter(|_| is_temporal(&to)) {
         cast(scalar_call(variant.clone(), name), to)
