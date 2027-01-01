@@ -23,6 +23,8 @@
 //! engine too ([`stamp_cast`]): of a constant or, beside a cast that a zone changes, of
 //! text at once, and all others when it has optimized the plan.
 
+mod far_year;
+
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -759,6 +761,7 @@ pub(crate) fn rewrite(
     columns: &[DataType],
 ) -> Result<LogicalPlan> {
     let time_zone = session.time_zone();
+    let plan = far_year::mark(plan, session)?;
     let (any, zoned) = mentions(&plan)?;
     let zoned = zoned || columns.iter().any(is_timestamp_tz);
     if !any && !zoned {
