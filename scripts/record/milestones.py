@@ -161,9 +161,11 @@ def read_names(conn: Any, names: Names, local: bool) -> None:
             names.hide(value, "THE_USER")
         elif name in {"DISPLAY_NAME", "FIRST_NAME", "MIDDLE_NAME", "LAST_NAME"} and str(value).upper() not in names.hidden:
             names.people.add(str(value).upper())
-    # The name is the second column of SHOW ROLES and SHOW DATABASES, the first of SHOW WAREHOUSES.
-    for sql, column in (("SHOW ROLES", 1), ("SHOW DATABASES", 1), ("SHOW WAREHOUSES", 0)):
-        names.watched |= {str(row[column]).upper() for row in rows(sql)} - SYSTEM - names.hidden.keys()
+    for kind in ("ROLES", "DATABASES", "WAREHOUSES"):
+        cursor = conn.cursor()
+        found = cursor.execute(f"SHOW {kind}").fetchall()
+        column = [c.name.lower() for c in cursor.description].index("name")
+        names.watched |= {str(row[column]).upper() for row in found} - SYSTEM - names.hidden.keys()
 
 
 class Session:
@@ -316,8 +318,8 @@ def ignore_signals() -> None:
         signal.signal(name, lambda *_: None)
 
 
-# The objects outside the run's database, and the column of SHOW that has the name. Warehouses first: they cost.
-KINDS = {"WAREHOUSE": 0, "DATABASE": 1, "ROLE": 1, "USER": 0, "RESOURCE MONITOR": 0, "INTEGRATION": 0}
+# The objects outside the run's database. Warehouses first: they cost.
+KINDS = ("WAREHOUSE", "DATABASE", "ROLE", "USER", "RESOURCE MONITOR", "INTEGRATION")
 MADE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TRANSIENT\s+|NOTIFICATION\s+)?(WAREHOUSE|DATABASE|ROLE|USER|RESOURCE\s+MONITOR|INTEGRATION)\s+(REC_\w+)"
     r"|\bALTER\s+(WAREHOUSE|DATABASE|ROLE)\s+REC_\w+\s+RENAME\s+TO\s+(REC_\w+)"
@@ -329,18 +331,19 @@ def drops_of(text: str, prefix: str) -> dict[str, str]:
     made = {("WAREHOUSE", "REC_WH"), ("DATABASE", "REC_DB"), ("RESOURCE MONITOR", "REC_RM"), *(("ROLE", role) for role in ROLES if role in text)}
     for m in MADE.finditer(text):
         made.add((re.sub(r"\s+", " ", m[1] or m[3]), m[2] or m[4]))
-    order = list(KINDS)
-    names = sorted(made, key=lambda one: (order.index(one[0]), one[1]))
+    names = sorted(made, key=lambda one: (KINDS.index(one[0]), one[1]))
     return {f"{kind} {name}": f"DROP {kind} IF EXISTS {REC.sub(prefix, name)}" for kind, name in names}
 
 
 def made_by(conn: Any, prefix: str) -> tuple[list[str], list[str]]:
     """DROP statements for everything in the account that carries the name of this run, and the kinds that can't be listed."""
     drops, unlisted = [], []
-    for kind, column in KINDS.items():
+    for kind in KINDS:
         cursor = conn.cursor()
         try:
             rows = cursor.execute(f"SHOW {kind}S LIKE '{prefix}%'").fetchall()
+            # Its place differs from kind to kind, and in snowmock.
+            column = [c.name.lower() for c in cursor.description].index("name")
             drops += [f"DROP {kind} IF EXISTS {quoted(row[column])}" for row in rows if str(row[column]).startswith(prefix)]
         except Exception as e:  # noqa: BLE001  the other kinds must still be dropped
             say(f"can't list the {kind}S of this run: {getattr(e, 'errno', type(e).__name__)}")
