@@ -69,3 +69,49 @@ fn a_variant_and_an_untyped_null_are_read() {
     let sql = "select as_date(null), as_boolean(a), as_array(o), as_char(o) from t";
     svc.execute(&token, sql).map_err(|e| e.error).unwrap();
 }
+
+/// The other `AS_…` functions make a `VARIANT` of a number or a boolean
+/// (recorded on Snowflake 2027-01-01, #1300).
+#[test]
+fn a_number_or_a_boolean_is_made_a_variant() {
+    let (svc, token) = session();
+    let first = |sql: &str| {
+        let out = svc.execute(&token, sql).map_err(|e| e.error.code.clone());
+        out.map(|out| format!("{:?}", out.rows[0][0]))
+    };
+    for (expression, expected) in [
+        ("as_boolean(true)", "Boolean(true)"),
+        ("as_boolean(1)", "Null"),
+        ("as_boolean(f > 1)", "Boolean(true)"),
+        ("as_double(1)", "Float(1.0)"),
+        ("as_real(1.5)", "Float(1.5)"),
+        ("as_double(f)", "Float(1.5)"),
+        ("as_double(true)", "Null"),
+        ("as_varchar(1)", "Null"),
+        ("as_char(true)", "Null"),
+        ("as_date(1)", "Null"),
+        ("as_date(f)", "Null"),
+        ("as_time(1.5)", "Null"),
+        ("as_binary(true)", "Null"),
+        ("as_array(1)", "Null"),
+        ("as_object(1.5)", "Null"),
+    ] {
+        let sql = format!("select {expression} from t");
+        assert_eq!(first(&sql).as_deref(), Ok(expected), "{sql}");
+    }
+    for function in [
+        "as_boolean",
+        "as_double",
+        "as_varchar",
+        "as_date",
+        "as_array",
+        "as_object",
+        "as_binary",
+        "as_time",
+    ] {
+        for argument in ["s", "'x'", "current_date"] {
+            let sql = format!("select {function}({argument}) from t");
+            assert_eq!(first(&sql).err().as_deref(), Some("001044"), "{sql}");
+        }
+    }
+}
