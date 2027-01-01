@@ -49,7 +49,7 @@ fn json_text(text: &str) -> String {
 }
 
 /// `ty` as `SYSTEM$TYPEOF` writes it, without how the values are stored.
-fn type_of(ty: SfType) -> String {
+pub(crate) fn type_of(ty: SfType) -> String {
     match ty {
         SfType::Varchar {
             length: 134_217_728,
