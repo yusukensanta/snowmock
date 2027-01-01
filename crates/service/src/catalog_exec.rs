@@ -1755,6 +1755,10 @@ impl CatalogExec<'_> {
         action: &ObjectAlter,
         if_exists: bool,
     ) -> SfResult<Output> {
+        // `IF EXISTS` doesn't skip what a network rule can't do (recorded).
+        if if_exists && key.kind == "NETWORK RULE" && matches!(action, ObjectAlter::RenameTo(_)) {
+            return Err(no_new_name());
+        }
         let is_view = key.kind == "VIEW";
         if is_view && let (Some(d), Some(s)) = (&key.database, &key.schema) {
             self.require_database(d)?;
@@ -1797,6 +1801,19 @@ impl CatalogExec<'_> {
         Ok(())
     }
 
+    /// Why a network rule doesn't get the name in `new` (recorded 2027-01-01, #1660):
+    /// what is wrong with that name comes first.
+    fn why_no_new_name(&self, new: &ObjectKey) -> SfResult<SfError> {
+        if let (Some(database), Some(schema)) = (&new.database, &new.schema) {
+            self.require_database(database)?;
+            self.require_schema(database, schema)?;
+        }
+        Ok(match self.store.object(new)? {
+            Some(_) => already_exists(&new.qualified()),
+            None => no_new_name(),
+        })
+    }
+
     fn alter_object(
         &mut self,
         ty: &'static ObjectType,
@@ -1827,11 +1844,6 @@ impl CatalogExec<'_> {
                     definition: None,
                 });
             }
-            // `IF EXISTS` doesn't skip what a network rule can't do (recorded).
-            if if_exists && key.kind == "NETWORK RULE" && matches!(action, ObjectAlter::RenameTo(_))
-            {
-                return Err(no_new_name());
-            }
             return self.nothing_to_alter(ty, &key, &action, if_exists);
         };
         if ty.name == "STAGE" {
@@ -1856,14 +1868,7 @@ impl CatalogExec<'_> {
                 // A network rule keeps its name, and says so once the new one
                 // could be had (recorded 2027-01-01, #1660).
                 if key.kind == "NETWORK RULE" {
-                    if let (Some(d), Some(s)) = (&object.key.database, &object.key.schema) {
-                        self.require_database(d)?;
-                        self.require_schema(d, s)?;
-                    }
-                    return Err(match self.store.object(&object.key)? {
-                        Some(_) => already_exists(&object.key.qualified()),
-                        None => no_new_name(),
-                    });
+                    return Err(self.why_no_new_name(&object.key)?);
                 }
                 typed::rename_view_text(&mut object.properties, &object.key.name);
                 crate::tasks::leave_predecessors(&key, &mut object);
