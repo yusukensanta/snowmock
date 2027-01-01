@@ -77,6 +77,20 @@ fn distinct_counts() {
             "2, 3; 0, 0; 1, 1",
         ),
         ("select approx_count_distinct(i) from a where false", "0"),
+        // A `NULL` that is written counts no row, alone or beside a column (recorded
+        // 2027-01-01, #1716).
+        (
+            "select approx_count_distinct(null), approx_count_distinct(null, null), \
+             approx_count_distinct(i, null), hll(distinct null), \
+             approx_count_distinct(nullif(1, 1)) from a",
+            "0, 0, 0, 0, 0",
+        ),
+        // Nor is it among the values of `APPROX_TOP_K`.
+        (
+            "select to_json(approx_top_k(null)), to_json(approx_top_k(x, 3)) from \
+             (select null x union all select null)",
+            "[], []",
+        ),
     ]);
 }
 
