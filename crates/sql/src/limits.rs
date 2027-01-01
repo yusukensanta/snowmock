@@ -507,6 +507,7 @@ pub(crate) fn parse_expr(sql: &str) -> SfResult<Expr> {
         .map_err(|e| syntax(&e.into()))?;
     let shape = Shape::of(&tokens);
     shape.check()?;
+    crate::time_travel::names(&mut tokens);
     crate::nth_from::rewrite(&mut tokens);
     crate::directed_join::take(&mut tokens);
     crate::from_values::wrap(&mut tokens);

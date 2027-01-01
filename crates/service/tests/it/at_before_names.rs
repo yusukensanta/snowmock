@@ -70,6 +70,7 @@ fn a_column_named_at_keeps_its_header() {
             assert_eq!(header(&sql.replace("{}", name)), other, "{sql}");
         }
     }
+    header("create table k (i int default (select max(at.at) from t at))");
     header("create view v (x) as select at.at from t at");
     assert_eq!(header("select * from v before"), "X");
     header("create view w as select before.at, before.zed + 1 as more from t before");
