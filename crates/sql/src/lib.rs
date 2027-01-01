@@ -841,8 +841,10 @@ pub enum Compiled {
         /// LIKE / STARTS WITH / LIMIT.
         filter: ShowFilter,
     },
-    /// `SHOW TABLES`
+    /// `SHOW TABLES [HISTORY]`
     ShowTables {
+        /// The dropped ones too.
+        history: bool,
         /// Where to look.
         scope: ShowScope,
         /// LIKE / STARTS WITH / LIMIT.
@@ -1935,6 +1937,7 @@ mod tests {
         assert_eq!(
             compiled("show tables in schema analytics.raw"),
             Compiled::ShowTables {
+                history: false,
                 scope: ShowScope::Schema(name(&["ANALYTICS", "RAW"])),
                 filter: ShowFilter::default()
             }

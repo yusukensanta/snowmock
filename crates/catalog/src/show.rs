@@ -134,6 +134,21 @@ pub const SHOW_TABLES: &[ShowColumn] = &[
     text("is_cluster_by_auto"),
 ];
 
+/// Where `dropped_on` stands in `SHOW TABLES HISTORY`: behind `retention_time`
+/// (recorded 2027-01-01).
+const DROPPED_ON: usize = 11;
+
+/// Columns of `SHOW TABLES HISTORY`: those of `SHOW TABLES` and `dropped_on`.
+pub const SHOW_TABLES_HISTORY: &[ShowColumn] = &{
+    let mut columns = [ltz("dropped_on"); SHOW_TABLES.len() + 1];
+    let mut at = 0;
+    while at < SHOW_TABLES.len() {
+        columns[if at < DROPPED_ON { at } else { at + 1 }] = SHOW_TABLES[at];
+        at += 1;
+    }
+    columns
+};
+
 /// Columns of `DESCRIBE TABLE` (`TYPE = COLUMNS`).
 pub const DESCRIBE_TABLE: &[ShowColumn] = &[
     text("name"),
@@ -550,61 +565,99 @@ pub fn show_tables(
         .apply(store.tables(database, schema)?, |t: &Table| &t.name)
         .into_iter()
         .map(|t| {
-            // rows / bytes: totals over the current version's partitions.
             let parts = store.partitions((&t.database, &t.schema, &t.name))?;
-            let total = |f: fn(&crate::PartitionMeta) -> u64| Value::Number {
-                unscaled: parts.iter().map(|p| i128::from(f(p))).sum(),
-                scale: 0,
-            };
-            Ok(vec![
-                Value::timestamp_ltz(t.created_on),
-                Value::text(&t.name),
-                Value::text(&t.database),
-                Value::text(&t.schema),
-                Value::text(t.kind.as_show_kind()),
-                Value::text(t.comment.as_deref().unwrap_or_default()),
-                Value::text(t.settings.cluster_by.as_deref().unwrap_or_default()),
-                total(|p| p.row_count),
-                total(|p| p.bytes),
-                Value::text(&t.owner),
-                Value::text(retention::of_table(store, &t)?.to_string()),
-                Value::text(
-                    if t.settings.cluster_by.is_some() && !t.settings.recluster_suspended {
-                        "ON"
-                    } else {
-                        "OFF"
-                    },
-                ),
-                Value::text(if t.settings.change_tracking {
-                    "ON"
-                } else {
-                    "OFF"
-                }),
-                Value::text("OFF"),
-                Value::Null,
-                Value::Null,
-                yn(false),
-                yn(t.settings.schema_evolution),
-                Value::text("ROLE"),
-                // is_event, is_hybrid, is_iceberg, is_dynamic, is_immutable, is_interactive
-                yn(false),
-                yn(false),
-                yn(false),
-                yn(false),
-                yn(false),
-                yn(false),
-                // row_timestamp (the Terraform provider reads ON as enabled)
-                Value::text("OFF"),
-                // error_logging (recorded 2026-12-25: not Y or N), is_cluster_by_auto
-                Value::text("OFF"),
-                yn(false),
-            ])
+            table_row(store, &t, &parts)
         })
         .collect::<SfResult<Vec<_>>>()?;
     Ok(ShowResult {
         columns: SHOW_TABLES,
         rows,
     })
+}
+
+/// `SHOW TABLES HISTORY [IN ...]`: the kept versions of dropped tables too. Of
+/// one name they are listed in the order in which they were dropped, and the
+/// table that is there comes last (recorded 2027-01-01).
+///
+/// # Errors
+/// Metadata store failures.
+pub fn show_tables_history(
+    store: &dyn MetadataStore,
+    database: Option<&str>,
+    schema: Option<&str>,
+    filter: &ShowFilter,
+) -> SfResult<ShowResult> {
+    let versions = store.table_versions(database, schema)?;
+    let rows = filter
+        .apply(versions, |v| &v.table.name)
+        .into_iter()
+        .map(|v| {
+            let mut row = table_row(store, &v.table, &v.partitions)?;
+            let dropped_on = v.dropped_on.map_or(Value::Null, Value::timestamp_ltz);
+            row.insert(DROPPED_ON, dropped_on);
+            Ok(row)
+        })
+        .collect::<SfResult<Vec<_>>>()?;
+    Ok(ShowResult {
+        columns: SHOW_TABLES_HISTORY,
+        rows,
+    })
+}
+
+/// A table with these partitions, as `SHOW TABLES` has it.
+fn table_row(
+    store: &dyn MetadataStore,
+    t: &Table,
+    parts: &[crate::PartitionMeta],
+) -> SfResult<Vec<Value>> {
+    // rows / bytes: totals over the version's partitions.
+    let total = |f: fn(&crate::PartitionMeta) -> u64| Value::Number {
+        unscaled: parts.iter().map(|p| i128::from(f(p))).sum(),
+        scale: 0,
+    };
+    Ok(vec![
+        Value::timestamp_ltz(t.created_on),
+        Value::text(&t.name),
+        Value::text(&t.database),
+        Value::text(&t.schema),
+        Value::text(t.kind.as_show_kind()),
+        Value::text(t.comment.as_deref().unwrap_or_default()),
+        Value::text(t.settings.cluster_by.as_deref().unwrap_or_default()),
+        total(|p| p.row_count),
+        total(|p| p.bytes),
+        Value::text(&t.owner),
+        Value::text(retention::of_table(store, t)?.to_string()),
+        Value::text(
+            if t.settings.cluster_by.is_some() && !t.settings.recluster_suspended {
+                "ON"
+            } else {
+                "OFF"
+            },
+        ),
+        Value::text(if t.settings.change_tracking {
+            "ON"
+        } else {
+            "OFF"
+        }),
+        Value::text("OFF"),
+        Value::Null,
+        Value::Null,
+        yn(false),
+        yn(t.settings.schema_evolution),
+        Value::text("ROLE"),
+        // is_event, is_hybrid, is_iceberg, is_dynamic, is_immutable, is_interactive
+        yn(false),
+        yn(false),
+        yn(false),
+        yn(false),
+        yn(false),
+        yn(false),
+        // row_timestamp (the Terraform provider reads ON as enabled)
+        Value::text("OFF"),
+        // error_logging (recorded 2026-12-25: not Y or N), is_cluster_by_auto
+        Value::text("OFF"),
+        yn(false),
+    ])
 }
 
 /// `DESCRIBE TABLE`.

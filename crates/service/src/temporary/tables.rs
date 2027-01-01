@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering};
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::{
     CreateMode, Created, MemoryStore, MetadataStore, ObjectKey, PartitionMeta, Table, TableKind,
-    already_exists, does_not_exist,
+    TableVersion, already_exists, does_not_exist,
     grant::{self, Grant, Securable},
 };
 use snowmock_core::{SfError, SfResult, Timestamp};
@@ -279,6 +279,30 @@ impl Tables {
             match found.binary_search_by(|t| named(t).cmp(&named(&table))) {
                 Ok(at) => found[at] = table,
                 Err(at) => found.insert(at, table),
+            }
+        }
+        Ok(found)
+    }
+
+    /// [`Self::among`] for the versions of the tables. Temporary tables that
+    /// were dropped are left out.
+    pub(crate) fn among_versions(
+        &self,
+        inner: &dyn MetadataStore,
+        (database, schema): (Option<&str>, Option<&str>),
+        mut found: Vec<TableVersion>,
+    ) -> SfResult<Vec<TableVersion>> {
+        self.forget(inner)?;
+        let own = self.store.table_versions(database, schema)?;
+        for version in own.into_iter().filter(|v| v.dropped_on.is_none()) {
+            // Behind the dropped ones of its name, where a live one stands.
+            let name = named(&version.table);
+            let at = found.partition_point(|v| {
+                named(&v.table) < name || (named(&v.table) == name && v.dropped_on.is_some())
+            });
+            match found.get_mut(at) {
+                Some(hidden) if named(&hidden.table) == name => *hidden = version,
+                _ => found.insert(at, version),
             }
         }
         Ok(found)

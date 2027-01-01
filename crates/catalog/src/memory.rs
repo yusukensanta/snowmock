@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
-use crate::store::{DroppedVersion, MetadataStore};
+use crate::store::{DroppedVersion, MetadataStore, TableVersion};
 use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
 #[derive(Debug, Default)]
@@ -935,6 +935,40 @@ impl MetadataStore for MemoryStore {
                     .flat_map(|(_, s)| s.tables.values().cloned())
             })
             .collect())
+    }
+
+    fn table_versions(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<TableVersion>> {
+        let dbs = self.lock()?;
+        let schemas = dbs
+            .iter()
+            .filter(|(name, _)| database.is_none_or(|d| d == name.as_str()))
+            .flat_map(|(_, db)| &db.schemas)
+            .filter(|(name, _)| schema.is_none_or(|s| s == name.as_str()));
+        let mut versions = Vec::new();
+        for (_, s) in schemas {
+            versions.extend(s.dropped.iter().map(|d| TableVersion {
+                table: d.table.clone(),
+                dropped_on: Some(d.at),
+                partitions: d.partitions.clone(),
+            }));
+            versions.extend(s.tables.values().map(|t| TableVersion {
+                table: t.clone(),
+                dropped_on: None,
+                partitions: s.partitions.get(&t.name).cloned().unwrap_or_default(),
+            }));
+        }
+        // Stable: the dropped ones are in the order in which they went.
+        versions.sort_by(|a, b| {
+            let name = |v: &TableVersion| {
+                [&v.table.database, &v.table.schema, &v.table.name].map(Clone::clone)
+            };
+            name(a).cmp(&name(b))
+        });
+        Ok(versions)
     }
 
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
