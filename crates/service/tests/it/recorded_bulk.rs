@@ -102,6 +102,7 @@ impl Answer {
         Self::Values(values.into_iter().map(sort).collect(), ty)
     }
 
+    /// `self` is Snowflake's answer.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Values(a, t), Self::Values(b, u)) => {
@@ -224,7 +225,7 @@ fn differences(file: &str, lines: &[&str]) -> Vec<(&'static str, String)> {
         {
             (got, recorded) = (got.without_values(), recorded.without_values());
         }
-        if !got.same(&recorded) {
+        if !recorded.same(&got) {
             let kind = recorded.kind(&got);
             out.push((kind, format!("{kind}: {line}\n  snowmock: {got:?}")));
         }
