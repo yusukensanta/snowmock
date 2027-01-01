@@ -535,9 +535,10 @@ fn a_far_timestamp_can_be_a_variable_and_a_cell() {
         }
         assert_eq!(rows(&s, &format!("select $x = {value}")).unwrap(), ["true"]);
     }
-    // Not so in a text of the user. Snowflake takes the constant and not the column.
+    // Of a text of the user, Snowflake takes the constant and not the column.
+    let literal = "select '10000-01-01 00:00:00'::timestamp_ntz::varchar";
+    assert_eq!(rows(&s, literal).unwrap(), ["10000-01-01 00:00:00.000"]);
     for sql in [
-        "select '10000-01-01 00:00:00'::timestamp_ntz",
         "select column1::timestamp_ntz from values ('10000-01-01 00:00:00')",
         "select (chr(1) || '99999999999999999-01-01 00:00:00')::timestamp_ntz",
         "select (chr(1) || '-9223372036854775808-01-01 00:00:00')::timestamp_ntz",
