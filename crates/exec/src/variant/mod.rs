@@ -44,7 +44,7 @@ mod url;
 use crate::typing::TypeOf as _;
 pub(crate) use arrays::invalid_types;
 pub(crate) use functions::{
-    CELL, SCALAR, convert, scalar_call, to_variant_call, values, values_of_scale,
+    CELL, SCALAR, convert, scalar_call, to_call, to_variant_call, values, values_of_scale,
 };
 pub(crate) use implicit::{VARIANT_TEXT, columns_for_stars};
 use std::sync::Arc;

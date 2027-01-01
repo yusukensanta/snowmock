@@ -1456,10 +1456,11 @@ fn array_unique_agg(expr: &mut Expr) {
 
 /// A cast to `VARIANT`, `OBJECT` or `ARRAY`, as the engine function that makes
 /// one (`to_variant`, `to_object`, `to_array`): the engine has no such types
-/// to cast to. A `TRY_CAST` stays, and fails in the engine.
+/// to cast to. A `TRY_CAST` is `snowmock_try_to_semi(x, type)`, which the engine
+/// resolves by the type of `x`.
 fn semi_structured_cast(expr: &mut Expr) {
     let Expr::Cast {
-        kind: CastKind::Cast | CastKind::DoubleColon,
+        kind,
         expr: inner,
         data_type,
         ..
@@ -1467,14 +1468,20 @@ fn semi_structured_cast(expr: &mut Expr) {
     else {
         return;
     };
-    let function = match crate::types::sf_type(&data_type.to_string()) {
-        Ok(SfType::Variant) => "to_variant",
-        Ok(SfType::Object) => "to_object",
-        Ok(SfType::Array) => "to_array",
+    let (function, name) = match crate::types::sf_type(&data_type.to_string()) {
+        Ok(SfType::Variant) => ("to_variant", "VARIANT"),
+        Ok(SfType::Object) => ("to_object", "OBJECT"),
+        Ok(SfType::Array) => ("to_array", "ARRAY"),
         _ => return,
     };
+    let tries = matches!(kind, CastKind::TryCast | CastKind::SafeCast);
     let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
-    *expr = call(function, vec![source]);
+    *expr = if tries {
+        let name = Expr::value(sqlparser::ast::Value::SingleQuotedString(name.into()));
+        call("snowmock_try_to_semi", vec![source, name])
+    } else {
+        call(function, vec![source])
+    };
 }
 
 /// A cast to `UUID`, also written `UUID '…'`, as the engine function that makes
