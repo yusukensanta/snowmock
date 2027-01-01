@@ -40,3 +40,81 @@ ambiguous column name 'G'
 
 > SELECT g FROM (SELECT 1 id, 'a' g) a JOIN (SELECT 1 id, 'b' g, 'b2' g) b USING (id)
 [{"G":"a"}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"A":1,"B":10,"C":7}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 1000 b) w USING (a)
+[{"A":1,"B":10,"B":1000}]
+
+> SELECT * FROM (SELECT 1 a, 7 c) w JOIN ((SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a)) USING (a)
+[{"A":1,"B":10,"C":7}]
+
+> SELECT * FROM (SELECT 1 a, 1000 b) w JOIN ((SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a)) USING (a)
+[{"A":1,"B":10,"B":1000}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) NATURAL JOIN (SELECT 1 a, 7 c) w
+[{"A":1,"B":10,"C":7}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) RIGHT JOIN (SELECT 2 a, 7 c) w USING (a)
+[{"A":2,"B":null,"C":7}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 5 z) x ON x.z = 5 JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"A":1,"B":10,"C":7,"Z":5}]
+
+> SELECT * FROM (SELECT 5 z) x CROSS JOIN ((SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a))
+[{"A":1,"B":10,"B":100,"Z":5}]
+
+> SELECT * FROM (SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a)) q JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"A":1,"B":10,"B":100,"C":7}]
+
+> SELECT r.*, r.b AS rb, b FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"A":1,"B":10,"B":100,"RB":100}]
+
+> SELECT * EXCLUDE b FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"A":1,"C":7}]
+
+> SELECT TO_JSON(OBJECT_CONSTRUCT(*)) o FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"O":"{\"A\":1,\"B\":10,\"C\":7}"}]
+
+> SELECT $1, $2, $3, $4 FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"$1":1,"$2":10,"$3":100,"$4":7}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a) JOIN (SELECT 10 b, 3 d) v USING (b)
+[{"A":1,"B":10,"C":7,"D":3}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a) ORDER BY b
+[{"A":1,"B":10,"C":7}]
+
+> SELECT * FROM (SELECT 1 a, 10 b, 7 c) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 10 b, 5 e) w USING (b)
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'B'
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) NATURAL JOIN (SELECT 10 b, 3 d) v
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'B'
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) JOIN (SELECT 1 a, 7 c) w USING (a) JOIN (SELECT 1 a, 8 b) v ON v.a = 1
+[{"A":1,"A":1,"B":10,"B":8,"C":7}]
+
+> SELECT * FROM (SELECT 1 a, 10 b, 3 c) l JOIN (SELECT 1 a, 100 b) r ON l.a = r.a JOIN (SELECT 3 c, 9 z) w USING (c)
+[{"A":1,"B":10,"C":3,"Z":9}]
+
+> SELECT r.b, b, r.a, a FROM (SELECT 1 a, 10 b, 3 c) l JOIN (SELECT 2 a, 100 b) r ON TRUE JOIN (SELECT 3 c, 9 z) w USING (c)
+[{"A":1,"A":2,"B":10,"B":100}]
+
+> SELECT * FROM (SELECT 1 a, 7 c) w JOIN ((SELECT 1 a, 10 b) l CROSS JOIN (SELECT 2 d, 100 b) r) USING (a)
+[{"A":1,"B":10,"C":7,"D":2}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l JOIN (SELECT 1 a, 100 b) r USING (a) CROSS JOIN (SELECT 2 a, 3 d) y JOIN (SELECT 3 d, 5 e) w USING (d)
+[{"A":1,"B":10,"D":3,"E":5}]
+
+> SELECT * FROM (SELECT 1 a, 10 b) l CROSS JOIN (SELECT 2 d, 100 b) r JOIN (SELECT 100 b, 7 c) w USING (b)
+ERR 2028 42601 SQL compilation error:
+ambiguous column name 'B'
+
+> SELECT * FROM (SELECT 1 a, 10 b, 20 b) l JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"A":1,"B":10,"B":20,"C":7}]
+
+> SELECT * FROM (SELECT * FROM (SELECT 1 a, 10 b) l CROSS JOIN (SELECT 2 d, 100 b) r) s JOIN (SELECT 1 a, 7 c) w USING (a)
+[{"A":1,"B":10,"B":100,"C":7,"D":2}]
