@@ -51,6 +51,7 @@ use datafusion::logical_expr::{
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, Parsed, operand, parse_number, string_literal};
+use crate::bitwise;
 use crate::cast::numeric_not_recognized;
 use crate::float_step;
 use crate::round_types::{Scale, result_type as round_type, scale_of};
@@ -186,7 +187,8 @@ impl ExprPlanner for Planner {
                     "sign" => (2, 0),
                     _ => round_type(input, Scale::Constant(0)),
                 };
-                Ok(PlannerResult::Planned(typed(&name, &func, arg, input, out)))
+                let planned = typed(&name, &func, arg, (input, out), schema)?;
+                Ok(PlannerResult::Planned(planned))
             }
             Some(Operand::Null) => {
                 let out = if rounding { (18, 0) } else { (2, 0) };
@@ -236,7 +238,7 @@ impl Planner {
             Some(Operand::Number(input)) => {
                 let out = round_type(input, scale);
                 let wide = (input.0.max(out.0).min(MAX_PRECISION), input.1);
-                let x = Expr::Cast(Cast::new(Box::new(arg.clone()), decimal(wide)));
+                let x = bitwise::derived_cast(arg.clone(), decimal(wide), schema)?;
                 let result = match scale {
                     Scale::Constant(k) if k >= i64::from(input.1) => x,
                     _ => {
@@ -247,10 +249,11 @@ impl Planner {
                         Expr::ScalarFunction(ScalarFunction::new_udf(step.clone(), vec![x, places]))
                     }
                 };
-                Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
-                    Box::new(result),
+                Ok(PlannerResult::Planned(bitwise::call_cast(
+                    result,
                     decimal(out),
-                ))))
+                    schema,
+                )?))
             }
             // A NULL input counts as NUMBER(18,0).
             Some(Operand::Null) => Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
@@ -374,13 +377,20 @@ fn decimal((p, s): Fixed) -> DataType {
 }
 
 /// The call over a number `input`, as `NUMBER(out)`.
-fn typed(name: &str, func: &Arc<ScalarUDF>, arg: &Expr, input: Fixed, out: Fixed) -> Expr {
+fn typed(
+    name: &str,
+    func: &Arc<ScalarUDF>,
+    arg: &Expr,
+    (input, out): (Fixed, Fixed),
+    schema: &DFSchema,
+) -> Result<Expr> {
     // Wide enough that the engine's own result doesn't overflow.
     let wide = (input.0.max(out.0).min(MAX_PRECISION), input.1);
-    let arg = Expr::Cast(Cast::new(Box::new(arg.clone()), decimal(wide)));
+    let arg = bitwise::derived_cast(arg.clone(), decimal(wide), schema)?;
     let result = match name {
         PLUS => arg,
-        "sign" => signed(arg),
+        // Its digits don't follow from those of the value.
+        "sign" => return Ok(Expr::Cast(Cast::new(Box::new(signed(arg)), decimal(out)))),
         _ => {
             let arg = if name == "abs" {
                 crate::opposite::checked(arg, &decimal(wide))
@@ -390,7 +400,7 @@ fn typed(name: &str, func: &Arc<ScalarUDF>, arg: &Expr, input: Fixed, out: Fixed
             Expr::ScalarFunction(ScalarFunction::new_udf(func.clone(), vec![arg]))
         }
     };
-    Expr::Cast(Cast::new(Box::new(result), decimal(out)))
+    bitwise::call_cast(result, decimal(out), schema)
 }
 
 /// `-1`, `0` or `1` by the sign of `x`, NULL for NULL ([`crate::sign`]).

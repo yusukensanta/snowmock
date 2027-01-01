@@ -241,6 +241,81 @@ fn a_conditional_of_a_widened_bit_function() {
     }
 }
 
+/// So have `ABS` and the functions that round it (recorded 2027-01-01, #1599).
+#[test]
+fn abs_and_round_of_a_widened_bit_function() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: None,
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    };
+    let of = |expr: &str| {
+        let sql = format!("select system$typeof({expr}) from (select '7'::int a)");
+        run(&sql).rows[0][0].clone()
+    };
+    for (expr, want) in [
+        ("abs(bitxor(a, 3))", "38,0"),
+        ("abs(abs(bitxor(a, 3)))", "38,0"),
+        ("abs(-bitxor(a, 3))", "38,0"),
+        ("abs(bitxor(a, 3)) + 1", "38,0"),
+        ("abs(bitxor(a, 3) + 1.5)", "38,1"),
+        ("iff(true, abs(bitxor(a, 3)), 0)", "38,0"),
+        ("abs(iff(true, bitxor(a, 3), 0))", "38,0"),
+        ("round(bitxor(a, 3))", "38,0"),
+        ("round(bitxor(a, 3), 1)", "38,0"),
+        ("round(bitxor(a, 3), -1)", "38,0"),
+        ("round(bitxor(a, 3) + 1.5)", "38,0"),
+        ("round(bitxor(a, 3) / 2, 2)", "38,2"),
+        ("round(coalesce(bitxor(a, 3), 0), -1)", "38,0"),
+        ("trunc(bitxor(a, 3))", "38,0"),
+        ("truncate(bitxor(a, 3), 0)", "38,0"),
+        ("floor(bitxor(a, 3))", "38,0"),
+        ("floor(bitxor(a, 3), -2)", "38,0"),
+        ("ceil(bitxor(a, 3), 1)", "38,0"),
+        ("ceil(bitxor(a, 3) + 1.55, 1)", "38,1"),
+        // The engine's own `FLOOR` has fewer digits the more places its value has.
+        ("floor(bitxor(a, 3) + 1.55)", "38,0"),
+        ("ceil(bitxor(a, 3) / 2)", "38,0"),
+        ("floor(bitxor(a, 3) / 2) + 1", "38,0"),
+        ("sign(bitxor(a, 3))", "2,0"),
+        ("abs(bitxor(a, 3)::number(10, 0))", "10,0"),
+        ("round(bitxor(a, 3)::number(10, 2), 1)", "11,1"),
+        ("abs(bitxor(a, 3))::number(12, 0)", "12,0"),
+        ("abs(bitxor(length('abc'), 3))", "18,0"),
+    ] {
+        assert_eq!(of(expr), Value::text(format!("NUMBER({want})")), "{expr}");
+    }
+    // Beside a widened value, another one keeps its digits.
+    let result = run(
+        "select bitxor(a, 3), system$typeof(abs(b)), system$typeof(round(b, -1)) \
+         from (select '7'::int a, 2::number(5,0) b)",
+    );
+    let want = ["NUMBER(5,0)", "NUMBER(6,0)"].map(Value::text);
+    assert_eq!(result.rows[0][1..], want);
+    let result = run(
+        "select bitxor(a, 3), system$typeof(round(1::number(36,0), -1)), \
+         system$typeof(floor(1.55::number(36,2))) from (select '7'::int a)",
+    );
+    let want = ["NUMBER(37,0)", "NUMBER(37,0)"].map(Value::text);
+    assert_eq!(result.rows[0][1..], want);
+    // The values, which have more digits than the narrow type.
+    let big = "select abs(bitshiftleft(a, 100))::varchar, round(bitshiftleft(a, 100), -1)::varchar \
+         from (select 1::int a)";
+    let want = [
+        "1267650600228229401496703205376",
+        "1267650600228229401496703205380",
+    ];
+    assert_eq!(run(big).rows[0], want.map(Value::text));
+}
+
 /// What marks a conditional's casts for the widening stays out of the plan's types.
 #[test]
 fn a_conditional_without_a_bit_function_is_as_any_column() {
