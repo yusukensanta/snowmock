@@ -332,6 +332,24 @@ fn values(c: &mut Cursor<'_>, into: &mut Vec<String>) -> Option<()> {
     }
 }
 
+/// The text of a new tag without the `WITH` behind its values, which means nothing and
+/// which the readers of stored text don't take (#1667).
+pub(crate) fn without_with(definition: String) -> String {
+    let stripped = with_cursor(&definition, |mut c| {
+        let missing = || "ALLOWED_VALUES".to_string();
+        if !c.eat(&["ALLOWED_VALUES"]) {
+            return Err(missing());
+        }
+        values(&mut c, &mut Vec::new()).ok_or_else(missing)?;
+        let values = c.written_between(0, c.pos);
+        if !c.eat(&["WITH"]) {
+            return Err(missing());
+        }
+        Ok(format!("{values} {}", c.written_text()))
+    });
+    stripped.unwrap_or(definition)
+}
+
 /// The clauses of a tag: `[ALLOWED_VALUES '<value>', ...] [COMMENT = '<text>']`.
 ///
 /// # Errors
@@ -603,6 +621,11 @@ fn read_policy(mut c: Cursor<'_>) -> Result<PolicyClauses, Clause> {
                 return Err(",".to_string());
             }
         }
+    }
+    // `WITH` can stand in front of the first property (#1667, recorded 2027-01-01).
+    if comment.is_some() || exempt.is_some() {
+        c.pos = to - 1;
+        to -= usize::from(to > from + 1 && c.word_at(0).as_deref() == Some("WITH"));
     }
     let body = c.written_between(from, to);
     if returns.is_empty() || body.is_empty() {
