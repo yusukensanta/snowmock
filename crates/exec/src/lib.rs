@@ -21,6 +21,7 @@ mod alias_columns;
 mod all_of_one;
 mod apart;
 mod args;
+mod argument_types;
 mod arith;
 mod arith_chains;
 mod as_text;
@@ -1233,6 +1234,7 @@ fn configured<T: Send + Sync + 'static>(
     };
     planners.insert(0, Arc::new(planner));
     planners.insert(0, Arc::new(literal_columns::Planner));
+    planners.insert(0, Arc::new(argument_types::Planner));
     parser_config()
         .with_extension(arguments)
         .with_extension(Arc::new(copies))
@@ -3250,12 +3252,15 @@ mod tests {
             ]
         );
         // A scale the planner cannot use is an error, not a panic.
-        for q in [
-            "select snowmock_ceil(1.234, true)",
-            "select snowmock_floor(1.234, 99999999999999999999)",
+        for (q, code) in [
+            ("select snowmock_ceil(1.234, true)", "001044"),
+            (
+                "select snowmock_floor(1.234, 99999999999999999999)",
+                "SNOWMOCK-0001",
+            ),
         ] {
             let err = engine.query(q, vec![], T0).unwrap_err();
-            assert_eq!(err.code, "SNOWMOCK-0001", "{q}");
+            assert_eq!(err.code, code, "{q}");
         }
     }
 

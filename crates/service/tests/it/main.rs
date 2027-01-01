@@ -9,6 +9,7 @@ mod alias_columns;
 mod alter_column;
 mod alter_stream;
 mod alter_views;
+mod argument_types;
 mod as_resource;
 mod as_variant_only;
 mod at_before_names;
