@@ -54,3 +54,18 @@ K NUMBER(38,0) null
 
 > WITH RECURSIVE r AS (SELECT 7 x, 1 k WHERE x::VARCHAR = '7' UNION ALL SELECT 1.25, k+1 FROM r WHERE k<2) SELECT COUNT(*) c FROM r
 [{"C":0}]
+
+> WITH RECURSIVE r AS (SELECT 7 x, LOWER(x) a, LPAD(x,6,'0') b, RPAD(x,6,'0') c, SUBSTR(x,1,4) d, LEFT(x,3) e, RIGHT(x,2) f, TRIM(x) g, REPLACE(x,'.','-') h, SPLIT_PART(x,'.',2) i, POSITION('.' IN x) j, REVERSE(x) l, STARTSWITH(x,'7.') m, x LIKE '7._0' n, MD5(x) o, 1 k UNION ALL SELECT 1.25, a,b,c,d,e,f,g,h,i,j,l,m,n,o,k+1 FROM r WHERE k<2) SELECT a,b,c,d,e,f,g,h,i,j,l,m,n,o FROM r ORDER BY k LIMIT 1
+[{"A":"7.00","B":"007.00","C":"7.0000","D":"7.00","E":"7.0","F":"00","G":"7.00","H":"7-00","I":"00","J":2,"L":"00.7","M":true,"N":true,"O":"3f64b25e111022f80c060a5e5313ec35"}]
+
+> WITH RECURSIVE r AS (SELECT 7 x, UPPER(x) a, LENGTH(x) b, LTRIM(x,'7') c, RTRIM(x,'0') d, POSITION('0', x) g, CHARINDEX('0', x) q, CONTAINS(x,'.00') h, ENDSWITH(x,'00') i, CONCAT_WS('-', x, 'z') j, x ILIKE '%.00' o, INSERT(x,1,1,'9') s, TRANSLATE(x,'7','8') t, HEX_ENCODE(x) u, 1 k UNION ALL SELECT 1.25, a,b,c,d,g,q,h,i,j,o,s,t,u,k+1 FROM r WHERE k<2) SELECT a,b,c,d,g,q,h,i,j,o,s,t,u FROM r ORDER BY k LIMIT 1
+[{"A":"7.00","B":4,"C":".00","D":"7.","G":3,"H":true,"I":true,"J":"7.00-z","O":true,"Q":3,"S":"9.00","T":"8.00","U":"372E3030"}]
+
+> WITH RECURSIVE r AS (SELECT 7 x, LPAD('a', x, '0') a, REPEAT('ab', x) b, 1 k UNION ALL SELECT 1.25, a, b, k+1 FROM r WHERE k<2) SELECT a, b FROM r ORDER BY k LIMIT 1
+[{"A":"000000a","B":"ababababababab"}]
+
+> WITH RECURSIVE r AS (SELECT 7 x, TRIM('7.007x7', x) a, LTRIM('700x', x) b, RTRIM('a007', x) c, INSERT('abc',1,1,x) d, LPAD('a',6,x) e, RPAD('a',6,x) f, SPLIT_PART('a7.00b', x, 2) g, TRIM(x,'7') i, 1 k UNION ALL SELECT 1.25, a,b,c,d,e,f,g,i,k+1 FROM r WHERE k<2) SELECT a,b,c,d,e,f,g,i FROM r ORDER BY k LIMIT 1
+[{"A":"x","B":"x","C":"a","D":"7.00bc","E":"7.007a","F":"a7.007","G":"b","I":".00"}]
+
+> WITH RECURSIVE r AS (SELECT 7 x, SPLIT(x,'.')::VARCHAR a, 1 k UNION ALL SELECT 1.25, a, k+1 FROM r WHERE k<2) SELECT a FROM r ORDER BY k LIMIT 1
+[{"A":"[\"7\",\"00\"]"}]
