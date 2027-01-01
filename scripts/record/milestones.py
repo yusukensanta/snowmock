@@ -47,7 +47,7 @@ NOT_REC = re.compile(r"\brec(?:_|\d)\w*", re.IGNORECASE)
 IS_REC = re.compile(r"REC_[A-Z][A-Z0-9_]*")
 OWNER = re.compile(r"\bOWNER_ROLE\b")
 USER = re.compile(r"\bTHE_USER\b")
-# What the warehouse of a run may use in a month, should nobody stop it.
+# What the warehouse of a run may use in all, should nobody stop it.
 CREDITS = 2
 ROLES = ("REC_ROLE_A", "REC_ROLE_B")
 SYSTEM = {
@@ -376,7 +376,7 @@ def clean_up(args: argparse.Namespace, prefix: str, owner: str, first: Any, know
                     scalar(conn, sql)
                 except Exception as e:  # noqa: BLE001  the others must still be dropped
                     say(f"`{sql}` failed: {getattr(e, 'errno', type(e).__name__)}")
-            # The others are made only if a role without rights can, and were dropped by name.
+            # The others cost nothing, and were dropped by name.
             left, unlisted = made_by(conn, prefix)
             if not left and not {"WAREHOUSE", "DATABASE", "ROLE"} & set(unlisted):
                 return True
@@ -459,7 +459,7 @@ def main() -> int:
                 make: Callable[[str], None] = lambda sql: play.runner("a", sql, "what the cases need", must=True)
                 make("CREATE WAREHOUSE REC_WH WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE")
                 # A task or an alert would keep the warehouse up for ever if this process were killed.
-                limit = f"CREATE RESOURCE MONITOR REC_RM WITH CREDIT_QUOTA = {CREDITS} TRIGGERS ON 100 PERCENT DO SUSPEND_IMMEDIATE"
+                limit = f"CREATE RESOURCE MONITOR REC_RM WITH CREDIT_QUOTA = {CREDITS} FREQUENCY = NEVER START_TIMESTAMP = IMMEDIATELY TRIGGERS ON 100 PERCENT DO SUSPEND_IMMEDIATE"
                 if not (
                     play.runner("a", limit, "a limit on the credits")
                     and play.runner("a", "ALTER WAREHOUSE REC_WH SET RESOURCE_MONITOR = REC_RM", "a limit on the credits")
