@@ -296,6 +296,7 @@ fn values(sql: &str) -> SfResult<Values> {
     };
     crate::ignored::check(&query)?;
     crate::types::check_casts(&query)?;
+    crate::truth_tests::check(&query, sql)?;
     crate::check_functions(&query)?;
     select::reject_sign_stacks(&query)?;
     match select::compile_query(&query, sql) {

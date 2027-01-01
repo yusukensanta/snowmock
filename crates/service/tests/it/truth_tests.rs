@@ -20,6 +20,7 @@ fn a_test_for_a_truth_value_is_a_syntax_error() {
     let token = login.unwrap().session_token;
     svc.execute(&token, "create database d").unwrap();
     svc.execute(&token, "create table t (b boolean)").unwrap();
+    svc.execute(&token, "create stage s").unwrap();
 
     for sql in [
         "select true is true",
@@ -34,6 +35,8 @@ fn a_test_for_a_truth_value_is_a_syntax_error() {
         "delete from t where b is not true",
         "insert into t select b is true from t",
         "create view v as select b is true c from t",
+        "set x = (true is true)",
+        "copy into @s from (select b is true from t)",
     ] {
         let error = svc.execute(&token, sql).unwrap_err().error;
         assert_eq!(

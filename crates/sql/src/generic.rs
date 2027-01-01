@@ -942,10 +942,8 @@ fn sequence_options(c: &mut Cursor<'_>, altering: bool) -> SfResult<BTreeMap<Str
             }
             "COMMENT" if c.peek_at(1) == Some(&Token::Eq) => {
                 c.pos += 2;
-                match c.next() {
-                    Some(Token::SingleQuotedString(text)) => (word, text.clone()),
-                    _ => return Err(syntax("expected a string after COMMENT =")),
-                }
+                let text = crate::table_words::comment_value(c)?;
+                (word, text)
             }
             _ if altering && c.peek_at(1) == Some(&Token::Eq) => {
                 return Err(sequence_error(
@@ -1137,6 +1135,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     }
     if matches!(ty.name, "DYNAMIC TABLE" | "MATERIALIZED VIEW") {
         crate::mview_words::check(c.clone(), ty)?;
+    }
+    if ty.name == "VIEW" {
+        crate::view_words::check(c.clone())?;
     }
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
@@ -2129,18 +2130,24 @@ fn alter_constraint(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
     })())
 }
 
-fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
-    if let Some(altered) = rename_constraint(c)
+/// The forms of `ALTER TABLE` and `ALTER VIEW` that are read here; `None` for
+/// any other statement.
+fn alter_relation(c: &Cursor<'_>) -> Option<SfResult<Compiled>> {
+    rename_constraint(c)
         .or_else(|| rename_column(c))
         .or_else(|| alter_constraint(c))
-    {
+        .or_else(|| crate::cluster::alter_table(c).map(Ok))
+        .or_else(|| crate::table_words::alter_table(c))
+        .or_else(|| {
+            comment::alter_table(c)
+                .or_else(|| comment::alter_view_columns(c))
+                .map(Ok)
+        })
+}
+
+fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
+    if let Some(altered) = alter_relation(c) {
         return Some(altered);
-    }
-    if let Some(altered) = crate::cluster::alter_table(c) {
-        return Some(Ok(altered));
-    }
-    if let Some(commented) = comment::alter_table(c).or_else(|| comment::alter_view_columns(c)) {
-        return Some(Ok(commented));
     }
     let ty = match type_after(c, Verb::Alter)? {
         Ok(ty) => ty,

@@ -115,6 +115,7 @@ mod stored;
 mod stream;
 pub use stream::unsupported_target as unsupported_stream_target;
 mod table_query;
+mod table_words;
 mod tag_words;
 mod task;
 mod task_words;
@@ -128,6 +129,7 @@ mod unpivot;
 mod using;
 mod values_calls;
 mod variable;
+mod view_words;
 mod views;
 mod walk;
 mod window_frames;
@@ -478,6 +480,12 @@ pub enum TableChange {
     },
     /// `SET DATA_RETENTION_TIME_IN_DAYS = <n>`, or `UNSET` for `None`.
     SetRetention(Option<u64>),
+    /// `SET CHANGE_TRACKING = <boolean>`.
+    SetChangeTracking(bool),
+    /// `SET ENABLE_SCHEMA_EVOLUTION = <boolean>`.
+    SetSchemaEvolution(bool),
+    /// A `SET` of settings as they are.
+    Nothing,
 }
 
 /// One change of a column in an `ALTER TABLE … ALTER | MODIFY`.
@@ -1253,6 +1261,9 @@ fn compile_read(sql: &str, schema_options: bool) -> SfResult<Compiled> {
     // As is the word `LINEAR` of a `CREATE TABLE ... CLUSTER BY`.
     let unlinear = ddl::without_cluster_linear(sql);
     let sql = unlinear.as_deref().unwrap_or(sql);
+    // And the words of a `CREATE TABLE` that the parser doesn't read.
+    let worded = table_words::create_table(sql)?;
+    let sql = worded.as_deref().unwrap_or(sql);
     // Before the parser, which drops a `CLONE` without a name.
     ddl::check_clone(sql)?;
     let (statements, keys) = match limits::parse_with_keys(sql) {
@@ -3055,10 +3066,8 @@ mod tests {
             "create table t (a int) like u",
             "create table t with tag (x = 'y') as select 1 as a",
             // Clauses that would be dropped without a word.
-            "create table t change_tracking = true as select 1 a",
             "create table t max_data_extension_time_in_days = 1 as select 1 a",
             "create table t default_ddl_collation = 'de' as select 1 a",
-            "create table t enable_schema_evolution = true as select 1 a",
             "create table t with storage lifecycle policy p on (a) as select 1 a",
             "create table t like u change_tracking = true",
             "create table t like u max_data_extension_time_in_days = 1",

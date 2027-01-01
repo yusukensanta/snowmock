@@ -105,7 +105,7 @@ const NO_KEY: &[&str] = &[
 ];
 
 /// `ALTER TABLE … CLUSTER BY`, which sqlparser reads without the word
-/// `LINEAR` only, and `SET` or `UNSET DATA_RETENTION_TIME_IN_DAYS`, after
+/// `LINEAR` only, and `UNSET DATA_RETENTION_TIME_IN_DAYS`, after
 /// `ALTER`; `None` for any other statement.
 pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<Compiled> {
     let mut c = c.clone();
@@ -142,19 +142,10 @@ pub(crate) fn alter_table(c: &Cursor<'_>) -> Option<Compiled> {
         }
         TableChange::ClusterBy(found)
     } else {
-        let change = if c.eat(&["UNSET", "DATA_RETENTION_TIME_IN_DAYS"]) {
-            TableChange::SetRetention(None)
-        } else if c.eat(&["SET", "DATA_RETENTION_TIME_IN_DAYS"]) {
-            if c.next() != Some(&Token::Eq) {
-                return None;
-            }
-            let Some(Token::Number(days, _)) = c.next() else {
-                return None;
-            };
-            TableChange::SetRetention(Some(days.parse().ok()?))
-        } else {
+        if !c.eat(&["UNSET", "DATA_RETENTION_TIME_IN_DAYS"]) {
             return None;
-        };
+        }
+        let change = TableChange::SetRetention(None);
         c.done().then_some(change)?
     };
     Some(Compiled::AlterTable {
