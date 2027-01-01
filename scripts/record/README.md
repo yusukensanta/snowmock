@@ -207,6 +207,56 @@ Before committing the output, check it. The payloads can't be read by eye:
 
 - No line holds a URL, a `qrmk` or the value of a chunk header.
 
+### Milestones: several sessions, roles, waits
+
+`milestones.py` records what M4 to M7 of `docs/design.md` need (#1700). Its cases
+are SQL files as above, in `cases/m4`, `cases/m5`, …, with more marks:
+
+| Mark | Meaning |
+| --- | --- |
+| `--@ session=b` | run the statement in another session; without it, in the session `a` |
+| `--@ background=yes` | don't wait for its end; the next statement of its session does |
+| `--@ wait=5` | wait five seconds before it |
+| `--@ until=90` | run it again every few seconds until it gives a row, at most 90 seconds |
+
+```sh
+uv run scripts/record/milestones.py m4 --dry-run             # lists the cases, connects nowhere
+uv run scripts/record/milestones.py m4 --connection trial    # writes recordings/<UTC date>-m4.jsonl
+```
+
+| Run | Statements | Takes about | Credits, about |
+| --- | --- | --- | --- |
+| `m4`: standard streams, retention, isolation, locks | 560 | 10 minutes | 0.2 |
+
+The times are estimates from the same statements run one by one, not from a run
+of the script.
+
+The role of the connection must be allowed to create databases, warehouses and
+roles (`ACCOUNTADMIN`). The run uses an X-Small warehouse of its own, never the
+one of the connection, and changes nothing that it did not make. Everything it
+makes is named `SNOWMOCK_RECORD_<8 random hex digits>_…`; at the end, also after
+Ctrl-C, SIGTERM or an error, it looks for that name among the databases,
+warehouses, roles and users, drops what it finds, and says so if something is
+left. Each further session, and the clean-up, signs in again, which a login in the
+browser asks for each time. Close other worksheets first: `SHOW LOCKS`
+and `SHOW TRANSACTIONS` list those of all sessions of the user, with the names of
+their databases.
+
+A case writes `REC_DB`, `REC_WH` and `REC_ROLE_A` for the names of the run,
+`OWNER_ROLE` for the role of the connection and `THE_USER` for its user, and the
+output has the same words. The names of the account and the organization, the
+connection's warehouse and the user's names and e-mail address are replaced too,
+query ids are numbered (`<id 3>`), and the values of columns such as
+`client_ip` and `session_id` are `<hidden>`. If a name is left somewhere, or the
+name of another database, role or warehouse of the account comes up, the script
+lists the lines and exits with 2. **The list after `!!!` must be empty before the file is
+committed**: change the lines, or leave them out. The user's first, last and display
+name are looked for and not replaced, since `MAX` is a name too.
+`seconds` in a line says how long the statement took.
+
+The cases run against snowmock too (`--host 127.0.0.1 --out …`), and
+`record.py --compare` reads the two files.
+
 ### What is in the output
 
 One JSON object per line.
