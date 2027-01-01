@@ -68,6 +68,14 @@ def quoted(name: str) -> str:
     return name if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name) else '"' + name.replace('"', '""') + '"'
 
 
+def say(*lines: str) -> None:
+    """Prints to the terminal, which may be closed by now: that must not cut off a clean-up."""
+    try:
+        print(*lines, sep="\n    ", file=sys.stderr)
+    except OSError:
+        pass
+
+
 class Names:
     """The names of the account, and the words that stand for them in the output."""
 
@@ -193,7 +201,7 @@ class Play:
         if "error" in outcome:
             self.counts["runner_errors"] += 1
             self.write({"kind": "runner", "why": why, "session": session, "sql": sql, **outcome})
-            print(f"  runner statement failed ({why}): {sql}: {self.names.clean(outcome['error']['message'])}", file=sys.stderr)
+            say(f"  runner statement failed ({why}): {sql}: {self.names.clean(outcome['error']['message'])}")
             if must:
                 raise RuntimeError(f"cannot continue: {why} failed")
 
@@ -244,11 +252,17 @@ class Play:
         line |= {k: True for k in ("volatile", "unordered") if getattr(statement, k)}
         self.write({**line, **outcome})
         # As in record.py: no SQLSTATE, or one of class 08, is the connection's error and not SQL's.
+        # HYT00 is the connector's own limit, which comes after the server's: twice is enough.
         state = outcome.get("error", {"sqlstate": "00000"}).get("sqlstate")
+        lost = LOST_LIMIT // 2 if state == "HYT00" else 1 if state is None or state.startswith("08") else 0
         with self.lock:
             self.counts["statements"] += 1
             self.counts["errors"] += "error" in outcome
-            self.lost = self.lost + 1 if state is None or state.startswith("08") else 0
+            self.lost = self.lost + lost if lost else 0
+
+    def check_connection(self) -> None:
+        if self.lost >= LOST_LIMIT:
+            raise RuntimeError("one statement after the other fails without an SQL error; is the connection gone?")
 
     def case(self, case: Case) -> None:
         schema = schema_for(case.file)
@@ -257,11 +271,11 @@ class Play:
         errors = self.counts["errors"]
         for statement in case.statements:
             self.run(case, statement)
-            if self.lost >= LOST_LIMIT:
-                raise RuntimeError(f"{self.lost} statements in a row failed without an SQL error; is the connection gone?")
+            self.check_connection()
         for session in self.sessions.values():
             session.wait()
-        print(f"  {case.id}: {len(case.statements)} statements, {self.counts['errors'] - errors} errors", file=sys.stderr)
+        self.check_connection()
+        say(f"  {case.id}: {len(case.statements)} statements, {self.counts['errors'] - errors} errors")
         for name in self.sessions:
             own = Case(case.id, case.file, case.line, [s for s in case.statements if s.options.get("session", "a") == name])
             for sql in cleanup_statements(own):
@@ -276,7 +290,8 @@ SIGNALS = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if 
 def ignore_signals() -> None:
     """From the first signal on, and from the start of the clean-up. `uv run` passes one on, so it comes twice."""
     for name in SIGNALS:
-        signal.signal(name, lambda *_: print("dropping what the run made; please wait", file=sys.stderr))
+        # Nothing is printed here: it could land in the middle of another print.
+        signal.signal(name, lambda *_: None)
 
 
 def made_by(conn: Any, prefix: str) -> list[str]:
@@ -306,17 +321,17 @@ def clean_up(args: argparse.Namespace, prefix: str, owner: str, first: Any) -> b
         try:
             if again:
                 conn = log_in(args)
-            scalar(conn, "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120, LOCK_TIMEOUT = 60")
+            run_statement(conn, "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120, LOCK_TIMEOUT = 60")
             scalar(conn, f"USE ROLE {quoted(owner)}")
             for sql in made_by(conn, prefix):
                 try:
                     scalar(conn, sql)
                 except Exception as e:  # noqa: BLE001  the others must still be dropped
-                    print(f"`{sql}` failed: {getattr(e, 'errno', type(e).__name__)}", file=sys.stderr)
+                    say(f"`{sql}` failed: {getattr(e, 'errno', type(e).__name__)}")
             if not made_by(conn, prefix):
                 return True
         except Exception as e:  # noqa: BLE001  what is left must still be printed
-            print(f"clean-up failed ({type(e).__name__})", file=sys.stderr)
+            say(f"clean-up failed ({type(e).__name__})")
         finally:
             if conn is not first:
                 close(conn)
@@ -366,7 +381,7 @@ def main() -> int:
     version = scalar(first, "SELECT CURRENT_VERSION()")
     text = "\n".join(s.sql for cases in files.values() for c in cases for s in c.statements)
     complete = False
-    print(f"Everything this run makes in the account is named {prefix}_... and dropped at the end.", file=sys.stderr)
+    say(f"Everything this run makes in the account is named {prefix}_... and dropped at the end.")
     with path.open("x", encoding="utf-8") as out:
         play = Play(args, out, names, owner, user)
         play.sessions["a"] = Session(first)
@@ -388,32 +403,31 @@ def main() -> int:
                     make(f"GRANT ROLE {role} TO ROLE OWNER_ROLE")
                     make(f"GRANT USAGE ON WAREHOUSE REC_WH TO ROLE {role}")
             for name, cases in files.items():
-                print(f"{name}: {len(cases)} cases", file=sys.stderr)
+                say(f"{name}: {len(cases)} cases")
                 make(f"CREATE SCHEMA REC_DB.{schema_for(name)}")
                 for case in cases:
                     play.case(case)
             complete = True
         except (Exception, KeyboardInterrupt, Interrupted) as e:  # noqa: BLE001  what is below must run and be said
-            print(f"stopped: {type(e).__name__}: {names.clean(str(e))}", file=sys.stderr)
+            say(f"stopped: {type(e).__name__}: {names.clean(str(e))}")
         finally:
             ignore_signals()
+            say("dropping what the run made; please wait, with a lost connection for some minutes")
             # One that still runs a statement would make everything here wait for it.
             idle = [s.conn for s in play.sessions.values() if not (s.running and s.running.is_alive())]
-            for conn in idle:
+            for conn in idle if play.lost < LOST_LIMIT else []:
                 run_statement(conn, "ROLLBACK")
             dropped = clean_up(args, prefix, owner, first)
             for conn in idle:
                 close(conn)
             play.write({"kind": "summary", **play.counts, "complete": complete, "dropped": dropped})
-    print(f"wrote {path}{'' if complete else ' (incomplete)'}: {play.counts}", file=sys.stderr)
+    say(f"wrote {path}{'' if complete else ' (incomplete)'}: {play.counts}")
     if play.leaks:
-        print(f"\n!!! Names of the account are left in {len(play.leaks)} lines. Do not commit the file before you looked at:", *play.leaks[:50], sep="\n    ", file=sys.stderr)
+        say(f"\n!!! Names of the account are left in {len(play.leaks)} lines. Do not commit the file before you looked at:", *play.leaks[:50])
     if not dropped:
-        print(
+        say(
             "\n!!! Not everything was dropped. Look for the names and drop them:\n"
-            + "".join(f"    SHOW {kind} LIKE '{prefix}%';\n" for kind in ("DATABASES", "WAREHOUSES", "ROLES", "USERS")),
-            file=sys.stderr,
-        )
+            + "".join(f"    SHOW {kind} LIKE '{prefix}%';\n" for kind in ("DATABASES", "WAREHOUSES", "ROLES", "USERS")))
     return 0 if complete and dropped and not play.leaks else 2
 
 
