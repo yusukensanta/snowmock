@@ -92,6 +92,8 @@ fn json(value: &Value) -> String {
             format!("{mantissa}e{:+03}", exponent.parse::<i32>().unwrap())
         }
         Value::Date(days) => json_text(&date(i64::from(*days))),
+        // When an object was made is not a time that a run can repeat.
+        Value::TimestampLtz(_) => json_text("<time>"),
         Value::TimestampNtz(nanos) => {
             let day = 86_400_000_000_000;
             let (days, rest) = (nanos.div_euclid(day), nanos.rem_euclid(day) / 1_000_000);

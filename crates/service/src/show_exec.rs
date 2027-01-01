@@ -79,6 +79,12 @@ impl CatalogExec<'_> {
             Compiled::ShowObjects { ty, .. } if ty.name == "VIEW" => Some("VIEW"),
             _ => None,
         };
+        if let Compiled::ShowObjects { ty, scope, filter } = &shown
+            && ty.name == "STREAM"
+        {
+            let streams = self.listed_streams(scope.clone(), filter)?;
+            return Ok(Output::show(self.terse_streams(&streams)?));
+        }
         let full = self.run(shown)?;
         let places = SHOW_TERSE.map(|c| full.columns.iter().position(|f| f.name == c.name));
         let rows = full

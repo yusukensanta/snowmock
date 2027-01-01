@@ -14,7 +14,7 @@ use crate::model::{
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
 use crate::store::{DroppedVersion, MetadataStore};
-use crate::stream_log::{Added, StreamId, StreamRead, StreamRows};
+use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
 #[derive(Debug, Default)]
 struct SchemaEntry {
@@ -179,6 +179,7 @@ struct Offset {
     stream: u64,
     source: u64,
     position: u64,
+    moved_on: Timestamp,
 }
 
 /// The log of the rows that were added to tables with streams.
@@ -509,6 +510,18 @@ fn grantee_changed<'a>(
             None => grant::dropped(grants, key),
         }
     }
+}
+
+/// The name of the table that is the source `id`.
+fn source_table(dbs: &Databases, id: u64) -> Option<[String; 3]> {
+    let schemas = dbs.iter().flat_map(|(database, db)| {
+        let schemas = db.schemas.iter();
+        schemas.map(move |(schema, entry)| (database, schema, entry))
+    });
+    schemas
+        .flat_map(|(d, s, entry)| entry.sources.iter().map(move |(t, id)| (d, s, t, id)))
+        .find(|(.., found)| **found == id)
+        .map(|(d, s, t, _)| [d, s, t].map(Clone::clone))
 }
 
 fn live<'a>(objects: &'a mut [ObjectEntry], key: &ObjectKey) -> Option<&'a mut ObjectEntry> {
@@ -1254,7 +1267,7 @@ impl MetadataStore for MemoryStore {
         &self,
         stream: &ObjectKey,
         table: (&str, &str, &str),
-        _at: Timestamp,
+        at: Timestamp,
     ) -> SfResult<()> {
         let (db, sc, name) = table;
         let mut dbs = self.lock()?;
@@ -1273,6 +1286,7 @@ impl MetadataStore for MemoryStore {
             stream: log.streams,
             source: log.source(schema, name),
             position: log.position,
+            moved_on: at,
         });
         Ok(())
     }
@@ -1284,7 +1298,7 @@ impl MetadataStore for MemoryStore {
     fn consume_stream(
         &self,
         read: &StreamRead,
-        _at: Timestamp,
+        at: Timestamp,
         transaction: Option<u32>,
     ) -> SfResult<bool> {
         let mut dbs = self.lock()?;
@@ -1308,6 +1322,7 @@ impl MetadataStore for MemoryStore {
         let new = read.to.max(old.position);
         entry.offset = Some(Offset {
             position: new,
+            moved_on: at,
             ..old
         });
         if let Some(mark) = transaction {
@@ -1356,6 +1371,22 @@ impl MetadataStore for MemoryStore {
         Ok(left)
     }
 
+    fn stream_offset(&self, stream: &ObjectKey) -> SfResult<Option<StreamOffset>> {
+        let dbs = self.lock()?;
+        let mut objects = self.lock_objects()?;
+        let Some(offset) = live(&mut objects, stream).and_then(|e| e.offset) else {
+            return Ok(None);
+        };
+        let log = self.lock_log()?;
+        let moved_on = log
+            .moved(None, offset)
+            .map_or(offset.moved_on, |m| m.old.moved_on);
+        Ok(Some(StreamOffset {
+            table: source_table(&dbs, offset.source),
+            moved_on,
+        }))
+    }
+
     fn stream_rows(
         &self,
         stream: &ObjectKey,
@@ -1367,14 +1398,7 @@ impl MetadataStore for MemoryStore {
         let Some(offset) = live(&mut objects, stream).and_then(|e| e.offset) else {
             return Ok(StreamRows::NoOffset);
         };
-        let schemas = dbs.iter().flat_map(|(database, db)| {
-            let schemas = db.schemas.iter();
-            schemas.map(move |(schema, entry)| (database, schema, entry))
-        });
-        let table = schemas
-            .flat_map(|(d, s, entry)| entry.sources.iter().map(move |(t, id)| (d, s, t, id)))
-            .find(|(.., id)| **id == offset.source)
-            .map(|(d, s, t, _)| [d, s, t].map(Clone::clone));
+        let table = source_table(&dbs, offset.source);
         let Some(table) = table else {
             return Ok(StreamRows::Gone);
         };

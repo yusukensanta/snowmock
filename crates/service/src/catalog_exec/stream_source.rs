@@ -10,7 +10,7 @@ use crate::txn::Writes;
 
 /// What is stored beside the tables and could be named as one. Whether Snowflake
 /// takes each as `ON TABLE` isn't recorded, so none is refused.
-const AS_TABLE: [&str; 6] = [
+pub(crate) const AS_TABLE: [&str; 6] = [
     "DYNAMIC TABLE",
     "EVENT TABLE",
     "EXTERNAL TABLE",

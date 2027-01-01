@@ -2559,7 +2559,7 @@ fn show(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         }
         let shown = Compiled::ShowObjects { ty, scope, filter };
         // The types without a TERSE form of their own here are shown in full.
-        Ok(if terse && ty.name == "VIEW" {
+        Ok(if terse && matches!(ty.name, "VIEW" | "STREAM") {
             shown.terse()
         } else {
             shown

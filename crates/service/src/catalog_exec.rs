@@ -39,7 +39,7 @@ use crate::stage_exec::check_stage_change;
 use crate::temporary::is_temporary;
 use crate::{Column, SessionContext};
 
-mod stream_source;
+pub(crate) mod stream_source;
 mod unchanged;
 mod view_rules;
 
@@ -1265,6 +1265,9 @@ impl CatalogExec<'_> {
                     .store
                     .object(&key)?
                     .ok_or_else(|| does_not_exist(&ty.display_name(), &key.qualified()))?;
+                if ty.name == "STREAM" {
+                    return Ok(Output::show(self.stream_output(&[object])?));
+                }
                 if ty.name == "TASK" {
                     return Ok(Output::show(self.task_output(&[object])?));
                 }
@@ -1415,6 +1418,11 @@ impl CatalogExec<'_> {
         }
         if let Some(refers) = self.refers(&key.kind, definition.as_deref()) {
             properties.insert(typed::REFERS.into(), refers);
+        } else if key.kind == "STREAM"
+            && let Some((_, written)) = definition.as_deref().and_then(snowmock_sql::stream_target)
+            && let Ok((d, s, n)) = self.resolve_table(&written, "CREATE")
+        {
+            properties.insert(typed::SOURCE.into(), [d, s, n].join("\u{1f}"));
         }
         if key.kind == "WAREHOUSE" {
             // A new warehouse starts unless asked not to (metadata only:
@@ -1529,6 +1537,10 @@ impl CatalogExec<'_> {
                 "Unsupported feature 'SHOW DATABASE ROLES'; use 'SHOW DATABASE ROLES IN DATABASE \
                  <database_name>' instead.",
             ));
+        }
+        if ty.name == "STREAM" {
+            let streams = self.listed_streams(scope, filter)?;
+            return Ok(Output::show(self.stream_output(&streams)?));
         }
         let (database, schema) = match ty.scope {
             Scope::Account => (None, None),

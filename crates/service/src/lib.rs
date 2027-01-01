@@ -93,6 +93,9 @@ mod sequences;
 mod session_format_tests;
 mod show_exec;
 mod stage_exec;
+mod stream_show;
+#[cfg(test)]
+mod stream_show_tests;
 mod stream_turns;
 mod streams;
 #[cfg(test)]

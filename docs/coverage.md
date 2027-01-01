@@ -434,7 +434,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`DESCRIBE SPECIFICATION`](https://docs.snowflake.com/en/sql-reference/sql/desc-specification) | Not supported |
 | [`DESCRIBE STAGE`](https://docs.snowflake.com/en/sql-reference/sql/desc-stage) | Emulated |
 | [`DESCRIBE STORAGE LIFECYCLE POLICY`](https://docs.snowflake.com/en/sql-reference/sql/desc-storage-lifecycle-policy) | Stored only |
-| [`DESCRIBE STREAM`](https://docs.snowflake.com/en/sql-reference/sql/desc-stream) | Stored only |
+| [`DESCRIBE STREAM`](https://docs.snowflake.com/en/sql-reference/sql/desc-stream) | Emulated |
 | [`DESCRIBE STREAMLIT`](https://docs.snowflake.com/en/sql-reference/sql/desc-streamlit) | Stored only |
 | [`DESCRIBE TASK`](https://docs.snowflake.com/en/sql-reference/sql/desc-task) | Stored only |
 | [`DESCRIBE TASK GRAPH`](https://docs.snowflake.com/en/sql-reference/sql/desc-task-graph) | Stored only |
@@ -767,7 +767,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`SHOW STAGES`](https://docs.snowflake.com/en/sql-reference/sql/show-stages) | Emulated |
 | [`SHOW STORAGE LIFECYCLE POLICIES`](https://docs.snowflake.com/en/sql-reference/sql/show-storage-lifecycle-policies) | Stored only |
 | [`SHOW STREAMLITS`](https://docs.snowflake.com/en/sql-reference/sql/show-streamlits) | Stored only |
-| [`SHOW STREAMS`](https://docs.snowflake.com/en/sql-reference/sql/show-streams) | Stored only |
+| [`SHOW STREAMS`](https://docs.snowflake.com/en/sql-reference/sql/show-streams) | Emulated |
 | [`SHOW TABLES`](https://docs.snowflake.com/en/sql-reference/sql/show-tables) | Emulated |
 | [`SHOW TAGS`](https://docs.snowflake.com/en/sql-reference/sql/show-tags) | Emulated |
 | [`SHOW TASK GRAPHS`](https://docs.snowflake.com/en/sql-reference/sql/show-task-graphs) | Stored only |

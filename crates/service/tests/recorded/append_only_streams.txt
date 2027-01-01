@@ -264,7 +264,7 @@ Schema 'REC_DB.REC_SCHEMA' does not exist or not authorized.
 
 > describe stream ~s3
 [{"base_tables":"~T3","comment":"c","created_on":"2026-12-31 02:23:00.872","database_name":"REC_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"OWNER_ROLE","owner_role_type":"ROLE","schema_name":"REC_SCHEMA","source_type":"Table","stale":false,"stale_after":"2027-01-14 02:23:00.872","table_name":"~T3","type":"DELTA"}]
-snowmock: [{"property":"name","value":"S3"},{"property":"database_name","value":"SNOWMOCK_CLAUDE_DB"},{"property":"schema_name","value":"VERIFY_MERGE"},{"property":"owner","value":"PUBLIC"},{"property":"comment","value":"c"},{"property":"definition","value":"on table SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.t3 append_only = true comment = 'c'"}]
+snowmock: [{"base_tables":"SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.T3","comment":"c","created_on":"<time>","database_name":"SNOWMOCK_CLAUDE_DB","invalid_reason":"N/A","mode":"APPEND_ONLY","name":"S3","owner":"PUBLIC","owner_role_type":"ROLE","schema_name":"VERIFY_MERGE","source_type":"Table","stale":"false","stale_after":"<time>","table_name":"SNOWMOCK_CLAUDE_DB.VERIFY_MERGE.T3","type":"DELTA"}]
 
 > describe table ~s3
 ERR 2030 42601 SQL compilation error:

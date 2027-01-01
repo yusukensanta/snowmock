@@ -50,6 +50,11 @@ pub const AS_WRITTEN: &str = "snowmock.as_written";
 /// are separated by U+001F, names by U+001E.
 pub const REFERS: &str = "snowmock.refers";
 
+/// The full name of a stream's source where [`REFERS`] doesn't have it: a stage,
+/// `AT`, `BEFORE`. `SHOW STREAMS` alone reads it. Its parts are separated as
+/// those of [`REFERS`].
+pub const SOURCE: &str = "snowmock.source";
+
 /// The columns a view had when it was created, as JSON.
 const COLUMNS: &str = "snowmock.columns";
 

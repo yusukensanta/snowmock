@@ -18,7 +18,7 @@ use crate::model::{
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::{ColumnStats, PartitionMeta};
 use crate::store::{DroppedVersion, MetadataStore, TextChange};
-use crate::stream_log::{Added, StreamId, StreamRead, StreamRows};
+use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
 mod server;
 mod streams;
@@ -2504,6 +2504,10 @@ impl MetadataStore for SqliteStore {
         tx.commit().map_err(|e| sql_err(&e))?;
         *held = rest;
         Ok(())
+    }
+
+    fn stream_offset(&self, stream: &ObjectKey) -> SfResult<Option<StreamOffset>> {
+        streams::offset(&*self.conn()?, stream_name(stream))
     }
 
     fn stream_rows(

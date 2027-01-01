@@ -19,7 +19,7 @@ use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
-use crate::stream_log::{Added, StreamId, StreamRead, StreamRows};
+use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
 /// What [`MetadataStore::rewrite_object_texts`] does with the kind, the
 /// properties and the definition of an object.
@@ -286,6 +286,9 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         table: (&str, &str, &str),
         at: Timestamp,
     ) -> SfResult<()>;
+    /// The offset of a stream; `None` for one without an offset. While a
+    /// transaction that has consumed it is open, the offset is from before.
+    fn stream_offset(&self, stream: &ObjectKey) -> SfResult<Option<StreamOffset>>;
     /// What a stream has to give: up to the position `until` of the log, or
     /// all of it. While a transaction that has consumed it is open, a stream
     /// gives the same as before: to that one, if its mark is `transaction`, up
