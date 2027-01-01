@@ -270,7 +270,8 @@ fn keys_that_snowflake_refuses() {
              number of grouping sets allowed (128)\n"
         )
     };
-    let missing_column = "ERR 000904 SQL compilation error:\ninvalid identifier 'NOPE'";
+    let missing_column =
+        "ERR 000904 SQL compilation error: error line 0 at position 0\ninvalid identifier 'NOPE'";
     let cube = "cube(i, a, v, i, a, v, i, a)";
     let cases = [
         ("select i from t group by 3".to_owned(), not_a_key("3")),
@@ -278,21 +279,48 @@ fn keys_that_snowflake_refuses() {
         ("select i from t group by -1".to_owned(), not_a_key("-1")),
         ("select * from t group by 4".to_owned(), not_a_key("4")),
         ("select * from t group by 0".to_owned(), not_a_key("0")),
-        ("select sum(i) from t group by 1".to_owned(), not_a_key("SUM(I)")),
-        ("select i, sum(i) s from t group by 1, 2".to_owned(), not_a_key("S")),
-        ("select i, count(*) from t group by i, 2".to_owned(), not_a_key("COUNT(*)")),
-        ("select listagg(a) from t group by 1".to_owned(), not_a_key("LISTAGG(A)")),
+        (
+            "select sum(i) from t group by 1".to_owned(),
+            not_a_key("SUM(I)"),
+        ),
+        (
+            "select i, sum(i) s from t group by 1, 2".to_owned(),
+            not_a_key("S"),
+        ),
+        (
+            "select i, count(*) from t group by i, 2".to_owned(),
+            not_a_key("COUNT(*)"),
+        ),
+        (
+            "select listagg(a) from t group by 1".to_owned(),
+            not_a_key("LISTAGG(A)"),
+        ),
         (
             "select i, rank() over (order by i) from t group by i, 2".to_owned(),
-            not_a_key("rank() OVER (ORDER BY I)"),
+            not_a_key("rank() OVER (ORDER BY \"I\")"),
         ),
-        ("select (select count(*) from n group by 2) from t".to_owned(), not_a_key("2")),
+        (
+            "select (select count(*) from n group by 2) from t".to_owned(),
+            not_a_key("2"),
+        ),
         // What isn't found comes first.
-        ("select nope, sum(i) from t group by 2".to_owned(), missing_column.to_owned()),
-        ("select sum(i) from t where nope = 1 group by 1".to_owned(), missing_column.to_owned()),
-        (format!("select count(*) from t group by {cube}"), too_many(256)),
+        (
+            "select nope, sum(i) from t group by 2".to_owned(),
+            missing_column.to_owned(),
+        ),
+        (
+            "select sum(i) from t where nope = 1 group by 1".to_owned(),
+            missing_column.to_owned(),
+        ),
+        (
+            format!("select count(*) from t group by {cube}"),
+            too_many(256),
+        ),
         (format!("select i from t group by {cube}"), too_many(256)),
-        (format!("select count(*) from t where 1 = 0 group by {cube}"), too_many(256)),
+        (
+            format!("select count(*) from t where 1 = 0 group by {cube}"),
+            too_many(256),
+        ),
         (
             "select count(*) from t group by cube(i, a, v, i), cube(i, a, v, i)".to_owned(),
             too_many(256),
@@ -304,11 +332,42 @@ fn keys_that_snowflake_refuses() {
             too_many(216),
         ),
         (
-            format!("select count(*) from t group by grouping sets({}i)", "i, ".repeat(128)),
+            format!(
+                "select count(*) from t group by grouping sets({}i)",
+                "i, ".repeat(128)
+            ),
             too_many(129),
         ),
-        (format!("select i from t group by {cube}, 5"), not_a_key("5")),
-        (format!("select count(*) from t group by {cube}, nope"), missing_column.to_owned()),
+        (
+            format!("select i from t group by {cube}, 5"),
+            not_a_key("5"),
+        ),
+        (
+            format!("select count(*) from t group by {cube}, nope"),
+            missing_column.to_owned(),
+        ),
+        (
+            "select count(*) from t group by cube(i, a, v, i, a, v, i, nope)".to_owned(),
+            missing_column.to_owned(),
+        ),
+        (
+            "delete from n where i in (select count(*) from t group by 2)".to_owned(),
+            not_a_key("2"),
+        ),
+        (
+            "update n set i = q.s from (select count(*) s from t group by 2) q".to_owned(),
+            not_a_key("2"),
+        ),
+        (
+            "delete from n where exists (select sum(i) from t group by 1)".to_owned(),
+            not_a_key("SUM(I)"),
+        ),
+        (
+            "merge into n using (select sum(i) s from t group by 1) q on n.i = q.s::varchar \
+             when matched then delete"
+                .to_owned(),
+            not_a_key("S"),
+        ),
         // Up to 128 sets run.
         (
             "select count(*) from (select count(*) from t group by cube(i, a, v, i, a, v, i))"

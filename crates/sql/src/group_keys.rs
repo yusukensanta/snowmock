@@ -7,6 +7,7 @@
 //! equal stay as they are: the engine groups by them once.
 
 use std::collections::BTreeSet;
+use std::fmt::Write;
 use std::ops::ControlFlow;
 
 use crate::walk::{Visit, VisitMut, visit_expressions_mut};
@@ -156,12 +157,20 @@ fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem]) {
         })
         .fold(1_u128, u128::saturating_mul);
     if sets > MOST_SETS as u128 {
-        by.retain(|expr| {
-            !matches!(
-                expr,
-                Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)
-            )
-        });
+        // Their keys stay, each once, so that one that isn't found is reported.
+        let mut kept: Vec<Expr> = Vec::new();
+        for expr in std::mem::take(by) {
+            let (Expr::Rollup(of) | Expr::Cube(of) | Expr::GroupingSets(of)) = expr else {
+                kept.push(expr);
+                continue;
+            };
+            for key in of.into_iter().flatten() {
+                if !is_number(&key) && !kept.contains(&key) {
+                    kept.push(key);
+                }
+            }
+        }
+        *by = kept;
         errors.push(stand_in("000980", &sets.to_string()));
     }
     by.append(&mut errors);
@@ -169,9 +178,19 @@ fn refuse_keys(by: &mut Vec<Expr>, items: &[SelectItem]) {
 
 /// A column that stands for the error `code` about `shown`.
 fn stand_in(code: &str, shown: &str) -> Expr {
-    let hex: String = shown.bytes().map(|b| format!("{b:02x}")).collect();
+    let mut hex = String::new();
+    for byte in shown.bytes() {
+        // Writing to a `String` doesn't fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
     let name = format!("{GROUP_BY_ERROR}{code}_{hex}");
     Expr::Identifier(Ident::with_quote('"', name))
+}
+
+/// Whether `sql`, as snowmock writes it, has a key that is refused.
+#[must_use]
+pub fn has_group_by_error(sql: &str) -> bool {
+    sql.contains(GROUP_BY_ERROR)
 }
 
 /// The error of `GROUP BY` that `missing`, the engine's text about a column it

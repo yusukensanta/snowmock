@@ -150,7 +150,14 @@ impl Engine {
             let ctx = context(&read, &tables, &counter, &time)?;
             sources.register(&ctx, &time)?;
             let plan = Plan::new(&ctx, &sql, &time, &[]).await;
-            let plan = plan.map_err(ungrouped::in_written_query)?;
+            let plan = plan.map_err(|error| {
+                // A key that `GROUP BY` refuses is the statement's own error.
+                if snowmock_sql::has_group_by_error(&sql) {
+                    error
+                } else {
+                    ungrouped::in_written_query(error)
+                }
+            })?;
             Ok((plan, target, merge, time, counter))
         };
         self.run(
