@@ -370,9 +370,29 @@ enum Entry {
         /// left side: an unqualified name then means that one. `*`, a qualified
         /// name and a later join's key still see both (#799).
         hidden: bool,
+        /// Whether such a join found it repeating a name of its side, which is
+        /// a join: `*` then leaves it out, and it is no key of a later join
+        /// (#1678). An unqualified name still means the first one.
+        dropped: bool,
     },
     /// The columns of a source that aren't known, less the keys taken from it.
     Rest { source: usize, less: Vec<String> },
+}
+
+impl Entry {
+    /// The column that the source `source` calls `column`.
+    fn of(source: usize, column: &str) -> Self {
+        Self::Column {
+            name: column_name(column).to_string(),
+            parts: vec![Part {
+                source,
+                column: column.to_string(),
+            }],
+            key: false,
+            hidden: false,
+            dropped: false,
+        }
+    }
 }
 
 /// The columns a name can mean in a FROM.
@@ -1064,6 +1084,7 @@ impl<'a> Rewriter<'a> {
             .entries
             .iter()
             .flatten()
+            .filter(|entry| !matches!(entry, Entry::Column { dropped: true, .. }))
             .map(|entry| match entry {
                 Entry::Column { name, parts, .. } => {
                     let engine = match parts.as_slice() {
@@ -1440,18 +1461,7 @@ impl<'a> Rewriter<'a> {
         };
         let id = self.sources.len();
         let entries = match &source.columns {
-            Some(columns) => columns
-                .iter()
-                .map(|column| Entry::Column {
-                    name: column_name(column).to_string(),
-                    parts: vec![Part {
-                        source: id,
-                        column: column.clone(),
-                    }],
-                    key: false,
-                    hidden: false,
-                })
-                .collect(),
+            Some(columns) => columns.iter().map(|column| Entry::of(id, column)).collect(),
             None => vec![Entry::Rest {
                 source: id,
                 less: Vec::new(),
@@ -1689,13 +1699,25 @@ impl<'a> Rewriter<'a> {
         left: Vec<Entry>,
         right: Vec<Entry>,
     ) -> SfResult<(Expr, Vec<Entry>)> {
-        // Found before any is taken out, so that the positions hold.
+        // Found before any is taken out, so that the positions hold. A column
+        // dropped by an earlier join is no key.
+        let listed = |entries: &[Entry], key: &str| {
+            let mut found = find(entries, key);
+            found
+                .columns
+                .retain(|&i| !matches!(entries[i], Entry::Column { dropped: true, .. }));
+            found
+        };
         let places: Vec<(Found, Found)> = keys
             .iter()
-            .map(|key| (find(&left, key), find(&right, key)))
+            .map(|key| (listed(&left, key), listed(&right, key)))
             .collect();
         let mut left: Vec<Option<Entry>> = left.into_iter().map(Some).collect();
         let mut right: Vec<Option<Entry>> = right.into_iter().map(Some).collect();
+        // After the keys were looked up: a `USING (b)` of a side with two `b`
+        // is ambiguous.
+        drop_repeats(&mut left);
+        drop_repeats(&mut right);
         let mut merged = Vec::with_capacity(left.len() + right.len());
         let mut conditions = Vec::with_capacity(keys.len());
         for (key, (in_left, in_right)) in keys.iter().zip(&places) {
@@ -1721,11 +1743,33 @@ impl<'a> Rewriter<'a> {
                 },
                 key: true,
                 hidden: false,
+                dropped: false,
             });
         }
         hide(&left, &mut right);
         merged.extend(left.into_iter().chain(right).flatten());
         Ok((all_of(conditions), merged))
+    }
+}
+
+/// Drops each column of one side that has the name of an earlier column of
+/// another table there. The columns that one subquery repeats all stay
+/// (recorded 2027-01-01).
+fn drop_repeats(side: &mut [Option<Entry>]) {
+    let mut first: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in side.iter_mut().flatten() {
+        if let Entry::Column {
+            name,
+            parts,
+            hidden,
+            dropped,
+            ..
+        } = entry
+            && let Some(part) = parts.first()
+            && *first.entry(name.clone()).or_insert(part.source) != part.source
+        {
+            (*hidden, *dropped) = (true, true);
+        }
     }
 }
 
