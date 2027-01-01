@@ -6,7 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use snowmock_core::{SfError, SfResult};
 use sqlparser::tokenizer::Token;
 
-use crate::generic::{Cursor, name};
+use crate::generic::{
+    Cursor, ObjectAlter, is_parameter, name, no_such_alter, syntax, unknown_property,
+};
+use crate::tag_words::{at_end, value};
+use snowmock_catalog::object_types::ObjectType;
 
 /// The properties that are `TRUE` or `FALSE`, in the order in which Snowflake names
 /// one of several with another value (recorded 2026-12-31).
@@ -176,4 +180,133 @@ fn invalid(value: &str, key: &str) -> SfError {
         "22023",
         format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
     )
+}
+
+/// The `SET` or `UNSET` of an `ALTER STREAM`, but for tags, which `None` leaves to the
+/// reader of any type (#1456, recorded 2027-01-01): a stream has only its comment,
+/// and the parameters that are refused in another way.
+///
+/// # Errors
+/// In this order: `001003` for what is no list of `<property> = <value> [,] ...`, or
+/// of names apart by commas; `001424` for a property written twice; `001420` for
+/// another one; `001008` for a comment that is a number, `TRUE` or `FALSE`.
+pub(crate) fn alter(mut c: Cursor<'_>, ty: &ObjectType) -> Option<SfResult<ObjectAlter>> {
+    // `SET TAG t = '…'`, and no property named `TAG`.
+    if ty.name != "STREAM"
+        || c.word_at(1).as_deref() == Some("TAG")
+            && !matches!(c.peek_at(2), None | Some(Token::Eq | Token::Comma))
+    {
+        return None;
+    }
+    let set = c.eat(&["SET"]);
+    if !set && !c.eat(&["UNSET"]) {
+        return None;
+    }
+    Some(properties(c, ty, set))
+}
+
+fn properties(mut c: Cursor<'_>, ty: &ObjectType, set: bool) -> SfResult<ObjectAlter> {
+    let no_list = no_such_alter(c.text(), ty.name);
+    let mut seen = BTreeSet::new();
+    let mut twice = None;
+    let mut unknown = Vec::new();
+    let mut not_text = None;
+    let mut values = BTreeMap::new();
+    let mut names = Vec::new();
+    loop {
+        let Some(Token::Word(word)) = c.next() else {
+            return Err(no_list);
+        };
+        let written = word.to_string();
+        let key = written.to_ascii_uppercase();
+        if !seen.insert(key.clone()) {
+            twice.get_or_insert(written.clone());
+        }
+        if key != "COMMENT" && !is_parameter(&key) {
+            unknown.push(written);
+        }
+        if set {
+            if c.next() != Some(&Token::Eq) {
+                return Err(no_list);
+            }
+            let (text, refused) = comment_value(&mut c, &no_list)?;
+            if key == "COMMENT" {
+                not_text = not_text.or(refused);
+            }
+            values.insert(key, text);
+        } else {
+            names.push(key);
+        }
+        if at_end(&c) {
+            break;
+        }
+        if c.peek() == Some(&Token::Comma) {
+            c.next();
+        } else if !set {
+            return Err(no_list);
+        }
+        if at_end(&c) {
+            return Err(no_list);
+        }
+    }
+    if let Some(key) = twice {
+        return Err(SfError::new(
+            "001424",
+            "42601",
+            format!("SQL compilation error:\nduplicate property '{key}';"),
+        ));
+    }
+    // Of several, Snowflake names the first by the alphabet.
+    if let Some(key) = unknown.iter().min_by_key(|key| key.to_ascii_uppercase()) {
+        return Err(unknown_property(ty, key));
+    }
+    if let Some(value) = not_text {
+        return Err(invalid(&value, "comment"));
+    }
+    Ok(if set {
+        ObjectAlter::Set(values)
+    } else {
+        ObjectAlter::Unset(names)
+    })
+}
+
+/// The value that is next, as the text of a comment, and what `001008` names where it
+/// is none (recorded 2027-01-01). Another property than the comment is refused before
+/// its value is looked at.
+fn comment_value(c: &mut Cursor<'_>, no_list: &SfError) -> SfResult<(String, Option<String>)> {
+    let (first, second, from) = (c.peek(), c.peek_at(1), c.pos);
+    // Not read here, and not recorded.
+    if matches!(first, Some(Token::Placeholder(_))) {
+        return Err(syntax("expected a property value"));
+    }
+    value(c).map_err(|_| no_list.clone())?;
+    // A name of several parts is kept as written.
+    let written = c.written_between(from, c.pos);
+    let text = match first {
+        Some(Token::SingleQuotedString(text)) => text.clone(),
+        Some(Token::DollarQuotedString(text)) => text.value.clone(),
+        Some(Token::Word(word)) if word.quote_style.is_none() => {
+            let upper = word.value.to_ascii_uppercase();
+            match upper.as_str() {
+                _ if c.pos > from + 1 => written,
+                // A bare word is read as a name, `NULL` is no comment, and no
+                // comment is `TRUE` or `FALSE`.
+                "TRUE" | "FALSE" => return Ok((written.clone(), Some(written))),
+                "NULL" => String::new(),
+                _ => upper,
+            }
+        }
+        Some(Token::Word(word)) if c.pos == from + 1 => word.value.clone(),
+        Some(Token::Number(number, _)) => return Ok((written, Some(number.clone()))),
+        Some(Token::Minus | Token::LParen) => {
+            let shown = match (first, second) {
+                (Some(Token::Minus), Some(next)) => format!("-{next}"),
+                (_, Some(next)) => next.to_string(),
+                _ => String::new(),
+            };
+            return Ok((written, Some(shown)));
+        }
+        _ => written,
+    };
+    Ok((text, None))
 }
