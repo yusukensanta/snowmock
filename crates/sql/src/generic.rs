@@ -177,6 +177,11 @@ impl<'a> Cursor<'a> {
         at.map_or((1, 0), |l| (l.line, l.column.saturating_sub(1)))
     }
 
+    /// The statement text.
+    pub(crate) fn text(&self) -> &'a str {
+        self.text
+    }
+
     /// `001003` at the next token.
     pub(crate) fn unexpected(&self) -> SfError {
         let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
@@ -1104,7 +1109,31 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
     }
-    check_properties(ty, &c.written_text())
+    check_properties(ty, &c.written_text())?;
+    if is_policy(ty) {
+        check_behind_body(c)?;
+    }
+    Ok(())
+}
+
+/// Refuses words that mean nothing behind the body of a new policy (recorded
+/// 2027-01-01): one is taken for the key of a property, so the end of the statement
+/// is what is wrong, and of several the second.
+fn check_behind_body(c: &Cursor<'_>) -> SfResult<()> {
+    let definition = c.written_text();
+    let words = alter_text::words_behind(&definition, |text| {
+        crate::stored::policy_clauses(text)
+            .is_ok_and(|read| crate::stored::is_whole_expression(&read.body))
+    });
+    if words == 0 {
+        return Ok(());
+    }
+    let tokens = crate::dml_errors::Tokens::of(c.text);
+    let at = match words {
+        1 => tokens.end(),
+        _ => tokens.back_from_end(words - 1),
+    };
+    Err(tokens.unexpected(&[at]))
 }
 
 /// A task's block has to begin and end, as a procedure's does.
@@ -2017,6 +2046,11 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
         } else {
             String::new()
         };
+        // An `ALTER STREAM` sets or unsets, and there is no other one: no stream is
+        // renamed (recorded 2027-01-01, #1654).
+        if ty.name == "STREAM" && !matches!(c.word_at(0).as_deref(), Some("SET" | "UNSET")) {
+            return Err(no_such_alter(c.text, ty.name));
+        }
         let has_text = ty.name == "TAG" || is_policy(ty);
         let text = has_text.then(|| text_alter(c, is_policy(ty))).flatten();
         if has_text {
@@ -2086,6 +2120,13 @@ fn alter(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {
             action,
         })
     })())
+}
+
+/// `001003` with two lines, at the type of an `ALTER` and at what comes behind it.
+fn no_such_alter(text: &str, ty: &str) -> SfError {
+    let tokens = crate::dml_errors::Tokens::of(text);
+    let at = tokens.find(ty).unwrap_or(1);
+    tokens.unexpected(&[at, at + 1])
 }
 
 fn drop(c: &mut Cursor<'_>) -> Option<SfResult<Compiled>> {

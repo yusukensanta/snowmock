@@ -3022,8 +3022,19 @@ impl<'a> Reader<'a> {
             || vec![statement.text.clone()],
             |links| links.iter().map(Link::outline).collect(),
         );
+        // Snowflake counts the place of a syntax error from the start of the block.
+        // An `ALTER STREAM` is read where it stands there (#1654).
+        let placed = self.is(start, "ALTER") && self.is(start + 1, "STREAM");
+        let before = if placed {
+            let place = statement.place;
+            let lines = usize::try_from(place.line.saturating_sub(1)).unwrap_or(0);
+            let columns = usize::try_from(place.position).unwrap_or(0);
+            "\n".repeat(lines) + &" ".repeat(columns)
+        } else {
+            String::new()
+        };
         for text in texts {
-            match crate::compile(&text) {
+            match crate::compile(&(before.clone() + &text)) {
                 Err(e) if crate::refused_when_read(&e) || e.code.starts_with("SNOWMOCK") => {
                     return Err(e);
                 }

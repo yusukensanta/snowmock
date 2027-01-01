@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::sync::{Mutex, PoisonError};
 
-use snowmock_catalog::object_types::{self, ObjectType};
+use snowmock_catalog::object_types::{self, ObjectType, Scope};
 use snowmock_catalog::{CatalogObject, CreateMode, LoadedFile, MetadataStore, ObjectKey, Table};
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value, civil};
 use snowmock_exec::load::{self, Compression, CsvFormat, JsonFormat, ParquetFormat, ParquetRows};
@@ -3646,6 +3646,19 @@ pub(crate) fn transaction(
         {
             Ok(None)
         }
+        // Nor does a new name of an object in a schema, a table or a view included
+        // (recorded 2027-01-01, #1635). With `AUTOCOMMIT` off it isn't recorded.
+        Compiled::AlterTable { changes, .. }
+            if matches!(changes.as_slice(), [TableChange::RenameTo(_)])
+                && crate::autocommit(exec.session_parameters) =>
+        {
+            Ok(None)
+        }
+        Compiled::AlterObject {
+            ty,
+            action: ObjectAlter::RenameTo(_),
+            ..
+        } if ty.scope == Scope::Schema && crate::autocommit(exec.session_parameters) => Ok(None),
         Compiled::CreateDatabase { .. }
         | Compiled::CreateSchema { .. }
         | Compiled::CreateTable { .. }
@@ -4011,6 +4024,15 @@ pub(crate) mod tests {
             };
             let made = self.svc.catalog.object(&key).unwrap().unwrap().created_on;
             snowmock_catalog::StreamId { key, made }
+        }
+
+        /// Gives the stream `DB.PUBLIC.<name>` the name `to`, in the store: no
+        /// statement renames one (#1654).
+        pub(crate) fn rename_stream(&self, name: &str, to: &str) {
+            let key = self.stream(name).key;
+            let mut object = self.svc.catalog.object(&key).unwrap().unwrap();
+            object.key.name = to.into();
+            self.svc.catalog.update_object(&key, object).unwrap();
         }
 
         /// Another session, in `DB.PUBLIC`.
