@@ -1,0 +1,98 @@
+> create or replace table ~h (id int, v varchar)
+ok
+
+> insert into ~h values (1,'a'),(2,'b')
+[{"#rows inserted":2}]
+
+> update ~h set v = 'B' where id = 2
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> delete from ~h where id = 1
+[{"#rows deleted":1}]
+
+> truncate table ~h
+[{"status":"Statement executed successfully."}]
+
+> select * from ~h at (timestamp => '{t0}'::timestamp_ntz)
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '{t0} +0000'::timestamp_tz)
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '{t1} +0000'::timestamp_tz) order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '{t2} +0000'::timestamp_ltz) order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"B"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h before (timestamp => '{t3} +0000'::timestamp_tz) order by id
+[{"ID":2,"V":"B"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => to_timestamp_tz('{t1} +0000')) order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '{t1} +0000') order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '2001-01-01')
+ERR 707 02000 Time travel data is not available for table H. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '2001-01-01'::date)
+ERR 707 02000 Time travel data is not available for table H. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '2001-01-01'::timestamp_ntz)
+ERR 707 02000 Time travel data is not available for table H. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => '2999-01-01'::timestamp_ntz)
+ERR 707 02000 Time travel data is not available for table H. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => current_timestamp())
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => dateadd(second, -1, current_timestamp()))
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => dateadd(day, -2, current_timestamp()))
+ERR 707 02000 Time travel data is not available for table H. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => null)
+ERR 707 02000 Time travel data is not available for table H. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (timestamp => 0)
+ERR 707 02000 Time travel data is not available for table H. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h before (statement => '{q4}')
+[{"ID":2,"V":"B"}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (statement => '{q4}')
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (statement => '{q5}')
+[]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h before (statement => '{q0}')
+ERR 713 22023 Statement {q0} cannot be used to specify time for time travel query.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~h at (statement => last_query_id())
+[]
+snowmock: ERR SNOWMOCK-0001
