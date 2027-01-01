@@ -2666,13 +2666,13 @@ fn left_as_it_was(object: &mut CatalogObject) -> bool {
         && object.properties.remove(typed::AS_WRITTEN).is_some()
 }
 
-/// `SET SECURE` or `UNSET SECURE`.
 /// What Snowflake says to `ALTER NETWORK RULE ... RENAME TO`.
 fn no_new_name() -> SfError {
     let detail = "Unsupported feature 'renaming NETWORK_RULE'.";
     SfError::new("000002", "0A000", detail)
 }
 
+/// `SET SECURE` or `UNSET SECURE`.
 fn set_secure(object: &mut CatalogObject, secure: bool) {
     let words = object.properties.remove("MODIFIERS").unwrap_or_default();
     let mut words: Vec<&str> = words
