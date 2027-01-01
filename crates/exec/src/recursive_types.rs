@@ -20,14 +20,17 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion::common::internal_err;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema};
+use datafusion::datasource::cte_worktable::CteWorkTable;
+use datafusion::datasource::provider_as_source;
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     ColumnarValue, Expr, LogicalPlan, Projection, RecursiveQuery, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableScan, Volatility,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableScan, TableScanBuilder,
+    Volatility,
 };
 use snowmock_core::types::MAX_BINARY_LENGTH;
 
@@ -37,6 +40,14 @@ use crate::widths::{self, Rule, Width};
 
 /// `query` with its columns' lengths and nullability as Snowflake has them.
 pub(crate) fn typed(tag: &Arc<ScalarUDF>, query: RecursiveQuery) -> Result<RecursiveQuery> {
+    let query = RecursiveQuery {
+        recursive_term: as_anchor(
+            &query.recursive_term,
+            &query.name,
+            query.static_term.schema(),
+        )?,
+        ..query
+    };
     let columns = settle(&query)?;
     let widths: Vec<Option<Width>> = columns.iter().map(|c| c.width).collect();
     let schema = query.schema.clone();
@@ -63,6 +74,55 @@ pub(crate) fn typed(tag: &Arc<ScalarUDF>, query: RecursiveQuery) -> Result<Recur
         schema.metadata().clone(),
     )?);
     Ok(typed)
+}
+
+/// `step` with each read of the CTE `name` declaring the anchor's types, which
+/// are those of the rows it reads. The engine made its work table when it
+/// planned the SQL, and the anchor may have been typed again since (a set
+/// operation of integers is a decimal, say): an array of another type than
+/// declared panics (#1669).
+fn as_anchor(step: &Arc<LogicalPlan>, name: &str, anchor: &DFSchema) -> Result<Arc<LogicalPlan>> {
+    let reads = |scan: &TableScan| scan.table_name.table().eq_ignore_ascii_case(name);
+    let retyped = step.as_ref().clone().transform_up(|node| match node {
+        LogicalPlan::TableScan(scan) if reads(&scan) => {
+            let declared = scan.source.schema();
+            let differs = declared
+                .fields()
+                .iter()
+                .zip(anchor.fields())
+                .any(|(d, a)| d.data_type() != a.data_type());
+            if !differs {
+                return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+            }
+            let fields: Vec<FieldRef> = declared
+                .fields()
+                .iter()
+                .zip(anchor.fields())
+                .map(|(d, a)| Arc::new(d.as_ref().clone().with_data_type(a.data_type().clone())))
+                .collect();
+            let schema = Schema::new_with_metadata(fields, declared.metadata().clone());
+            let source = provider_as_source(Arc::new(CteWorkTable::new(name, Arc::new(schema))));
+            let scan = TableScanBuilder::new(scan.table_name, source)
+                .with_projection(scan.projection)
+                .with_filters(scan.filters)
+                .with_fetch(scan.fetch)
+                .build()?;
+            Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+        }
+        other => Ok(Transformed::no(other)),
+    })?;
+    if !retyped.transformed {
+        return Ok(Arc::clone(step));
+    }
+    // Only what reads the CTE: a set operation beside it keeps its widths.
+    let typed = retyped.data.transform_up(|node| {
+        if node.exists(|n| Ok(matches!(n, LogicalPlan::TableScan(scan) if reads(scan))))? {
+            node.recompute_schema().map(Transformed::yes)
+        } else {
+            Ok(Transformed::no(node))
+        }
+    })?;
+    Ok(Arc::new(typed.data))
 }
 
 /// `step` with a projection over each read of the CTE `name`, so that what it

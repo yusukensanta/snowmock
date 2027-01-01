@@ -110,6 +110,7 @@ mod recursive_copied;
 mod recursive_lists;
 mod recursive_or;
 mod recursive_plus;
+mod recursive_wildcard;
 mod refused_clauses;
 mod regexp_positions;
 mod rename_refused;
