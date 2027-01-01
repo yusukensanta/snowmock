@@ -1,9 +1,10 @@
-//! What `CREATE TASK` takes between the name and `AS` (#1456, recorded 2027-01-01):
+//! What `CREATE TASK` takes between the name and `AS`, and `CREATE ALERT` between the
+//! name and `IF` (#1456, recorded 2027-01-01):
 //!
 //! ```text
-//! [[WITH] TAG (...)] [WITH CONTACT (...)]
+//! [[WITH] TAG (...)] [WITH CONTACT (...)]            (a contact: a task only)
 //! [KEY = value [,]...]
-//! [AFTER ... ] [EXECUTE AS USER ...] [WHEN ...]    (`task.rs`)
+//! [AFTER ... ] [EXECUTE AS USER ...] [WHEN ...]      (a task's, `task.rs`)
 //! ```
 
 use std::collections::BTreeSet;
@@ -15,27 +16,63 @@ use sqlparser::tokenizer::Token;
 use crate::generic::{Cursor, is_parameter, unknown_property};
 use crate::tag_words::{at_end, is_property, value};
 
-/// What a task has of its own.
-const PROPERTIES: [&str; 18] = [
-    "ALLOW_OVERLAPPING_EXECUTION",
-    "COMMENT",
-    "CONFIG",
-    "ERROR_INTEGRATION",
-    "FINALIZE",
-    "LOG_LEVEL",
-    "OVERLAP_POLICY",
-    "SCHEDULE",
-    "SERVERLESS_TASK_MAX_STATEMENT_SIZE",
-    "SERVERLESS_TASK_MIN_STATEMENT_SIZE",
-    "SUCCESS_INTEGRATION",
-    "SUSPEND_TASK_AFTER_NUM_FAILURES",
-    "TARGET_COMPLETION_INTERVAL",
-    "TASK_AUTO_RETRY_ATTEMPTS",
-    "USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE",
-    "USER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS",
-    "USER_TASK_TIMEOUT_MS",
-    "WAREHOUSE",
-];
+/// What `CREATE` of one of the two types takes.
+struct Kind {
+    /// The properties of its own.
+    own: &'static [&'static str],
+    /// The words at which the properties end.
+    ends: &'static [&'static str],
+    /// Words that Snowflake names itself, where any other is taken for the key of a
+    /// property and what stands behind it is wrong.
+    reserved: &'static [&'static str],
+}
+
+const TASK: Kind = Kind {
+    own: &[
+        "ALLOW_OVERLAPPING_EXECUTION",
+        "COMMENT",
+        "CONFIG",
+        "ERROR_INTEGRATION",
+        "FINALIZE",
+        "LOG_LEVEL",
+        "OVERLAP_POLICY",
+        "SCHEDULE",
+        "SERVERLESS_TASK_MAX_STATEMENT_SIZE",
+        "SERVERLESS_TASK_MIN_STATEMENT_SIZE",
+        "SUCCESS_INTEGRATION",
+        "SUSPEND_TASK_AFTER_NUM_FAILURES",
+        "TARGET_COMPLETION_INTERVAL",
+        "TASK_AUTO_RETRY_ATTEMPTS",
+        "USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE",
+        "USER_TASK_MINIMUM_TRIGGER_INTERVAL_IN_SECONDS",
+        "USER_TASK_TIMEOUT_MS",
+        "WAREHOUSE",
+    ],
+    ends: &["AS", "AFTER", "EXECUTE", "WHEN"],
+    reserved: &[
+        "AS",
+        "COMMENT",
+        "COPY",
+        "STARTED",
+        "SUSPENDED",
+        "TAG",
+        "WITH",
+    ],
+};
+
+const ALERT: Kind = Kind {
+    own: &[
+        "COMMENT",
+        "CONFIG",
+        "RUNBOOK",
+        "SCHEDULE",
+        "SUSPEND_ALERT_AFTER_NUM_FAILURES",
+        "WAREHOUSE",
+    ],
+    // `FROM TEMPLATE` isn't read.
+    ends: &["IF", "FROM"],
+    reserved: &["COMMENT", "TAG", "WITH"],
+};
 
 /// The names of session parameters that the account has and that `parameters.rs` may
 /// not (`SHOW PARAMETERS IN SESSION`, 2027-01-01): a task takes any of them. A name
@@ -97,12 +134,8 @@ const SESSION_PARAMETERS: &[&str] = &[
     "WORKSPACE_USER_SETTINGS",
 ];
 
-/// Words that Snowflake names itself, where any other is taken for the key of a
-/// property and what stands behind it is wrong.
-const RESERVED: [&str; 6] = ["COMMENT", "COPY", "STARTED", "SUSPENDED", "TAG", "WITH"];
-
-fn takes(key: &str) -> bool {
-    PROPERTIES.contains(&key)
+fn takes(kind: &Kind, key: &str) -> bool {
+    kind.own.contains(&key)
         || is_parameter(key)
         || SESSION_PARAMETERS
             .iter()
@@ -110,34 +143,50 @@ fn takes(key: &str) -> bool {
 }
 
 /// Fails for what Snowflake's grammar has no place for, then for a property written
-/// twice, then for one that a task doesn't have. `AFTER` and what follows it are
-/// `task.rs`'s to read, and `COPY GRANTS`, which Snowflake refuses, is left as it ran.
+/// twice, then for one that the type doesn't have. `COPY GRANTS`, which Snowflake
+/// refuses, is left as it ran.
 ///
 /// # Errors
 /// `001003`; `001424`; `001420`.
 pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
+    let kind = if ty.name == "ALERT" { &ALERT } else { &TASK };
     let mut seen = BTreeSet::new();
     let (mut twice, mut unknown) = (None, Vec::new());
-    while !at_end(&c) && !matches!(c.word_at(0).as_deref(), Some("AS" | "AFTER" | "WHEN")) {
+    // Behind a comma stands a property, and no word ends the list there.
+    let mut after_comma = false;
+    while !at_end(&c) {
+        let word = c.word_at(0);
+        let is = |words: &[&str]| word.as_deref().is_some_and(|w| words.contains(&w));
+        if !after_comma && is(kind.ends) {
+            break;
+        }
         if c.eat(&["COPY", "GRANTS"]) {
             continue;
         }
-        if c.word_at(0).as_deref() == Some("EXECUTE") {
-            break;
+        if seen.is_empty() {
+            let contact = ty.name == "TASK" && c.eat(&["WITH", "CONTACT"]);
+            if contact || c.eat(&["WITH", "TAG"]) || c.eat(&["TAG"]) {
+                c.group_text()?;
+                continue;
+            }
+            // A `WITH` here is read, and what stands behind it is wrong.
+            if c.eat(&["WITH"]) {
+                if c.word_at(0).as_deref() == Some("CONTACT") {
+                    return Err(c.unexpected_pair());
+                }
+                if c.word_at(0).as_deref() != Some("COMMENT") {
+                    c.next();
+                }
+                return Err(c.unexpected_or_end());
+            }
         }
-        // Tags behind a property are refused where they are read.
-        if c.eat(&["TAG"])
-            || c.eat(&["WITH", "TAG"])
-            || seen.is_empty() && c.eat(&["WITH", "CONTACT"])
-        {
-            c.group_text()?;
-        } else if is_property(&c) {
+        if is_property(&c) {
             let written = c.peek().map(ToString::to_string).unwrap_or_default();
             let key = written.to_ascii_uppercase();
             if !seen.insert(key.clone()) {
                 twice.get_or_insert_with(|| written.clone());
             }
-            if !takes(&key) {
+            if !takes(kind, &key) {
                 unknown.push(written);
             }
             c.pos += 2;
@@ -145,19 +194,20 @@ pub(crate) fn check(mut c: Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
                 return Err(c.unexpected_or_end());
             }
             value(&mut c)?;
-            // A comma stands between two properties.
-            if c.peek() == Some(&Token::Comma) {
+            after_comma = c.peek() == Some(&Token::Comma);
+            if after_comma {
                 c.next();
-                if !is_property(&c) {
+                if at_end(&c) {
                     return Err(c.unexpected_or_end());
                 }
             }
         } else {
-            if matches!(c.peek(), Some(Token::Word(_)))
-                && c.word_at(0)
-                    .is_none_or(|word| !RESERVED.contains(&word.as_str()))
-            {
+            if matches!(c.peek(), Some(Token::Word(_))) && !is(kind.reserved) {
                 c.next();
+            }
+            // The condition of an alert takes a second line.
+            if c.word_at(0).as_deref() == Some("IF") && c.peek_at(1) == Some(&Token::LParen) {
+                return Err(c.unexpected_pair());
             }
             return Err(c.unexpected_or_end());
         }
