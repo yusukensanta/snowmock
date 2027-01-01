@@ -223,7 +223,7 @@ pub(super) fn sf(e: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
-fn is_text(t: &DataType) -> bool {
+pub(super) fn is_text(t: &DataType) -> bool {
     matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
 }
 

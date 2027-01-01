@@ -487,3 +487,74 @@ fn a_column_of_constants_has_its_longest_length() {
         assert_eq!(error.message, message, "{sql}");
     }
 }
+
+/// Recorded 2026-12-31 and 2027-01-01 (#1585): `LIKE ALL` and the difference of
+/// two dates are refused whatever their values, and run where they are folded away.
+#[test]
+fn like_all_and_a_difference_of_dates_are_no_cells() {
+    let (svc, token) = session();
+    for sql in [
+        "create database d",
+        "create table n (a int, b boolean)",
+        "create table old (a int default (current_date - '2000-01-01'::date))",
+    ] {
+        svc.execute(&token, sql).ok().unwrap();
+    }
+    for cell in [
+        "'abc' like all ('a%')",
+        "null like all ('a%')",
+        "'a' like all ('a', null)",
+        "current_date - current_date",
+        "current_date - '2026-03-15'::date",
+        "'2026-03-15'::date - null::date",
+        "null::date - null::date",
+        "to_date('2026-03-16') - to_date('2026-03-15')",
+        "date '2026-03-16' - '2026-03-15'::date",
+        "try_to_date('2026-03-16') - current_date()",
+        "abs(current_date - current_date)",
+        "(current_date + 1) - current_date",
+        "(select current_date - current_date)",
+        "(select count(*) from (select 'a' as name) where name like all ('a%'))",
+    ] {
+        let sql = format!("select * from values ({cell})");
+        assert_eq!(run(&svc, &token, &sql), "002014", "{sql}");
+    }
+    for sql in [
+        "insert into n (a) values (current_date - '2026-03-15'::date)",
+        "insert into n (b) values ('a' like all ('a%')), (true)",
+        "insert into old values (default)",
+    ] {
+        assert_eq!(run(&svc, &token, sql), "002014", "{sql}");
+    }
+    for sql in [
+        "select * from values (current_date - 1)",
+        "select * from values (current_date - (1 + 1))",
+        "select * from values (iff(false, current_date - current_date, 1))",
+        "select * from values (coalesce(1, current_date - current_date))",
+        "select * from values (iff(false, 'a' like all ('b%'), true))",
+        "select * from values (false and ('a' like all ('b%')))",
+        "select * from values (true or ('a' like all ('b%')))",
+        "select * from values ('a' like any ('a%', 'b'))",
+        "select * from values ('a' like 'a%')",
+        "select 'a' like all ('a%'), current_date - current_date",
+        "select * from values (1) where 'a' like all ('a%')",
+        "select column1 - column2 from values (current_date, current_date)",
+        "select * from values ((select max(d)::date - min(d)::date from (select current_date d)))",
+    ] {
+        assert!(!run(&svc, &token, sql).starts_with("00"), "{sql}");
+    }
+    let sql = "select * from values ('a' like all ('a') escape '!')";
+    let error = svc.execute(&token, sql).err().unwrap().error;
+    let shown = "['a' LIKE_ALL '!' LIKE_ALL 'a']";
+    assert!(error.message.contains(shown), "{}", error.message);
+    for (code, cell) in [
+        ("001003", "'a' not like all ('a')"),
+        ("001003", "'a' like all ('a'), 'b' not like all ('b')"),
+        ("001003", "'a' like all ()"),
+        ("000904", "'a' like all ('a%', nope)"),
+        ("001044", "date '2026-03-16' - to_timestamp('2026-03-15')"),
+    ] {
+        let sql = format!("select * from values ({cell})");
+        assert_eq!(run(&svc, &token, &sql), code, "{sql}");
+    }
+}
