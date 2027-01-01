@@ -131,6 +131,7 @@ mod percentile_state;
 mod plan_widths;
 mod probe;
 mod random;
+mod ranking;
 mod recursive_retry;
 mod recursive_types;
 mod regexp;
@@ -1509,6 +1510,8 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
         SessionContext::register_udwf(ctx, function);
     }
     SessionContext::register_udwf(ctx, ntile::function());
+    // Over the one just registered too.
+    ranking::wrap_all(ctx);
     for function in collecting::functions() {
         SessionContext::register_udaf(ctx, function);
     }
