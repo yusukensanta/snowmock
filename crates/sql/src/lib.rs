@@ -122,6 +122,7 @@ mod task;
 mod task_words;
 mod time_travel;
 mod transaction;
+mod truth_tests;
 mod types;
 mod unkept;
 mod unnamed;
@@ -1280,6 +1281,7 @@ fn compile_read(sql: &str, schema_options: bool) -> SfResult<Compiled> {
     // Before the clauses that nothing reads are refused.
     connect_by::rewrite(&mut stmt, written)?;
     ignored::check(&stmt)?;
+    truth_tests::check(&stmt, written)?;
     types::check_casts(&stmt)?;
     star::check(&stmt)?;
     qualify::check(&stmt, typed)?;

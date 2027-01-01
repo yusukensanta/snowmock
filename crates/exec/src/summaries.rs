@@ -440,7 +440,8 @@ impl Group {
             'rows: for row in 0..first.len() {
                 let mut key = String::new();
                 for array in arrays {
-                    if array.is_null(row) {
+                    // A `NULL` without a type has no bits that say so.
+                    if array.data_type() == &DataType::Null || array.is_null(row) {
                         continue 'rows;
                     }
                     let mut value = one_zero(ScalarValue::try_from_array(array, row)?);
@@ -469,6 +470,10 @@ impl Group {
                 let found = percentile_state::values(texts.value(row))?;
                 values.extend(found.into_iter().map(|v| ScalarValue::Float64(Some(v))));
             }
+            return Ok(values);
+        }
+        // A `NULL` without a type has no bits that say so.
+        if first.data_type() == &DataType::Null {
             return Ok(values);
         }
         for row in 0..first.len() {
