@@ -186,3 +186,72 @@ fn a_table_of_the_name_of_the_cte_is_left_alone() {
                select id from emp order by id";
     assert_eq!(answer(&svc, &token, sql).1, ["1", "2"]);
 }
+
+/// A step that computes a column of a wildcard anchor widens it to 38 digits
+/// (#1672), and leaves what it copies.
+#[test]
+fn a_step_computes_a_column_of_a_wildcard_anchor() {
+    let (svc, token) = service();
+    for sql in [
+        "create database d",
+        "use schema d.public",
+        "create table t as select 1::number(5,0) a, 2::number(12,2) b, 'x'::varchar(10) v, \
+         null::number(3,0) n",
+    ] {
+        answer(&svc, &token, sql);
+    }
+    let sql = "with recursive s as (select 1 id), h as (select * from s union all \
+               select id*10 from h where id<100000) select id from h order by id";
+    let (columns, rows) = answer(&svc, &token, sql);
+    assert_eq!(columns, ["ID NUMBER(38,0)"]);
+    assert_eq!(rows, ["1", "10", "100", "1000", "10000", "100000"]);
+
+    for (anchor, b) in [("*", "NUMBER(38,2)"), ("t.*", "NUMBER(38,2)")] {
+        let sql = format!(
+            "with recursive h as (select {anchor} from t union all \
+             select a+1000000, b*10, v, n from h where a < 100) select * from h order by a"
+        );
+        let (columns, rows) = answer(&svc, &token, &sql);
+        let b = format!("B {b}");
+        assert_eq!(
+            columns,
+            [
+                "A NUMBER(38,0)",
+                b.as_str(),
+                "V VARCHAR(10)",
+                "N NUMBER(3,0)"
+            ]
+        );
+        assert_eq!(rows.len(), 2);
+    }
+
+    // A list after the CTE's name, and a column that the step copies.
+    let sql = "with recursive h (x, y) as (select * from (select 1 id, 2 p) union all \
+               select x+1, y from h where x<3) select * from h order by x";
+    let (columns, rows) = answer(&svc, &token, sql);
+    assert_eq!(columns, ["X NUMBER(38,0)", "Y NUMBER(1,0)"]);
+    assert_eq!(rows, ["1,2", "2,2", "3,2"]);
+
+    for step in ["(id)+1", "id*1+1", "1*id+1"] {
+        let sql = format!(
+            "with recursive h as (select * from (select 1 id) union all \
+             select {step} from h where id<3) select * from h order by id"
+        );
+        assert_eq!(answer(&svc, &token, &sql).1, ["1", "2", "3"], "{sql}");
+    }
+
+    // A step of more decimal places gives the column its scale.
+    let sql = "with recursive h as (select * from (select 1 id) union all \
+               select id+0.5 from h where id<3) select * from h order by id";
+    assert_eq!(answer(&svc, &token, sql).0, ["ID NUMBER(38,1)"]);
+
+    // Snowflake types these by rules that are not followed here.
+    for step in ["id*1", "abs(id)"] {
+        let sql = format!(
+            "with recursive h as (select * from (select 1 id) union all \
+             select {step} from h where false) select * from h"
+        );
+        let error = svc.execute(&token, &sql).unwrap_err().error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{sql}");
+    }
+}

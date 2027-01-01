@@ -177,7 +177,7 @@ pub use query::{
     SqlQuery, VariableRef, column_name, engine_expr, is_long_number, is_untyped_null,
     number_in_text, string_constant,
 };
-pub use recursion_types::retype_recursion;
+pub use recursion_types::{cte_columns, retype_recursion, widen_wildcard_anchor, wildcard_anchor};
 pub use redact::{
     is_foreign, redact, redact_encryption, redact_for_log, redact_stored, redact_stored_alert,
     redact_stored_program,
