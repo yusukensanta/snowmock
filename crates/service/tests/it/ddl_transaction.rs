@@ -85,9 +85,9 @@ fn only_ddl_that_does_something_commits() {
 /// there is none to give it to (recorded 2027-01-01, #1635).
 #[test]
 fn a_rename_does_not_commit() {
-    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
-        1_798_200_000_000_000,
-    ))));
+    let start = Timestamp::from_micros(1_798_200_000_000_000);
+    let clock = Arc::new(VirtualClock::starting_at(start));
+    let svc = Service::new(clock.clone());
     let token = svc
         .login(
             &Credentials {
@@ -98,7 +98,11 @@ fn a_rename_does_not_commit() {
         )
         .unwrap()
         .session_token;
-    let run = |sql: &str| svc.execute(&token, sql);
+    // A table is known by the time it was made.
+    let run = |sql: &str| {
+        clock.advance_micros(1);
+        svc.execute(&token, sql)
+    };
     for sql in [
         "create database d",
         "create schema d.s",
@@ -151,6 +155,19 @@ fn a_rename_does_not_commit() {
     run("insert into w2 values (2)").unwrap();
     run("rollback").unwrap();
     assert_eq!(rows("w2"), 0);
+    // Also to the name of a temporary table, which then hides it (recorded).
+    for sql in [
+        "create temporary table x (id int)",
+        "create table w3 (id int)",
+        "begin",
+        "insert into w3 values (1)",
+        "alter table w3 rename to x",
+        "rollback",
+        "drop table x",
+    ] {
+        run(sql).unwrap();
+    }
+    assert_eq!(rows("x"), 0, "the permanent one");
     // Anything else that alters a table commits as before.
     for sql in [
         "alter table w2 set comment = 'c'",
