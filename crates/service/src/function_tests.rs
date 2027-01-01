@@ -2514,3 +2514,98 @@ fn a_bare_null_adds_and_averages_as_a_number_of_18_digits() {
         }
     }
 }
+
+/// `TYPEOF` and the `IS_…` functions read a `VARIANT`: Snowflake converts a
+/// number or a boolean to one for them, but no string, date, time, timestamp or
+/// binary value (recorded 2027-01-01, #1716).
+#[test]
+fn typeof_takes_no_string_date_time_or_binary_value() {
+    let session = session();
+    let refused = [
+        "'a'",
+        "''",
+        "'2024-02-29'::date",
+        "'10:00'::time",
+        "'2024-02-29'::timestamp_ntz",
+        "'2024-02-29'::timestamp_ltz",
+        "'2024-02-29'::timestamp_tz",
+        "x'ab'",
+        "null || 'a'",
+    ];
+    let functions = [
+        "typeof",
+        "is_array",
+        "is_binary",
+        "is_boolean",
+        "is_char",
+        "is_date",
+        "is_date_value",
+        "is_decimal",
+        "is_double",
+        "is_integer",
+        "is_null_value",
+        "is_object",
+        "is_real",
+        "is_time",
+        "is_timestamp_ltz",
+        "is_timestamp_ntz",
+        "is_timestamp_tz",
+        "is_varchar",
+    ];
+    for function in functions {
+        for arg in refused {
+            let got = column(&session, &format!("select {function}({arg})"));
+            let upper = function.to_ascii_uppercase();
+            assert!(
+                got.as_ref().is_err_and(|e| e.code == "001044"
+                    && e.sqlstate == "42P13"
+                    && e.message.contains(&format!("'{upper}'"))),
+                "{function}({arg}): {got:?}"
+            );
+        }
+    }
+    let cases = [
+        ("typeof(1)", "'INTEGER'"),
+        ("typeof(1.5)", "'DECIMAL'"),
+        ("typeof(1.5::float)", "'DOUBLE'"),
+        ("typeof(true)", "'BOOLEAN'"),
+        ("typeof(null)", "NULL"),
+        ("typeof('a'::variant)", "'VARCHAR'"),
+        ("typeof(to_variant('2024-02-29'::date))", "'DATE'"),
+        ("typeof(parse_json('{\"a\":\"x\"}'):a)", "'VARCHAR'"),
+        ("typeof(object_construct('a','x'):a)", "'VARCHAR'"),
+        ("typeof(object_construct('a','x')['a'])", "'VARCHAR'"),
+        ("typeof(get(array_construct('x'),0))", "'VARCHAR'"),
+        (
+            "typeof(coalesce(parse_json('1'),parse_json('2')))",
+            "'INTEGER'",
+        ),
+        ("typeof(iff(true,to_variant('a'),null))", "'VARCHAR'"),
+        ("typeof(uuid_string()::uuid)", "'UUID'"),
+        ("is_varchar(to_variant('a'))", "true"),
+        ("is_integer(3)", "true"),
+    ];
+    values(&session, "", &cases);
+    let over_rows = [
+        ("typeof(max(value))", "'VARCHAR'"),
+        ("typeof(any_value(value))", "'VARCHAR'"),
+    ];
+    values(
+        &session,
+        " from table(flatten(array_construct('x')))",
+        &over_rows,
+    );
+    values(
+        &session,
+        " from table(flatten(array_construct('x')))",
+        &[("typeof(value)", "'VARCHAR'")],
+    );
+    values(
+        &session,
+        "",
+        &[(
+            "transform(array_construct('x'), a -> typeof(a))::varchar",
+            "'[\"VARCHAR\"]'",
+        )],
+    );
+}
