@@ -215,13 +215,75 @@ fn marked_cast(value: Expr, ty: DataType, metadata: Metadata) -> Expr {
     Expr::Cast(Cast::new_from_field(Box::new(value), Arc::new(field)))
 }
 
-/// `plan` with plain casts in place of those of [`common_cast`].
+/// The name of the field of a cast whose precision was planned from that of its value,
+/// as `ABS` and `ROUND` add them. It is for [`int_casts`] too.
+const DERIVED: &str = "snowmock_derived";
+
+/// [`DERIVED`] for the cast of a call's result, whose precision was planned from that of
+/// the call's first argument: the result alone can have fewer digits, as the engine's
+/// `FLOOR` of a value with places.
+const OF_CALL: &str = "snowmock_of_call";
+
+/// `value` as `ty`, a type that follows from its own.
+pub(crate) fn derived_cast(value: Expr, ty: DataType, schema: &DFSchema) -> Result<Expr> {
+    named_cast(DERIVED, value, ty, schema)
+}
+
+/// `call` as `ty`, a type that follows from that of its first argument.
+pub(crate) fn call_cast(call: Expr, ty: DataType, schema: &DFSchema) -> Result<Expr> {
+    named_cast(OF_CALL, call, ty, schema)
+}
+
+/// A cast that [`int_casts`] reads. As a plain cast it is NULL where the value can be.
+fn named_cast(name: &str, value: Expr, ty: DataType, schema: &DFSchema) -> Result<Expr> {
+    let (_, source) = value.to_field(schema)?;
+    let field = Field::new(name, ty, source.is_nullable());
+    let field = field.with_metadata(source.metadata().clone());
+    Ok(Expr::Cast(Cast::new_from_field(
+        Box::new(value),
+        Arc::new(field),
+    )))
+}
+
+/// Gives the [`derived_cast`] or [`call_cast`] `expr` 38 digits where what its precision
+/// follows from has them now.
+fn widen_derived(expr: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    let Expr::Cast(cast) = expr else {
+        return Ok(false);
+    };
+    let field = &cast.field;
+    let DataType::Decimal128(precision, scale) = *field.data_type() else {
+        return Ok(false);
+    };
+    let source = match (field.name().as_str(), cast.expr.as_ref()) {
+        (OF_CALL, Expr::ScalarFunction(call)) => call.args.first(),
+        (DERIVED | OF_CALL, value) => Some(value),
+        _ => None,
+    };
+    let Some(source) = source.filter(|_| precision < arith::MAX_PRECISION) else {
+        return Ok(false);
+    };
+    if !matches!(
+        source.type_of(schema)?,
+        DataType::Decimal128(arith::MAX_PRECISION, _)
+    ) {
+        return Ok(false);
+    }
+    let ty = DataType::Decimal128(arith::MAX_PRECISION, scale);
+    cast.field = Arc::new(field.as_ref().clone().with_data_type(ty));
+    Ok(true)
+}
+
+/// `plan` with plain casts in place of those of [`common_cast`], [`derived_cast`] and
+/// [`call_cast`].
 fn unmarked(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
         map_named(node, |expr| {
             expr.transform_up(|expr| {
                 Ok(match expr {
-                    Expr::Cast(c) if c.field.name() == COMMON => {
+                    Expr::Cast(c)
+                        if matches!(c.field.name().as_str(), COMMON | DERIVED | OF_CALL) =>
+                    {
                         Transformed::yes(Expr::Cast(Cast::new(c.expr, c.field.data_type().clone())))
                     }
                     other => Transformed::no(other),
@@ -312,6 +374,7 @@ pub(crate) fn int_casts(plan: LogicalPlan) -> Result<LogicalPlan> {
                 // The arithmetic over a widened result, also in the nodes above.
                 if widened {
                     expr.transformed |= widen_common(&mut expr.data, &schema)?;
+                    expr.transformed |= widen_derived(&mut expr.data, &schema)?;
                     if let Expr::ScalarFunction(call) = &mut expr.data {
                         expr.transformed |= arith::widen(call, &schema);
                     }
