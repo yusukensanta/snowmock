@@ -26,3 +26,17 @@ there are fewer, write the new number there. To see them:
 ```sh
 SNOWMOCK_RECORDED=print cargo test -p snowmock-service --test it recorded_bulk -- --nocapture
 ```
+
+Each difference begins with its kind:
+
+| Kind | Snowflake | snowmock |
+|---|---|---|
+| `value` | a value | another value |
+| `type` | a value | the same value of another type |
+| `answered` | an error | a value |
+| `refused` | a value | an error |
+| `unsupported` | a value | a `SNOWMOCK-` code |
+| `code` | an error | an error with another code or SQLSTATE |
+
+`HASH` and `HASH_AGG` are among the `value` ones: how Snowflake computes them isn't
+published. The order in an array of distinct values isn't fixed and isn't compared.

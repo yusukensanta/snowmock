@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -46,6 +47,40 @@ impl Answer {
         };
         let values = serde_json::from_str(&format!("{values}]")).unwrap();
         Self::Values(values, ty.into())
+    }
+
+    /// `self`, which is Snowflake's, against snowmock's.
+    fn kind(&self, got: &Self) -> &'static str {
+        match (self, got) {
+            (_, Self::Error(code, _)) if code.starts_with("SNOWMOCK") => match self {
+                Self::Error(..) => "code",
+                _ => "unsupported",
+            },
+            (Self::Error(..), Self::Error(..)) => "code",
+            (Self::Error(..), _) => "answered",
+            (_, Self::Error(..)) => "refused",
+            (Self::Values(a, t), Self::Values(b, _))
+                if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b, t)) =>
+            {
+                "type"
+            }
+            _ => "value",
+        }
+    }
+
+    /// The elements of an array whose order isn't fixed, in order.
+    fn sorted(self) -> Self {
+        let Self::Values(values, ty) = self else {
+            return self;
+        };
+        let sort = |text: String| match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+            Ok(mut items) => {
+                items.sort_by_key(ToString::to_string);
+                serde_json::to_string(&items).unwrap()
+            }
+            Err(_) => text,
+        };
+        Self::Values(values.into_iter().map(sort).collect(), ty)
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -119,15 +154,27 @@ fn answer(svc: &Service, token: &str, file: &str, call: &str) -> Answer {
     values().unwrap_or_else(|e| e)
 }
 
-/// The lines that snowmock answers differently, with its answer.
-fn differences(file: &str, lines: &[&str]) -> Vec<String> {
+/// The lines that snowmock answers differently, with its answer and the kind of
+/// the difference.
+fn differences(file: &str, lines: &[&str]) -> Vec<(&'static str, String)> {
     let (svc, token) = session();
     let mut out = Vec::new();
     for line in lines {
-        let (call, recorded) = line.split_once(" => ").unwrap();
-        let got = answer(&svc, &token, file, call);
-        if !got.same(&Answer::recorded(recorded)) {
-            out.push(format!("{line}\n  snowmock: {got:?}"));
+        // `AT (OFFSET => 0)` has the arrow too.
+        let at = [" => [", " => ERR ", " => ok"]
+            .iter()
+            .filter_map(|a| line.find(a))
+            .min();
+        let (call, recorded) = line.split_at(at.unwrap());
+        let recorded = &recorded[" => ".len()..];
+        let mut got = answer(&svc, &token, file, call);
+        let mut recorded = Answer::recorded(recorded);
+        if call.contains("DISTINCT ") || call.starts_with("ARRAY_UNIQUE_AGG") {
+            (got, recorded) = (got.sorted(), recorded.sorted());
+        }
+        if !got.same(&recorded) {
+            let kind = recorded.kind(&got);
+            out.push((kind, format!("{kind}: {line}\n  snowmock: {got:?}")));
         }
     }
     out
@@ -141,7 +188,7 @@ fn replay(file: &str, text: &str) {
     } else {
         lines.len().div_ceil(THREADS)
     };
-    let wrong: Vec<String> = std::thread::scope(|scope| {
+    let wrong: Vec<(&str, String)> = std::thread::scope(|scope| {
         let parts: Vec<_> = lines
             .chunks(each)
             .map(|part| scope.spawn(move || differences(file, part)))
@@ -149,7 +196,12 @@ fn replay(file: &str, text: &str) {
         parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
     });
     if std::env::var("SNOWMOCK_RECORDED").is_ok_and(|v| v == "print") {
-        println!("{}\n{file} {}", wrong.join("\n"), wrong.len());
+        let mut kinds = BTreeMap::new();
+        for (kind, line) in &wrong {
+            println!("{line}");
+            *kinds.entry(kind).or_insert(0) += 1;
+        }
+        println!("{file} {} {kinds:?}", wrong.len());
         return;
     }
     let known = KNOWN
