@@ -15,6 +15,9 @@ use sqlparser::tokenizer::Token;
 use crate::generic::{Cursor, is_parameter, name};
 use crate::tag_words::{at_end, is_property, value};
 
+/// What a materialized view has of its own.
+const PROPERTIES: [&str; 3] = ["COMMENT", "COPY", "DATA_METRIC_SCHEDULE"];
+
 /// Fails for what Snowflake's grammar has no place for, then for a property written
 /// twice, then for one that a materialized view doesn't have. `DATA METRIC FUNCTION`
 /// and what follows it isn't looked at.
@@ -31,6 +34,7 @@ pub(crate) fn check(mut c: Cursor<'_>) -> SfResult<()> {
             c.next();
         } else if c.eat(&["COPY", "GRANTS"]) {
         } else if c.eat(&["CLUSTER", "BY"]) {
+            let _ = c.eat(&["LINEAR"]);
             c.group_text()?;
         } else {
             let _ = c.eat(&["WITH"]);
@@ -54,7 +58,7 @@ pub(crate) fn check(mut c: Cursor<'_>) -> SfResult<()> {
                 if !seen.insert(key.clone()) {
                     twice.get_or_insert_with(|| written.clone());
                 }
-                if !(key == "COMMENT" || key == "COPY" || is_parameter(&key)) {
+                if !(PROPERTIES.contains(&key.as_str()) || is_parameter(&key)) {
                     unknown.push(written);
                 }
                 c.pos += 2;
