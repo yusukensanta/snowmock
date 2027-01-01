@@ -9,8 +9,8 @@
 //!
 //! Recorded on 2027-01-01, each file in one session, by a stored procedure that
 //! runs the statements one by one. So an error has no third line of a block.
-//! Pauses between the statements are left out: the clock here moves a tenth of
-//! a second after each, about as fast as they ran.
+//! Pauses between the statements are left out: the clock here moves a
+//! little after each, about as fast as they ran.
 
 #![allow(clippy::unwrap_used)]
 
@@ -26,15 +26,22 @@ use crate::recorded::{answer, same, steps};
 /// The schema the scripts ran in. Its length counts in the positions of errors.
 const SCHEMA: &str = "SNOWMOCK_CLAUDE_DB.VERIFY_TT.";
 
-/// 2027-01-01 00:00:00 UTC. A script has fewer than 600 statements, a minute of this clock.
+/// 2027-01-01 00:00:00 UTC.
 const START: i64 = 1_798_761_600_000_000;
 
-/// How far the clock moves after a statement.
-const STEP: i64 = 100_000;
+/// How far the clock moves after a statement. `offsets_and_swaps` needs four of
+/// them in less than a second, and five in more.
+const STEP: i64 = 220_000;
 
 /// The time half a step after the statement `nth` ran.
 fn time_after(nth: usize) -> String {
-    format!("2027-01-01 00:00:{:02}.{}50000", nth / 10, nth % 10)
+    let micros = STEP * i64::try_from(nth).unwrap() + STEP / 2;
+    assert!(micros < 60_000_000, "more statements than fit in a minute");
+    format!(
+        "2027-01-01 00:00:{:02}.{:06}",
+        micros / 1_000_000,
+        micros % 1_000_000
+    )
 }
 
 /// `sql` with the query ids and times of the statements before it.
@@ -73,6 +80,9 @@ fn replay(name: &str) {
     for sql in [
         "create database SNOWMOCK_CLAUDE_DB",
         "create schema SNOWMOCK_CLAUDE_DB.VERIFY_TT",
+        // The scripts ran without that schema as the current one, and `ST` of
+        // `streams` must not be found.
+        "create database ELSEWHERE",
     ] {
         svc.execute(&token, sql).unwrap();
     }

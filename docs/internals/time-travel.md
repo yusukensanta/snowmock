@@ -21,7 +21,7 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 - `AT` includes the changes of the moment or statement that it names, `BEFORE (STATEMENT => …)` leaves that statement's out. A statement that didn't write to the table, such as a `SELECT` or an `INSERT` into another table, gives the version that was current when it ran, with `AT` and with `BEFORE`.
 - A statement that failed can be named, also one with a syntax error. So can one of another session (seen while recording; each file is one session).
 - An `UPDATE` that changes no row makes a version all the same. It shows only in what stands below about a `ROLLBACK`.
-- **A transaction is one version.** After the `COMMIT`, each of its statements that changed something stands for the whole of it: `AT` gives what it left, `BEFORE` what was there before its first change. So does its `COMMIT`, and its `BEGIN` with `AT`. A `SELECT` before its first change gives what was there before it.
+- **A transaction is one version.** After the `COMMIT`, each of its statements that changed something stands for the whole of it: `AT` gives what it left, `BEFORE` what was there before its first change. So do its `BEGIN` and its `COMMIT`. A `SELECT` before its first change gives what was there before it.
 - While it is open, its own session reads its changes with `OFFSET => 0` or a time, and not with `AT (STATEMENT => …)`.
 - `BEFORE` the first change, or the `BEGIN`, of a transaction that is open or was rolled back gives the version *before* the last committed one (for the `BEGIN` only recorded after a `ROLLBACK`). So after an `UPDATE` without rows it gives the right rows. That looks like an error of Snowflake's. `BEFORE` the second change of an open one gives the last committed version.
 - `BEFORE` takes an `OFFSET` and a `TIMESTAMP` like `AT`.
@@ -87,7 +87,6 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 - [ ] What happens when a period has really passed: reading, `UNDROP`, and raising `DATA_RETENTION_TIME_IN_DAYS` afterwards. Tables for it were made on 2027-01-01.
 - [ ] `CREATE DATABASE … CLONE … AT`, and what a schema clone of the past does with objects other than tables.
 - [ ] `BEFORE (TIMESTAMP => …)` at the very moment of a commit.
-- [ ] `BEFORE` the `BEGIN` of a transaction that was committed.
 - [ ] Whether another session's open transaction shows in `AT (OFFSET => 0)`.
 
 ## Differences
