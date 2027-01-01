@@ -1,0 +1,77 @@
+> create or replace table ~i (id int)
+ok
+
+> insert into ~i values (1)
+[{"#rows inserted":1}]
+
+> insert into ~i values (2)
+[{"#rows inserted":1}]
+
+> create or replace table ~i1 (id int) data_retention_time_in_days = 1
+ok
+
+> insert into ~i1 values (1)
+[{"#rows inserted":1}]
+
+> insert into ~i1 values (2)
+[{"#rows inserted":1}]
+
+> select * from ~i at (statement => '{q1}')
+[{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> alter schema snowmock_claude_db.verify_tt set data_retention_time_in_days = 0
+[{"status":"Statement executed successfully."}]
+
+> select * from ~i at (statement => '{q1}')
+ERR 707 02000 Time travel data is not available for table I. The requested time is either beyond the allowed time travel period or before the object creation time.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~i1 at (statement => '{q4}')
+[{"ID":1}]
+snowmock: ERR SNOWMOCK-0001
+
+> show tables like 'I%' in schema snowmock_claude_db.verify_tt
+ok
+
+> select "name", "retention_time" from table(result_scan('{q10}')) order by 1
+[{"name":"I","retention_time":"0"},{"name":"I1","retention_time":"1"}]
+
+> drop table ~i
+[{"status":"I successfully dropped."}]
+
+> undrop table ~i
+ERR 90025 02000 Table I did not exist or was purged.
+
+> drop table ~i1
+[{"status":"I1 successfully dropped."}]
+
+> undrop table ~i1
+[{"status":"Table I1 successfully restored."}]
+
+> alter schema snowmock_claude_db.verify_tt set data_retention_time_in_days = 5
+[{"status":"Statement executed successfully."}]
+
+> show tables like 'I%' in schema snowmock_claude_db.verify_tt
+ok
+
+> select "name", "retention_time" from table(result_scan('{q17}')) order by 1
+[{"name":"I1","retention_time":"1"}]
+
+> show parameters like 'DATA_RETENTION%' in table ~i1
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> show parameters like 'DATA_RETENTION%' in schema snowmock_claude_db.verify_tt
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> alter schema snowmock_claude_db.verify_tt unset data_retention_time_in_days
+[{"status":"Statement executed successfully."}]
+
+> undrop table ~i
+ERR 90025 02000 Table I did not exist or was purged.
+
+> select * from ~i1 at (statement => '{q4}')
+[{"ID":1}]
+snowmock: ERR SNOWMOCK-0001

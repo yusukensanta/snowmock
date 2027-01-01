@@ -1,0 +1,111 @@
+> create or replace table ~g (id int, v varchar(5) default 'p', w int comment 'old') data_retention_time_in_days = 1
+ok
+
+> insert into ~g values (1,'a',1)
+[{"#rows inserted":1}]
+
+> alter table ~g add primary key (id)
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g alter column v set data type varchar(50)
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g alter column w comment 'new'
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g alter column w set not null
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g cluster by (w)
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g alter column v drop default
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g rename column v to vv
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g add column x int default 5
+[{"status":"Statement executed successfully."}]
+
+> alter table ~g set data_retention_time_in_days = 2
+[{"status":"Statement executed successfully."}]
+
+> insert into ~g values (2,'b',2,2)
+[{"#rows inserted":1}]
+
+> create or replace table ~g1 clone ~g at (statement => '{q1}')
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> describe table ~g1
+ID NUMBER(38,0) null
+V VARCHAR(50) null
+W NUMBER(38,0) not null comment new
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table '~G1' does not exist or not authorized.
+
+> show primary keys in table ~g1
+ok
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table '~G1' does not exist or not authorized.
+
+> select "column_name" from table(result_scan('{q14}'))
+[]
+snowmock: ERR 711 02000 Query {q14} has no result because it failed
+
+> show tables like 'G1' in schema snowmock_claude_db.verify_tt
+ok
+
+> select "name", "cluster_by", "retention_time" from table(result_scan('{q16}'))
+[{"cluster_by":"LINEAR(w)","name":"G1","retention_time":"2"}]
+snowmock: []
+
+> select * from ~g1
+[{"ID":1,"V":"a","W":1}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~G1' does not exist or not authorized.
+
+> create or replace table ~g2 clone ~g
+ok
+
+> describe table ~g2
+ID NUMBER(38,0) null primary key
+VV VARCHAR(50) null
+W NUMBER(38,0) not null comment new
+X NUMBER(38,0) null default 5
+
+> create or replace table ~g3 (id int autoincrement, v int)
+ok
+
+> insert into ~g3 (v) values (1),(2)
+[{"#rows inserted":2}]
+
+> insert into ~g3 (v) values (3)
+[{"#rows inserted":1}]
+
+> create or replace table ~g4 clone ~g3 at (statement => '{q22}')
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> insert into ~g4 (v) values (9)
+[{"#rows inserted":1}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Table '~G4' does not exist or not authorized.
+
+> select count(*), max(id) > 3 as went_on from ~g4
+[{"COUNT(*)":3,"WENT_ON":true}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~G4' does not exist or not authorized.
+
+> truncate table ~g3
+[{"status":"Statement executed successfully."}]
+
+> create or replace table ~g5 clone ~g3 before (statement => '{q27}')
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> select count(*) from ~g5
+[{"COUNT(*)":3}]
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~G5' does not exist or not authorized.

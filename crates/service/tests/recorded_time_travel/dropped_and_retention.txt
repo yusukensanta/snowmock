@@ -1,0 +1,55 @@
+> create or replace table ~j1 (id int)
+ok
+
+> create or replace table ~j2 (id int)
+ok
+
+> create or replace table ~j3 (id int) data_retention_time_in_days = 1
+ok
+
+> drop table ~j1
+[{"status":"J1 successfully dropped."}]
+
+> drop table ~j3
+[{"status":"J3 successfully dropped."}]
+
+> alter schema snowmock_claude_db.verify_tt set data_retention_time_in_days = 0
+[{"status":"Statement executed successfully."}]
+
+> show tables history like 'J%' in schema snowmock_claude_db.verify_tt
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> select "name", "retention_time", "dropped_on" is null as live from table(result_scan('{q6}')) order by 1
+[{"LIVE":false,"name":"J1","retention_time":"0"},{"LIVE":true,"name":"J2","retention_time":"0"},{"LIVE":false,"name":"J3","retention_time":"1"}]
+snowmock: ERR 711 02000 Query {q6} has no result because it failed
+
+> undrop table ~j3
+[{"status":"Table J3 successfully restored."}]
+
+> undrop table ~j1
+[{"status":"Table J1 successfully restored."}]
+
+> drop table ~j2
+[{"status":"J2 successfully dropped."}]
+
+> alter schema snowmock_claude_db.verify_tt set data_retention_time_in_days = 1
+[{"status":"Statement executed successfully."}]
+
+> show tables history like 'J%' in schema snowmock_claude_db.verify_tt
+ok
+snowmock: ERR SNOWMOCK-0001
+
+> select "name", "retention_time", "dropped_on" is null as live from table(result_scan('{q12}')) order by 1
+[{"LIVE":true,"name":"J1","retention_time":"1"},{"LIVE":false,"name":"J2","retention_time":"1"},{"LIVE":true,"name":"J3","retention_time":"1"}]
+snowmock: ERR 711 02000 Query {q12} has no result because it failed
+
+> undrop table ~j2
+ERR 90025 02000 Table J2 did not exist or was purged.
+
+> undrop table ~j1
+ERR 2002 42710 SQL compilation error:
+Object 'J1' already exists.
+
+> alter schema snowmock_claude_db.verify_tt unset data_retention_time_in_days
+[{"status":"Statement executed successfully."}]
