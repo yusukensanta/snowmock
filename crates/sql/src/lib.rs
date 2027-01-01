@@ -44,6 +44,7 @@ mod ddl;
 mod ddl_text;
 mod default_value;
 mod describe_type;
+mod diagnosis;
 mod directed_join;
 mod distinct_order;
 mod dml;
@@ -1273,6 +1274,9 @@ fn compile_read(sql: &str, schema_options: bool) -> SfResult<Compiled> {
         Err(e) => {
             // Also where a comma follows the clause, which the parser doesn't read.
             dml_errors::Tokens::check_null_treatment(written)?;
+            if let Some(e) = diagnosis::table(sql) {
+                return Err(e);
+            }
             return merge::unparsed(sql, e);
         }
     };

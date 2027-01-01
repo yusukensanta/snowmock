@@ -921,8 +921,9 @@ fn sequence_error(code: &str, detail: &str) -> SfError {
 /// `COMMENT`. Whether the numbers fit is checked where they are stored.
 fn sequence_options(c: &mut Cursor<'_>, altering: bool) -> SfResult<BTreeMap<String, String>> {
     let mut props = BTreeMap::new();
-    if !altering {
-        let _ = c.eat(&["WITH"]);
+    // Something follows a `WITH` (recorded 2027-01-01).
+    if !altering && c.eat(&["WITH"]) && c.done() {
+        return Err(syntax("unexpected '<EOF>'"));
     }
     while let Some(word) = c.word_at(0) {
         let (key, value) = match word.as_str() {
@@ -1095,6 +1096,67 @@ pub(crate) fn unknown_property(ty: &ObjectType, key: &str) -> SfError {
     )
 }
 
+/// The parameters of a table that a tag or a stream refuses, and a tag's comment
+/// that is a number (recorded 2027-01-01). A stream has a retention of its own.
+fn check_parameters(ty: &ObjectType, clauses: &str) -> SfResult<()> {
+    let Ok(tokens) = Tokenizer::new(clauses).tokenize() else {
+        return Ok(());
+    };
+    let tokens: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    let tag = ty.name == "TAG";
+    let mut depth = 0_usize;
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let (Token::Word(word), Some(Token::Eq), Some(value)) =
+            (token, tokens.get(at + 1), tokens.get(at + 2))
+        else {
+            continue;
+        };
+        if depth > 0 {
+            continue;
+        }
+        let key = word.value.to_ascii_uppercase();
+        let invalid = || {
+            Err(SfError::new(
+                "001008",
+                "22023",
+                format!("SQL compilation error:\ninvalid value [{value}] for parameter '{key}'"),
+            ))
+        };
+        let whole = match value {
+            Token::Number(n, _) => n.bytes().all(|b| b.is_ascii_digit()),
+            Token::Minus => true,
+            _ => false,
+        };
+        match key.as_str() {
+            "COMMENT" if tag && matches!(value, Token::Number(..)) => return invalid(),
+            "DATA_RETENTION_TIME_IN_DAYS" if !whole => return invalid(),
+            "DATA_RETENTION_TIME_IN_DAYS" | "MAX_DATA_EXTENSION_TIME_IN_DAYS" if !tag => {}
+            "DATA_RETENTION_TIME_IN_DAYS"
+            | "DEFAULT_DDL_COLLATION"
+            | "MAX_DATA_EXTENSION_TIME_IN_DAYS" => {
+                return Err(SfError::new(
+                    "001009",
+                    "22023",
+                    format!(
+                        "SQL compilation error:\ncannot set parameter '{key}' at '{}'",
+                        ty.name
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a property that `ty` doesn't have among `clauses`, the text behind the name
 /// of a new object. Of several, Snowflake names the first by the alphabet.
 fn check_properties(ty: &ObjectType, clauses: &str) -> SfResult<()> {
@@ -1116,6 +1178,14 @@ fn check_properties(ty: &ObjectType, clauses: &str) -> SfResult<()> {
         .filter(|p| is_unknown(p.key))
         .map(|p| p.shown)
         .min_by_key(|key| key.to_ascii_uppercase());
+    // A sequence's words are a syntax error (recorded 2027-01-01).
+    if let Some(key) = first
+        && ["START", "INCREMENT"]
+            .iter()
+            .any(|w| key.eq_ignore_ascii_case(w))
+    {
+        return Err(syntax(&format!("unexpected '{key}'")));
+    }
     first.map_or(Ok(()), |key| Err(unknown_property(ty, key)))
 }
 
@@ -1154,6 +1224,10 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
         refuse_with(c.clone())?;
     }
     check_properties(ty, &c.written_text())?;
+    // Behind an unknown property, which is the first error.
+    if matches!(ty.name, "TAG" | "STREAM") {
+        check_parameters(ty, &c.written_text())?;
+    }
     if is_policy(ty) {
         crate::policy_words::check(c.clone(), ty)?;
         check_behind_body(c)?;
@@ -1360,7 +1434,10 @@ fn properties_and_tag(
 ) -> SfResult<(BTreeMap<String, String>, Option<String>)> {
     let mut tag = None;
     if ty.name == "SEQUENCE" {
-        return Ok((sequence_options(c, false)?, tag));
+        let options = c.clone();
+        let read = sequence_options(c, false)
+            .map_err(|e| crate::diagnosis::sequence(options).unwrap_or(e))?;
+        return Ok((read, tag));
     }
     let mut read = properties_of(c, ty.name)?;
     if ty.signature || matches!(ty.name, "VIEW" | "MATERIALIZED VIEW") {
