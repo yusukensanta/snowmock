@@ -154,9 +154,9 @@ pub(crate) fn own(value: Expr, to: DataType) -> Expr {
     Expr::TryCast(TryCast::new_from_field(Box::new(value), Arc::new(field)))
 }
 
-/// The value and the target of the `TRY_CAST` that `e` is, however the rewrite
-/// and the planner made it.
-fn tried(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
+/// The value and the target of the `CAST` or `TRY_CAST` that `e` is, however the
+/// rewrite and the planner made it, and whether it is a `TRY_CAST`.
+fn converted(e: &Expr) -> Result<Option<(&Expr, SfType, bool)>> {
     let target = |ty: &DataType| sf_type_of(ty).map_err(|e| DataFusionError::External(Box::new(e)));
     let number = |arg: Option<&Expr>| match arg {
         Some(Expr::Literal(n, _)) => n.to_string().parse::<u32>().ok(),
@@ -165,7 +165,8 @@ fn tried(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
     let is = |arg: Option<&Expr>| arg == Some(&datafusion::logical_expr::lit(true));
     let f = match e {
         Expr::TryCast(c) if c.field.metadata().contains_key(OWN) => return Ok(None),
-        Expr::TryCast(c) => return Ok(Some((&c.expr, target(c.field.data_type())?))),
+        Expr::TryCast(c) => return Ok(Some((&c.expr, target(c.field.data_type())?, true))),
+        Expr::Cast(c) => return Ok(Some((&c.expr, target(c.field.data_type())?, false))),
         Expr::ScalarFunction(f) => f,
         _ => return Ok(None),
     };
@@ -173,52 +174,29 @@ fn tried(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
         return Ok(None);
     };
     let scale = n.and_then(|n| u8::try_from(n).ok()).unwrap_or(9);
+    let tries = is(f.args.get(2));
     // The value under the cast inside a function that gives it its scale.
-    let under = || match value {
-        Expr::TryCast(c) => Some(c.expr.as_ref()),
-        Expr::ScalarFunction(f) if f.func.name() == "snowmock_try_to_ltz" => f.args.first(),
-        _ => None,
+    let typed = |to: SfType| {
+        let under = match value {
+            Expr::TryCast(c) => Some((c.expr.as_ref(), true)),
+            Expr::Cast(c) => Some((c.expr.as_ref(), false)),
+            Expr::ScalarFunction(f) if f.func.name() == "snowmock_try_to_ltz" => {
+                f.args.first().map(|v| (v, true))
+            }
+            Expr::ScalarFunction(f) if f.func.name() == "snowmock_to_ltz" => {
+                f.args.first().map(|v| (v, false))
+            }
+            _ => None,
+        };
+        under.map(|(v, tries)| (v, to, tries))
     };
     Ok(match name {
-        "snowmock_time_scale" => under().map(|v| (v, SfType::Time { scale })),
-        timestamp_scale::NAME if is(f.args.get(2)) => {
-            under().map(|v| (v, SfType::TimestampLtz { scale }))
-        }
-        timestamp_scale::NAME => under().map(|v| (v, SfType::TimestampNtz { scale })),
-        timestamp_tz::NAME if is(f.args.get(2)) => Some((value, SfType::TimestampTz { scale })),
-        "snowmock_cast_varchar" if is(f.args.get(2)) => {
-            n.map(|length| (value, SfType::Varchar { length }))
-        }
-        "snowmock_cast_binary" if is(f.args.get(2)) => {
-            n.map(|length| (value, SfType::Binary { length }))
-        }
-        _ => None,
-    })
-}
-
-/// The value and the target of the `CAST` that `e` is, however the rewrite and
-/// the planner made it.
-fn written_cast(e: &Expr) -> Result<Option<(&Expr, SfType)>> {
-    let target = |ty: &DataType| sf_type_of(ty).map_err(|e| DataFusionError::External(Box::new(e)));
-    let number = |arg: Option<&Expr>| match arg {
-        Some(Expr::Literal(n, _)) => n.to_string().parse::<u32>().ok(),
-        _ => None,
-    };
-    let f = match e {
-        Expr::Cast(c) => return Ok(Some((&c.expr, target(c.field.data_type())?))),
-        Expr::ScalarFunction(f) => f,
-        _ => return Ok(None),
-    };
-    let (name, Some(value), Some(n)) = (f.func.name(), f.args.first(), number(f.args.get(1)))
-    else {
-        return Ok(None);
-    };
-    let is_cast = f.args.get(2) == Some(&datafusion::logical_expr::lit(false));
-    Ok(match (name, value) {
-        ("snowmock_time_scale", Expr::Cast(c)) => u8::try_from(n)
-            .ok()
-            .map(|scale| (c.expr.as_ref(), SfType::Time { scale })),
-        ("snowmock_cast_binary", value) if is_cast => Some((value, SfType::Binary { length: n })),
+        "snowmock_time_scale" => typed(SfType::Time { scale }),
+        timestamp_scale::NAME if tries => typed(SfType::TimestampLtz { scale }),
+        timestamp_scale::NAME => typed(SfType::TimestampNtz { scale }),
+        timestamp_tz::NAME => Some((value, SfType::TimestampTz { scale }, tries)),
+        "snowmock_cast_varchar" => n.map(|length| (value, SfType::Varchar { length }, tries)),
+        "snowmock_cast_binary" => n.map(|length| (value, SfType::Binary { length }, tries)),
         _ => None,
     })
 }
@@ -235,22 +213,18 @@ fn refuse_cast(value: &Expr, to: &SfType, schema: &DFSchema) -> Result<()> {
     // (`NOT n` is one), so only these pairs are looked at: a date, a time or bytes from
     // or to another type.
     let odd = |s: Source| matches!(s, Source::Date | Source::Time | Source::Binary);
-    let odd_target = matches!(
-        to,
-        SfType::Date | SfType::Time { .. } | SfType::Binary { .. }
-    );
-    if matches!(source, Source::Stamp | Source::Semi(_))
-        || !(odd(source) || odd_target)
-        || source.casts_to(to)
-    {
-        return Ok(());
-    }
-    // A `FLOAT` to a timestamp is refused by [`crate::format_funcs`].
     let stamp = matches!(
         to,
         SfType::TimestampNtz { .. } | SfType::TimestampLtz { .. } | SfType::TimestampTz { .. }
     );
-    if source == Source::Float && stamp {
+    let odd_target = matches!(
+        to,
+        SfType::Date | SfType::Time { .. } | SfType::Binary { .. }
+    ) || (stamp && source == Source::Boolean);
+    if matches!(source, Source::Stamp | Source::Semi(_))
+        || !(odd(source) || odd_target)
+        || source.casts_to(to)
+    {
         return Ok(());
     }
     let written = stamp_guard::source(value, schema)?;
@@ -396,11 +370,10 @@ pub(crate) fn check(plan: LogicalPlan) -> Result<LogicalPlan> {
         let schema = input_schema(node)?;
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                if let Some((value, to)) = tried(e)? {
-                    refuse(value, &to, &schema)?;
-                }
-                if let Some((value, to)) = written_cast(e)? {
-                    refuse_cast(value, &to, &schema)?;
+                match converted(e)? {
+                    Some((value, to, true)) => refuse(value, &to, &schema)?,
+                    Some((value, to, false)) => refuse_cast(value, &to, &schema)?,
+                    None => {}
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
