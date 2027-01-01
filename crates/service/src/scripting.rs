@@ -2216,6 +2216,7 @@ impl<'a> Run<'a> {
             Some(sql) if !sql.is_empty() => sql,
             _ => return Err(in_statement(place)(crate::immediate::empty())),
         };
+        snowmock_sql::script::empty_statement_first(&sql).map_err(in_statement(place))?;
         // Snowflake names the `?` of the text and not the variable (recorded).
         self.no_elements_bound(using)
             .map_err(|_| in_statement(place)(not_set("?")))?;

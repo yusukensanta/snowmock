@@ -913,3 +913,86 @@ fn a_table_is_not_named_by_a_variable_without_a_name() {
         assert!(error.message.contains(message), "{}", error.message);
     }
 }
+
+/// An empty statement before another one in a text that `EXECUTE IMMEDIATE`
+/// runs (#1618). The messages are recorded (2027-01-01).
+#[test]
+fn an_empty_statement_stands_before_no_other_in_a_text() {
+    let (svc, token) = session();
+    let refused = |text: &str, line: u64, position: u64, found: &str| {
+        let e = fails(&svc, &token, &format!("execute immediate $${text}$$"));
+        assert_eq!((e.code.as_str(), e.sqlstate.as_str()), ("001003", "42000"));
+        assert_eq!(
+            e.message,
+            format!(
+                "SQL compilation error:\nsyntax error line {line} at position {position} \
+                 unexpected '{found}'."
+            ),
+            "{text:?}"
+        );
+    };
+    refused(";select 1", 1, 1, "select");
+    refused("  ;  select 1", 1, 5, "select");
+    refused("\n; select 1", 2, 2, "select");
+    refused(";\nselect 1", 2, 0, "select");
+    refused("/* c */ ; select 1", 1, 2, "select");
+    refused("-- c\n;select 1", 1, 1, "select");
+    refused(";;;select 1", 1, 3, "select");
+    refused("; rollback; select 1", 1, 2, "rollback");
+    refused("; 1", 1, 2, "1");
+    refused("; (select 1)", 1, 2, "(");
+    refused("; begin return 1; end", 1, 2, "begin");
+    refused("; select (", 1, 2, "select");
+    refused("; execute immediate 'select 1'", 1, 2, "execute");
+    refused("; select 1 ->> select 2", 1, 2, "select");
+    refused("select 1 ->> ; select 2", 1, 13, ";");
+    refused("select 1 ->> ;", 1, 13, ";");
+    // What looks like a comment in the path of a stage is none.
+    refused("list @~/* ->> ; rollback", 1, 14, ";");
+    refused("; list @~/*", 1, 2, "list");
+    // Also in a text that a text runs, and in one from a variable.
+    let e = fails(
+        &svc,
+        &token,
+        "execute immediate 'execute immediate ''; select 1'''",
+    );
+    assert_eq!(e.code, "001003");
+    run(&svc, &token, "set t = '; select 1'");
+    assert_eq!(fails(&svc, &token, "execute immediate $t").code, "001003");
+
+    // What holds only empty statements, and empty ones behind a statement.
+    for text in [";", "; ;", " ; ", "; -- c"] {
+        let e = fails(&svc, &token, &format!("execute immediate $${text}$$"));
+        assert_eq!(e.code, "000900", "{text:?}");
+    }
+    for text in ["select 1;;", "select 1; ;", "select 1 ->> select 2;;"] {
+        run(&svc, &token, &format!("execute immediate $${text}$$"));
+    }
+    // Only a text of `EXECUTE IMMEDIATE`: a client's statement is read as before.
+    run(&svc, &token, "; select 1");
+}
+
+/// It got past what a block may not do with its caller's transaction (#1618).
+#[test]
+fn an_empty_statement_ends_no_outer_transaction() {
+    let (svc, token) = session();
+    run(&svc, &token, "create table t (i int)");
+    run(&svc, &token, "begin");
+    run(&svc, &token, "insert into t values (1)");
+    for text in [
+        "; rollback",
+        "; commit",
+        "select 1 ->> ; rollback",
+        "list @~/* ->> ; rollback",
+    ] {
+        let e = fails(
+            &svc,
+            &token,
+            &format!("begin execute immediate '{text}'; end"),
+        );
+        assert!(e.message.contains("syntax error"), "{text}: {}", e.message);
+        assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(1)]]);
+    }
+    run(&svc, &token, "rollback");
+    assert_eq!(run(&svc, &token, "select count(*) from t"), [[number(0)]]);
+}
