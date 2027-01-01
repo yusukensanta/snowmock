@@ -703,9 +703,11 @@ fn paths_read_into_a_value() {
         ),
         [None, None, None, None, None, Some("10".into())]
     );
+    // A number is taken for a VARIANT, in which a path leads nowhere (recorded
+    // 2027-01-01, `recorded_bulk/operators.txt`).
+    assert_eq!(row(&svc, &t, "select id[0] from p where id = 1"), [None]);
     for (sql, want) in [
         ("select get('x', 0)", "001044"),
-        ("select id[0] from p", "001044"),
         ("select get(a, -1) from p", "001852"),
         ("select get_path(v, '') from p", "100073"),
         ("select get_path(v, 'a..b') from p", "001842"),

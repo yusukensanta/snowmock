@@ -70,6 +70,7 @@ mod failed_copy_numbers;
 mod from_values;
 mod function_lambdas;
 mod generated;
+mod get_keys;
 mod getnextval;
 mod greatest_null;
 mod group_keys;
