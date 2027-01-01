@@ -136,6 +136,7 @@ mod set_literals;
 mod set_no_rows;
 mod shift_boolean_defaults;
 mod show_functions;
+mod show_tables_history;
 mod sql_functions;
 mod stage_status;
 mod stddev_numbers;

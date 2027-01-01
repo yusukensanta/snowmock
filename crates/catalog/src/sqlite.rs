@@ -17,7 +17,7 @@ use crate::model::{
 };
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::{ColumnStats, PartitionMeta};
-use crate::store::{DroppedVersion, MetadataStore, TextChange};
+use crate::store::{DroppedVersion, MetadataStore, TableVersion, TextChange};
 use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
 mod server;
@@ -2138,6 +2138,58 @@ impl MetadataStore for SqliteStore {
             .and_then(Iterator::collect)
             .map_err(|e| sql_err(&e))?;
         raws.into_iter().map(table_from_raw).collect()
+    }
+
+    fn table_versions(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<TableVersion>> {
+        let conn = self.conn()?;
+        // One read: another server can drop or restore a table in between.
+        let tx = conn.unchecked_transaction().map_err(|e| sql_err(&e))?;
+        let select = |from: &str, id: &str, dropped_on: &str| {
+            format!(
+                "SELECT {TABLE_COLUMNS}, {id} AS version, {dropped_on} AS dropped_at FROM {from} \
+                 WHERE (?1 IS NULL OR database = ?1) AND (?2 IS NULL OR schema = ?2) \
+                 AND substr(database, 1, 1) <> char(1) AND substr(schema, 1, 1) <> char(1)"
+            )
+        };
+        let raws: Vec<(RawTable, Option<i64>, Option<i64>)> = tx
+            .prepare(&format!(
+                "SELECT * FROM ({} UNION ALL {}) \
+                 ORDER BY database, schema, name, version IS NULL, version",
+                select("dropped_tables", "id", "dropped_on"),
+                select("tables", "NULL", "NULL"),
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_map(params![database, schema], |r| {
+                    Ok((row_table(r)?, r.get("version")?, r.get("dropped_at")?))
+                })
+                .and_then(Iterator::collect)
+            })
+            .map_err(|e| sql_err(&e))?;
+        raws.into_iter()
+            .map(|(raw, kept, at)| {
+                let table = table_from_raw(raw)?;
+                let partitions = match kept {
+                    Some(id) => {
+                        let from = "FROM dropped_partitions WHERE dropped = ?1";
+                        read_partitions(&tx, from, [id])?
+                    }
+                    None => read_partitions(
+                        &tx,
+                        "FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
+                        [&table.database, &table.schema, &table.name],
+                    )?,
+                };
+                Ok(TableVersion {
+                    table,
+                    dropped_on: at.map(Timestamp::from_micros),
+                    partitions,
+                })
+            })
+            .collect()
     }
 
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {

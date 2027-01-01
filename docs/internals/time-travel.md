@@ -70,7 +70,7 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 - A schema's value reaches the tables without one of their own at once.
 - Going to 0 and back to 1 within seconds gives the old versions back, also those that were written with 0. So Snowflake removes them later, not with the `ALTER`.
 - A table that is dropped while it has 0 days is gone for `UNDROP` (`090025`), also when the schema gets more days afterwards, and `UNDROP` restores the one that was dropped before it. One that was dropped with 1 day can be restored after its schema went to 0.
-- `SHOW TABLES HISTORY` lists dropped tables with the days that apply now, also those that `UNDROP` can't restore.
+- `SHOW TABLES HISTORY` lists dropped tables with the days that apply now, also those that `UNDROP` can't restore. snowmock has the statement, but not the tables that were dropped with 0 days ([catalog](catalog.md#undrop-table)).
 - A transient and a temporary table have Time Travel like others, for one day at most.
 
 **Schemas**

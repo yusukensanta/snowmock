@@ -158,7 +158,11 @@ Recorded 2026-12-26:
 
 A temporary table is kept in its session. Of a temporary and a permanent one of the name, the one dropped last comes back.
 
-Not modelled: the retention period, which never ends here; `SHOW TABLES HISTORY`; a table's staged files (`@%t`) across `DROP` and `UNDROP` are not recorded on Snowflake.
+`SHOW TABLES HISTORY` lists the kept versions with `dropped_on` behind `retention_time`, those of one name in the order in which they were dropped and the live table last (`show_tables_history`, recorded 2027-01-01). With `TERSE` the tables are the same and the column is missing. A version goes from the list with `UNDROP`, and with its schema or database while that is dropped (not recorded).
+
+Differences: a table that was dropped with a retention time of 0 isn't kept, so the list doesn't have it, where Snowflake still shows it for a while. Dropped temporary tables aren't listed; what Snowflake does isn't recorded. `SHOW SCHEMAS HISTORY` and `SHOW DATABASES HISTORY` are `SNOWMOCK-0001`.
+
+Not modelled: the retention period, which never ends here; a table's staged files (`@%t`) across `DROP` and `UNDROP` are not recorded on Snowflake.
 
 ## `UNDROP SCHEMA` and `UNDROP DATABASE`
 
@@ -204,7 +208,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 - A clone made by v0.21.0 or earlier keeps a lost finalizer root: of a schema, where the root was named with its schema or database; of a database, where it was named with its database. `SHOW AS RESOURCE TASKS` gives no `finalize` for it, until the task is created again.
 - A sequence clone goes on from the source's next value, which is the next number here. Snowflake hands out blocks, so there the clone starts further on, at the `next_value` that `SHOW SEQUENCES` lists. `SHOW SEQUENCES` here lists the end of the block for both, as for any sequence.
 - `AUTOINCREMENT` / `IDENTITY` columns are described in [sequences](sequences.md). `DESCRIBE TABLE` shows `IDENTITY START n INCREMENT n ORDER|NOORDER` as their default, as Snowflake does.
-- `SHOW ... HISTORY`, `CLONE` of anything but a [table](#create-table--clone), a [schema or a database](#create-schema--clone-and-create-database--clone), a [file format or a sequence](#create-file-format--clone-and-create-sequence--clone), check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
+- `SHOW ... HISTORY` of anything but tables, `CLONE` of anything but a [table](#create-table--clone), a [schema or a database](#create-schema--clone-and-create-database--clone), a [file format or a sequence](#create-file-format--clone-and-create-sequence--clone), check constraints, and most `ALTER TABLE` actions other than add column, drop column, rename column, rename, set or unset a comment, and add, rename, drop and alter constraint are not supported (`SNOWMOCK-0001`).
 - `COMMENT ON DATABASE | SCHEMA` replaces the comment and commits an open transaction. `IF EXISTS` is about the named object, so a schema in a database that doesn't exist is `002003` with it too; `INFORMATION_SCHEMA` is `003001`, and a name with too many parts `002043` (all recorded 2026-12-26). A comment on a database that exists wasn't recorded.
 - `ALTER VIEW … ALTER | MODIFY … COMMENT` changes the comments that `DESCRIBE`, `SHOW COLUMNS` and `INFORMATION_SCHEMA.COLUMNS` show, on a view or a table, with `000904` for an unknown column, and `ALTER TABLE <view> RENAME TO` renames the view, both as recorded 2026-12-26 (#565). The view's definition keeps the comments it was written with. For a view whose query snowmock can't plan the statement is `SNOWMOCK-0001`.
 - **Syntax errors of a list in `ALTER TABLE`.** Snowflake can report two places; snowmock reports the first. For a second `ADD`, `ADD (…)` behind `COLUMN` and `DROP (…)` the code is `001003`, but the message is the parser's and has no place.

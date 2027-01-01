@@ -873,6 +873,15 @@ impl MetadataStore for Recording<'_> {
         let tables = &self.temporary.tables;
         tables.among(self.inner, (database, schema), found)
     }
+    fn table_versions(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> SfResult<Vec<snowmock_catalog::TableVersion>> {
+        let found = self.inner.table_versions(database, schema)?;
+        let tables = &self.temporary.tables;
+        tables.among_versions(self.inner, (database, schema), found)
+    }
     fn hidden_tables(&self, database: &str) -> SfResult<Vec<(Table, Vec<PartitionMeta>)>> {
         self.temporary.tables.hidden(self.inner, database)
     }
