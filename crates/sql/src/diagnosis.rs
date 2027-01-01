@@ -18,6 +18,19 @@ const OF_TABLES: [&str; 3] = [
     "MAX_DATA_EXTENSION_TIME_IN_DAYS",
 ];
 
+/// The words of a plain table in front of `TABLE`: other kinds have properties
+/// of their own.
+const PLAIN: [&str; 8] = [
+    "GLOBAL",
+    "LOCAL",
+    "OR",
+    "REPLACE",
+    "TEMP",
+    "TEMPORARY",
+    "TRANSIENT",
+    "VOLATILE",
+];
+
 const TABLE: [&str; 13] = [
     "CHANGE_TRACKING",
     "COMMENT",
@@ -61,7 +74,10 @@ pub(crate) fn table(sql: &str) -> Option<SfError> {
         return None;
     }
     while !c.eat(&["TABLE"]) {
-        c.word_at(0)?;
+        let word = c.word_at(0)?;
+        if !PLAIN.contains(&word.as_str()) {
+            return None;
+        }
         c.pos += 1;
     }
     let _ = c.eat(&["IF", "NOT", "EXISTS"]);
@@ -80,7 +96,12 @@ pub(crate) fn table(sql: &str) -> Option<SfError> {
         }
         let written = c.peek()?.to_string();
         c.pos += 2;
-        found.push((written, c.peek()?.clone()));
+        // A negative number is two tokens.
+        let token = match (c.peek()?, c.peek_at(1)) {
+            (Token::Minus, Some(Token::Number(n, long))) => Token::Number(format!("-{n}"), *long),
+            (token, _) => token.clone(),
+        };
+        found.push((written, token));
         value(&mut c).ok()?;
     }
     let known = |key: &str| TABLE.contains(&key) || key == "FILE_FORMAT" || is_parameter(key);
