@@ -271,3 +271,54 @@ fn hexadecimal() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// `TME`: one digit before the point, those after it without trailing zeros, and the
+/// exponent (recorded on Snowflake 2027-01-01, #762).
+#[test]
+fn minimal_with_an_exponent() {
+    let (svc, token) = session();
+    for (value, format, expected) in [
+        ("12345.678", "TME", "1.2345678E4"),
+        ("0", "TME", "0E0"),
+        ("-0.00012", "TME", "-1.2E-4"),
+        ("10", "TME", "1E1"),
+        ("100.500", "TME", "1.005E2"),
+        ("1.00", "TME", "1E0"),
+        ("0.5", "TME", "5E-1"),
+        ("-5", "TME", "-5E0"),
+        (
+            "123456789012345678901234567890",
+            "TME",
+            "1.2345678901234567890123456789E29",
+        ),
+        (
+            "99999999999999999999999999999999999999",
+            "TME",
+            "9.9999999999999999999999999999999999999E37",
+        ),
+        ("0.0000000000000000000000000000000000001", "TME", "1E-37"),
+        // The `E` has the case of the `T`.
+        ("12345.678", "tme", "1.2345678e4"),
+        ("12345.678", "Tme", "1.2345678E4"),
+        ("12345.678", "tMe", "1.2345678e4"),
+        ("12345.678", "tmE", "1.2345678e4"),
+        ("5", "fmTME", "5E0"),
+        ("1.5::float", "TME", "1.5E0"),
+        ("0.1::float + 0.2::float", "TME", "3E-1"),
+        ("1::float / 3", "TME", "3.333333333333333E-1"),
+        ("12345678901234567::float", "TME", "1.234567890123457E16"),
+        ("1e100::float", "TME", "1E100"),
+        ("-1.5e-100::float", "TME", "-1.5E-100"),
+        ("0::float", "TME", "0E0"),
+        ("'-0'::float", "TME", "-0E0"),
+        ("'inf'::float", "TME", "INF"),
+        ("'-inf'::float", "TME", "-INF"),
+        ("'nan'::float", "TME", "NAN"),
+    ] {
+        let sql = format!("select to_char({value}, '{format}')");
+        let got = texts(&svc, &token, &sql);
+        assert_eq!(got, [format!("[{expected}]")], "{sql}");
+    }
+    let null = texts(&svc, &token, "select to_char(null::number, 'TME')");
+    assert_eq!(null, ["NULL"]);
+}
