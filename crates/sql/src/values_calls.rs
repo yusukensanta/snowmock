@@ -8,11 +8,11 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
-use snowmock_core::SfError;
+use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Query, UnaryOperator, Value,
-    Visitor,
+    FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart, Query, SetExpr, UnaryOperator,
+    Value, Visitor,
 };
 
 use crate::walk::Visit;
@@ -160,6 +160,44 @@ pub(crate) fn check(values: &impl Visit) -> ControlFlow<SfError> {
         return ControlFlow::Continue(());
     }
     values.visit(&mut Refuse::default())
+}
+
+/// Whether `statement` has a `LIKE ALL`, as the parser reads one.
+pub(crate) fn has_like_all(statement: &impl Visit) -> bool {
+    let found = crate::walk::visit_expressions(statement, |e| match e {
+        Expr::Like { pattern, .. } if crate::like_any::of_all(pattern).is_some() => {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    found.is_break()
+}
+
+/// `002014` for a `LIKE ALL` in a `VALUES` list of `statement`. It is looked for
+/// in the statement before [`crate::like_any`] writes it as its conditions, which
+/// are taken.
+pub(crate) fn check_like_all(statement: &impl Visit) -> SfResult<()> {
+    let found = statement.visit(&mut LikeAll);
+    found.break_value().map_or(Ok(()), Err)
+}
+
+struct LikeAll;
+
+impl Visitor for LikeAll {
+    type Break = SfError;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<SfError> {
+        let SetExpr::Values(values) = &*query.body else {
+            return ControlFlow::Continue(());
+        };
+        if values.rows.visit(&mut Unfit::default()).is_break() {
+            return ControlFlow::Continue(());
+        }
+        values.rows.visit(&mut Refuse {
+            like_all_only: true,
+            ..Refuse::default()
+        })
+    }
 }
 
 /// Breaks at a name that no list knows, or at a call whose arguments don't fit its
@@ -346,6 +384,8 @@ struct Refuse {
     folded: HashSet<*const Expr>,
     /// How many of those the walk is in.
     inside: usize,
+    /// Only `LIKE ALL` is looked for: the rest is looked at later.
+    like_all_only: bool,
 }
 
 impl Visitor for Refuse {
@@ -355,7 +395,8 @@ impl Visitor for Refuse {
         if self.folded.contains(&std::ptr::from_ref(expr)) {
             self.inside += 1;
         }
-        if let Some(shown) = refused(expr, self.inside > 0) {
+        let looked = !self.like_all_only || matches!(expr, Expr::Like { .. });
+        if let Some(shown) = looked.then(|| refused(expr, self.inside > 0)).flatten() {
             return ControlFlow::Break(SfError::new(
                 "002014",
                 "22000",
@@ -590,6 +631,61 @@ fn rounds(floor: bool, args: &[&Expr]) -> bool {
     }
 }
 
+/// Whether `expr` is written as a date: of two such, Snowflake takes no difference
+/// (recorded 2026-12-31 and 2027-01-01).
+fn is_day(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_day(e),
+        Expr::Identifier(name) => {
+            name.quote_style.is_none() && name.value.eq_ignore_ascii_case("CURRENT_DATE")
+        }
+        Expr::Function(f) => name_of(f).is_some_and(|name| match name.as_str() {
+            "CURRENT_DATE" => arguments(f).is_empty(),
+            // Of a constant, and with a format.
+            "TO_DATE" | "TRY_TO_DATE" => {
+                let args = arguments(f);
+                (1..=2).contains(&args.len()) && args.iter().all(|a| is_constant(a))
+            }
+            _ => false,
+        }),
+        // A cast of a column isn't recorded.
+        Expr::Cast {
+            data_type, expr, ..
+        } => *data_type == DataType::Date && is_constant(expr),
+        Expr::TypedString(typed) => typed.data_type == DataType::Date,
+        // A date with days added or taken is a date.
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Plus | BinaryOperator::Minus,
+            right,
+        } => is_day(left) && is_whole(right),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a value that is written, cast or not, or the time it is now.
+fn is_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) | Expr::Cast { expr: e, .. } => is_constant(e),
+        Expr::Value(_) | Expr::TypedString(_) => true,
+        Expr::Identifier(name) => {
+            name.quote_style.is_none() && BARE_CALLS.contains(&&*name.value.to_ascii_uppercase())
+        }
+        Expr::Function(f) => name_of(f)
+            .is_some_and(|name| BARE_CALLS.contains(&name.as_str()) && arguments(f).is_empty()),
+        _ => false,
+    }
+}
+
+fn is_whole(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_whole(e),
+        Expr::Value(v) => matches!(&v.value, Value::Number(text, _) if !text.contains('.')),
+        Expr::BinaryOp { left, right, .. } => is_whole(left) && is_whole(right),
+        _ => false,
+    }
+}
+
 /// How the message shows `expr`, if the list takes it not.
 fn refused(expr: &Expr, folded: bool) -> Option<String> {
     if let Expr::Function(f) = expr {
@@ -613,6 +709,31 @@ fn refused(expr: &Expr, folded: bool) -> Option<String> {
     }
     if folded {
         return None;
+    }
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Minus,
+        right,
+    } = expr
+        && is_day(left)
+        && is_day(right)
+    {
+        return Some(expr.to_string());
+    }
+    if let Expr::Like {
+        negated: false,
+        expr: value,
+        pattern,
+        escape_char,
+        ..
+    } = expr
+        && let Some(patterns) = crate::like_any::of_all(pattern)
+    {
+        // As Snowflake shows it: the escape between the value and the patterns.
+        let escape = escape_char
+            .as_deref()
+            .map_or_else(|| "null".into(), ToString::to_string);
+        return Some(format!("{value} LIKE_ALL {escape} LIKE_ALL {patterns}"));
     }
     let no = match expr {
         Expr::Ceil { expr: value, field } => match field {
