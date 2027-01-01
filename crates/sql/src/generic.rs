@@ -1170,7 +1170,7 @@ const BODY_POLICIES: [&str; 5] = [
 ];
 
 /// `001003` where words stand behind a definition that `whole` takes without them.
-fn refuse_words_behind(c: &Cursor<'_>, whole: impl Fn(&str) -> bool) -> SfResult<()> {
+pub(crate) fn refuse_words_behind(c: &Cursor<'_>, whole: impl Fn(&str) -> bool) -> SfResult<()> {
     let definition = c.written_text();
     let words = alter_text::words_behind(&definition, whole);
     if words == 0 {

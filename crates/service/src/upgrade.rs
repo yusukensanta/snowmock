@@ -529,7 +529,7 @@ mod tests {
                 format!("create task u as alter user u set password = '{s}'"),
                 format!("create task dropped as alter user u set password = '{s}'"),
                 "drop task dropped".to_string(),
-                format!("create pipe r as create secret c secret_string='{s}'"),
+                "create pipe r as copy into t from @a".to_string(),
                 format!(
                     "create alert l if (exists (select 1)) then \
                      alter api integration i set api_key='{s}'"
@@ -547,6 +547,13 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{sql}: {:?}", e.error));
             }
         }
+        // A pipe of another statement than a `COPY` could be made up to v0.25.0.
+        let store = SqliteStore::open(&file).unwrap();
+        let pipes = store.objects("PIPE", None, None).unwrap();
+        let mut pipe = (pipes.into_iter().find(|pipe| pipe.key.name == "R")).unwrap();
+        pipe.definition = Some(format!("as create secret c secret_string='{s}'"));
+        store.update_object(&pipe.key.clone(), pipe).unwrap();
+        drop(store);
         assert!(holds(&file, &secret));
         let texts = || {
             let store = SqliteStore::open(&file).unwrap();
