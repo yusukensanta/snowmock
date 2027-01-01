@@ -28,6 +28,9 @@ struct Written {
     format: number_format::Format,
     /// `FM`: without padding.
     filled: bool,
+    /// Whether the `T` and the `M` of `TM9` or `TME` are small, which the
+    /// exponent's `E`, `INF` and `NAN` follow.
+    small: (bool, bool),
 }
 
 fn external(error: SfError) -> DataFusionError {
@@ -60,7 +63,16 @@ fn parse(text: &str, kind: &str) -> Result<Option<Written>> {
     if bare.matches("FM").count() > usize::from(filled) {
         return Err(unknown(text));
     }
-    let written = Written { format, filled };
+    let upper = text.to_ascii_uppercase();
+    let small_at = |at: usize| text[at..].starts_with(|c: char| c.is_ascii_lowercase());
+    let small = upper
+        .find("TM")
+        .map_or((false, false), |at| (small_at(at), small_at(at + 1)));
+    let written = Written {
+        format,
+        filled,
+        small,
+    };
     // Of a `FLOAT` in hexadecimal too little is recorded.
     let float_hex = kind == "REAL" && matches!(written.format.digits, Digits::Hex { .. });
     if !written.recorded() || !spelled(&bare) || float_hex {
@@ -101,22 +113,20 @@ fn spelled(bare: &str) -> bool {
     // `B` leads, and before the point has only `9`s.
     let blank = !elements.contains('B')
         || (elements.starts_with('B') && !elements[1..].contains('B') && !whole.contains('0'));
-    let minimal = !bare.contains("TM") || bare == "TM" || bare == "TM9";
+    let minimal = !bare.contains("TM") || matches!(bare, "TM" | "TM9" | "TME" | "FMTME");
     blank && minimal && !part.contains([',', 'G']) && !doubled.iter().any(|d| bare.contains(d))
 }
 
 impl Written {
     fn recorded(&self) -> bool {
-        let Written { format, filled } = self;
+        let Written { format, filled, .. } = self;
         let (before, after) = (&format.before, &format.after);
         match &format.digits {
             Digits::Decimal { most, exponent, .. } => {
                 let bare = before.is_empty() && after.is_empty();
                 *most > 0 && !exponent && (!format.blank || bare) && placed(before, after, *filled)
             }
-            Digits::Minimal { exponent } => {
-                !exponent && !format.blank && before.is_empty() && after.is_empty()
-            }
+            Digits::Minimal { .. } => !format.blank && before.is_empty() && after.is_empty(),
             // Past 32 places only spaces are recorded, up to 36 places.
             Digits::Hex { least, lower, .. } => {
                 let sign = |i: &Item| *i == Item::Sign;
@@ -129,6 +139,14 @@ impl Written {
     /// The number `unscaled` × 10^-`scale` in this format. `minus` is the sign
     /// of a `FLOAT`, which a zero has too.
     fn write(&self, unscaled: i128, scale: u32, minus: bool) -> Option<String> {
+        if let Digits::Minimal { exponent: true } = self.format.digits {
+            let sign = if minus || unscaled < 0 { "-" } else { "" };
+            let digits = unscaled.unsigned_abs().to_string();
+            // The places of the first digit; zero has the exponent 0.
+            let places = i64::try_from(digits.len()).ok()? - 1 - i64::from(scale);
+            let places = if unscaled == 0 { 0 } else { places };
+            return Some(format!("{sign}{}", self.with_exponent(&digits, places)));
+        }
         if let Digits::Hex { least, lower, .. } = &self.format.digits {
             return self.write_hex(unscaled, scale, *least, lower);
         }
@@ -227,6 +245,31 @@ impl Written {
 }
 
 impl Written {
+    /// `INF`, `-INF` or `NAN` as `TM9` and `TME` write them.
+    fn word(&self, nan: bool, minus: bool) -> String {
+        let word = match (self.small, nan) {
+            ((false, false), false) => "INF",
+            ((false, false), true) => "NAN",
+            ((true, true), false) => "inf",
+            ((true, true), true) => "nan",
+            ((false, true), false) => "Inf",
+            ((false, true), true) => "NaN",
+            ((true, false), false) => "iNF",
+            ((true, false), true) => "nAn",
+        };
+        let sign = if minus && !nan { "-" } else { "" };
+        format!("{sign}{word}")
+    }
+
+    /// `digits`, the first of which stands for 10^`exponent`, as `TME` writes them.
+    fn with_exponent(&self, digits: &str, exponent: i64) -> String {
+        let (first, rest) = digits.split_at(1);
+        let rest = rest.trim_end_matches('0');
+        let point = if rest.is_empty() { "" } else { "." };
+        let e = if self.small.0 { 'e' } else { 'E' };
+        format!("{first}{point}{rest}{e}{exponent}")
+    }
+
     /// `unscaled` × 10^-`scale`, rounded half away from zero, in the places
     /// of an `X` format. Without `S` a negative number is its two's
     /// complement, of 32 digits at most.
@@ -289,6 +332,17 @@ impl Written {
     /// value too large for the format, or none at all, fills it with `#`s.
     fn write_float(&self, x: f64) -> Option<String> {
         let minus = x.is_sign_negative() && !x.is_nan();
+        if let Digits::Minimal { exponent: true } = self.format.digits
+            && x.is_finite()
+        {
+            // Any size, from the same 16 significant digits.
+            let text = format!("{:.15e}", x.abs());
+            let (mantissa, exponent) = text.split_once('e')?;
+            let sign = if minus { "-" } else { "" };
+            let digits = mantissa.replace('.', "");
+            let written = self.with_exponent(&digits, exponent.parse().ok()?);
+            return Some(format!("{sign}{written}"));
+        }
         let layout = matches!(self.format.digits, Digits::Decimal { .. });
         let sign = |n: i128| if minus { -n } else { n };
         let exact = x.is_finite().then(|| digits(x)).flatten();
@@ -309,11 +363,7 @@ impl Written {
         }
         let Digits::Decimal { most, .. } = &self.format.digits else {
             // Of such a value without a layout, nothing is recorded.
-            return (!x.is_finite()).then(|| match () {
-                () if x.is_nan() => "NAN".to_string(),
-                () if minus => "-INF".to_string(),
-                () => "INF".to_string(),
-            });
+            return (!x.is_finite()).then(|| self.word(x.is_nan(), minus));
         };
         // One digit more than the format has.
         let over = 10_i128.checked_pow(u32::try_from(*most).ok()?)?;
