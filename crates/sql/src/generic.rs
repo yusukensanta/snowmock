@@ -1136,6 +1136,9 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if matches!(ty.name, "DYNAMIC TABLE" | "MATERIALIZED VIEW") {
         crate::mview_words::check(c.clone(), ty)?;
     }
+    if ty.name == "VIEW" {
+        crate::view_words::check(c.clone())?;
+    }
     if ty.name == "EVENT TABLE" {
         crate::event_table_words::check(c.clone())?;
     }
