@@ -103,9 +103,7 @@ fn of_column(plan: &LogicalPlan, at: usize) -> Option<u8> {
 
 /// The precision of `expr`, which reads the columns of `input`.
 pub(crate) fn of(expr: &Expr, input: &LogicalPlan) -> Option<u8> {
-    let counted = |name: &str| {
-        matches!(name, "approx_distinct" | "grouping").then_some(18)
-    };
+    let counted = |name: &str| matches!(name, "approx_distinct" | "grouping").then_some(18);
     match expr {
         Expr::Alias(alias) => of(&alias.expr, input),
         Expr::Column(column) => of_column(input, input.schema().maybe_index_of_column(column)?),
