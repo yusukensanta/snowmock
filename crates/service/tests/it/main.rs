@@ -40,6 +40,7 @@ mod connect_by_star;
 mod convert_timezone;
 mod copy_order;
 mod create_alert_words;
+mod create_dynamic_table_words;
 mod create_event_table_words;
 mod create_mview_words;
 mod create_options;
