@@ -259,6 +259,9 @@ pub(crate) fn check(mut c: Cursor<'_>, stage: bool) -> SfResult<()> {
         c.pos += 2;
         let found = match c.peek() {
             Some(Token::SingleQuotedString(text)) => OptionValue::Text(text.clone()),
+            Some(Token::DollarQuotedString(text)) => OptionValue::Text(text.value.clone()),
+            // Its position doesn't matter here: a bound value isn't checked.
+            Some(Token::Placeholder(_)) => OptionValue::Bind(0),
             Some(Token::Word(w)) => OptionValue::Word(w.value.clone()),
             Some(Token::Number(n, _)) => OptionValue::Word(n.clone()),
             Some(Token::Minus) => OptionValue::Word("-".to_string()),
