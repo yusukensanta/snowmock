@@ -201,6 +201,16 @@ impl<'a> Cursor<'a> {
         )
     }
 
+    /// `001003` at the next token and at the one behind it.
+    pub(crate) fn unexpected_pair(&self) -> SfError {
+        let at = self.idx.get(self.pos).and_then(|&i| self.spans.get(i));
+        let tokens = crate::dml_errors::Tokens::of(self.text);
+        at.map_or_else(
+            || syntax("unexpected end"),
+            |span| tokens.unexpected_pair_from(span.start),
+        )
+    }
+
     /// Goes behind `token`, if it is here.
     fn eat_token(&mut self, token: &Token) -> bool {
         let found = self
@@ -1122,7 +1132,7 @@ fn check_clauses(c: &Cursor<'_>, ty: &ObjectType) -> SfResult<()> {
     if ty.name == "PIPE" {
         crate::pipe_words::check(c.clone(), ty)?;
     }
-    if ty.name == "TASK" {
+    if matches!(ty.name, "TASK" | "ALERT") {
         crate::task_words::check(c.clone(), ty)?;
     }
     if ty.name == "EVENT TABLE" {

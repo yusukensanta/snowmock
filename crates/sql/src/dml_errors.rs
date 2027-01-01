@@ -265,6 +265,13 @@ impl Tokens {
         self.unexpected(&[at.unwrap_or(self.end())])
     }
 
+    /// `001003` at the token at `at` and at the one behind it.
+    pub(crate) fn unexpected_pair_from(&self, at: Location) -> SfError {
+        let at = self.0.iter().position(|t| t.span.start == at);
+        let at = at.unwrap_or(self.end());
+        self.unexpected(&[at, at + 1])
+    }
+
     /// Whether the source of a `MERGE` is a join.
     pub(crate) fn merges_a_join(&self) -> bool {
         let end = self.find("WHEN").unwrap_or(self.end());

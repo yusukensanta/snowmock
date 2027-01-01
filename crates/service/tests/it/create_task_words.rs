@@ -81,7 +81,7 @@ fn a_word_that_means_nothing() {
             "'1 minute'",
         ),
         ("comment 'c' as select 1", 0, "comment"),
-        ("with comment = 'c' as select 1", 0, "with"),
+        ("with comment = 'c' as select 1", "with ".len(), "comment"),
         ("started as select 1", 0, "started"),
         (
             "warehouse = w with contact (steward = c) as select 1",
