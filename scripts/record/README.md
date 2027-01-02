@@ -303,6 +303,64 @@ message can quote one.
 An error is a recorded answer like any other; many cases exist to get one. The
 run never stops at a failing statement.
 
+## Conformance cases
+
+The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-conformance-cases.md)) are recorded with one statement that holds a procedure of its own. Any client of the **SQL API** can send it. Don't use a driver: `SELECT 0.1::FLOAT::VARCHAR` is `0.10000000000000001` in a session of the SQL API and `0.1` in a driver's, and a file made with a driver would lose those digits.
+
+> **Not run on an account yet.** The tests use a stand-in. Start with one small case, then one with a column of each type, and look at the account after each.
+
+1. Make a database for this alone, with a name that starts with `SNOWMOCK_`, and a role for it with these rights and no other, above all none on the account (like every role it also has what `PUBLIC` has):
+
+   ```sql
+   CREATE DATABASE SNOWMOCK_TRIAL;
+   CREATE ROLE SNOWMOCK_RECORDER;
+   GRANT USAGE, CREATE SCHEMA ON DATABASE SNOWMOCK_TRIAL TO ROLE SNOWMOCK_RECORDER;
+   GRANT USAGE ON WAREHOUSE <an X-Small one> TO ROLE SNOWMOCK_RECORDER;
+   GRANT ROLE SNOWMOCK_RECORDER TO USER <you>;
+   ```
+
+   The role owns the schemas that it makes, so it needs nothing for them. It can't drop the database.
+
+   Your other roles must not count beside it. A `USE SECONDARY ROLES NONE` in a request of its own doesn't last until the next one, so switch them off for the user while you record, and note the old value first (`DESCRIBE USER <you>`): `ALTER USER <you> SET DEFAULT_SECONDARY_ROLES = ()`. The recorder stops when it finds a secondary role, or a calling role whose name doesn't start with `SNOWMOCK_`. It can't see what that role may do, so that is yours to keep small.
+
+   Nothing else bounds how long a case runs and what it costs, so set a limit for the user too, after noting its old value (`SHOW PARAMETERS LIKE 'STATEMENT_TIMEOUT_IN_SECONDS' FOR USER <you>`): `ALTER USER <you> SET STATEMENT_TIMEOUT_IN_SECONDS = 600`.
+2. Write the cases without answers, under a line `@recorded <time> <CURRENT_VERSION()> REC_DB.REC_SCHEMA`.
+3. Print the statement for all cases of a file or for those named, send it, and save the one value that comes back as `answers.json`:
+
+   ```sh
+   python3 scripts/record/conformance.py ask clients/conformance/cases/core/joins.txt SNOWMOCK_TRIAL joins.left
+   python3 scripts/record/conformance.py fill clients/conformance/cases/core/joins.txt answers.json
+   ```
+
+4. Run the runner, and read the file through before you commit it.
+5. With the role `SNOWMOCK_RECORDER`, look whether a schema is left in the database (see below). Then drop the database and the role, and give your user its secondary roles and its timeout back.
+
+What the statement does on the account (`conformance.js`):
+
+- **Starts** only when the name of the role starts with `SNOWMOCK_` and no secondary role is on, the name of the schema is one that `ask` made and no schema has it, and the database is empty: no schema but `PUBLIC` and `INFORMATION_SCHEMA`, and no table, view, sequence, stage, function or procedure, as far as the role can see.
+- **Creates** for each case a schema `SNOWMOCK_RECORD_<8 random hex digits>` in the database, and in it the tables, views and sequences of the case.
+- **Checks** after that that the session is in the new schema, so that a name without a schema can't mean another one; if not, it runs no case.
+- **Drops** that schema after the case, also when something fails, and no other one. The first case that fails ends the run.
+- **Takes** only these statements, and refuses all others before it sends anything:
+  - `SELECT` and `WITH … SELECT`; `SET` and `UNSET` of a variable; `BEGIN`, `COMMIT`, `ROLLBACK`
+  - `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` of `~name`
+  - `CREATE`, `ALTER`, `DROP` and `UNDROP` of a table, a view or a sequence `~name`; `COMMENT ON` one of them or a column
+  - `DESCRIBE TABLE` and `VIEW` of `~name`; `SHOW TABLES`, `VIEWS`, `COLUMNS`, `SEQUENCES` and `OBJECTS` in the schema or in `~name`
+  - `ALTER SESSION` with one of the parameters in the list `PARAMETERS`
+- **Session:** before each case and at the end it unsets the variables and parameters of its session, and sets `TIMEZONE` to `UTC`.
+
+It doesn't take code in a string, as reading can't tell what that does: `EXECUTE IMMEDIATE`, functions and procedures. So the cases of `scripting`, those with a function and a few about missing schemas and `USE` can't be recorded again with it. Name the others to `ask`.
+
+**When the connection drops, or the statement is cancelled or runs into a timeout,** the schema of the one case that ran can stay, with what the case made. Nothing else can. `SHOW SCHEMAS LIKE 'SNOWMOCK_RECORD%' IN DATABASE SNOWMOCK_TRIAL` shows it, and `DROP SCHEMA SNOWMOCK_TRIAL.SNOWMOCK_RECORD_…` removes it. Do both with the role `SNOWMOCK_RECORDER`, which owns it: another one may not even see it. Until then the recorder doesn't start again. Time Travel and the query history keep what they keep of every schema and statement.
+
+The check of the statements reads their text. The empty database and the role are what protects the account.
+
+It stops, and gives no answers at all, at an answer with the name of the user, the role, the warehouse, the account or the organization, at a value it can't read, at a type without a form, and at a parameter that the account or the user sets to another value than Snowflake's default. It doesn't know other names, so read the answers before you commit them. A message of the recorder itself can hold the name of a role, a database or a schema: don't paste it into an issue. The files say `REC_DB` and `REC_SCHEMA` for the database and the schema. While it records, the schema is the current one, which it isn't in the runner: write every name with `~`.
+
+The tests: `node scripts/record/conformance_test.js` and `python3 scripts/record/conformance_test.py`.
+
+A `$$` can't stand in a case. A case must not turn a `FLOAT` or a `TIMESTAMP_TZ` into text itself (`f::VARCHAR`, `'a' || f`): snowmock writes the text that a driver's session gets ([casts](../../docs/internals/casts.md)).
+
 ## Running the same cases against snowmock
 
 Start snowmock (`cargo run -p snowmock-server`, or the Docker image), then:
