@@ -1,0 +1,18 @@
+# The conformance cases that fail. Each group has the name of its explanation
+# in docs/compatibility.md, "Conformance cases that fail". A case that passes has
+# to leave this list.
+
+== dual-without-a-database
+select.dual
+
+== refused-with-another-code
+select.order_by_position_out_of_range
+sets.column_count
+subqueries.two_columns
+
+== types-in-a-recursive-query
+ctes.recursive_tree
+
+== using-over-a-list-of-values
+joins.natural_over_values
+joins.using_over_values

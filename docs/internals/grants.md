@@ -78,7 +78,7 @@ Both statements report the `statementTypeId` recorded for `GRANT ROLE` and `REVO
 - v0.22.0 and earlier don't see the rules for future ownership: in a data directory that one of them opens, a table it makes belongs to its creator, and this version finds the rules again. What such a version does to a role, schema or database doesn't reach them. A rule can then name a role that no longer exists, and a new table belongs to it until the rule is granted to another role. A schema that it drops and makes again has the old rule. And its `UNDROP` of a schema or database that this version dropped loses the rules for good.
 - Another session that uses a role goes on with the old name when the role is renamed, and what it creates then belongs to a role that doesn't exist.
 - `GRANT`, `REVOKE` and other DDL (not `UNDROP`) run one after the other, whatever they are on. Where two sessions change the same object at the same moment, Snowflake may let one fail; here both succeed if they can one after the other. A `SHOW` doesn't wait for them.
-- No conformance cases exist yet, so these commands are L2.
+- No conformance cases cover them yet, so these commands are L2.
 
 ## Recorded on Snowflake
 
