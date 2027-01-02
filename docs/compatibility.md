@@ -357,6 +357,12 @@ Codes and SQLSTATEs follow recordings where a note says so; elsewhere they are s
 - Line and position are often 0.
 - Snowflake echoes values and calls as written (`[GETDATE(3)]`); snowmock shows the parsed name or value.
 
+## Conformance cases that fail
+
+The cases in `clients/conformance/cases/` are statements with Snowflake's recorded answers ([ADR 0021](adr/0021-conformance-cases.md)). Those that fail are listed in `clients/conformance/failing.txt` under these names:
+
+- **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`).
+
 ## Findings from recordings
 
 These recorded behaviours are easy to get wrong, so each is listed here with the issue that recorded it.

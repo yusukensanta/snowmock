@@ -34,6 +34,7 @@ mod column_names;
 mod comment_containers;
 mod comments;
 mod comparison_types;
+mod conformance;
 mod connect_by_binds;
 mod connect_by_context;
 mod connect_by_counting;

@@ -130,7 +130,8 @@ fn problems(root: &Path, entries: &[Entry]) -> Vec<String> {
 /// Validates the registry and the proof behind each level.
 pub(crate) fn check(root: &Path) -> anyhow::Result<()> {
     let entries = load(root)?;
-    let problems = problems(root, &entries);
+    let mut problems = problems(root, &entries);
+    problems.extend(crate::conformance::problems(root)?);
     if problems.is_empty() {
         crate::coverage::check(root, &entries)?;
         println!("registry: {} entries OK", entries.len());
