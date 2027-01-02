@@ -198,3 +198,39 @@ fn a_null_has_the_types_of_a_whole_number() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// `MIN` and `MAX` take no `ARRAY` and no `OBJECT`, over a window too (recorded
+/// 2027-01-02, #1716).
+#[test]
+fn an_extreme_of_an_array_or_object_is_002016() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let login = svc.login(
+        &Credentials {
+            account: Some("acme".into()),
+            user: Some("tester".into()),
+        },
+        &RequestedContext::default(),
+    );
+    let token = login.unwrap().session_token;
+    let from = "from (select array_construct(1) a, object_construct() o, 1 i)";
+    let mut wrong = Vec::new();
+    for call in [
+        "max(a) over ()",
+        "min(a) over (partition by i)",
+        "max(o) over (order by i)",
+        "min(o) over (order by i rows between 1 preceding and current row)",
+        "max(a)",
+    ] {
+        match svc.execute(&token, &format!("select {call} {from}")) {
+            Err(e) if e.error.code == "002016" && e.error.sqlstate == "22000" => {}
+            Err(e) => wrong.push(format!("{}: {call}", e.error.code)),
+            Ok(_) => wrong.push(format!("answered: {call}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A `VARIANT` that holds one is taken.
+    svc.execute(&token, "select max(parse_json('[1]')) over ()")
+        .unwrap();
+}
