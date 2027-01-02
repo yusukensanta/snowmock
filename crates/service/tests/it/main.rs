@@ -73,6 +73,7 @@ mod double_dot;
 mod early_formats;
 mod empty_batches;
 mod empty_totals;
+mod equal_null_casts;
 mod escapes;
 mod failed_copy_numbers;
 mod float_modulo;

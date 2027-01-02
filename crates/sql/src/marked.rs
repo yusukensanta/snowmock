@@ -17,6 +17,7 @@ use crate::{limits, print};
 struct Mark<'a> {
     text: &'a str,
     boolean: &'a str,
+    kept: &'a str,
 }
 
 /// `value` in a call of `function`.
@@ -53,8 +54,10 @@ impl VisitorMut for Mark<'_> {
                 mark(inner, self.text);
                 mark(r#in, self.text);
             }
-            // `IS DISTINCT FROM` is written with this operator already.
+            // `IS DISTINCT FROM` is written with this operator already. What is left
+            // is `DECODE`'s, whose search is marked to be compared as it is.
             Expr::IsNotDistinctFrom(left, right) => {
+                mark(right, self.kept);
                 *expr = Expr::Nested(Box::new(Expr::BinaryOp {
                     left: nested(left),
                     op: BinaryOperator::Spaceship,
@@ -69,12 +72,19 @@ impl VisitorMut for Mark<'_> {
 
 /// `sql`, which this crate wrote for the engine, with the operand of `NOT` in a
 /// call of `boolean`, those of `TRIM` and `POSITION` in calls of `text`, and
-/// `IS NOT DISTINCT FROM` as the operator `<=>`. `None` if it can't be read.
+/// `IS NOT DISTINCT FROM` as the operator `<=>` with its right side in a call of `kept`. `None` if it can't be read.
 #[must_use]
-pub fn mark_arguments(sql: &str, text: &str, boolean: &str) -> Option<String> {
+pub fn mark_arguments(sql: &str, [text, boolean, kept]: [&str; 3]) -> Option<String> {
     let mut statements = limits::parse(sql).ok()?;
     let mut statement = statements.pop().filter(|_| statements.is_empty())?;
-    let _ = VisitMut::visit(&mut statement, &mut Mark { text, boolean });
+    let _ = VisitMut::visit(
+        &mut statement,
+        &mut Mark {
+            text,
+            boolean,
+            kept,
+        },
+    );
     Some(print::sql_text(statement))
 }
 
@@ -85,15 +95,15 @@ mod tests {
 
     #[test]
     fn marks_operands_and_keeps_every_constant() {
-        let marked = |sql| mark_arguments(sql, "t", "b").unwrap();
+        let marked = |sql| mark_arguments(sql, ["t", "b", "k"]).unwrap();
         assert_eq!(
             marked(r"SELECT NOT v, 'a\\b''c' FROM x"),
             r"SELECT NOT b(v), 'a\\b''c' FROM x"
         );
         assert_eq!(
             marked("SELECT TRIM(v), v IS NOT DISTINCT FROM 1"),
-            "SELECT TRIM(t(v)), ((v) <=> (1))"
+            "SELECT TRIM(t(v)), ((v) <=> (k(1)))"
         );
-        assert_eq!(mark_arguments("SELECT (", "t", "b"), None);
+        assert_eq!(mark_arguments("SELECT (", ["t", "b", "k"]), None);
     }
 }
