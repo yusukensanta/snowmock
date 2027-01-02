@@ -619,6 +619,7 @@ fn window(w: &mut WindowFunction, schema: &DFSchema, zone: &str) -> Result<bool>
 
 /// `expr` with what it does to semi-structured values done as Snowflake does.
 fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<Expr>> {
+    let is_like = matches!(expr, Expr::Like(_));
     let new = match &mut expr {
         Expr::Cast(c) => match kind(&c.expr, schema)? {
             Some(k) => {
@@ -672,9 +673,12 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         Expr::SetComparison(e) => set_comparison(e, schema)?,
         Expr::Like(like) | Expr::SimilarTo(like) => {
             let both = [like.expr.as_ref().clone(), like.pattern.as_ref().clone()];
+            // Not `RLIKE`, whose refusal isn't recorded.
             let mut collection = false;
-            for side in &both {
-                collection |= matches!(kind(side, schema)?, Some(Kind::Array | Kind::Object));
+            if is_like {
+                for side in &both {
+                    collection |= matches!(kind(side, schema)?, Some(Kind::Array | Kind::Object));
+                }
             }
             if collection || with_binary(&both, schema) {
                 return Err(mixed_bytes::no_such_arguments("LIKE", &both, schema)?);
