@@ -164,9 +164,9 @@ fn an_aggregate_beside_a_null_stays_one() {
 
 #[test]
 fn a_boolean_that_is_null_is_no_number() {
-    // `001044` on Snowflake, as for an integer here.
+    // `001044` on Snowflake.
     check(&[
-        ("max(1.5::float) + null::boolean", "SNOWMOCK-0001"),
+        ("max(1.5::float) + null::boolean", "001044"),
         ("max(i) + null::boolean", "001044"),
     ]);
 }

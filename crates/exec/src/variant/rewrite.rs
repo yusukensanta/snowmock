@@ -59,7 +59,7 @@ use super::functions::{
 };
 use super::implicit::{self, As, comparison, read_variant, sides, with_binary};
 use super::object_agg::OBJECT_AGG;
-use super::{array_union, arrays, as_number, counting, extreme, gives_lists, ip, path, url};
+use super::{array_union, arrays, as_number, counting, extreme, gives_lists, ip, path, url, xml};
 use crate::ltz::{input_schema, map_named};
 use crate::timestamp_tz::is_timestamp_tz;
 use crate::{block_function, collecting, events, literal, mixed_bytes, sized};
@@ -93,6 +93,7 @@ fn ours(name: &str) -> bool {
         || as_number::is_ours(name)
         || name == url::NAME
         || name == ip::NAME
+        || name == xml::NAME
         || name == crate::bitmap_ops::TO_ARRAY
         || gives_lists(name)
         || crate::regexp::gives_array(name)
