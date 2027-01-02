@@ -68,8 +68,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::args::Texts;
+use crate::argument_types::unread;
 use crate::byte_funcs;
 use crate::cast::numeric_not_recognized;
+use crate::half_even::{self, Mode};
 use crate::week::arity_error;
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, StringBuilder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type};
@@ -355,6 +357,23 @@ impl ExprPlanner for Planner {
         mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        if expr.func.name() == "round"
+            && let Ok(args) = <&[Expr; 3]>::try_from(expr.args.as_slice())
+        {
+            let mode = half_even::mode(args, schema)?;
+            if mode == Mode::Null {
+                let null = unread(&expr.args, ScalarValue::Utf8(None));
+                return Ok(PlannerResult::Planned(null));
+            }
+            expr.args.truncate(2);
+            half_even::exact(&mut expr.args[0])?;
+            return Ok(match self.plan_scalar(expr, schema)? {
+                PlannerResult::Planned(rounded) if mode == Mode::ToEven => {
+                    PlannerResult::Planned(half_even::to_even(rounded)?)
+                }
+                planned => planned,
+            });
+        }
         let step = if expr.func.name() == "substr" {
             let (args, step) = self.substr(expr.args)?;
             expr.args = args;
@@ -367,6 +386,12 @@ impl ExprPlanner for Planner {
             match name.as_str() {
                 "repeat" if expr.args.len() != 2 => {
                     return Err(arity_error("REPEAT", 2, expr.args.len()));
+                }
+                "round" if expr.args.len() > 3 => {
+                    return Err(arity_error("ROUND", 3, expr.args.len()));
+                }
+                "trunc" if expr.args.len() > 2 => {
+                    return Err(arity_error("TRUNC", 2, expr.args.len()));
                 }
                 "split_part" => check_split_part_index(&expr.args)?,
                 "round" | "trunc" => check_scale(raw_scale.as_ref())?,

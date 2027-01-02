@@ -1,6 +1,6 @@
 //! Which types the functions of numbers and texts take (`argument_types.rs` in
 //! `snowmock-exec`). Every call that is refused here was refused by Snowflake on
-//! 2027-01-01 (#1716), with the message that is given; the calls that run gave
+//! 2027-01-01 and 2027-01-02 (#1716), with the message that is given; the calls that run gave
 //! these values there.
 
 #![allow(clippy::unwrap_used)]
@@ -278,6 +278,105 @@ fn trunc_and_add_months_have_rules_of_their_own() {
     ]);
 }
 
+/// The part of `TRUNC` is looked at before a value that has neither places nor a date.
+#[test]
+fn trunc_of_what_is_no_number_and_no_date() {
+    let s = Session::new();
+    for (call, code) in [
+        ("trunc(s, s)", "002150"),
+        ("trunc('12.55', s)", "002150"),
+        ("trunc(v, 1)", "002150"),
+        ("trunc(v, 1 + 1)", "002150"),
+        ("trunc(v, -1)", "002150"),
+        ("trunc(bo, s)", "002150"),
+        ("trunc(s, '1')", "002151"),
+        ("trunc('12.55', '1')", "002151"),
+        ("trunc(v, '1')", "002151"),
+        ("trunc('2024-01-31', 'month')", "002016"),
+        ("trunc(s, 'month')", "002016"),
+        ("trunc(v, 'month')", "002016"),
+        ("trunc(bo, 'month')", "002016"),
+        ("trunc(i, 'month')", "100038"),
+    ] {
+        assert_eq!(s.error(call).0, code, "{call}");
+    }
+    s.runs(&[
+        ("trunc(s, 1) = 12", "true"),
+        ("trunc('12.55', i)", "12.55"),
+        ("trunc(s, -1) = 10", "true"),
+        ("trunc(i, '1')", "2"),
+        ("trunc(i, s)", "2"),
+        ("trunc(v)", "2"),
+    ]);
+}
+
+#[test]
+fn what_is_no_date_is_named() {
+    let s = Session::new();
+    for (call, expected) in [
+        (
+            "trunc(s, bo)",
+            "error: Date/time component [BOOLEAN_TO_TEXT(T.BO) ]for function TRUNC needs to be \
+             an identifier or a string literal.",
+        ),
+        (
+            "trunc(v, 1)",
+            "error: Date/time component [TO_CHAR(1) ]for function TRUNC needs to be an \
+             identifier or a string literal.",
+        ),
+        (
+            "trunc(v, 'month')",
+            "error:\nFunction TRUNC does not support VARIANT argument type",
+        ),
+        (
+            "months_between(d, null)",
+            "error:\nFunction EXTRACT does not support NULL argument type",
+        ),
+        (
+            "months_between(d, v)",
+            "error:\nFunction EXTRACT does not support VARIANT argument type",
+        ),
+    ] {
+        let (_, message) = s.error(call);
+        assert_eq!(message, format!("SQL compilation {expected}"), "{call}");
+    }
+}
+
+#[test]
+fn a_timestamp_from_a_date_and_a_timestamp() {
+    let s = Session::new();
+    for call in [
+        "timestamp_ntz_from_parts(d, d)",
+        "timestamp_ntz_from_parts(d, i)",
+        "timestamp_ntz_from_parts(d, bo)",
+        "timestamp_ntz_from_parts(d, a)",
+        "timestamp_ntz_from_parts(t, t)",
+        "timestamp_tz_from_parts(2024, 1, 2, 3, 4, 5, 6, bi)",
+    ] {
+        assert_eq!(s.error(call).0, "001044", "{call}");
+    }
+    s.runs(&[
+        (
+            "timestamp_ntz_from_parts(d, ltz)",
+            "2024-01-31 00:00:00.000",
+        ),
+        (
+            "timestamp_ntz_from_parts(ltz, t)",
+            "2024-01-31 13:45:06.000",
+        ),
+        ("timestamp_from_parts(d, tz)", "2024-01-31 00:00:00.000"),
+        (
+            "timestamp_ntz_from_parts(d, parse_json('\"10:00:00\"'))",
+            "2024-01-31 10:00:00.000",
+        ),
+        (
+            "timestamp_ntz_from_parts(parse_json('\"2024-01-01\"'), t)",
+            "2024-01-01 13:45:06.000",
+        ),
+        ("timestamp_ntz_from_parts(d, null)", "null"),
+    ]);
+}
+
 #[test]
 fn what_a_text_takes_goes_on_running() {
     let s = Session::new();
@@ -305,6 +404,140 @@ fn what_a_text_takes_goes_on_running() {
 }
 
 #[test]
+fn a_boolean_or_a_time_is_read_as_its_text() {
+    let s = Session::new();
+    s.runs(&[
+        ("substr(bo, 2)", "rue"),
+        ("substr(d, 1, 4)", "2024"),
+        ("substr(ntz, 12)", "00:00:00.000"),
+        ("left(d, 4)", "2024"),
+        ("split_part(d, '-', 2)", "01"),
+        ("split_part('a2024-01-31b', d, 1)", "a"),
+        ("split_part(t, ':', 2)", "45"),
+        ("split_part(f, '.', 1)", "1"),
+        ("trim(d, '2')", "024-01-31"),
+        ("ltrim(d, '2')", "024-01-31"),
+        ("rtrim(bo, 'e')", "tru"),
+        ("trim(bo)", "true"),
+        ("ltrim(t)", "13:45:06"),
+        ("trim(i, 2)", ""),
+        ("contains(d, '01')", "true"),
+        ("contains(d, v)", "true"),
+        ("startswith(ltz, '2024')", "true"),
+        ("startswith(tz, '2024')", "true"),
+        ("editdistance(d, v)", "9"),
+        ("insert(d, 1, 4, 'x')", "x-01-31"),
+    ]);
+}
+
+#[test]
+fn other_functions_of_texts() {
+    let s = Session::new();
+    for call in [
+        "contains(?, 'a')",
+        "contains('a', ?)",
+        "startswith(?, 'a')",
+        "startswith('a', ?)",
+        "endswith(?, 'a')",
+        "endswith('a', ?)",
+        "hex_encode(?)",
+        "base64_encode(?)",
+    ] {
+        s.refuses(call, &NO_BYTES);
+    }
+    for call in [
+        "editdistance(?, 'a')",
+        "editdistance('a', ?)",
+        "jarowinkler_similarity(?, 'a')",
+        "jarowinkler_similarity('a', ?)",
+    ] {
+        s.refuses(call, &NO_TEXT);
+    }
+    for call in [
+        "editdistance('a', 'b', ?)",
+        "hex_encode('a', ?)",
+        "base64_encode('a', ?)",
+        "sha2('a', ?)",
+        "sha2_binary('a', ?)",
+    ] {
+        s.refuses(call, &NO_NUMBER);
+    }
+    s.runs(&[
+        ("contains(bi, bi)", "true"),
+        ("hex_encode('a', parse_json('0.5'))", "61"),
+        ("editdistance('abc', 'b', parse_json('0.5'))", "1"),
+        ("repeat('a', parse_json('1.5'))", "aa"),
+        ("hex_encode(d)", "323032342D30312D3331"),
+    ]);
+}
+
+#[test]
+fn a_timestamp_with_a_zone_is_read_as_its_text() {
+    let s = Session::new();
+    for ty in ["ltz", "tz"] {
+        for (call, expected) in [
+            ("position('01', ?)", "6"),
+            ("ascii(?)", "50"),
+            ("startswith(?, '2024')", "true"),
+            ("endswith(?, 'x')", "false"),
+            ("contains(?, '01-31')", "true"),
+            ("replace(substr(?, 1, 4), '20', 'x')", "x24"),
+            ("split_part(?, '-', 2)", "01"),
+            ("regexp_count(?, '-31')", "1"),
+            ("regexp_substr(?, '^[0-9]+')", "2024"),
+            ("regexp_like(?, '2024.*')", "true"),
+            ("regexp_replace(left(?, 4), '^20')", "24"),
+            ("left(trim(?, '2'), 3)", "024"),
+        ] {
+            s.runs(&[(&call.replace('?', ty), expected)]);
+        }
+    }
+}
+
+/// `TRIM` is a call like the others wherever it is written.
+#[test]
+fn trim_in_other_places() {
+    let s = Session::new();
+    s.0.execute(
+        &s.1,
+        "create view w as select trim(d, '2') x, trim(s) y from t",
+    )
+    .unwrap();
+    s.runs(&[
+        ("(select x || y from w)", "024-01-3112"),
+        (
+            "(select count(*) from t where trim(d, '2') = '024-01-31')",
+            "1",
+        ),
+        ("(select max(trim(x)) from (select ' a ' x))", "a"),
+        (
+            "(with recursive r as (select 1 n, ' a ' x union all \
+             select n + 1, trim(x) from r where n < 2) select max(x) from r)",
+            "a",
+        ),
+        (
+            "array_to_string(transform([' a ', 'b '], x varchar -> trim(x)), ',')",
+            "a,b",
+        ),
+    ]);
+}
+
+#[test]
+fn trim_takes_texts() {
+    let s = Session::new();
+    for name in ["trim", "ltrim", "rtrim"] {
+        for arguments in ["?", "?, '1'", "'x', ?"] {
+            s.refuses(&format!("{name}({arguments})"), &NO_TEXT);
+        }
+    }
+    s.refuses("trim(null, ?)", &["a"]);
+    for name in ["trim", "ltrim", "rtrim"] {
+        let (code, message) = s.error(&format!("{name}('a', 'b', 'c')"));
+        assert_eq!(code, "000939", "{name}: {message}");
+    }
+}
+
+#[test]
 fn the_message_names_what_snowflake_names() {
     let s = Session::new();
     for (call, function) in [
@@ -324,6 +557,8 @@ fn the_message_names_what_snowflake_names() {
         ),
         ("left(a, 1)", "'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(1,0))"),
         ("right(a, 1)", "'RIGHT2': (ARRAY, NUMBER(1,0))"),
+        ("trim(a, '1')", "'TRIM': (ARRAY, VARCHAR(1))"),
+        ("contains(d, a)", "'CONTAINS': (DATE, ARRAY)"),
         ("replace('x', a)", "'REPLACE': (VARCHAR(1), ARRAY)"),
         ("concat_ws('-', a)", "'CONCAT': (ARRAY)"),
         (

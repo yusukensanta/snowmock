@@ -143,6 +143,7 @@ mod rename_refused;
 mod replay;
 mod results;
 mod retention;
+mod round_modes;
 mod round_scale;
 mod routine_grants;
 mod row_counts;
