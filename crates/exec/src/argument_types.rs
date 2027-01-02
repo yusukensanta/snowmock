@@ -27,7 +27,7 @@ use crate::args::arity;
 use crate::instants::Stamp;
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::typing::TypeOf as _;
-use crate::{uuid_type, variant};
+use crate::{date_trunc, uuid_type, variant};
 
 /// What a parameter takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +78,11 @@ fn is_collection(ty: &DataType) -> bool {
         variant::Kind::of(ty),
         Some(variant::Kind::Array | variant::Kind::Object)
     )
+}
+
+/// Whether a text can be an argument of this type, as its text.
+pub(crate) fn is_text(ty: &DataType) -> bool {
+    Text.takes(ty)
 }
 
 impl Kind {
@@ -282,6 +287,16 @@ fn trunc(args: &[Expr], schema: &DFSchema) -> Result<()> {
     };
     if refused {
         return Err(invalid_arguments("TRUNC", &type_names(args, schema)?));
+    }
+    // Only a number has places, and a text beside a number: anything else has to be the
+    // part of a date, and the value is looked at last (recorded 2027-01-02, #1716).
+    if let ([value, part], [of, by]) = (args, types.as_slice()) {
+        let places =
+            of.is_numeric() || of.is_string() && !uuid_type::is_uuid(of) && by.is_numeric();
+        let null = [of, by].contains(&&DataType::Null);
+        if !places && !null && !date_trunc::takes(of) {
+            return Err(date_trunc::no_date(value, part, schema)?);
+        }
     }
     Ok(())
 }

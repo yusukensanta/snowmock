@@ -278,6 +278,105 @@ fn trunc_and_add_months_have_rules_of_their_own() {
     ]);
 }
 
+/// The part of `TRUNC` is looked at before a value that has neither places nor a date.
+#[test]
+fn trunc_of_what_is_no_number_and_no_date() {
+    let s = Session::new();
+    for (call, code) in [
+        ("trunc(s, s)", "002150"),
+        ("trunc('12.55', s)", "002150"),
+        ("trunc(v, 1)", "002150"),
+        ("trunc(v, 1 + 1)", "002150"),
+        ("trunc(v, -1)", "002150"),
+        ("trunc(bo, s)", "002150"),
+        ("trunc(s, '1')", "002151"),
+        ("trunc('12.55', '1')", "002151"),
+        ("trunc(v, '1')", "002151"),
+        ("trunc('2024-01-31', 'month')", "002016"),
+        ("trunc(s, 'month')", "002016"),
+        ("trunc(v, 'month')", "002016"),
+        ("trunc(bo, 'month')", "002016"),
+        ("trunc(i, 'month')", "100038"),
+    ] {
+        assert_eq!(s.error(call).0, code, "{call}");
+    }
+    s.runs(&[
+        ("trunc(s, 1) = 12", "true"),
+        ("trunc('12.55', i)", "12.55"),
+        ("trunc(s, -1) = 10", "true"),
+        ("trunc(i, '1')", "2"),
+        ("trunc(i, s)", "2"),
+        ("trunc(v)", "2"),
+    ]);
+}
+
+#[test]
+fn what_is_no_date_is_named() {
+    let s = Session::new();
+    for (call, expected) in [
+        (
+            "trunc(s, bo)",
+            "error: Date/time component [BOOLEAN_TO_TEXT(T.BO) ]for function TRUNC needs to be \
+             an identifier or a string literal.",
+        ),
+        (
+            "trunc(v, 1)",
+            "error: Date/time component [TO_CHAR(1) ]for function TRUNC needs to be an \
+             identifier or a string literal.",
+        ),
+        (
+            "trunc(v, 'month')",
+            "error:\nFunction TRUNC does not support VARIANT argument type",
+        ),
+        (
+            "months_between(d, null)",
+            "error:\nFunction EXTRACT does not support NULL argument type",
+        ),
+        (
+            "months_between(d, v)",
+            "error:\nFunction EXTRACT does not support VARIANT argument type",
+        ),
+    ] {
+        let (_, message) = s.error(call);
+        assert_eq!(message, format!("SQL compilation {expected}"), "{call}");
+    }
+}
+
+#[test]
+fn a_timestamp_from_a_date_and_a_timestamp() {
+    let s = Session::new();
+    for call in [
+        "timestamp_ntz_from_parts(d, d)",
+        "timestamp_ntz_from_parts(d, i)",
+        "timestamp_ntz_from_parts(d, bo)",
+        "timestamp_ntz_from_parts(d, a)",
+        "timestamp_ntz_from_parts(t, t)",
+        "timestamp_tz_from_parts(2024, 1, 2, 3, 4, 5, 6, bi)",
+    ] {
+        assert_eq!(s.error(call).0, "001044", "{call}");
+    }
+    s.runs(&[
+        (
+            "timestamp_ntz_from_parts(d, ltz)",
+            "2024-01-31 00:00:00.000",
+        ),
+        (
+            "timestamp_ntz_from_parts(ltz, t)",
+            "2024-01-31 13:45:06.000",
+        ),
+        ("timestamp_from_parts(d, tz)", "2024-01-31 00:00:00.000"),
+        (
+            "timestamp_ntz_from_parts(d, parse_json('\"10:00:00\"'))",
+            "2024-01-31 10:00:00.000",
+        ),
+        (
+            "timestamp_ntz_from_parts(parse_json('\"2024-01-01\"'), t)",
+            "2024-01-01 13:45:06.000",
+        ),
+        ("timestamp_ntz_from_parts(d, null)", "null"),
+    ]);
+}
+
 #[test]
 fn what_a_text_takes_goes_on_running() {
     let s = Session::new();
