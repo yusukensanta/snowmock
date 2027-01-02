@@ -42,6 +42,14 @@ fn dual_is_one_row_whatever_else_has_the_name() {
         [[Value::Null]]
     );
     assert_eq!(rows("select d.column1 from dual d"), [[Value::Null]]);
+    // Also where a `WITH` query of the name is further out, or reads it.
+    for sql in [
+        "with dual as (select 1 x) select * from (with dual as (select 2 x) select * from dual)",
+        "with dual as (select * from dual) select * from dual",
+    ] {
+        assert_eq!(rows(sql), [[Value::Null]], "{sql}");
+    }
+    assert!(rows("select * from dual sample (0 rows)").is_empty());
     // Quoted and qualified names are the table.
     for sql in ["select * from \"DUAL\"", "select * from public.dual"] {
         assert_eq!(rows(sql), [[five.clone()]], "{sql}");

@@ -389,6 +389,10 @@ impl VisitorMut for Walk {
         let [ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
             return ControlFlow::Continue(());
         };
+        // `DUAL` is no `WITH` query's name, whatever one is called (`dual.rs`).
+        if crate::dual::is_dual(name) {
+            return ControlFlow::Continue(());
+        }
         let read = canonical(id);
         let found = self.visible.iter().find(|(seen, _)| *seen == read);
         if self.drop_lists
