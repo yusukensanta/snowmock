@@ -717,7 +717,7 @@ null
 }
 ]
 ],
-"strings.ilike_any": [
+"strings.like_any": [
 [
 ">",
 "SELECT 'abc' LIKE ANY ('x%', '%c') AS a, 'abc' ILIKE ANY ('A%') AS b, 'abc' LIKE ALL ('a%', '%z') AS c",

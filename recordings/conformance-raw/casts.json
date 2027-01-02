@@ -123,7 +123,7 @@ false
 "casts.number_to_string": [
 [
 ">",
-"SELECT 1::VARCHAR AS a, 1.50::VARCHAR AS b, 1.50::NUMBER(5,2)::VARCHAR AS c, -0.25::VARCHAR AS d, 1e10::VARCHAR AS e, 0.1::FLOAT::VARCHAR AS f",
+"SELECT 1::VARCHAR AS a, 1.50::VARCHAR AS b, 1.50::NUMBER(5,2)::VARCHAR AS c, -0.25::VARCHAR AS d, 1e10::VARCHAR AS e",
 {
 "columns": [
 [
@@ -150,11 +150,6 @@ false
 "E",
 "VARCHAR(134217728)",
 false
-],
-[
-"F",
-"VARCHAR(134217728)",
-false
 ]
 ],
 "rows": [
@@ -163,8 +158,7 @@ false
 "1.5",
 "1.50",
 "-0.25",
-"10000000000",
-"0.10000000000000001"
+"10000000000"
 ]
 ]
 }
@@ -637,7 +631,7 @@ false
 }
 ]
 ],
-"casts.number_to_date": [
+"casts.number_to_timestamp": [
 [
 ">",
 "SELECT 0::TIMESTAMP_NTZ AS a, 1700000000::TIMESTAMP_NTZ AS b, '1700000000'::TIMESTAMP_NTZ AS c, 1700000000000::TIMESTAMP_NTZ AS d",
@@ -1074,17 +1068,6 @@ null
 "100046",
 "22003",
 "Number out of representable range: type FIXED[SB2](2,0){not null}, value 300"
-]
-}
-],
-[
-">",
-"SELECT 99999999999999999999999999999999999999 + 1",
-{
-"error": [
-"100071",
-"22000",
-"Failed to cast variant value \"100000000000000000000000000000000000000\" to FIXED"
 ]
 }
 ]

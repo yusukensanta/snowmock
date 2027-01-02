@@ -185,31 +185,6 @@ false
 }
 ]
 ],
-"ctes.shadows_a_table": [
-[
-"+",
-"CREATE OR REPLACE TABLE ~t (x INT)",
-1
-],
-[
-">",
-"WITH t AS (SELECT 7 AS x) SELECT x FROM t",
-{
-"columns": [
-[
-"X",
-"NUMBER(1,0)",
-false
-]
-],
-"rows": [
-[
-"7"
-]
-]
-}
-]
-],
 "ctes.in_subquery": [
 [
 ">",

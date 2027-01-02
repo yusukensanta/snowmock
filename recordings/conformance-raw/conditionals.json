@@ -227,7 +227,7 @@ false
 }
 ]
 ],
-"conditionals.is_checks": [
+"conditionals.is_true_refused": [
 [
 ">",
 "SELECT 1 IS NULL AS a, NULL IS NOT NULL AS b, TRUE IS TRUE AS c, NULL::BOOLEAN IS NOT TRUE AS d",
@@ -240,7 +240,7 @@ false
 }
 ]
 ],
-"conditionals.boolxor_regr": [
+"conditionals.boolean_functions": [
 [
 ">",
 "SELECT BOOLAND(1, 0) AS a, BOOLOR(1, 0) AS b, BOOLXOR(1, 1) AS c, BOOLNOT(0) AS d",

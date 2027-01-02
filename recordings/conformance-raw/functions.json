@@ -95,7 +95,7 @@ true
 }
 ]
 ],
-"functions.seq_and_range": [
+"functions.seq_and_row_number": [
 [
 ">",
 "SELECT SEQ8() + 1 AS n, ROW_NUMBER() OVER (ORDER BY SEQ8()) AS r FROM TABLE(GENERATOR(ROWCOUNT => 2)) ORDER BY n",

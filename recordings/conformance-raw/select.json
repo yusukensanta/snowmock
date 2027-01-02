@@ -1296,7 +1296,7 @@ false
 }
 ]
 ],
-"select.dollar_strings_length": [
+"select.string_lengths": [
 [
 ">",
 "SELECT LENGTH('héllo'), LENGTH(''), OCTET_LENGTH('héllo')",

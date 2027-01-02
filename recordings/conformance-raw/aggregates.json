@@ -1273,7 +1273,7 @@ true
 }
 ]
 ],
-"aggregates.hll_and_names": [
+"aggregates.expression_names": [
 [
 ">",
 "SELECT COUNT(*), SUM(x), AVG(x) FROM VALUES (1), (3) t(x)",

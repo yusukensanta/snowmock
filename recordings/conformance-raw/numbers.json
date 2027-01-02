@@ -374,7 +374,7 @@ false
 }
 ]
 ],
-"numbers.powers": [
+"numbers.power_operator_refused": [
 [
 ">",
 "SELECT POWER(2, 10) AS a, SQRT(2) AS b, SQUARE(3) AS c, CBRT(27) AS d, EXP(1) AS e, LN(10) AS f, LOG(10, 1000) AS g, 2 ** 3 AS h",
@@ -636,7 +636,7 @@ false
 }
 ]
 ],
-"numbers.negative_zero_and_compare": [
+"numbers.compare": [
 [
 ">",
 "SELECT 1 = 1.0 AS a, 0.1 + 0.2 = 0.3 AS b, 0.1::FLOAT + 0.2::FLOAT = 0.3::FLOAT AS c, 2 > 10 AS d, '2' > '10' AS e, 2 > '10' AS f",
@@ -1060,7 +1060,7 @@ false
 }
 ]
 ],
-"numbers.powers_functions": [
+"numbers.powers": [
 [
 ">",
 "SELECT POWER(2, 10) AS a, SQRT(2) AS b, SQUARE(3) AS c, CBRT(27) AS d, EXP(1) AS e, LN(10) AS f, LOG(10, 1000) AS g",

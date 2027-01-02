@@ -2124,5 +2124,106 @@ true
 ]
 }
 ]
+],
+"ddl.drop_missing": [
+[
+">",
+"DROP TABLE ~nothing",
+{
+"error": [
+"2003",
+"42S02",
+"SQL compilation error:\nTable '~NOTHING' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"DROP VIEW ~nothing",
+{
+"error": [
+"2003",
+"42S02",
+"SQL compilation error:\nView '~NOTHING' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"DROP SEQUENCE ~nothing",
+{
+"error": [
+"2003",
+"02000",
+"SQL compilation error:\nSequence '~NOTHING' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"DROP SCHEMA SNOWMOCK_CLAUDE_DB.NO_SUCH_SCHEMA",
+{
+"error": [
+"2003",
+"02000",
+"SQL compilation error:\nSchema 'SNOWMOCK_CLAUDE_DB.NO_SUCH_SCHEMA' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"DROP STAGE ~nothing",
+{
+"error": [
+"2003",
+"02000",
+"SQL compilation error:\nStage '~NOTHING' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"DROP FUNCTION ~nothing(INT)",
+{
+"error": [
+"2003",
+"02000",
+"SQL compilation error:\nFunction '~NOTHING' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"DROP TABLE SNOWMOCK_CLAUDE_DB.NO_SUCH_SCHEMA.T",
+{
+"error": [
+"2003",
+"02000",
+"SQL compilation error:\nSchema 'SNOWMOCK_CLAUDE_DB.NO_SUCH_SCHEMA' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"ALTER TABLE ~nothing ADD COLUMN a INT",
+{
+"error": [
+"2003",
+"42S02",
+"SQL compilation error:\nTable '~NOTHING' does not exist or not authorized."
+]
+}
+],
+[
+">",
+"DESCRIBE VIEW ~nothing",
+{
+"error": [
+"2003",
+"42S02",
+"SQL compilation error:\nView '~NOTHING' does not exist or not authorized."
+]
+}
+]
 ]
 }
