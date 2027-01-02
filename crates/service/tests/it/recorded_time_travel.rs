@@ -5,10 +5,12 @@
 //! from 0 in the file, `{q3}` is the query id of its fourth statement (`{Q3}`
 //! in capitals) and `{t3}` a time in UTC after that statement and before the
 //! next. The answer of a `SHOW` is left out (`ok`), because it names a role; the
-//! statement after it reads the columns that matter.
+//! statement after it reads the columns that matter. In `nameable` those of
+//! `EXPLAIN`, `LIST` and `DESCRIBE` are left out too: it is about their ids.
 //!
 //! Recorded on 2027-01-01, each file in one session, by a stored procedure that
-//! runs the statements one by one. So an error has no third line of a block.
+//! runs the statements one by one. So an error has no third line of a block, and
+//! `NO RESULT` is the error of reading the rows, which has only a code.
 //! Pauses between the statements are left out: the clock here moves a
 //! little after each, about as fast as they ran.
 
@@ -92,7 +94,7 @@ fn replay(name: &str) {
     let mut wrong = String::new();
     for step in steps(&std::fs::read_to_string(path).unwrap()) {
         let (got, id) = match svc.execute(&token, &filled(&step.sql, &ids)) {
-            Ok(out) if step.sql.starts_with("show ") => ("ok".to_string(), out.query_id),
+            Ok(out) if step.recorded == "ok" => ("ok".to_string(), out.query_id),
             // The breaks in its text are recorded as JSON writes them.
             Ok(out) if step.sql.starts_with("select get_ddl") => {
                 let text = answer(&step.sql, &out);
@@ -135,12 +137,14 @@ macro_rules! recorded {
 }
 
 recorded! {
+    blocks_and_columns
     changed_tables
     clone_definitions
     clone_keys
     clones
     dropped_and_retention
     empty_changes
+    nameable
     offsets_and_swaps
     places
     retention_of_a_schema

@@ -25,13 +25,14 @@ use snowmock_catalog::model::not_to_restore;
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
     Added, Author, CatalogObject, CreateMode, Created, Database, DroppedVersion, History,
-    LoadedFile, MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamId,
-    StreamOffset, StreamRead, StreamRows, Table, TransactionEnd, Writing,
+    LoadedFile, MetadataStore, Moment, NamedChange, ObjectKey, PartitionMeta, Partitions, Schema,
+    StreamId, StreamOffset, StreamRead, StreamRows, Table, TransactionEnd, Writing,
 };
 use snowmock_core::cancel::commit;
 use snowmock_core::engine_locks::Held;
 use snowmock_core::{Cancel, Clock, SfError, SfResult, Timestamp};
 
+use crate::statements::Ended;
 use crate::stream_turns::{Key, StreamTurn};
 use crate::temporary::Temporary;
 
@@ -184,6 +185,8 @@ struct Ids {
     mark: Option<u32>,
     /// The end of that log when the open one began.
     log_end: Option<u64>,
+    /// The last one that was committed with changes, until somebody asks.
+    committed: Option<(u32, Ended)>,
 }
 
 /// The last mark that was given to a transaction. The store tells the servers
@@ -265,8 +268,17 @@ impl Transaction {
     }
 
     /// The mark of the open transaction.
-    fn mark(&self) -> SfResult<Option<u32>> {
+    pub(crate) fn mark(&self) -> SfResult<Option<u32>> {
         Ok(self.ids.lock().map_err(|_| poisoned())?.mark)
+    }
+
+    /// The mark of the last transaction that was committed since the last call, and the
+    /// versions that it has made.
+    pub(crate) fn take_committed(&self) -> Option<(u32, Ended)> {
+        self.ids
+            .lock()
+            .ok()
+            .and_then(|mut ids| ids.committed.take())
     }
 
     /// Where the log of the streams ends for the open transaction.
@@ -375,7 +387,8 @@ impl Transaction {
         if let Some(mark) = self.mark()? {
             let (logged, (changed, in_memory)) = (self.logged()?, self.changed()?);
             let consumed = !self.consumed.lock().map_err(|_| poisoned())?.is_empty();
-            let settle = || {
+            let mut ended: Ended = Ended::default();
+            let mut settle = || {
                 if logged {
                     store.settle_added(mark, &[])?;
                 }
@@ -383,7 +396,7 @@ impl Transaction {
                     store.settle_streams(mark, &[])?;
                 }
                 if changed {
-                    store.settle_changes(mark, clock, TransactionEnd::Committed)?;
+                    ended[0] = store.settle_changes(mark, clock, TransactionEnd::Committed)?;
                 }
                 Ok(())
             };
@@ -393,8 +406,10 @@ impl Transaction {
             }
             // What is in memory can't be put back, so it comes last.
             if in_memory {
-                store.settle_temporary_changes(mark, clock, TransactionEnd::Committed)?;
+                ended[1] =
+                    store.settle_temporary_changes(mark, clock, TransactionEnd::Committed)?;
             }
+            self.ids.lock().map_err(|_| poisoned())?.committed = Some((mark, ended));
         }
         *self.changes.lock().map_err(|_| poisoned())? = None;
         self.end();
@@ -458,7 +473,7 @@ impl Transaction {
                 left = store.settle_streams(mark, &back)?;
                 let kept: Vec<Timestamp> = kept.iter().map(|k| k.made).collect();
                 let end = TransactionEnd::RolledBack { kept: &kept };
-                store.settle_changes(mark, clock.as_ref(), end)
+                store.settle_changes(mark, clock.as_ref(), end).map(drop)
             })
         };
         if done.is_err() && store.keeps_all_or_nothing() {
@@ -479,7 +494,9 @@ impl Transaction {
             };
             let kept: Vec<Timestamp> = kept.iter().map(|k| k.made).collect();
             let end = TransactionEnd::RolledBack { kept: &kept };
-            store.settle_temporary_changes(mark, clock.as_ref(), end)
+            store
+                .settle_temporary_changes(mark, clock.as_ref(), end)
+                .map(drop)
         });
         // While it has its mark, which the stores ask for.
         self.end();
@@ -1189,7 +1206,7 @@ impl MetadataStore for Recording<'_> {
         mark: u32,
         clock: &dyn Clock,
         end: TransactionEnd<'_>,
-    ) -> SfResult<()> {
+    ) -> SfResult<Option<Moment>> {
         self.inner.settle_changes(mark, clock, end)
     }
     fn settle_temporary_changes(
@@ -1197,10 +1214,16 @@ impl MetadataStore for Recording<'_> {
         mark: u32,
         clock: &dyn Clock,
         end: TransactionEnd<'_>,
-    ) -> SfResult<()> {
+    ) -> SfResult<Option<Moment>> {
         self.temporary.tables.settle_changes(mark, clock, end)
     }
-    fn last_moment(&self) -> SfResult<snowmock_catalog::Moment> {
+    fn open_transaction(&self) -> SfResult<Option<u32>> {
+        self.txn.mark()
+    }
+    fn named_change(&self, statement: &str) -> SfResult<Option<NamedChange>> {
+        self.inner.named_change(statement)
+    }
+    fn last_moment(&self) -> SfResult<Moment> {
         self.inner.last_moment()
     }
     fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()> {

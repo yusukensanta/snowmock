@@ -529,7 +529,6 @@ def test_using_and_natural_joins_merge_the_key(cur):
         # Snowflake's own error for it, recorded in #354.
         ("select id from orders for update", 2, "Unsupported feature 'FOR UPDATE clause'."),
         # snowmock's code isn't a number, which the connector shows as 000013.
-        ("select count(*) from orders before(statement => '01b1c1c1-0000-0000-0000-000000000000')", 13, "Time Travel"),
         ("select count(*) from orders changes(information => default) at(offset => -1)", 13, "CHANGES"),
         ("select id from orders start with id = 1 connect by id = prior id union all select 1", 13, "CONNECT BY"),
     ],
@@ -541,3 +540,24 @@ def test_refuses_clauses_that_it_does_not_apply(cur, sql, errno, message):
     assert err.value.errno == errno, sql
     assert err.value.sqlstate == "0A000", sql
     assert message in err.value.msg, sql
+
+
+def test_an_old_version_is_read_by_the_id_of_a_statement(cur):
+    cur.execute("create or replace table travels (id int)")
+    cur.execute("insert into travels values (1), (2)")
+    first = cur.sfqid
+    cur.execute("delete from travels where id = 1")
+    deleted = cur.sfqid
+    for clause in (f"at(statement => '{first}')", f"before(statement => '{deleted}')"):
+        cur.execute(f"select id from travels {clause} order by id")
+        assert cur.fetchall() == [(1,), (2,)], clause
+    cur.execute("insert into travels select id from travels before(statement => %s) where id = 1", (deleted,))
+    cur.execute("select id from travels order by id")
+    assert cur.fetchall() == [(1,), (2,)]
+    for clause, errno, sqlstate in [
+        ("before(statement => '01b1c1c1-0000-0000-0000-000000000000')", 709, "02000"),
+        ("at(offset => -86400)", 707, "02000"),
+    ]:
+        with pytest.raises(DatabaseError) as err:
+            cur.execute(f"select count(*) from travels {clause}")
+        assert (err.value.errno, err.value.sqlstate) == (errno, sqlstate), clause

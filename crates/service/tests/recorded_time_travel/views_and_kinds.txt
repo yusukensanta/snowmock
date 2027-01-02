@@ -9,7 +9,6 @@ ok
 
 > select * from ~tr at (statement => '{q1}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace temporary table ~tp (id int)
 ok
@@ -22,11 +21,9 @@ ok
 
 > select * from ~tp at (statement => '{q5}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~tp at (timestamp => '{t5} +0000'::timestamp_tz)
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace temporary table ~tp0 (id int) data_retention_time_in_days = 0
 ok
@@ -36,7 +33,6 @@ ok
 
 > select * from ~tp0 at (statement => '{q10}')
 ERR 707 02000 Time travel data is not available for table TP0. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~pp clone ~tp at (statement => '{q5}')
 ERR 2119 0A000 SQL compilation error: Temp table cannot be cloned to a permanent table; clone to a transient table instead.
@@ -56,7 +52,6 @@ ok
 
 > select * from ~vt
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select get_ddl('view', '~vt')
 [{"GET_DDL('VIEW', '~VT')":"create or replace view VT(\n\tID\n) as select a.id from ~tr a join ~tr at (statement => '{q1}') b on a.id = b.id;"}]
@@ -66,7 +61,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~vt at (statement => '{q1}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace view ~vo as select 1 as one
 ok
@@ -91,7 +85,6 @@ ok
 
 > select * from ~vs at (statement => '{q2}') order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~vs at (offset => -86400)
 ERR 707 02000 Time travel data is not available for table TR. The requested time is either beyond the allowed time travel period or before the object creation time.

@@ -21,7 +21,6 @@ Invalid data type [-1.5] in AT(OFFSET => -1.5)
 
 > select * from ~o at (offset => -1.0)
 []
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (offset => null)
 ERR 2038 22000 SQL compilation error:
@@ -48,15 +47,12 @@ Invalid data type [-1.0] in AT(OFFSET => -1.0)
 
 > select * from ~o at (statement => '{q0}')
 ERR 707 02000 Time travel data is not available for table O. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o before (statement => '{q0}')
 ERR 707 02000 Time travel data is not available for table O. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o before (statement => '{q2}')
 []
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => dateadd(second, 5, current_timestamp()))
 ERR 708 02000 Future data is not yet available for table O.
@@ -74,14 +70,12 @@ invalid type [TO_TIMESTAMP(TRUE)] for parameter 'TO_TIMESTAMP_NTZ'
 
 > select * from ~o at (timestamp => '{t2}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (timestamp => '{t2}'::timestamp_ltz)
 ERR 708 02000 Future data is not yet available for table O.
 
 > select * from ~o AT(STATEMENT=>'{q2}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o for system_time as of '{t2}'
 ERR 1003 42000 SQL compilation error:
@@ -103,19 +97,19 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~o at (statement => '{q25}')
 [{"ID":10}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1}]
 
 > select * from ~sw at (statement => '{q2}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 707 02000 Time travel data is not available for table SW. The requested time is either beyond the allowed time travel period or before the object creation time.
 
 > select * from ~sw a, ~o at (statement => '{q25}') b
 [{"ID":1,"ID_1":10}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1,"ID":10},{"ID":1,"ID":11}]
 
 > select * from ~sw at (statement => '{q2}') where id in (select id from ~sw at (statement => '{q2}'))
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 707 02000 Time travel data is not available for table SW. The requested time is either beyond the allowed time travel period or before the object creation time.
 
 > insert overwrite into ~sw select * from ~o
 [{"#rows inserted":2}]
@@ -123,30 +117,31 @@ snowmock: [{"#rows inserted":1}]
 
 > select * from ~sw before (statement => '{q32}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":10},{"ID":11}]
 
 > update ~sw set id = (select max(id) from ~sw before (statement => '{q32}'))
 [{"#multi-joined rows updated":0,"#rows updated":2}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"#multi-joined rows updated":0,"#rows updated":1}]
 
 > select * from ~sw
 [{"ID":1},{"ID":1}]
-snowmock: [{"ID":1}]
+snowmock: [{"ID":11}]
 
 > select * from ~sw at (statement => '{q34}' || '')
 [{"ID":1},{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":11}]
 
 > select * from ~sw at (statement => concat('{q34}', ''))
 [{"ID":1},{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":11}]
 
 > select * from identifier('~sw') at (statement => '{q2}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 707 02000 Time travel data is not available for table SW. The requested time is either beyond the allowed time travel period or before the object creation time.
 
 > select * from ~sw at (offset => 0) b pivot (max(id) for id in (1)) p
 [{"1":1}]
+snowmock: [{"1":null}]
 
 > create or replace view ~swv as select * from ~sw before (statement => '{q34}')
 ok

@@ -15,15 +15,13 @@ ok
 
 > select * from ~x at (statement => '{q3}') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x before (statement => '{q3}') order by id
 []
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1}]
 
 > select * from ~x before (statement => '{q4}') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (offset => 0) order by id
 [{"ID":1},{"ID":2},{"ID":3}]
@@ -33,46 +31,36 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (timestamp => '{t3} +0000'::timestamp_tz) order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > commit
 [{"status":"Statement executed successfully."}]
 
 > select * from ~x at (statement => '{q3}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x before (statement => '{q3}') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (statement => '{q4}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x before (statement => '{q4}') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x before (statement => '{q11}') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (statement => '{q11}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (statement => '{q2}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (timestamp => '{t4} +0000'::timestamp_tz) order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (timestamp => '{t11} +0000'::timestamp_tz) order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > begin
 [{"status":"Statement executed successfully."}]
@@ -85,15 +73,13 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (statement => '{q22}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x before (statement => '{q22}') order by id
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > select * from ~x at (statement => '{q23}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~x select 'x'
 ERR 100038 22018 DML operation to table ~X failed on column ID with error: Numeric value 'x' is not recognized

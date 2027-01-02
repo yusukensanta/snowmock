@@ -124,6 +124,15 @@ fn call(arg: Expr, presence: bool) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![arg]))
 }
 
+/// Whether `expr` is a `NULL` as the statement writes it, cast or not.
+fn written_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(value, _) => value.is_null(),
+        Expr::Cast(cast) => written_null(&cast.expr),
+        _ => false,
+    }
+}
+
 fn wrap(name: &str, args: &mut [Expr]) -> Result<()> {
     // One value twice is there or not at once, and the engine takes `DISTINCT` of it
     // only as long as the two stay the same.
@@ -133,6 +142,11 @@ fn wrap(name: &str, args: &mut [Expr]) -> Result<()> {
     {
         let there = |arg: &Expr| call(crate::variant::unread(arg).clone(), true);
         let (there_y, there_x) = (there(y), there(x));
+        // `REGR_R2` reads both in every row, and `REGR_SXY` unless the other is a
+        // written `NULL`.
+        let always =
+            |other: &Expr| name == "regr_r2" || (name == "regr_sxy" && !written_null(other));
+        let (always_y, always_x) = (always(x), always(y));
         let guarded = |arg: &mut Expr, read: bool, other: Expr| -> Result<Expr> {
             let arg = std::mem::take(arg);
             // The guard reads the other a second time, which a volatile one answers
@@ -147,8 +161,8 @@ fn wrap(name: &str, args: &mut [Expr]) -> Result<()> {
                 Ok(arg)
             }
         };
-        let first = guarded(y, reads[0], there_x)?;
-        let second = guarded(x, reads[1], there_y)?;
+        let first = guarded(y, reads[0] && !always_y, there_x)?;
+        let second = guarded(x, reads[1] && !always_x, there_y)?;
         *y = call(first, !reads[0]);
         *x = call(second, !reads[1]);
         return Ok(());
