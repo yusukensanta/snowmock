@@ -287,7 +287,7 @@ fn a_database_clone_has_every_schema() {
 fn what_snowmock_cannot_clone_in_a_schema_is_refused() {
     let s = source();
     for sql in [
-        "create schema d.b clone d.a at (offset => -60)",
+        "create database e clone d at (offset => -60)",
         "create schema d.b clone d.a comment = 'x' before (offset => -60)",
         "create database e clone d include internal stages",
         "create schema d.b with managed access clone d.a",

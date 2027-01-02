@@ -56,7 +56,7 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
     let parts = if database { 1 } else { 2 };
     Some(
         crate::ddl::mode(or_replace, if_not_exists).and_then(|mode| {
-            rest(&mut reader, what, parts, (name, mode, transient)).map(if database {
+            rest(&mut reader, sql, what, parts, (name, mode, transient)).map(if database {
                 Compiled::CloneDatabase
             } else {
                 Compiled::CloneSchema
@@ -66,8 +66,10 @@ pub(crate) fn compile(sql: &str) -> Option<SfResult<Compiled>> {
 }
 
 /// What follows the new name: the source and a comment, in either order.
+#[allow(clippy::too_many_lines)] // one clause after the other
 fn rest(
     reader: &mut Reader,
+    sql: &str,
     what: &str,
     parts: usize,
     (name, mode, transient): (Vec<String>, CreateMode, bool),
@@ -78,6 +80,7 @@ fn rest(
         )))
     };
     let mut source = None;
+    let (mut version, mut ignore_tables) = (None, false);
     let mut comment = None;
     let mut retention = None;
     let mut written = BTreeSet::new();
@@ -98,6 +101,19 @@ fn rest(
                     "SQL compilation error:\nsyntax error unexpected 'CLONE'.",
                 )
             })?);
+            // Of a database nothing is recorded.
+            if what == "SCHEMA" {
+                if let Some(clause) = reader.version() {
+                    version = Some(Box::new(crate::time_travel::read_clause(&clause, sql)?));
+                }
+                let words = ["TABLES", "WITH", "INSUFFICIENT", "DATA", "RETENTION"];
+                if reader.eat("IGNORE") {
+                    if !words.iter().all(|word| reader.eat(word)) {
+                        return refused("IGNORE");
+                    }
+                    ignore_tables = true;
+                }
+            }
         } else if reader.eat("COMMENT") {
             match (
                 reader.tokens.get(reader.at),
@@ -154,6 +170,8 @@ fn rest(
         transient,
         comment,
         source: ObjName(source),
+        version,
+        ignore_tables,
     })
 }
 
@@ -171,6 +189,45 @@ impl Reader {
             self.at += 1;
         }
         found
+    }
+
+    /// An `AT (…)` or a `BEFORE (…)`, if it is next, as its text.
+    fn version(&mut self) -> Option<String> {
+        let start = self.at;
+        if !(self.eat("AT") || self.eat("BEFORE"))
+            || self.tokens.get(self.at) != Some(&Token::LParen)
+        {
+            self.at = start;
+            return None;
+        }
+        let mut depth = 0_usize;
+        while let Some(token) = self.tokens.get(self.at) {
+            self.at += 1;
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        let text = |token: &Token| match token {
+            // Without the escapes that the token had.
+            Token::SingleQuotedString(text) => {
+                format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+            }
+            token => token.to_string(),
+        };
+        let mut clause = String::new();
+        for token in &self.tokens[start..self.at] {
+            clause += &text(token);
+            // A bind is `:1`, without a space in it.
+            if *token != Token::Colon {
+                clause.push(' ');
+            }
+        }
+        Some(clause)
     }
 
     /// A dotted name, canonical.

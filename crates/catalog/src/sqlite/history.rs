@@ -733,11 +733,32 @@ pub(super) fn read(
     table: Name<'_>,
 ) -> SfResult<Option<TableHistory>> {
     let (database, schema, name) = table;
+    let of = "database = ?1 AND schema = ?2 AND tbl = ?3";
+    read_where(conn, server, of, &[&database, &schema, &name])
+}
+
+/// The same for the kept version `dropped`.
+pub(super) fn read_kept(
+    conn: &Connection,
+    server: &Server,
+    dropped: i64,
+) -> SfResult<Option<TableHistory>> {
+    read_where(conn, server, "dropped = ?1", &[&dropped])
+}
+
+fn read_where(
+    conn: &Connection,
+    server: &Server,
+    of: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> SfResult<Option<TableHistory>> {
     let found: Option<(i64, Moment)> = conn
         .query_row(
-            "SELECT id, since_version, since_time FROM table_histories \
-             WHERE database = ?1 AND schema = ?2 AND tbl = ?3 AND unlogged = 0",
-            [database, schema, name],
+            &format!(
+                "SELECT id, since_version, since_time FROM table_histories \
+                 WHERE {of} AND unlogged = 0"
+            ),
+            args,
             |r| Ok((r.get(0)?, moment(r.get(1)?, r.get(2)?))),
         )
         .optional()

@@ -16,6 +16,7 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 use snowmock_sql::{Compiled, ContainerClone, ObjectClone};
 
 use crate::catalog_exec::{CatalogExec, Output};
+use crate::data_exec::{Cut, OfThen};
 use crate::get_ddl_objects::referred;
 use crate::info_schema::no_privileges;
 use crate::temporary::is_temporary;
@@ -40,8 +41,28 @@ const CLONED: [&str; 9] = [
 /// One schema of the source, as it was.
 struct Contents {
     schema: Schema,
-    tables: Vec<(Table, Vec<PartitionMeta>)>,
+    tables: Vec<Cloned>,
     objects: Vec<CatalogObject>,
+}
+
+/// A table that is cloned.
+struct Cloned {
+    table: Table,
+    parts: Vec<PartitionMeta>,
+    /// What has its grants, if it is there: in an older version it can have had another
+    /// name.
+    now: Option<ObjectKey>,
+}
+
+impl Cloned {
+    fn of(table: Table, parts: Vec<PartitionMeta>) -> Self {
+        let now = grant::table_key(&table.database, &table.schema, &table.name);
+        Self {
+            table,
+            parts,
+            now: Some(now),
+        }
+    }
 }
 
 /// Where the source's names go in the clone.
@@ -191,6 +212,9 @@ impl CatalogExec<'_> {
     pub(crate) fn clone_schema(&mut self, clone: ContainerClone) -> SfResult<Output> {
         let (database, name) = self.resolve_schema(&clone.name, "CREATE SCHEMA")?;
         let (from_database, from) = self.resolve_schema(&clone.source, "CREATE SCHEMA")?;
+        // Before the locks, which nobody holds who waits for the engine. What is wrong with
+        // it comes after all else.
+        let version = (clone.version.as_deref()).map(|query| self.schema_version(query, &from));
         // As for every CREATE; and no table is written while it is read.
         let _alone = sequence::hold();
         let _writes = crate::txn::Writes::hold()?;
@@ -220,7 +244,8 @@ impl CatalogExec<'_> {
         if source.transient && !transient {
             return Err(transient_source());
         }
-        let contents = vec![self.contents(source)?];
+        let then = version.transpose()?.flatten();
+        let contents = vec![self.contents(source, then.map(|cut| (cut, clone.ignore_tables)))?];
         let grants = self.store.permanent_grants()?;
         let moved = Moved {
             from: (&from_database, Some(&from)),
@@ -271,7 +296,7 @@ impl CatalogExec<'_> {
         }
         let mut contents = Vec::new();
         for schema in self.store.schemas(Some(from))? {
-            contents.push(self.contents(schema)?);
+            contents.push(self.contents(schema, None)?);
         }
         let grants = self.store.permanent_grants()?;
         let moved = Moved {
@@ -331,31 +356,19 @@ impl CatalogExec<'_> {
         created.ok_or_else(|| SfError::internal("a clone was not made"))
     }
 
-    /// What a clone of `schema` will have.
+    /// What a clone of `schema` will have: its tables in the version of `then`, if it has
+    /// one, and the objects that it has now.
     ///
     /// # Errors
     /// `SNOWMOCK-0001` for what can't be cloned.
-    fn contents(&self, schema: Schema) -> SfResult<Contents> {
+    fn contents(&self, schema: Schema, then: Option<(Cut, bool)>) -> SfResult<Contents> {
         let (database, name) = (schema.database.clone(), schema.name.clone());
         // Temporary tables stay behind; the permanent tables that they hide
         // are cloned (recorded).
-        let mut tables = Vec::new();
-        for mut table in self.store.tables(Some(&database), Some(&name))? {
-            if table.kind == TableKind::Temporary {
-                continue;
-            }
-            table.check_types()?;
-            constraint::drop_dead(self.store, &mut table)?;
-            let parts = self.store.partitions((&database, &name, &table.name))?;
-            tables.push((table, parts));
-        }
-        for (mut table, parts) in self.store.hidden_tables(&database)? {
-            if table.schema == name {
-                table.check_types()?;
-                constraint::drop_dead(self.store, &mut table)?;
-                tables.push((table, parts));
-            }
-        }
+        let tables = match then {
+            Some((cut, ignore)) => self.older_tables(&schema, cut, ignore)?,
+            None => self.tables_now(&database, &name)?,
+        };
         let mut objects: BTreeMap<ObjectKey, CatalogObject> = BTreeMap::new();
         for ty in OBJECT_TYPES.iter().filter(|t| t.scope == Scope::Schema) {
             let found = self
@@ -382,10 +395,18 @@ impl CatalogExec<'_> {
                 }
             }
         }
+        // In an older version they come from two times, and can have one name.
+        let twice =
+            |key: &ObjectKey| key.kind == "VIEW" && tables.iter().any(|c| c.table.name == key.name);
+        if then.is_some() && objects.keys().any(twice) {
+            return Err(refused(
+                "an older version of a schema in which a view of now has the name of a table",
+            ));
+        }
         // A stream's source has to be cloned with it, unless it is outside:
         // what Snowflake does otherwise isn't recorded.
         let cloned = |source: &str| {
-            tables.iter().any(|(t, _)| t.name == source)
+            tables.iter().any(|c| c.table.name == source)
                 || objects.keys().any(|k| k.kind == "VIEW" && k.name == source)
         };
         for stream in objects.values().filter(|o| o.key.kind == "STREAM") {
@@ -406,6 +427,94 @@ impl CatalogExec<'_> {
             tables,
             objects: objects.into_values().collect(),
         })
+    }
+
+    fn tables_now(&self, database: &str, schema: &str) -> SfResult<Vec<Cloned>> {
+        let mut tables = Vec::new();
+        for mut table in self.store.tables(Some(database), Some(schema))? {
+            if table.kind == TableKind::Temporary {
+                continue;
+            }
+            table.check_types()?;
+            constraint::drop_dead(self.store, &mut table)?;
+            let parts = self.store.partitions((database, schema, &table.name))?;
+            tables.push(Cloned::of(table, parts));
+        }
+        for (mut table, parts) in self.store.hidden_tables(database)? {
+            if table.schema == schema {
+                table.check_types()?;
+                constraint::drop_dead(self.store, &mut table)?;
+                tables.push(Cloned::of(table, parts));
+            }
+        }
+        Ok(tables)
+    }
+
+    /// Those of an older version.
+    ///
+    /// # Errors
+    /// `SNOWMOCK-0001` for a foreign key between two of them when the parent or its key had
+    /// other names then, or the parent is left out: the log has the names of today in it.
+    fn older_tables(&self, schema: &Schema, cut: Cut, ignore: bool) -> SfResult<Vec<Cloned>> {
+        let found = self.tables_of_then(schema, cut, ignore)?;
+        let mut kept = Vec::with_capacity(found.len());
+        for OfThen { table, .. } in &found {
+            let mut constraints = Vec::with_capacity(table.constraints.len());
+            for constraint in &table.constraints {
+                let ConstraintKind::ForeignKey {
+                    table: to,
+                    key,
+                    columns,
+                    made,
+                } = &constraint.kind
+                else {
+                    constraints.push(constraint.clone());
+                    continue;
+                };
+                let in_schema = to[0] == schema.database && to[1] == schema.name;
+                // All keys of a clone are made at one time, so the names count too.
+                let keys = |parent: &OfThen, name: Option<&String>| {
+                    parent.table.constraints.iter().any(|k| {
+                        k.is_key()
+                            && k.created_on().as_micros() == *made
+                            && name.is_none_or(|name| k.name == *name)
+                            && (name.is_none() || columns.iter().all(|c| k.columns.contains(c)))
+                    })
+                };
+                let same = |parent: &OfThen| parent.table.name == to[2] && keys(parent, Some(key));
+                if in_schema && found.iter().any(same) {
+                    constraints.push(constraint.clone());
+                    continue;
+                }
+                // Whether it is there now: then its parent isn't cloned, or has changed.
+                let mut alone = table.clone();
+                alone.constraints = vec![constraint.clone()];
+                constraint::drop_dead(self.store, &mut alone)?;
+                let alive = !alone.constraints.is_empty();
+                let parent = found.iter().find(|p| p.now == *to && keys(p, None));
+                if parent.map_or(alive && in_schema, |parent| alive || !parent.is_live) {
+                    return Err(refused(
+                        "an older version of a schema with a foreign key to a table that has changed",
+                    ));
+                }
+                constraints.append(&mut alone.constraints);
+            }
+            kept.push(constraints);
+        }
+        let of = |(then, constraints): (OfThen, Vec<Constraint>)| {
+            let [d, s, t] = &then.now;
+            // Those of one that is gone went with it.
+            let now = then.is_live.then(|| grant::table_key(d, s, t));
+            Cloned {
+                table: Table {
+                    constraints,
+                    ..then.table
+                },
+                parts: then.parts,
+                now,
+            }
+        };
+        Ok(found.into_iter().zip(kept).map(of).collect())
     }
 
     /// Puts what the source's schemas had into the clone's, which exist.
@@ -460,11 +569,15 @@ impl CatalogExec<'_> {
                 self.store.create_object(new, CreateMode::Fail)?;
                 self.regrant(grants, &object.owner, &object.key, &key)?;
             }
-            for (mut table, parts) in contents.tables {
+            for Cloned {
+                mut table,
+                parts,
+                now,
+            } in contents.tables
+            {
                 let Some((database, schema)) = moved.to(&table.database, &table.schema) else {
                     continue;
                 };
-                let old = grant::table_key(&table.database, &table.schema, &table.name);
                 let owner = table.owner.clone();
                 let new = grant::table_key(&database, &schema, &table.name);
                 for column in &mut table.columns {
@@ -505,7 +618,9 @@ impl CatalogExec<'_> {
                 }
                 self.store
                     .create_filled_table(table, CreateMode::Fail, parts)?;
-                self.regrant(grants, &owner, &old, &new)?;
+                if let Some(now) = now {
+                    self.regrant(grants, &owner, &now, &new)?;
+                }
             }
         }
         Ok(())

@@ -15,7 +15,7 @@ use snowmock_core::Timestamp;
 
 use crate::constraint::Renamed;
 use crate::grant::{Grant, NewOwner, Revoke};
-use crate::history::{Moment, NamedChange, TablePast, TransactionEnd};
+use crate::history::{Moment, NamedChange, SchemaPast, TablePast, TransactionEnd};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
@@ -382,6 +382,9 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     ) -> SfResult<Option<Moment>> {
         Ok(None)
     }
+    /// The permanent tables that are in a schema or were in it, each with its past, all
+    /// from one read. Those in a schema that is dropped aren't among them.
+    fn schema_pasts(&self, database: &str, schema: &str) -> SfResult<Vec<SchemaPast>>;
     /// The mark of the open transaction of whoever reads through this store.
     fn open_transaction(&self) -> SfResult<Option<u32>> {
         Ok(None)

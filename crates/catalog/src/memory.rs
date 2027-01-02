@@ -8,8 +8,8 @@ use snowmock_core::{Clock, SfError, SfResult, Timestamp};
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
 use crate::history::{
-    Author, Cleaning, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory,
-    TablePast, TransactionEnd, difference,
+    Author, Cleaning, Definition, Moment, NamedChange, SchemaPast, TableChange, TableEvent,
+    TableHistory, TablePast, TransactionEnd, difference,
 };
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
@@ -1799,6 +1799,44 @@ impl MetadataStore for MemoryStore {
             partitions: schema.partitions.get(name).cloned().unwrap_or_default(),
             history: schema.histories.get(name).cloned().flatten(),
         }))
+    }
+
+    fn schema_pasts(&self, db: &str, sc: &str) -> SfResult<Vec<SchemaPast>> {
+        let dbs = self.lock()?;
+        let mut found = Vec::new();
+        let was_in = |history: &TableHistory| SchemaPast::was_in(history, db, sc);
+        for (database, entry) in dbs.iter() {
+            for (schema, entry) in &entry.schemas {
+                let here = database == db && schema == sc;
+                for (name, table) in &entry.tables {
+                    let history = entry.histories.get(name).and_then(Option::as_ref);
+                    if here || history.is_some_and(was_in) {
+                        let partitions = entry.partitions.get(name);
+                        found.push(SchemaPast {
+                            past: TablePast {
+                                table: table.clone(),
+                                partitions: partitions.cloned().unwrap_or_default(),
+                                history: history.cloned(),
+                            },
+                            dropped_on: None,
+                        });
+                    }
+                }
+                for kept in &entry.dropped {
+                    if here || kept.history.as_ref().is_some_and(was_in) {
+                        found.push(SchemaPast {
+                            past: TablePast {
+                                table: kept.table.clone(),
+                                partitions: kept.partitions.clone(),
+                                history: kept.history.clone(),
+                            },
+                            dropped_on: Some(kept.at),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn settle_changes(

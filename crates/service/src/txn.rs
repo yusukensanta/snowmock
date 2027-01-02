@@ -1217,6 +1217,13 @@ impl MetadataStore for Recording<'_> {
     ) -> SfResult<Option<Moment>> {
         self.temporary.tables.settle_changes(mark, clock, end)
     }
+    fn schema_pasts(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<snowmock_catalog::SchemaPast>> {
+        self.inner.schema_pasts(database, schema)
+    }
     fn open_transaction(&self) -> SfResult<Option<u32>> {
         self.txn.mark()
     }

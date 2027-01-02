@@ -350,6 +350,25 @@ pub struct TablePast {
     pub history: Option<TableHistory>,
 }
 
+/// A table that is in a schema, was there and is kept, or had a name there once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaPast {
+    /// The table with its past.
+    pub past: TablePast,
+    /// When it was dropped, for a kept version.
+    pub dropped_on: Option<Timestamp>,
+}
+
+impl SchemaPast {
+    /// Whether the log has a name of it in this schema.
+    pub(crate) fn was_in(history: &TableHistory, database: &str, schema: &str) -> bool {
+        let names = history.changes.iter().filter_map(|c| c.before.as_ref());
+        names
+            .map(|was| &was.name)
+            .any(|[d, s, _]| d == database && s == schema)
+    }
+}
+
 /// What makes `after` out of `before`: the paths that were added, and the partitions
 /// that were taken out with their places. No partition is twice in a list.
 pub(crate) fn difference(

@@ -4,7 +4,8 @@
 //! table's changes gives (ADR 0022).
 
 use snowmock_catalog::{
-    ColumnDef, Definition, PartitionMeta, Table, TableChange, TableHistory, TablePast, retention,
+    ColumnDef, Definition, PartitionMeta, Schema, SchemaPast, Table, TableChange, TableEvent,
+    TableHistory, TableKind, TablePast, retention,
 };
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
@@ -27,6 +28,17 @@ pub(crate) struct OldVersion {
     pub(crate) input: TableInput,
     /// The table's own name.
     full: Full,
+}
+
+/// A table of a schema in an older version.
+pub(crate) struct OfThen {
+    /// It, under the name that it had.
+    pub(crate) table: Table,
+    pub(crate) parts: Vec<PartitionMeta>,
+    /// The name that it has now, or had when it was dropped.
+    pub(crate) now: Full,
+    /// Whether it is there now.
+    pub(crate) is_live: bool,
 }
 
 /// What has come of the clauses of a query.
@@ -74,6 +86,30 @@ impl Cut {
             (Self::Ran(at), Some(moment)) => moment.time <= at,
             (Self::Version { last, .. }, Some(moment)) => moment.version <= last,
             (Self::Ran(_) | Self::Version { .. }, None) => false,
+        }
+    }
+}
+
+impl Cut {
+    /// Its time, in nanoseconds since 1970.
+    fn at(self, now: Timestamp) -> i128 {
+        match self {
+            Self::Now => nanos_of(now),
+            Self::Time { at, .. } => at,
+            Self::Ran(at) | Self::Version { at, .. } => nanos_of(at),
+        }
+    }
+
+    /// Whether `history` reaches back that far.
+    fn is_in(self, history: &TableHistory) -> bool {
+        match self {
+            Self::Now => true,
+            Self::Time { at, before } => {
+                let since = nanos_of(history.since.time);
+                since < at || (since == at && !before)
+            }
+            Self::Ran(at) => at >= history.since.time,
+            Self::Version { last, .. } => last >= history.since.version,
         }
     }
 }
@@ -136,7 +172,7 @@ fn partitions(
             name,
             ..
         } = table;
-        return Err(not_available(&[database, schema, name]));
+        return Err(not_available(Of::Table(&[database, schema, name])));
     }
     for column in columns {
         let was = || {
@@ -189,6 +225,44 @@ fn is_narrower(now: SfType, was: SfType) -> bool {
     }
 }
 
+/// Makes `table` what it was in the version `cut`, and gives the partitions of that. It has
+/// the columns, their names and the keys of then, and what the columns are beside that is as
+/// now, for those that are still there (recorded 2027-01-01).
+fn then(
+    table: &mut Table,
+    past: TablePast,
+    cut: Cut,
+    own: Option<u32>,
+) -> SfResult<Vec<PartitionMeta>> {
+    let stays = |change: &TableChange| cut.has(change, own);
+    let history = past.history.as_ref();
+    if let Some(was) = history.and_then(|history| history.definition(&stays)) {
+        // Of a column that is gone, what it was last counts (recorded 2027-01-02).
+        let later = history
+            .iter()
+            .flat_map(|history| history.changes.iter().rev());
+        let later = later.filter(|change| !stays(change));
+        let later: Vec<&ColumnDef> = later
+            .filter_map(|change| change.before.as_ref())
+            .flat_map(|was| &was.columns)
+            .collect();
+        let as_then = |then: &ColumnDef| {
+            let now = past.table.columns.iter().chain(later.iter().copied());
+            let now = now.into_iter().find(|now| now.id == then.id);
+            ColumnDef {
+                name: then.name.clone(),
+                // What its table's keys say.
+                primary_key: then.primary_key,
+                unique: then.unique,
+                ..now.unwrap_or(then).clone()
+            }
+        };
+        table.columns = was.columns.iter().map(as_then).collect();
+        table.constraints.clone_from(&was.constraints);
+    }
+    partitions(past, &table.columns, cut, own)
+}
+
 /// Whether the change of the statement `id`, which ran `at` a time, can have been taken
 /// out of this log, while the one of another table is still there: nothing says then
 /// which version it was.
@@ -221,15 +295,30 @@ fn compilation(code: &str, sqlstate: &str, message: &str) -> SfError {
     SfError::new(code, sqlstate, format!("SQL compilation error:\n{message}"))
 }
 
-/// `000707`: before the table was made, or outside the retention period.
-fn not_available(table: &Full) -> SfError {
+/// What a version is of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Of<'a> {
+    Table(&'a Full),
+    Schema(&'a str),
+}
+
+impl std::fmt::Display for Of<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Table([.., name]) => write!(f, "table {name}"),
+            Self::Schema(name) => write!(f, "schema {name}"),
+        }
+    }
+}
+
+/// `000707`: before it was made, or outside the retention period.
+fn not_available(of: Of<'_>) -> SfError {
     SfError::new(
         "000707",
         "02000",
         format!(
-            "Time travel data is not available for table {}. The requested time is either beyond \
-             the allowed time travel period or before the object creation time.",
-            table[2]
+            "Time travel data is not available for {of}. The requested time is either beyond \
+             the allowed time travel period or before the object creation time."
         ),
     )
 }
@@ -398,7 +487,7 @@ impl CatalogExec<'_> {
                     ),
                 ));
             }
-            return match self.cut(clause, &full, (&sql, tables))? {
+            return match self.cut(clause, Of::Table(&full), (&sql, tables))? {
                 Cut::Now => Ok(None),
                 _ => Err(SfError::not_supported(format!(
                     "Time Travel (AT and BEFORE) of {}",
@@ -406,7 +495,7 @@ impl CatalogExec<'_> {
                 ))),
             };
         };
-        let cut = self.cut(clause, &full, (&sql, tables))?;
+        let cut = self.cut(clause, Of::Table(&full), (&sql, tables))?;
         self.check_period(&past, cut, &full)?;
         let table = past.table.clone();
         let own = self.store.open_transaction()?;
@@ -424,22 +513,28 @@ impl CatalogExec<'_> {
         Ok(Some((name, full)))
     }
 
-    /// The version that a `CLONE` asks for, which `query` reads. `None` when there is no
-    /// value for a bind of a statement that is only looked at.
+    /// The clause behind the source of a `CLONE`, which `query` reads. `None` when there is
+    /// no value for a bind of a statement that is only looked at.
+    fn clause_of(&self, query: &SqlQuery, check_only: bool) -> SfResult<Option<VersionClause>> {
+        let bound = match self.bound(query) {
+            Err(error) if check_only && error.code == "002049" => return Ok(None),
+            bound => bound?,
+        };
+        let clause = bound.version_clauses()?.pop();
+        let clause = clause.ok_or_else(|| SfError::internal("a CLONE without its clause"))?;
+        Self::check_no_aggregate(&clause)?;
+        Ok(Some(clause))
+    }
+
+    /// The version that a `CLONE` of a table asks for.
     pub(crate) fn version_to_clone(
         &self,
         query: &SqlQuery,
         check_only: bool,
     ) -> SfResult<Option<Cut>> {
-        let bound = match self.bound(query) {
-            Err(error) if check_only && error.code == "002049" => return Ok(None),
-            bound => bound?,
+        let Some(clause) = &self.clause_of(query, check_only)? else {
+            return Ok(None);
         };
-        let clauses = bound.version_clauses()?;
-        let [clause] = clauses.as_slice() else {
-            return Err(SfError::internal("a CLONE without its clause"));
-        };
-        Self::check_no_aggregate(clause)?;
         let Some(table) = &clause.table else {
             return Ok(None);
         };
@@ -449,68 +544,119 @@ impl CatalogExec<'_> {
             return Err(missing(table));
         }
         let (sql, tables) = self.prepare(&clause.value, "SELECT", None)?;
-        self.cut(clause, &[d, s, t], (&sql, tables)).map(Some)
+        self.cut(clause, Of::Table(&[d, s, t]), (&sql, tables))
+            .map(Some)
+    }
+
+    /// The version that a `CLONE` of the schema `name` asks for.
+    pub(crate) fn schema_version(&self, query: &SqlQuery, name: &str) -> SfResult<Option<Cut>> {
+        let Some(clause) = &self.clause_of(query, false)? else {
+            return Ok(None);
+        };
+        let (sql, tables) = self.prepare(&clause.value, "SELECT", None)?;
+        self.cut(clause, Of::Schema(name), (&sql, tables)).map(Some)
     }
 
     /// Makes `table` what a clone of its version `cut` is, and gives the partitions of
-    /// that. It has the columns, the names and the keys of then, and what the columns are
-    /// beside that is as now, for those that are still there (recorded 2027-01-01).
+    /// that.
     pub(crate) fn as_of(&self, table: &mut Table, cut: Cut) -> SfResult<Vec<PartitionMeta>> {
         let full = [&table.database, &table.schema, &table.name].map(Clone::clone);
         let past = self.store.past((&full[0], &full[1], &full[2]))?;
         let past = past.ok_or_else(|| SfError::internal("a table that is gone"))?;
         self.check_period(&past, cut, &full)?;
-        let own = self.store.open_transaction()?;
-        let stays = |change: &TableChange| cut.has(change, own);
-        let history = past.history.as_ref();
-        if let Some(was) = history.and_then(|history| history.definition(&stays)) {
-            // Of a column that is gone, what it was last counts (recorded 2027-01-02).
-            let later = history
-                .iter()
-                .flat_map(|history| history.changes.iter().rev());
-            let later = later.filter(|change| !stays(change));
-            let later: Vec<&ColumnDef> = later
-                .filter_map(|change| change.before.as_ref())
-                .flat_map(|was| &was.columns)
-                .collect();
-            let as_then = |then: &ColumnDef| {
-                let now = past.table.columns.iter().chain(later.iter().copied());
-                let now = now.into_iter().find(|now| now.id == then.id);
-                ColumnDef {
-                    name: then.name.clone(),
-                    // What its table's keys say.
-                    primary_key: then.primary_key,
-                    unique: then.unique,
-                    ..now.unwrap_or(then).clone()
-                }
-            };
-            table.columns = was.columns.iter().map(as_then).collect();
-            table.constraints.clone_from(&was.constraints);
+        then(table, past, cut, self.store.open_transaction()?)
+    }
+
+    /// The permanent tables that `schema` had in the version `cut`, each under the name that
+    /// it had, with the one that it has now (recorded 2027-01-01). `ignore` leaves those
+    /// out whose retention period doesn't reach back that far.
+    pub(crate) fn tables_of_then(
+        &self,
+        schema: &Schema,
+        cut: Cut,
+        ignore: bool,
+    ) -> SfResult<Vec<OfThen>> {
+        let at = cut.at(self.now);
+        let days = retention::of_schema(self.store.database(&schema.database)?.as_ref(), schema);
+        let is_now = matches!(cut, Cut::Now);
+        let too_old = at < nanos_of(self.now) - i128::from(days) * DAY;
+        if !is_now && (too_old || at < nanos_of(schema.created_on)) {
+            return Err(not_available(Of::Schema(&schema.name)));
         }
-        partitions(past, &table.columns, cut, own)
+        let mut found: Vec<OfThen> = Vec::new();
+        for SchemaPast { past, dropped_on } in
+            self.store.schema_pasts(&schema.database, &schema.name)?
+        {
+            let gone = |on: Timestamp| nanos_of(on) <= at;
+            let history = past.history.as_ref();
+            let stays = |change: &TableChange| cut.has(change, None);
+            let undone = || {
+                let changes = history.iter().flat_map(|history| &history.changes);
+                changes.filter(|change| !stays(change))
+            };
+            let was = undone().find_map(|change| change.before.as_ref());
+            let now = [&past.table.database, &past.table.schema, &past.table.name];
+            let name = was.map_or(now, |was| was.name.each_ref());
+            let known = history.is_some_and(|history| cut.is_in(history));
+            // The first thing that happened to it afterwards says what it was. What is not
+            // in the log was made later, had gone before, or is refused below.
+            let there = if known {
+                match undone().find_map(|change| change.event) {
+                    Some(TableEvent::Dropped) => true,
+                    Some(TableEvent::Restored) => false,
+                    None => dropped_on.is_none(),
+                }
+            } else {
+                let made = nanos_of(past.table.created_on);
+                (is_now || made < at) && !dropped_on.is_some_and(gone)
+            };
+            let here = name[0] == &schema.database && name[1] == &schema.name;
+            // An old release kept temporary tables here.
+            if !here || !there || past.table.kind == TableKind::Temporary {
+                continue;
+            }
+            let now = now.map(Clone::clone);
+            let [_, _, then_name] = name.map(Clone::clone);
+            let of_then = [&schema.database, &schema.name, &then_name].map(Clone::clone);
+            if let Err(error) = self.check_period(&past, cut, &of_then) {
+                if ignore {
+                    continue;
+                }
+                return Err(error);
+            }
+            let mut table = past.table.clone();
+            let parts = then(&mut table, past, cut, None)?;
+            table.check_types()?;
+            [table.database, table.schema, table.name] = of_then;
+            found.push(OfThen {
+                table,
+                parts,
+                now,
+                is_live: dropped_on.is_none(),
+            });
+        }
+        found.sort_by(|a, b| a.table.name.cmp(&b.table.name));
+        let same = |pair: &[OfThen]| pair[0].table.name == pair[1].table.name;
+        if found.windows(2).any(same) {
+            return Err(SfError::internal("two tables of one name in a version"));
+        }
+        Ok(found)
     }
 
     /// Fails for a version from before what is known of the table, or from before the
     /// days that it is retained for.
     fn check_period(&self, past: &TablePast, cut: Cut, full: &Full) -> SfResult<()> {
-        let at = match cut {
-            Cut::Now => return Ok(()),
-            Cut::Time { at, .. } => at,
-            Cut::Ran(at) | Cut::Version { at, .. } => nanos_of(at),
-        };
+        if matches!(cut, Cut::Now) {
+            return Ok(());
+        }
+        let at = cut.at(self.now);
         let days = i128::from(retention::of_table(self.store, &past.table)?);
-        let known = past.history.as_ref().is_some_and(|history| match cut {
-            Cut::Now => true,
-            Cut::Time { at, before } => {
-                let since = nanos_of(history.since.time);
-                since < at || (since == at && !before)
-            }
-            Cut::Ran(at) => at >= history.since.time,
-            Cut::Version { last, .. } => last >= history.since.version,
-        });
+        let history = past.history.as_ref();
+        let known = history.is_some_and(|history| cut.is_in(history));
         let kept = days > 0 && at >= nanos_of(self.now) - days * DAY;
-        if !kept || !known || at < nanos_of(past.table.created_on) {
-            return Err(not_available(full));
+        // A history begins when the table is made, or later.
+        if !kept || !known {
+            return Err(not_available(Of::Table(full)));
         }
         Ok(())
     }
@@ -577,11 +723,11 @@ impl CatalogExec<'_> {
         Ok((value, ty))
     }
 
-    /// Which version of `table` a clause asks for, whose value `sql` gives.
+    /// Which version of a table or a schema a clause asks for, whose value `sql` gives.
     fn cut(
         &self,
         clause: &VersionClause,
-        table: &Full,
+        of: Of<'_>,
         (sql, tables): (&str, Vec<TableInput>),
     ) -> SfResult<Cut> {
         let written = clause.written.as_str();
@@ -606,7 +752,7 @@ impl CatalogExec<'_> {
                 let at = seconds
                     .checked_mul(1_000_000_000)
                     .and_then(|nanos| now.checked_add(nanos));
-                self.time(at, clause.before, table)
+                self.time(at, clause.before, of)
             }
             VersionKey::Version => Err(Self::invalid_value(clause, &value)),
             VersionKey::Timestamp => {
@@ -640,10 +786,10 @@ impl CatalogExec<'_> {
                     }
                     at => at,
                 };
-                self.time(at, clause.before, table)
+                self.time(at, clause.before, of)
             }
             VersionKey::Statement => match value {
-                Value::Text(id) => self.statement_named(&id, clause.before, table),
+                Value::Text(id) => self.statement_named(&id, clause.before, of),
                 _ => Err(no_statement("null")),
             },
             VersionKey::Stream => {
@@ -673,17 +819,17 @@ impl CatalogExec<'_> {
     }
 
     /// The version of a time, in nanoseconds since 1970.
-    fn time(&self, at: Option<i128>, before: bool, table: &Full) -> SfResult<Cut> {
+    fn time(&self, at: Option<i128>, before: bool, of: Of<'_>) -> SfResult<Cut> {
         // Snowflake counts in 64 bits (recorded 2027-01-01).
         let Some(at) = at.filter(|at| i64::try_from(*at).is_ok()) else {
-            return Err(not_available(table));
+            return Err(not_available(of));
         };
         let now = nanos_of(self.now);
         if at > now {
             return Err(SfError::new(
                 "000708",
                 "02000",
-                format!("Future data is not yet available for table {}.", table[2]),
+                format!("Future data is not yet available for {of}."),
             ));
         }
         // Whatever the clock did since.
@@ -697,14 +843,16 @@ impl CatalogExec<'_> {
     /// The version that the statement `id` stands for. One that has changed a table, in
     /// its transaction or alone, is that change. Any other gives what was there when it
     /// ran, also behind a `BEFORE` (recorded 2027-01-01).
-    fn statement_named(&self, id: &str, before: bool, table: &Full) -> SfResult<Cut> {
+    fn statement_named(&self, id: &str, before: bool, of: Of<'_>) -> SfResult<Cut> {
         let uuid = uuid::Uuid::parse_str(id).ok().filter(|_| is_query_id(id));
         let Some(uuid) = uuid else {
             return Err(no_statement(id));
         };
-        let [d, s, t] = table;
-        // Their versions count apart.
-        let is_temporary = self.temporary.session((d, s, t))?.is_some();
+        // Their versions count apart. A schema is cloned without them.
+        let is_temporary = match of {
+            Of::Table([d, s, t]) => self.temporary.session((d, s, t))?.is_some(),
+            Of::Schema(_) => false,
+        };
         let logged = if is_temporary {
             self.temporary.named_change(id)?
         } else {
@@ -740,12 +888,15 @@ impl CatalogExec<'_> {
             }
             ended[store].map(|moment| (moment.version, moment))
         });
-        if before && let Some((_, moment)) = made {
+        if before
+            && let Some((_, moment)) = made
+            && let Of::Table([d, s, t]) = of
+        {
             let past = self.store.past((d, s, t))?;
             let history = past.and_then(|past| past.history);
             let at = ran.map_or(moment.time, |(ran, _)| ran.at);
             if history.is_some_and(|history| is_gone(&history, id, at)) {
-                return Err(not_available(table));
+                return Err(not_available(of));
             }
         }
         Ok(match (made, ran) {

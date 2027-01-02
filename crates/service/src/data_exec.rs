@@ -42,8 +42,8 @@ use crate::txn::Writes;
 use crate::view_memo;
 use crate::views::{self, Expanded, Full, Starred, Views};
 use crate::{Bind, Column};
-pub(crate) use versions::OldVersion;
 use versions::Versions;
+pub(crate) use versions::{Cut, OfThen, OldVersion};
 
 #[cfg(test)]
 mod consuming_tests;
