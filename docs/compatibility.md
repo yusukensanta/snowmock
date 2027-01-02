@@ -361,7 +361,10 @@ Codes and SQLSTATEs follow recordings where a note says so; elsewhere they are s
 
 The cases in `clients/conformance/cases/` are statements with Snowflake's recorded answers ([ADR 0021](adr/0021-conformance-cases.md)). Those that fail are listed in `clients/conformance/failing.txt` under these names:
 
-- **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`).
+- **dual-without-a-database**: in a session without a current database, `SELECT 1 FROM DUAL` is refused with `090105`. Snowflake runs it.
+- **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`); an `ORDER BY` position past the last column (`002024`); a subquery with two columns where one value is needed (`002096`, `001044`).
+- **types-in-a-recursive-query**: a column that the recursive branch takes from a table has the type `NUMBER(38,0)`. Snowflake keeps the type that both branches have, here `NUMBER(1,0)` (#1594). The values are the same.
+- **using-over-a-list-of-values**: `JOIN … USING` and `NATURAL JOIN` between two `VALUES` lists with column aliases join them. Snowflake doesn't find the aliases and fails with `002004`, or `001080` for `SELECT *` over a `NATURAL JOIN`. Over tables both work the same.
 
 ## Findings from recordings
 
