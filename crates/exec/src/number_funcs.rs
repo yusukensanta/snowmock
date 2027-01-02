@@ -74,6 +74,7 @@ const FLOOR: &str = "snowmock_floor";
 pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![
         ScalarUDF::from(Placeholder::new("sign")),
+        ScalarUDF::from(Placeholder::new(snowmock_sql::COLLATE_FUNCTION)),
         ScalarUDF::from(Placeholder::new(PLUS)),
         ScalarUDF::from(Placeholder::new(NEG)),
         ScalarUDF::from(Placeholder::new(CEIL)),

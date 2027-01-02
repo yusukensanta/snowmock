@@ -118,3 +118,37 @@ fn a_minus_that_is_never_evaluated_fails_nothing() {
     let error = svc.execute(&token, sql).unwrap_err().error;
     assert_eq!(error.code, "SNOWMOCK-0001", "{}", error.message);
 }
+
+/// `LIKE`, `BETWEEN` and `COLLATE` of values they don't take, and `LIKE` of a date,
+/// as the account answers (recorded 2027-01-02, #1716).
+#[test]
+fn like_between_and_collate_have_snowflakes_answers() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+
+    for (expr, code) in [
+        ("array_construct(1) like '%1%'", "001044"),
+        ("'x' like array_construct(1)", "001044"),
+        ("object_construct('a', 1) between 0 and 10", "001038"),
+        ("1 between object_construct('a', 1) and 2", "001038"),
+        ("1 collate 'en-ci'", "001045"),
+        ("current_date collate 'en-ci'", "001045"),
+        // A string has no collations here yet.
+        ("'a' collate 'en-ci'", "SNOWMOCK-0001"),
+    ] {
+        let sql = format!("select {expr}");
+        let error = svc.execute(&token, &sql).unwrap_err().error;
+        assert_eq!(error.code, code, "{expr}: {}", error.message);
+    }
+    let sql = "select '2024-02-29'::date like '%-29', '13:45:06.789'::time like '13:45:06', \
+               '2024-02-29'::date not like '2024%'";
+    let rows = svc.execute(&token, sql).unwrap().rows;
+    let expected = [true, true, false].map(snowmock_core::Value::Boolean);
+    assert_eq!(rows, [expected]);
+}

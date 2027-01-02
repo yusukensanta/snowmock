@@ -354,6 +354,25 @@ fn constant_flag(args: &mut [Expr]) -> Result<()> {
     Ok(())
 }
 
+/// `COLLATE` is `001045` on a value that is no string (recorded 2027-01-02, #1716).
+/// A string has no collations here yet.
+fn collated(args: &[Expr], schema: &DFSchema) -> Result<()> {
+    let [value] = args else {
+        return Ok(());
+    };
+    let ty = value.type_of(schema)?;
+    let error = if ty.is_string() || ty.is_null() || uuid_type::is_uuid(&ty) {
+        SfError::not_supported("COLLATE")
+    } else {
+        let message = format!(
+            "SQL compilation error:\nargument needs to be a string: '{}'",
+            written(value).to_ascii_uppercase()
+        );
+        SfError::new("001045", "22023", message)
+    };
+    Err(DataFusionError::External(Box::new(error)))
+}
+
 #[derive(Debug)]
 pub(crate) struct Planner;
 
@@ -364,6 +383,7 @@ impl ExprPlanner for Planner {
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         match expr.func.name() {
+            snowmock_sql::COLLATE_FUNCTION => collated(&expr.args, schema)?,
             name @ ("concat" | "concat_ws") => concat(name, &expr.args, schema)?,
             "trunc" => trunc(&expr.args, schema)?,
             "add_months" => {

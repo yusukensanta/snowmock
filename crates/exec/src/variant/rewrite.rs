@@ -617,8 +617,19 @@ fn window(w: &mut WindowFunction, schema: &DFSchema, zone: &str) -> Result<bool>
     Ok(changed)
 }
 
+/// Whether one of `exprs` is an `ARRAY` or an `OBJECT`.
+fn any_collection(exprs: &[Expr], schema: &DFSchema) -> Result<bool> {
+    for expr in exprs {
+        if matches!(kind(expr, schema)?, Some(Kind::Array | Kind::Object)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `expr` with what it does to semi-structured values done as Snowflake does.
 fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<Expr>> {
+    let is_like = matches!(expr, Expr::Like(_));
     let new = match &mut expr {
         Expr::Cast(c) => match kind(&c.expr, schema)? {
             Some(k) => {
@@ -672,7 +683,8 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         Expr::SetComparison(e) => set_comparison(e, schema)?,
         Expr::Like(like) | Expr::SimilarTo(like) => {
             let both = [like.expr.as_ref().clone(), like.pattern.as_ref().clone()];
-            if with_binary(&both, schema) {
+            // Not `RLIKE`, whose refusal isn't recorded.
+            if is_like && any_collection(&both, schema)? || with_binary(&both, schema) {
                 return Err(mixed_bytes::no_such_arguments("LIKE", &both, schema)?);
             }
             let mut changed = read_variant(&mut like.expr, As::Text, schema);
@@ -1188,6 +1200,7 @@ fn unlike_containers(expr: &Expr, schema: &DFSchema) -> Result<Option<DataFusion
             let error = SfError::new("001044", "42P13", message);
             return Ok(Some(DataFusionError::External(Box::new(error))));
         }
+        Expr::Between(b) => vec![&b.expr, &b.low, &b.high],
         Expr::InList(list) => std::iter::once(list.expr.as_ref())
             .chain(&list.list)
             .collect(),
