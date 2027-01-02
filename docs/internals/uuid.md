@@ -27,7 +27,7 @@ A [`UUID`](https://docs.snowflake.com/en/sql-reference/data-types-uuid) is a typ
 3. **Comparison.** The engine compares, orders, groups and joins the structs. Text beside one becomes a `UUID` in an `ExprPlanner` for the operators, because the engine checks their types first, and in the pass for `IN` and `BETWEEN`.
 4. **Everything else is refused.** The pass knows the expressions that give Snowflake's answer; any other that has a `UUID` in it is `SNOWMOCK-0001`. Add one there only with a recorded answer.
 5. **Writing.** `assign.rs` gives a column text and `UUID`s (`stored`), with the errors of an `INSERT`.
-A text function, `||` and `LIKE` take a `UUID` as its text, with the types of `id::VARCHAR` (recorded 2026-12-31, #1447): the planner wraps the text arguments of the functions in `text_arguments`, and for `SUBSTR` and `TRIM`, which don't come by it, the pass does.
+A text function, `||` and `LIKE` take a `UUID` as its text, with the types of `id::VARCHAR` (recorded 2026-12-31, #1447): the planner wraps the text arguments of the functions in `text_arguments`, and for a `SUBSTR` that doesn't come by it, the pass does.
 
 In a conditional text beside a `UUID` is read as one, and the result is a `UUID` (recorded 2026-12-31, #1447). `NULLIF` of a text and a `UUID` is its text on Snowflake, and is refused here.
 
