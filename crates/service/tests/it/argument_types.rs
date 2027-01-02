@@ -386,6 +386,7 @@ fn an_aggregate_beside_a_null_stays_one() {
         "floor(max(null), 1)",
         "nullifzero(zeroifnull(trunc(max(i), null)))",
         "to_date(trunc(max(i), null), 'YYYY')",
+        "to_char(last_day(d, null), max(s))",
         "to_timestamp(trunc(max(i), null), 'YYYY')",
         "try_to_date(trunc(max(i), null), 'YYYY')",
     ] {
