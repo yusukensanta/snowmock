@@ -4,7 +4,7 @@ This document describes what snowmock is meant to become, how it is divided, and
 
 Related pages:
 
-- [coverage.md](coverage.md): the state of every Snowflake command and function, generated from the registry.
+- [coverage.md](coverage.md): the state of every Snowflake command and function, and the pass rate of the conformance cases, generated.
 - [compatibility.md](compatibility.md): known differences from Snowflake.
 - [internals/](internals): how each area works, and how Snowflake does it.
 - [adr/](adr): why it is built this way.
@@ -143,7 +143,7 @@ Done when a query profile shows pruned partitions.
 - 🟡 `TABLE(…)` functions: `FLATTEN`, `SPLIT_TO_TABLE`, `GENERATOR`, `RESULT_SCAN` and functions written in SQL; those of `INFORMATION_SCHEMA` are missing
 - 🟡 Functions written in SQL can be called ([SQL functions](internals/sql-functions.md)). Those in other languages are stored, and can't be called
 - 🟡 Snowflake Scripting: `EXECUTE IMMEDIATE`, blocks, and procedures and functions whose body is a block ([scripting](internals/scripting.md)); procedures in other languages and `EXECUTE IMMEDIATE FROM` are missing ([ADR 0015](adr/0015-snowflake-scripting.md))
-- 🟡 Conformance: the runner and the first core cases ([ADR 0021](adr/0021-conformance-cases.md)); more areas and the pass rate in [coverage.md](coverage.md) are to come (#1701)
+- 🟡 Conformance: the runner and the first core cases ([ADR 0021](adr/0021-conformance-cases.md)); the pass rate of each area is in [coverage.md](coverage.md#conformance-cases), and more areas are to come (#1701)
 
 Done when 60% of the core conformance cases pass.
 

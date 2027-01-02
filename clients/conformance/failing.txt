@@ -1,6 +1,6 @@
 # The conformance cases that fail. Each group has the name of its explanation
 # in docs/compatibility.md, "Conformance cases that fail". A case that passes has
-# to leave this list.
+# to leave this list; then run `cargo xtask registry coverage` for the pass rate.
 
 == dual-without-a-database
 select.dual
