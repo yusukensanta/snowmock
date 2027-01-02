@@ -25,6 +25,7 @@ mod boolean_first;
 mod boolean_numbers;
 mod boolean_operands;
 mod boolean_words;
+mod branch_codes;
 mod cast_no_conversion;
 mod clone_finalizers;
 mod clone_objects;

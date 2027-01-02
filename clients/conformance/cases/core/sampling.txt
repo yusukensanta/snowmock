@@ -1,0 +1,13 @@
+# SAMPLE with sizes that leave no chance.
+@recorded 2027-01-01T17:40:04Z 10.44.109 REC_DB.REC_SCHEMA
+
+== sampling.behind_values_without_parentheses
+> SELECT COUNT(*) AS n FROM (SELECT * FROM VALUES (1), (2), (3) t(x) SAMPLE (2 ROWS))
+columns [["N","NUMBER(18,0)",false]]
+row ["2"]
+> SELECT COUNT(*) AS n FROM (SELECT * FROM VALUES (1), (2), (3) t(x) SAMPLE (100))
+columns [["N","NUMBER(18,0)",false]]
+row ["3"]
+> SELECT COUNT(*) AS n FROM (SELECT * FROM VALUES (1), (2), (3) t(x) SAMPLE (0))
+columns [["N","NUMBER(18,0)",false]]
+row ["0"]
