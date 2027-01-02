@@ -886,6 +886,8 @@ fn a_timestamp_is_never_taken_for_its_bytes() {
             "? || 'a'",
             "concat(?, 'a')",
             "? like '2024-01-02 %'",
+            // Recorded 2027-01-01 (#1716).
+            "octet_length(?)",
         ];
         // snowmock has these for a `TIMESTAMP_NTZ` only.
         let zoneless = [
@@ -922,7 +924,6 @@ fn a_timestamp_is_never_taken_for_its_bytes() {
             "nullif(x'00', ?)",
             "bitand(?, 1)",
             "sum(?)",
-            "octet_length(?)",
             "left('abc', ?)",
             "repeat('x', ?)",
             "space(?)",

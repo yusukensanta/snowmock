@@ -296,6 +296,14 @@ fn reads(name: &str, place: usize) -> Option<As> {
     })
 }
 
+/// Whether the function `name` reads its argument at `place` as a text.
+pub(crate) fn reads_as_text(name: &str, place: usize) -> bool {
+    // `BIT_LENGTH` has no `VARIANT` rule of its own. `TRIM` is planned without a planner.
+    // The side that `BITAND` and its like pad on reads a `VARIANT` as text, but is
+    // no text to convert to.
+    name == "bit_length" || !name.starts_with("bit") && reads(name, place) == Some(As::Text)
+}
+
 fn variant_text() -> HashMap<String, String> {
     HashMap::from([(VARIANT_TEXT.to_owned(), "true".to_owned())])
 }
