@@ -21,6 +21,7 @@ mod boolean_comparisons;
 mod boolean_numbers;
 mod boolean_operands;
 mod boolean_words;
+mod cast_no_conversion;
 mod clone_finalizers;
 mod clone_objects;
 mod clone_schema;
