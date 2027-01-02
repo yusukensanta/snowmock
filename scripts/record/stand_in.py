@@ -9,12 +9,15 @@ account would get them, and STAND_IN says what goes wrong:
 
     {"signals": [["SIGTERM", "DROP DATABASE"]]   sent once each, when a statement that has the
                                                  text was carried out and before its answer;
-                                                 "SIGINT+SIGINT" comes twice at one moment
+                                                 "SIGINT+SIGTERM" come at one moment, and
+                                                 "CLOSED+SIGHUP" is a terminal that is closed:
+                                                 nothing can be printed from then on
      "refused": ["SHOW USERS"]                   statements that fail, by their beginning
      "lost": "boom"                              those with the text fail without an SQL error
      "gone": "boom"                              the same, and everything after it on that connection
      "logins": 1                                 how many logins succeed
-     "warehouse": "HOUSE_WH", "size": "X-Small", "role": "BIG_ROLE"}
+     "warehouse": "HOUSE_WH", "size": "X-Small", "role": "BIG_ROLE",
+     "other_size": "Large"}                      of a warehouse with almost the same name
 
 The answers are made up. They hold the names of an invented account, for the code that has
 to take them out.
@@ -37,8 +40,8 @@ import types
 from pathlib import Path
 from typing import Any, NamedTuple
 
-SETTINGS: dict[str, Any] = {"warehouse": "HOUSE_WH", "size": "X-Small", "role": "BIG_ROLE"}
-NAMES = "JANE_DOE, Jane, jane.doe@example.com, BIG_ROLE, HOUSE_WH, AB12345, MYACCT and MYORG"
+SETTINGS: dict[str, Any] = {"warehouse": "HOUSE_WH", "size": "X-Small", "other_size": "Large", "role": "BIG_ROLE"}
+NAMES = "JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host"
 QUERY_ID = "01c976f7-c805-b936-0006-11ba0022232e"
 MADE = re.compile(r"(CREATE|DROP)\s+(?:OR\s+REPLACE\s+)?(WAREHOUSE|DATABASE|ROLE|USER|RESOURCE MONITOR|INTEGRATION)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(\w+)", re.IGNORECASE)
 TYPES = {0: "FIXED", 1: "REAL", 2: "TEXT", 3: "DATE", 8: "TIMESTAMP_NTZ", 11: "BINARY", 13: "BOOLEAN"}
@@ -89,7 +92,11 @@ class Account:
             if text in plain:
                 del self.signals[index]
                 self.trace(f"- {name}")
-                both = [getattr(signal, one) for one in name.split("+")]
+                if name.startswith("CLOSED+"):
+                    # Open for reading only, so that each print fails as it does on a closed terminal.
+                    for descriptor in (1, 2):
+                        os.dup2(os.open(os.devnull, os.O_RDONLY), descriptor)
+                both = [getattr(signal, one) for one in name.removeprefix("CLOSED+").split("+")]
                 signal.pthread_sigmask(signal.SIG_BLOCK, both)
                 for one in both:
                     os.kill(os.getpid(), one)
@@ -110,8 +117,12 @@ class Account:
         }
         if sql in one:
             return [Column("ONE")], [[one[sql]]]
+        if "CURRENT_SECONDARY_ROLES" in sql:
+            return [Column("ROLES")], [[json.dumps({"roles": "PUBLIC,OTHER_ROLE,BIG_ROLE", "value": "ALL"})]]
+        if sql.startswith("SHOW GRANTS"):
+            return [Column("grantee_name"), Column("granted_by")], [["PUBLIC", NAMES]]
         if sql.startswith("DESCRIBE USER"):
-            rows = {"NAME": "JANE_DOE", "LOGIN_NAME": "JANE", "FIRST_NAME": "Max", "LAST_NAME": "Doe", "EMAIL": "jane.doe@example.com", "COMMENT": "null"}
+            rows = {"NAME": "JANE_DOE", "LOGIN_NAME": "JANE_LOGIN", "FIRST_NAME": "Max", "LAST_NAME": "Doe", "EMAIL": "jane.doe@example.com", "COMMENT": "null"}
             return [Column("property"), Column("value")], [list(row) for row in rows.items()]
         if m := re.match(r"SHOW ([A-Z ]+?)S(?: LIKE '([^']*)')?$", sql):
             kind, like = m[1], (m[2] or "%").removesuffix("%")
@@ -122,7 +133,10 @@ class Account:
             found = [name for name in there if name.startswith(like) or "X" in name]
             if kind in {"DATABASE", "ROLE"}:
                 return [Column("created_on"), Column("name")], [["2027-01-01", name] for name in found]
-            return [Column("name"), Column("size")], [[name, SETTINGS["size"]] for name in found]
+            rows = [[name, SETTINGS["size"]] for name in found]
+            # `_` in a pattern is any character.
+            rows += [["HOUSEXWH", SETTINGS["other_size"]]] if sql.endswith("LIKE 'HOUSE_WH'") else []
+            return [Column("name"), Column("size")], rows
         if "TYPED" in sql:
             columns = [Column("N", 0, None, None, 5, 2), Column("F", 1), Column("D", 3), Column("TS", 8), Column("B", 11), Column("BO", 13), Column("X")]
             at = dt.datetime(2024, 2, 29, 1, 2, 3, 400000)
@@ -130,7 +144,7 @@ class Account:
         if "NO_ROWS" in sql:
             return [Column("A")], []
         if re.match(r"SELECT|SHOW|DESCRIBE|LIST|CALL", sql):
-            row = [NAMES if "NAMES" in sql else "a", "10.1.2.3", 7, QUERY_ID]
+            row = [NAMES if "NAMES" in sql else "from 10.1.2.3" if "AN_IP" in sql else "a", "10.1.2.3", 7, QUERY_ID]
             return [Column("A"), Column("CLIENT_IP"), Column("N", 0, None, None, 9, 0), Column("QUERY_ID")], [row]
         return [Column("status")], [["Statement executed successfully."]]
 
@@ -185,7 +199,7 @@ class Connection:
         if self.number > SETTINGS.get("logins", 99):
             raise Error("Failed to connect as JANE_DOE", 250001, "08001")
         SnowflakeRestful()._post_request("/session/v1/login-request")
-        self.user, self.account, self.host = "JANE_DOE", "myorg-myacct", "myorg-myacct.snowflakecomputing.com"
+        self.user, self.account, self.host = "JANE_LOGIN", "myorg-myacct", "my-host.snowflakecomputing.com"
         self.role, self.warehouse = SETTINGS["role"], SETTINGS["warehouse"]
         self._session_parameters: dict[str, Any] = {}
 
@@ -246,8 +260,11 @@ def main() -> None:
     time.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
     time.monotonic = lambda: now[0]
     threading.Thread = AtOnce
-    # A shell may have it ignored for what runs in the background.
+    # As a terminal starts it: nohup, or a shell with & behind, has one of them ignored.
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    for name in ("SIGTERM", "SIGHUP"):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+    sys.stdout.reconfigure(line_buffering=True)
 
     script = Path(sys.argv[1]).resolve()
     sys.argv = sys.argv[1:]

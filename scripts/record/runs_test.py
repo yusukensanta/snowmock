@@ -14,7 +14,6 @@ each line more or less is a statement that an account gets or doesn't get.
 
 from __future__ import annotations
 
-import datetime as dt
 import difflib
 import json
 import os
@@ -63,7 +62,7 @@ GRANT SELECT ON TABLE t TO ROLE OWNER_ROLE;
 LEFT_IN = """-- case: small.left
 SHOW ROLES;
 DESCRIBE USER THE_USER;
-SELECT '10.1.2.3' FROM t;
+SELECT 'AN_IP' FROM t;
 """
 WRONG = "-- case: small.wrong\nDROP DATABASE rec_db;\n"
 
@@ -84,7 +83,7 @@ def signals(*names_and_texts: str) -> dict[str, Any]:
 
 
 RECORD, DRIVER, MILESTONES = "record.py --connection trial", "driver.py --connection trial --part session", "milestones.py m4 --connection trial"
-SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
+SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP", "CLOSED+SIGHUP")
 RUNS = {
     "record": [
         Run("plain", RECORD, ROUND),
@@ -94,10 +93,11 @@ RUNS = {
         Run("the default connection, with a passphrase", "record.py", ROUND, {}, {"SNOWFLAKE_DEFAULT_CONNECTION_NAME": "other", "PRIVATE_KEY_PASSPHRASE": "pass"}),
         Run("a local snowmock", "record.py --host 127.0.0.1 --port 1 --out out.jsonl", ROUND),
         Run("a local snowmock without --out", "record.py --host 127.0.0.1", ROUND),
-        Run("a file that exists", RECORD, ROUND, exists=True),
-        Run("a file that exists, with --force", RECORD + " --force", ROUND, exists=True),
+        Run("a file that exists", RECORD + " --out out.jsonl", ROUND, exists=True),
+        Run("a file that exists, with --force", RECORD + " --out out.jsonl --force", ROUND, exists=True),
         Run("a larger warehouse", RECORD, ROUND, {"size": "Small"}),
         Run("a larger warehouse that is allowed", RECORD + " --any-warehouse-size", ROUND, {"size": "Small"}),
+        Run("a larger warehouse beside one with almost its name", RECORD, ROUND, {"size": "Large", "other_size": "X-Small"}),
         Run("no warehouse", RECORD, ROUND, {"warehouse": None}),
         Run("a warehouse whose size can't be read", RECORD, ROUND, {"refused": ["SHOW WAREHOUSES"]}),
         Run("a warehouse that can't run", RECORD, ROUND, {"refused": ["SELECT COUNT(*) FROM TABLE(GENERATOR"]}),
@@ -116,6 +116,7 @@ RUNS = {
         Run("grants", "driver.py --connection trial --part grants"),
         Run("stages", "driver.py --connection trial --part stages"),
         Run("a system role", DRIVER, "", {"role": "ACCOUNTADMIN"}),
+        Run("a role that needs quotes", DRIVER, "", {"role": "Big Role"}),
         Run("a local snowmock", "driver.py --host 127.0.0.1 --part session --out out.jsonl"),
         Run("a file that exists", "driver.py --connection trial --part session --out out.jsonl", exists=True),
         Run("a larger warehouse", DRIVER, "", {"size": "Small"}),
@@ -140,6 +141,7 @@ RUNS = {
         Run("a file that exists", MILESTONES + " --out out.jsonl", MILESTONE, exists=True),
         Run("a name that isn't of the run", MILESTONES, WRONG),
         Run("names left in the output", MILESTONES, LEFT_IN),
+        Run("a role that needs quotes", MILESTONES, MILESTONE, {"role": "Big Role"}),
         Run("no role", MILESTONES, MILESTONE, {"role": None}),
         Run("the monitor is refused", MILESTONES, MILESTONE, {"refused": ["CREATE RESOURCE MONITOR"]}),
         Run("the warehouse is refused", MILESTONES, MILESTONE, {"refused": ["CREATE WAREHOUSE"]}),
@@ -191,10 +193,7 @@ def play(scripts: Path, run: Run, own_cases: bool = False) -> str:
                 (record / "cases" / directory / "10_small.sql").write_text(run.cases or ROUND, encoding="utf-8")
         script, *arguments = run.arguments.split()
         if run.exists:
-            (root / "recordings").mkdir()
-            today = dt.datetime.now(dt.UTC).date().isoformat()
-            for file in (root / "out.jsonl", root / "recordings" / f"{today}-round1.jsonl"):
-                file.write_text("old\n", encoding="utf-8")
+            (root / "out.jsonl").write_text("old\n", encoding="utf-8")
         trace = root / "trace"
         trace.touch()
         environment = {

@@ -39,7 +39,7 @@ dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE I
 {"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
 {"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
 {"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
-{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, jane.doe@example.com, BIG_ROLE, HOUSE_WH, AB12345, MYACCT and MYORG", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
 {"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
@@ -137,7 +137,7 @@ dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE I
 {"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
 {"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
 {"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
-{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, jane.doe@example.com, BIG_ROLE, HOUSE_WH, AB12345, MYACCT and MYORG", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
 {"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
@@ -186,7 +186,7 @@ dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE I
 {"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
 {"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
 {"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
-{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, jane.doe@example.com, BIG_ROLE, HOUSE_WH, AB12345, MYACCT and MYORG", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
 {"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
@@ -232,7 +232,7 @@ dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE I
 {"kind": "meta", "format": 1, "target": "snowmock", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": null, "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
 {"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
 {"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
-{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, jane.doe@example.com, BIG_ROLE, HOUSE_WH, AB12345, MYACCT and MYORG", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
 {"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
@@ -249,20 +249,18 @@ dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE I
 --- printed as errors
 record.py: error: --out is required with --host (recordings/ is for answers of a real account)
 
-=== a file that exists: record.py --connection trial
+=== a file that exists: record.py --connection trial --out out.jsonl
 --- the account gets
 --- left on the account
 --- exit status
 1
 --- printed
 --- printed as errors
-<tmp>/recordings/<date>-round1.jsonl exists; pass --force to overwrite it or --out for another name
+out.jsonl exists; pass --force to overwrite it or --out for another name
 --- out.jsonl
 old
---- recordings/<date>-round1.jsonl
-old
 
-=== a file that exists, with --force: record.py --connection trial --force
+=== a file that exists, with --force: record.py --connection trial --out out.jsonl --force
 --- the account gets
 1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
 1 ok     SELECT CURRENT_WAREHOUSE()
@@ -298,14 +296,12 @@ old
   small.values: 5 statements, 1 errors
   small.session: 3 statements, 0 errors
 dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
-8 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+8 statements recorded (1 answered with an error, which is often the point) -> out.jsonl
 --- out.jsonl
-old
---- recordings/<date>-round1.jsonl
 {"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
 {"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
 {"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
-{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, jane.doe@example.com, BIG_ROLE, HOUSE_WH, AB12345, MYACCT and MYORG", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
 {"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
 {"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
@@ -365,6 +361,18 @@ dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE I
 --- recordings/<date>-round1.jsonl
 10 lines, the last:
 {"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== a larger warehouse beside one with almost its name: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+Warehouse HOUSE_WH is Large, not X-Small. Use an X-Small one, or pass --any-warehouse-size.
 
 === no warehouse: record.py --connection trial
 --- the account gets
@@ -753,6 +761,40 @@ DATABASE SNOWMOCK_RECORD_00000001
 8 lines, the last:
 {"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
 
+=== CLOSED+SIGHUP in a statement: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- CLOSED+SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+--- recordings/<date>-round1.jsonl
+8 lines, the last:
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+
 === two signals at once: record.py --connection trial
 --- the account gets
 1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
@@ -849,6 +891,25 @@ dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE I
 1 ok     SELECT CURRENT_VERSION()
 1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
 - SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+--- recordings/<date>-round1.jsonl
+1 lines, the last:
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+
+=== CLOSED+SIGHUP when the database is made: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- CLOSED+SIGHUP
 --- left on the account
 DATABASE SNOWMOCK_RECORD_00000001
 --- exit status
@@ -973,6 +1034,44 @@ drop interrupted (SIGTERM)
 - SIGINT
 1 ok     ROLLBACK
 - SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (Ctrl-C)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+--- recordings/<date>-round1.jsonl
+8 lines, the last:
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+
+=== CLOSED+SIGHUP again in the clean-up: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGINT
+1 ok     ROLLBACK
+- CLOSED+SIGHUP
 --- left on the account
 DATABASE SNOWMOCK_RECORD_00000001
 --- exit status
