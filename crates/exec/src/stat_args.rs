@@ -104,7 +104,12 @@ fn wrap(name: &str, args: &mut [Expr]) -> Result<()> {
         && let [y, x] = args
     {
         *y = call(std::mem::take(y), true);
-        let read = when(y.clone().is_not_null(), std::mem::take(x)).end()?;
+        // The guard reads `y` a second time, which a volatile one answers differently.
+        let read = if y.is_volatile() {
+            std::mem::take(x)
+        } else {
+            when(y.clone().is_not_null(), std::mem::take(x)).end()?
+        };
         *x = call(read, false);
         return Ok(());
     }

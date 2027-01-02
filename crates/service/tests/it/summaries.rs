@@ -472,6 +472,12 @@ fn statistics_of_two_read_a_text_as_a_number() {
              all select 1, '2')",
             "1, 1",
         ),
+        // A volatile first argument is read once: what is counted is what was there.
+        (
+            "select regr_count(iff(uniform(0, 1, random()) = 0, null, 1), 1) between 400 and \
+             600 from table(generator(rowcount => 1000))",
+            "Boolean(true)",
+        ),
         // Any text counts as the first argument.
         (
             "select regr_count(s, x) from (select 'abc' s, 1 x union all select '2', 3 union \
