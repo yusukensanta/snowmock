@@ -38,6 +38,9 @@ fn an_operator_over_types_it_does_not_take_has_snowflakes_code() {
         "not a",
         "-b",
         "d + d",
+        "-true",
+        "-a",
+        "-o",
     ] {
         let error = run(&format!("select {expr} from t")).unwrap_err().error;
         assert_eq!(

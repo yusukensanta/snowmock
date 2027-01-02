@@ -1816,8 +1816,12 @@ fn unary_plus(expr: &mut Expr) {
 fn unary_minus(expr: &mut Expr) {
     fn literal_or_sign(e: &Expr) -> bool {
         match e {
-            // `-NULL` is a number, which the engine's minus doesn't make it.
-            Expr::Value(v) => !matches!(v.value, sqlparser::ast::Value::Null),
+            // `-NULL` is a number, which the engine's minus doesn't make it, and
+            // `- TRUE` fails with another error there.
+            Expr::Value(v) => !matches!(
+                v.value,
+                sqlparser::ast::Value::Null | sqlparser::ast::Value::Boolean(_)
+            ),
             Expr::UnaryOp { .. } => true,
             Expr::Nested(inner) => literal_or_sign(inner),
             _ => false,

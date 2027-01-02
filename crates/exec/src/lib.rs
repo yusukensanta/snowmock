@@ -2053,10 +2053,10 @@ fn engine_error(e: &DataFusionError) -> SfError {
     if text.contains("async functions should not be called directly") {
         return SfError::not_supported("SYSTEM$WAIT in this place");
     }
+    let text = instants::with_names(&text);
     if let Some(error) = operand_errors::error(&text) {
         return error;
     }
-    let text = instants::with_names(&text);
     SfError::not_supported(format!("this query in the engine ({text})"))
 }
 

@@ -1161,9 +1161,65 @@ fn described(expr: &Expr) -> String {
     }
 }
 
+/// `001038` for a comparison or an `IN` of an `ARRAY` or an `OBJECT` with a value of
+/// another type that isn't a `VARIANT`, which Snowflake has none of (recorded
+/// 2027-01-01, #1716). All of them fail here too.
+fn unlike_containers(expr: &Expr, schema: &DFSchema) -> Result<Option<DataFusionError>> {
+    let operands: Vec<&Expr> = match expr {
+        Expr::BinaryExpr(b)
+            if b.op.supports_propagation() || b.op == Operator::IsNotDistinctFrom =>
+        {
+            vec![&b.left, &b.right]
+        }
+        Expr::Negative(inner) => {
+            let Some(of @ (Kind::Array | Kind::Object)) = kind(inner, schema)? else {
+                return Ok(None);
+            };
+            let of = format!("{:?}", of.sf_type()).to_uppercase();
+            let message = format!(
+                "SQL compilation error: error line 0 at position 0\n\
+                 Invalid argument types for function 'NEGATE': ({of})"
+            );
+            let error = SfError::new("001044", "42P13", message);
+            return Ok(Some(DataFusionError::External(Box::new(error))));
+        }
+        Expr::InList(list) => std::iter::once(list.expr.as_ref())
+            .chain(&list.list)
+            .collect(),
+        _ => return Ok(None),
+    };
+    let mut first = None;
+    for operand in operands {
+        let of = kind(operand, schema)?;
+        if of == Some(Kind::Variant) || operand.get_type(schema)? == DataType::Null {
+            continue;
+        }
+        let Some(first_kind) = first else {
+            first = Some(of);
+            continue;
+        };
+        if of != first_kind {
+            let to = first_kind.map_or_else(
+                || "the other type".to_string(),
+                |of| format!("{:?}", of.sf_type()).to_uppercase(),
+            );
+            let message = format!(
+                "SQL compilation error:\nCan not convert parameter '{}' into expected type [{to}]",
+                shown(operand)
+            );
+            let error = SfError::new("001038", "22023", message);
+            return Ok(Some(DataFusionError::External(Box::new(error))));
+        }
+    }
+    Ok(None)
+}
+
 /// Fails if `expr`, which is not known to treat a semi-structured value as
 /// Snowflake does, has one as an operand.
 fn no_operand(expr: &Expr, schema: &DFSchema) -> Result<()> {
+    if let Some(error) = unlike_containers(expr, schema)? {
+        return Err(error);
+    }
     expr.apply_children(|child| {
         if kind(child, schema)?.is_some() {
             return Err(refused(format!(
