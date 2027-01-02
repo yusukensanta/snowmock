@@ -143,7 +143,7 @@ Done when a query profile shows pruned partitions.
 - 🟡 `TABLE(…)` functions: `FLATTEN`, `SPLIT_TO_TABLE`, `GENERATOR`, `RESULT_SCAN` and functions written in SQL; those of `INFORMATION_SCHEMA` are missing
 - 🟡 Functions written in SQL can be called ([SQL functions](internals/sql-functions.md)). Those in other languages are stored, and can't be called
 - 🟡 Snowflake Scripting: `EXECUTE IMMEDIATE`, blocks, and procedures and functions whose body is a block ([scripting](internals/scripting.md)); procedures in other languages and `EXECUTE IMMEDIATE FROM` are missing ([ADR 0015](adr/0015-snowflake-scripting.md))
-- ⬜ Conformance runner and cases
+- 🟡 Conformance: the runner and the first core cases ([ADR 0021](adr/0021-conformance-cases.md)); more areas are to come (#1701)
 
 Done when 60% of the core conformance cases pass.
 

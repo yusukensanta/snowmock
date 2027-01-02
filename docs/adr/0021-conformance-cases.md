@@ -1,6 +1,6 @@
 # ADR 0021: Conformance cases are text files with Snowflake's answers
 
-Status: proposed (2027-01-01)
+Status: accepted (2027-01-02)
 
 ## Context
 

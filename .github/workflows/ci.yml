@@ -59,6 +59,7 @@ jobs:
             rust:
               - '.github/workflows/ci.yml'
               - 'crates/**'
+              - 'clients/conformance/**'
               - 'Cargo.*'
               - 'rust-toolchain.toml'
               - 'clippy.toml'

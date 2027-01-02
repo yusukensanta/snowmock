@@ -1,0 +1,72 @@
+# UNION, INTERSECT and EXCEPT: types, duplicates and order of evaluation.
+@recorded 2027-01-01T17:33:30Z 10.44.109 SNOWMOCK_CLAUDE_DB.VERIFY_CONF
+
+== sets.union_all
+> SELECT 1 AS a UNION ALL SELECT 1 UNION ALL SELECT 2 ORDER BY a
+columns [["A","NUMBER(1,0)",false]]
+row ["1"]
+row ["1"]
+row ["2"]
+
+== sets.union
+> SELECT 1 AS a UNION SELECT 1 UNION SELECT NULL UNION SELECT NULL ORDER BY a
+columns [["A","NUMBER(1,0)",true]]
+row ["1"]
+row [null]
+
+== sets.union_types
+> SELECT 1 AS a UNION ALL SELECT 2.55 ORDER BY a
+columns [["A","NUMBER(3,2)",false]]
+row ["1.00"]
+row ["2.55"]
+> SELECT 'a' AS s UNION ALL SELECT 'bcd' ORDER BY s
+columns [["S","VARCHAR(3)",false]]
+row ["a"]
+row ["bcd"]
+> SELECT 1 AS a UNION ALL SELECT 'x'
+error ["100038","22018","Numeric value 'x' is not recognized"]
+> SELECT '2024-01-01'::DATE AS d UNION ALL SELECT '2024-01-02 10:00:00'::TIMESTAMP_NTZ ORDER BY d
+columns [["D","TIMESTAMP_NTZ(9)",false]]
+row ["2024-01-01 00:00:00.000000000"]
+row ["2024-01-02 10:00:00.000000000"]
+
+== sets.intersect
+> SELECT x FROM VALUES (1), (2), (2), (NULL) t(x) INTERSECT SELECT y FROM VALUES (2), (NULL), (3) u(y) ORDER BY x
+columns [["X","NUMBER(1,0)",true]]
+row ["2"]
+row [null]
+
+== sets.except
+> SELECT x FROM VALUES (1), (2), (2), (NULL), (1) t(x) EXCEPT SELECT y FROM VALUES (2) u(y) ORDER BY x
+columns [["X","NUMBER(1,0)",true]]
+row ["1"]
+row [null]
+
+== sets.precedence
+> SELECT 1 AS a UNION ALL SELECT 2 INTERSECT SELECT 2 ORDER BY a
+columns [["A","NUMBER(1,0)",false]]
+row ["1"]
+row ["2"]
+> (SELECT 1 AS a UNION ALL SELECT 2) EXCEPT SELECT 2
+columns [["A","NUMBER(1,0)",false]]
+row ["1"]
+
+== sets.limit_in_branch
+> (SELECT x FROM VALUES (1), (2), (3) t(x) ORDER BY x DESC LIMIT 1) UNION ALL SELECT 0 ORDER BY 1
+columns [["X","NUMBER(1,0)",false]]
+row ["0"]
+row ["3"]
+
+== sets.column_count
+> SELECT 1, 2 UNION ALL SELECT 1
+error ["1789","42601","SQL compilation error:\ninvalid number of result columns for set operator input branches, expected 2, got 1 in branch 2"]
+
+== sets.by_name
+> SELECT 1 AS a, 2 AS b UNION ALL BY NAME SELECT 3 AS b, 4 AS a ORDER BY a
+columns [["A","NUMBER(1,0)",true],["B","NUMBER(1,0)",true]]
+row ["1","2"]
+row ["4","3"]
+> SELECT 1 AS a UNION ALL BY NAME SELECT 3 AS b ORDER BY a
+columns [["A","NUMBER(1,0)",true],["B","NUMBER(1,0)",true]]
+row ["1",null]
+row [null,"3"]
