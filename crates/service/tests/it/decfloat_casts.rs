@@ -62,5 +62,14 @@ fn a_cast_to_decfloat_fails_as_snowflake_does_where_the_type_decides() {
         "SNOWMOCK-0001",
     );
     expect("select cast(null as decfloat)".into(), "SNOWMOCK-0001");
+    // The engine drops the sort of a subquery without asking for its types, so a cast
+    // there fails as it did, and doesn't run.
+    for sql in [
+        "select * from (select 1 i order by cast(current_date as decfloat)) q",
+        "select count(*) from (select 1 i order by 1::decfloat)",
+        "select cast(current_date as decfloat(10))",
+    ] {
+        expect(sql.into(), "SNOWMOCK-0001");
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

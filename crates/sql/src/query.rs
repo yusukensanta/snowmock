@@ -211,6 +211,8 @@ struct Normalize<'a> {
     calls: bool,
     /// Whether the next call is that of a table function.
     is_table: bool,
+    /// Whether casts to `DECFLOAT` are written as the function that refuses them.
+    decfloat: bool,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -313,7 +315,9 @@ impl VisitorMut for Normalize<'_> {
         crate::session_functions::call_current_user(expr);
         path_access(expr);
         semi_structured_constant(expr);
-        decfloat_cast(expr);
+        if self.decfloat {
+            decfloat_cast(expr);
+        }
         sized_cast(expr);
         if self.staged {
             crate::staged::field(expr);
@@ -1192,6 +1196,33 @@ pub const CAST_VARCHAR_LENGTH: u32 = 134_217_728;
 /// declared that way is `BINARY(8388608)`.
 pub const CAST_BINARY_LENGTH: u32 = 67_108_864;
 
+/// Whether `data_type` is `DECFLOAT`, with no precision or the only one it has.
+fn is_decfloat(data_type: &DataType) -> bool {
+    let name = data_type.to_string().to_ascii_uppercase().replace(' ', "");
+    name == "DECFLOAT" || name == "DECFLOAT(38)"
+}
+
+/// Whether some query of `query` sorts by a cast to `DECFLOAT`. The engine drops the
+/// `ORDER BY` of a subquery without asking for its types, so a function there would let
+/// run what fails: such a statement keeps its casts, which the engine refuses.
+fn sorts_by_decfloat(query: &Query) -> bool {
+    struct Sorts;
+    impl Visitor for Sorts {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            let Some(order_by) = &query.order_by else {
+                return ControlFlow::Continue(());
+            };
+            crate::walk::visit_expressions(order_by, |expr| match expr {
+                Expr::Cast { data_type, .. } if is_decfloat(data_type) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+        }
+    }
+    Visit::visit(query, &mut Sorts).is_break()
+}
+
 /// A cast to `DECFLOAT`, which the engine has no type for, as the function that refuses it
 /// by the type of its argument (#1819).
 fn decfloat_cast(expr: &mut Expr) {
@@ -1204,11 +1235,7 @@ fn decfloat_cast(expr: &mut Expr) {
     else {
         return;
     };
-    if !data_type
-        .to_string()
-        .to_ascii_uppercase()
-        .starts_with("DECFLOAT")
-    {
+    if !is_decfloat(data_type) {
         return;
     }
     let function = match kind {
@@ -3687,6 +3714,7 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
             staged: false,
             calls: false,
             is_table: false,
+            decfloat: true,
         },
     );
     Ok(expr)
@@ -3976,6 +4004,7 @@ impl SqlQuery {
         let places = crate::staged::has_places(&query);
         let quoted_places = crate::staged::has_quoted_places(&query);
         let staged = places || crate::staged::reads(&query);
+        let decfloat = !sorts_by_decfloat(&query);
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
@@ -3984,6 +4013,7 @@ impl SqlQuery {
                 staged,
                 calls: true,
                 is_table: false,
+                decfloat,
             },
         );
         crate::cte_names::drop_lists(&mut query);
@@ -4660,6 +4690,7 @@ pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
             staged: true,
             calls: false,
             is_table: false,
+            decfloat: true,
         },
     );
     Ok(expr)
@@ -4675,6 +4706,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
             staged: false,
             calls: false,
             is_table: false,
+            decfloat: true,
         },
     );
     EngineExpr(expr)
