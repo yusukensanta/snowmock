@@ -179,6 +179,34 @@ pub struct TableChange {
     pub event: Option<TableEvent>,
 }
 
+/// What the log has of a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedChange {
+    /// Whether `AT (STATEMENT => …)` can name it.
+    pub nameable: bool,
+    /// The first version that it made and the last one: each table that it changed can
+    /// have one of its own. `None` while its transaction is open.
+    pub committed: Option<(u64, Moment)>,
+}
+
+impl NamedChange {
+    /// What the log has of a statement that made this change, and all that `known` is of.
+    pub(crate) fn with(change: &TableChange, known: Option<Self>) -> Self {
+        let of = change.committed.map(|moment| (moment.version, moment));
+        let committed = match (of, known) {
+            (Some((first, last)), Some(known)) => known
+                .committed
+                .map(|(other, moment)| (first.min(other), last.max(moment))),
+            (of, None) => of,
+            (None, _) => None,
+        };
+        Self {
+            nameable: change.nameable,
+            committed,
+        }
+    }
+}
+
 /// What is known of a table's past.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableHistory {

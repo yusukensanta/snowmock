@@ -72,6 +72,8 @@ mod info_schema;
 #[allow(clippy::unwrap_used)]
 mod nth_from_tests;
 #[cfg(test)]
+mod old_versions_tests;
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pipe_tests;
 #[cfg(test)]
@@ -95,6 +97,7 @@ mod sequences;
 mod session_format_tests;
 mod show_exec;
 mod stage_exec;
+mod statements;
 mod stream_show;
 #[cfg(test)]
 mod stream_show_tests;
@@ -144,6 +147,7 @@ pub use snowmock_sql::redact_for_log;
 pub use snowmock_storage::stage::StagedFile;
 pub use stage_exec::{Download, Stored, Transfer, Upload};
 use stage_exec::{Staging, unload};
+use statements::{Naming, Ran};
 
 /// The most values that a short statement binds as arrays.
 const SHORT_BINDS: usize = 500;
@@ -269,6 +273,8 @@ struct Session {
     part_of_a_statement: bool,
     /// The query id of that request, until a statement takes it.
     next_id: Option<String>,
+    /// What `AT (STATEMENT => …)` can do with the statement that ran last.
+    naming: Naming,
     /// What the running statement cancelled before it got the session.
     ahead: running::Ahead,
     /// The session's own tables, stages and file formats.
@@ -1162,18 +1168,13 @@ impl Service {
                     "Incorrect username or password was specified.",
                 )
             })?;
-        let canonical = |name: &Option<String>| {
-            name.as_deref()
-                .filter(|n| !n.is_empty())
-                .map(|n| Ident::normalize(n).as_str().to_string())
-        };
         // Like Snowflake, a requested database or schema that does not exist is
         // silently ignored: the session simply has no current one.
-        let database = canonical(&requested.database)
+        let database = canonical(requested.database.as_ref())
             .map(|db| self.catalog.database(&db).map(|found| found.map(|_| db)))
             .transpose()?
             .flatten();
-        let schema = match (&database, canonical(&requested.schema)) {
+        let schema = match (&database, canonical(requested.schema.as_ref())) {
             (Some(db), Some(schema)) => self.catalog.schema(db, &schema)?.map(|_| schema),
             (Some(db), None) => self.catalog.schema(db, "PUBLIC")?.map(|s| s.name),
             (None, _) => None,
@@ -1191,9 +1192,9 @@ impl Service {
         };
         let context = SessionContext {
             user,
-            role: canonical(&requested.role).unwrap_or_else(|| "PUBLIC".to_string()),
+            role: canonical(requested.role.as_ref()).unwrap_or_else(|| "PUBLIC".to_string()),
             secondary_roles,
-            warehouse: canonical(&requested.warehouse),
+            warehouse: canonical(requested.warehouse.as_ref()),
             database,
             schema,
         };
@@ -1201,6 +1202,7 @@ impl Service {
             running: snowmock_core::Cancel::default(),
             part_of_a_statement: false,
             next_id: None,
+            naming: Naming::default(),
             ahead: running::Ahead::default(),
             id: self.next_session_id.fetch_add(1, Ordering::Relaxed),
             account: Ident::normalize(creds.account.as_deref().unwrap_or("SNOWMOCK"))
@@ -2069,14 +2071,16 @@ impl Service {
         };
         session.statement = context::statement_text(sql).to_string();
         let run = || {
+            let began = (mode == Mode::Execute).then(|| self.begins(session));
             let done = self
                 .statement(session, sql, binds, mode, turn)
                 .map_err(|mut failed| {
                     failed.error.message = snowmock_sql::written_names(&failed.error.message);
                     failed
                 });
-            if mode == Mode::Execute {
+            if let Some(began) = began {
                 self.results.keep(session, &done, self.clock.now());
+                self.ran(session, began, &done);
             }
             done
         };
@@ -2085,6 +2089,46 @@ impl Service {
         } else {
             on_stack(stack_size(sql), run)?
         }
+    }
+
+    /// What `AT (STATEMENT => …)` has to know of a statement that begins now.
+    fn begins(&self, session: &mut Session) -> Option<Ran> {
+        session.naming = Naming::Takes;
+        let of_temporary = session.temporary.tables.last_moment();
+        // A store that can't be read: then the statement is one that nobody knows.
+        Some(Ran {
+            naming: Naming::Takes,
+            versions: [self.catalog.last_moment().ok()?, of_temporary.ok()?],
+            at: self.clock.now(),
+            session: session.temporary.tables.id(),
+            transaction: session.txn.mark().ok()?,
+        })
+    }
+
+    /// Notes a statement that has ended.
+    fn ran(&self, session: &Session, began: Option<Ran>, done: &Result<QueryOutcome, QueryError>) {
+        if let Some((mark, versions)) = session.txn.take_committed() {
+            self.results.statements.ended(mark, versions);
+        }
+        let id = match done {
+            Ok(outcome) => Some(outcome.query_id.as_str()),
+            Err(error) => error.query_id.as_deref(),
+        };
+        let id = id.and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let (Some(id), Some(began)) = (id, began) else {
+            return;
+        };
+        let transaction = match session.naming {
+            // A `BEGIN` has it afterwards, a `COMMIT` had it before.
+            Naming::Transaction => began.transaction.or(session.txn.mark().ok().flatten()),
+            _ => None,
+        };
+        let ran = Ran {
+            naming: session.naming,
+            transaction,
+            ..began
+        };
+        self.results.statements.add(id, ran);
     }
 
     /// The failure of a statement before it is compiled. It counts as one of the
@@ -2096,8 +2140,10 @@ impl Service {
             after_others: false,
         };
         if mode == Mode::Execute {
+            let began = self.begins(session);
             let failed = Err(failed.clone());
             self.results.keep(session, &failed, self.clock.now());
+            self.ran(session, began, &failed);
         }
         failed
     }
@@ -2130,6 +2176,7 @@ impl Service {
             large: &self.large,
             turn: Cell::new(turn),
             held: RefCell::default(),
+            versions: RefCell::default(),
             staging: Some(Staging::new(&session.user, &self.stages, mode)),
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
@@ -2178,6 +2225,7 @@ impl Service {
             large: &self.large,
             turn: Cell::new(None),
             held: RefCell::default(),
+            versions: RefCell::default(),
             staging: None,
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),
@@ -2296,6 +2344,7 @@ impl Service {
         // statement has its turn, and before the compiled one is held (#1227).
         let bind_count = snowmock_sql::bind_count(sql);
         let compiled = snowmock_sql::compile(sql).map_err(with_id)?;
+        s.naming = naming(&compiled);
         decide_transaction(sql, &compiled, mode).map_err(with_id)?;
         let (compiled, options) = without_options(compiled);
         let array_bind_supported = compiled.supports_array_binding();
@@ -2378,7 +2427,7 @@ impl Service {
             let by = txn::By {
                 clock: &self.clock,
                 statement: Some(query_id),
-                nameable: names_a_version(&other),
+                nameable: naming(&other) != Naming::Refuses,
             };
             let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary, by);
             let reads = streams::Reads::of(&other).when(mode);
@@ -2398,6 +2447,7 @@ impl Service {
                 large: &self.large,
                 turn: Cell::new(turn),
                 held: RefCell::default(),
+                versions: RefCell::default(),
                 staging: Some(Staging::new(&session.user, &self.stages, mode)),
                 copy_grants,
                 table_options,
@@ -2467,27 +2517,33 @@ fn decide_transaction(sql: &str, compiled: &Compiled, mode: Mode) -> SfResult<()
     Ok(())
 }
 
-/// Whether `AT (STATEMENT => …)` can name a statement that has changed a table. Of
-/// those that change only what a table is, and of a `CREATE TABLE … AS`, Snowflake
-/// takes none (recorded 2027-01-01).
-fn names_a_version(compiled: &Compiled) -> bool {
-    !matches!(
-        compiled,
-        Compiled::CreateDatabase { .. }
-            | Compiled::CreateSchema { .. }
-            | Compiled::CreateTable { .. }
-            | Compiled::CreateTableAs { .. }
-            | Compiled::CreateTableLike { .. }
-            | Compiled::CreateTableClone { .. }
-            | Compiled::CloneSchema(_)
-            | Compiled::CloneDatabase(_)
-            | Compiled::AlterTable { .. }
-            | Compiled::AlterObject { .. }
-            | Compiled::Drop { .. }
-            | Compiled::UndropTable(_)
-            | Compiled::UndropSchema(_)
-            | Compiled::UndropDatabase(_)
-    )
+/// What `AT (STATEMENT => …)` can do with a statement: it takes one that reads or
+/// writes rows or is in a transaction's text, and no DDL, `SHOW`, `DESCRIBE`,
+/// `EXPLAIN` or `LIST` and none that is about the session (recorded 2027-01-01 and
+/// 2027-01-02). Blocks and calls don't come here, and are taken.
+fn naming(compiled: &Compiled) -> Naming {
+    match compiled {
+        // Also one that changed no row (recorded 2027-01-02).
+        Compiled::Begin
+        | Compiled::EndTransaction { .. }
+        | Compiled::Insert { .. }
+        | Compiled::InsertOverwrite { .. }
+        | Compiled::MultiInsert(_)
+        | Compiled::Merge(_)
+        | Compiled::CopyInto(_) => Naming::Transaction,
+        Compiled::Query(_)
+        | Compiled::ConstSelect(_)
+        | Compiled::InferSchema(_)
+        | Compiled::Truncate { .. }
+        | Compiled::Unload(_) => Naming::Takes,
+        _ => Naming::Refuses,
+    }
+}
+
+/// The name that a login asks for, if it does.
+fn canonical(name: Option<&String>) -> Option<String> {
+    let name = name.filter(|name| !name.is_empty())?;
+    Some(Ident::normalize(name).as_str().to_string())
 }
 
 /// Whether a statement changes rows, which outside a transaction is one of

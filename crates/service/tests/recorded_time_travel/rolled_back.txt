@@ -21,30 +21,27 @@ ok
 
 > select * from ~k before (statement => '{q5}') order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > select * from ~k at (statement => '{q5}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k before (statement => '{q4}') order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > select * from ~k before (statement => '{q6}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~k values (4)
 [{"#rows inserted":1}]
 
 > select * from ~k before (statement => '{q5}') order by id
 [{"ID":1},{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
 
 > select * from ~k at (statement => '{q5}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > begin
 [{"status":"Statement executed successfully."}]
@@ -57,19 +54,16 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k before (statement => '{q16}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
 
 > select * from ~k at (statement => '{q16}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k at (statement => '{q15}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k before (statement => '{q15}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > delete from ~k where id = 2
 [{"#rows deleted":1}]
@@ -82,16 +76,12 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k before (statement => '{q16}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k at (statement => '{q15}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k before (statement => '{q15}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k before (statement => '{q21}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001

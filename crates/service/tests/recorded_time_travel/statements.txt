@@ -18,70 +18,57 @@ ok
 
 > select * from ~b at (statement => '{q5}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b before (statement => '{q5}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select 1
 [{"1":1}]
 
 > select * from ~b at (statement => '{q8}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b before (statement => '{q8}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~bo values (1)
 [{"#rows inserted":1}]
 
 > select * from ~b at (statement => '{q11}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b before (statement => '{q11}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~b values (4)
 [{"#rows inserted":1}]
 
 > select * from ~b before (statement => '{q11}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b at (statement => '{q11}') order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b before (timestamp => '{t13} +0000'::timestamp_tz) order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~b select 'x'
 ERR 100038 22018 DML operation to table ~B failed on column ID with error: Numeric value 'x' is not recognized
 
 > select * from ~b before (statement => '{q18}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b at (statement => '{q18}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > update ~b set id = id where id = 99
 [{"#multi-joined rows updated":0,"#rows updated":0}]
 
 > select * from ~b before (statement => '{q21}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b at (statement => '{q21}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b before (offset => 0) order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
@@ -97,25 +84,21 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b before (statement => '{q26}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b at (statement => '{q26}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > show tables like 'B' in schema snowmock_claude_db.verify_tt
 ok
 
 > select * from ~b at (statement => '{q30}') order by id
 ERR 713 22023 Statement {q30} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > set zz = 1
 [{"status":"Statement executed successfully."}]
 
 > select * from ~b at (statement => '{q32}') order by id
 ERR 713 22023 Statement {q32} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > select syntax error from
 ERR 1003 42000 SQL compilation error:
@@ -123,40 +106,33 @@ syntax error line 1 at position 24 unexpected '<EOF>'.
 
 > select * from ~b at (statement => '{q34}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > alter session set timezone = 'UTC'
 [{"status":"Statement executed successfully."}]
 
 > select * from ~b at (statement => '{q36}') order by id
 ERR 713 22023 Statement {q36} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace view ~bv as select * from ~b
 ok
 
 > select * from ~b at (statement => '{q38}') order by id
 ERR 713 22023 Statement {q38} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~bc as select * from ~b
 ok
 
 > select * from ~b at (statement => '{q40}') order by id
 ERR 713 22023 Statement {q40} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~bc at (statement => '{q40}') order by id
 ERR 713 22023 Statement {q40} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~bc before (statement => '{q40}') order by id
 ERR 713 22023 Statement {q40} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > truncate table ~b
 [{"status":"Statement executed successfully."}]
 
 > select * from ~b before (statement => '{q44}') order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001

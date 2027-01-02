@@ -7,8 +7,8 @@ use std::ops::ControlFlow;
 use snowmock_core::{SfError, SfResult};
 use sqlparser::ast::{
     DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArguments, Ident,
-    ObjectName, ObjectNamePart, Query, SelectItem, SetExpr, Statement, TableFactor, TableVersion,
-    Value, VisitorMut,
+    ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, Statement, TableFactor, TableVersion, TableWithJoins, Value, VisitorMut,
 };
 use sqlparser::dialect::SnowflakeDialect;
 use sqlparser::keywords::Keyword;
@@ -161,7 +161,7 @@ impl VersionClause {
 /// parser has them. To it each is a call of a function `AT` or `BEFORE`, which
 /// the checks and rewrites of calls would take for one. Here it becomes a list
 /// of the word, the key, the value's text and the value, so that the value gets its variables and
-/// binds like the rest of a query, until [`SqlQuery::without_versions`].
+/// binds like the rest of a query, until [`SqlQuery::with_version_tables`].
 ///
 /// # Errors
 /// `001003` for one that isn't `(<key> => <value>)`, and `SNOWMOCK-0001` for one
@@ -350,6 +350,168 @@ fn string_literal_of(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Collects the names that a `WITH` in a value defines.
+struct OwnNames<'a>(&'a mut BTreeSet<String>);
+
+impl sqlparser::ast::Visitor for OwnNames<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let tables = query.with.iter().flat_map(|with| &with.cte_tables);
+        self.0
+            .extend(tables.map(|cte| cte.alias.name.value.clone()));
+        ControlFlow::Continue(())
+    }
+}
+
+// With a control character, so that no name that a user writes has it.
+pub(crate) const VERSION_SUFFIX: &str = "\u{1e}__SNOWMOCK_VERSION";
+
+/// The name of the table that stands for an old version of the table `full`, the
+/// `nth` of a statement: in another database, so that `t.id` and `s.t.id` are still its
+/// columns.
+#[must_use]
+pub fn version_table(full: &[String; 3], nth: usize) -> [String; 3] {
+    let [database, schema, table] = full.clone();
+    [format!("{database}{VERSION_SUFFIX}{nth}"), schema, table]
+}
+
+/// A table of a query by its full name, and the database that stands there in the place
+/// of its own, if it is an old version.
+type Named = ([String; 3], Option<String>);
+
+/// The full name of a table; `None` for a name of a `WITH`.
+type FullName<'a> = dyn Fn(&ObjName) -> Option<[String; 3]> + 'a;
+
+/// Puts the tables of [`SqlQuery::with_version_tables`] in.
+struct Replace<'a, 'b> {
+    tables: &'a mut std::slice::Iter<'b, Option<([String; 3], [String; 3])>>,
+}
+
+impl VisitorMut for Replace<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, version, .. } = factor
+            && version.take().is_some()
+            && let Some(Some((table, _))) = self.tables.next()
+        {
+            let quoted = |part: &String| Ident::with_quote('"', part);
+            *name = ObjectName::from(table.iter().map(quoted).collect::<Vec<_>>());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Makes `db.s.t.id` a column of the table that stands for an old version of `db.s.t`,
+/// where that is the one that the name is of: the innermost query with such a table has
+/// it. Shorter names are of either.
+struct Requalify<'a> {
+    full: &'a FullName<'a>,
+    tables: Vec<Vec<Named>>,
+}
+
+impl Requalify<'_> {
+    fn enter(&mut self, from: &[TableWithJoins]) {
+        let mut tables = Vec::new();
+        for table in from {
+            self.named(table, &mut tables);
+        }
+        self.tables.push(tables);
+    }
+
+    fn named(&self, table: &TableWithJoins, found: &mut Vec<Named>) {
+        let joined = table.joins.iter().map(|join| &join.relation);
+        for factor in std::iter::once(&table.relation).chain(joined) {
+            match factor {
+                TableFactor::Table {
+                    name, alias: None, ..
+                } => {
+                    let parts = name.0.iter().filter_map(ObjectNamePart::as_ident);
+                    let name = ObjName(parts.map(|part| part.value.clone()).collect());
+                    let Some(mut full) = (self.full)(&name) else {
+                        continue;
+                    };
+                    let own = full[0].split_once(VERSION_SUFFIX);
+                    let own = own.map(|(own, _)| own.to_string());
+                    let stands = own.map(|own| std::mem::replace(&mut full[0], own));
+                    found.push((full, stands));
+                }
+                TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => self.named(table_with_joins, found),
+                _ => {}
+            }
+        }
+    }
+
+    fn change(&self, parts: &mut [Ident]) {
+        let [database, schema, table, ..] = parts else {
+            return;
+        };
+        let is = |(name, _): &&Named| {
+            [&*database, &*schema, &*table]
+                .iter()
+                .zip(name)
+                .all(|(part, name)| part.value == *name)
+        };
+        let found = self.tables.iter().rev();
+        if let Some((_, Some(stands))) = { found }.find_map(|tables| tables.iter().find(is)) {
+            *database = Ident::with_quote('"', stands);
+        }
+    }
+}
+
+impl VisitorMut for Requalify<'_> {
+    type Break = ();
+
+    // For its `ORDER BY`, which comes after the `SELECT`.
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        match query.body.as_ref() {
+            SetExpr::Select(select) => self.enter(&select.from),
+            _ => self.enter(&[]),
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.tables.pop();
+        ControlFlow::Continue(())
+    }
+
+    // Those of a `UNION` have no query of their own.
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.enter(&select.from);
+        for item in &mut select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                let parts = name.0.iter().filter_map(ObjectNamePart::as_ident);
+                let mut parts: Vec<Ident> = parts.cloned().collect();
+                self.change(&mut parts);
+                *name = ObjectName::from(parts);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.tables.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(parts) = expr
+            && parts.len() > 3
+        {
+            self.change(parts);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// What stands for the value in a query for it.
 const VALUE: &str = "SNOWMOCK_VERSION_VALUE";
 
@@ -373,38 +535,63 @@ impl SqlQuery {
         self.query().visit(&mut Has).is_break()
     }
 
-    /// The query without its `AT` and `BEFORE` clauses, which reads the tables
-    /// as they are now, and those clauses in their order; `None` when it has none.
+    /// The `AT` and `BEFORE` clauses of the query, in their order.
     ///
     /// # Errors
     /// `SNOWMOCK-0001` for a value that reads a query of a `WITH`, and
     /// `SNOWMOCK-0500` for a clause that wasn't read, which is a fault.
-    pub fn without_versions(&self) -> SfResult<Option<(Self, Vec<VersionClause>)>> {
-        struct Take(Vec<(ObjectName, TableVersion)>);
-        impl VisitorMut for Take {
-            type Break = ();
+    pub fn version_clauses(&self) -> SfResult<Vec<VersionClause>> {
+        struct Find<'a>(&'a SqlQuery, Vec<VersionClause>);
+        impl VisitorMut for Find<'_> {
+            type Break = SfError;
 
-            fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+            // Takes each out, as [`Replace`] does, so that neither sees those in a value.
+            fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<SfError> {
                 if let TableFactor::Table { name, version, .. } = factor
                     && let Some(version) = version.take()
                 {
-                    self.0.push((name.clone(), version));
+                    match self.0.clause(name, &version) {
+                        Ok(clause) => self.1.push(clause),
+                        Err(error) => return ControlFlow::Break(error),
+                    }
                 }
                 ControlFlow::Continue(())
             }
         }
         if !self.has_versions() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
+        let mut find = Find(self, Vec::new());
+        match self.clone().query_mut().visit(&mut find) {
+            ControlFlow::Break(error) => Err(error),
+            ControlFlow::Continue(()) => Ok(find.1),
+        }
+    }
+
+    /// The query without its clauses. `tables` has for each of
+    /// [`Self::version_clauses`] the table that is read in the place of its own, with
+    /// the full name of that, or `None` where the query reads the table itself. `full` gives
+    /// the full name of a table, also of one that stands for another. What
+    /// names a column still calls the table by its own name.
+    #[must_use]
+    pub fn with_version_tables(
+        &self,
+        tables: &[Option<([String; 3], [String; 3])>],
+        full: &dyn Fn(&ObjName) -> Option<[String; 3]>,
+    ) -> Self {
         let mut out = self.clone();
-        let mut found = Take(Vec::new());
-        let _ = out.query_mut().visit(&mut found);
-        let clauses = found
-            .0
-            .into_iter()
-            .map(|(name, version)| self.clause(&name, &version))
-            .collect::<SfResult<_>>()?;
-        Ok(Some((out, clauses)))
+        let mut tables = tables.iter();
+        let _ = out.query_mut().visit(&mut Replace {
+            tables: &mut tables,
+        });
+        let _ = out.query_mut().visit(&mut Requalify {
+            full: &|name| {
+                let is_cte = matches!(name.0.as_slice(), [one] if self.ctes.contains(one));
+                if is_cte { None } else { full(name) }
+            },
+            tables: Vec::new(),
+        });
+        out
     }
 
     fn clause(&self, name: &ObjectName, version: &TableVersion) -> SfResult<VersionClause> {
@@ -422,8 +609,10 @@ impl SqlQuery {
             return Err(fault());
         };
         // The query for the value has no `WITH`, and would read a table of that name.
+        let mut own = BTreeSet::new();
+        let _ = value.visit(&mut OwnNames(&mut own));
         let named = crate::walk::visit_relations(value, |relation| {
-            if self.is_cte(relation) {
+            if self.is_cte(relation) && !is_cte(relation, &own) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
@@ -555,7 +744,8 @@ mod tests {
             let same = |name: &ObjName| name.clone();
             let refused = query.render_checked(&same, &|_| None).unwrap_err();
             assert_eq!(refused.code, "SNOWMOCK-0001", "{clause}");
-            let (now, clauses) = query.without_versions().unwrap().unwrap();
+            let clauses = query.version_clauses().unwrap();
+            let now = query.with_version_tables(&[None], &|_| None);
             assert!(!now.has_versions());
             now.render_checked(&same, &|_| None).unwrap();
             let [found] = clauses.as_slice() else {
@@ -576,5 +766,44 @@ mod tests {
         ] {
             assert_eq!(code(sql), "001003", "{sql}");
         }
+    }
+
+    #[test]
+    fn another_table_stands_for_an_old_version() {
+        let name = |parts: [&str; 3]| parts.map(str::to_string);
+        let t = name(["DB", "S", "T"]);
+        let old = super::version_table(&t, 0);
+        // `T` alone is that of the session's schema.
+        let in_s2 = |name: &ObjName| {
+            let missing = ["DB".to_string(), "S2".to_string()];
+            let missing = &missing[..3 - name.0.len()];
+            [missing, &name.0].concat().try_into().ok()
+        };
+        let read = |sql: &str| {
+            let Ok(Compiled::Query(query)) = compile(sql) else {
+                panic!("no query");
+            };
+            let tables = [Some((old.clone(), t.clone()))];
+            let sql = query
+                .with_version_tables(&tables, &in_s2)
+                .render(&|n| n.clone());
+            sql.replace(&format!("\"{}\"", old[0]), "old")
+        };
+        let sql = read(
+            "select db.s.t.id, db.s.t.*, s.t.id from db.s.t at (offset => -1) \
+             where exists (select 1 from s2.t where s2.t.id = db.s.t.id) order by db.s.t.id",
+        );
+        assert_eq!(sql.matches("old.").count(), 5, "{sql}");
+        assert_eq!(sql.matches("DB").count(), 0, "{sql}");
+        // The table of now has the name in the query that reads it.
+        let sql = read(
+            "select (select count(*) from t where db.s.t.id > 1) from db.s.t at (offset => -1)",
+        );
+        assert_eq!(sql.matches("old.").count(), 2, "{sql}");
+        let sql = read(
+            "select db.s.t.id from db.s.t where id in (select db.s.t.id from db.s.t \
+             at (offset => -1)) and exists (select 1 from s2.t where s2.t.id = db.s.t.id)",
+        );
+        assert_eq!(sql.matches("old.").count(), 2, "{sql}");
     }
 }

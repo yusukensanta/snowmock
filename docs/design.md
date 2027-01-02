@@ -155,7 +155,7 @@ Done when 60% of the core conformance cases pass. That is met: 92% did on 2027-0
 - ⬜ Replacing only the partitions that hold changed rows
 - 🟡 `CLONE` of tables, schemas and databases ([catalog](internals/catalog.md#create-table--clone)), without Time Travel and without pipes, dynamic tables and the other object types
 - ✅ `UNDROP TABLE`, `SCHEMA` and `DATABASE` ([catalog](internals/catalog.md#undrop-table)), without a retention period
-- 🟡 Time Travel and retention periods ([ADR 0022](adr/0022-time-travel-from-a-log-of-changes.md)): `AT` and `BEFORE` are checked, and only the version of now can be read
+- 🟡 Time Travel and retention periods ([ADR 0022](adr/0022-time-travel-from-a-log-of-changes.md)): queries read old versions; clones and streams don't yet, and nothing cleans the log
 - 🟡 Reading streams, the append-only stream on a table first ([ADR 0020](adr/0020-append-only-streams-from-a-log.md)): a `SELECT` reads it, and a statement that writes consumes it. `SHOW STREAMS` and `DESCRIBE STREAM` have Snowflake's columns. The standard stream is left
 - 🟡 Transactions: `BEGIN`, `COMMIT`, `ROLLBACK` and autocommit off undo a session's changes ([transactions](internals/transactions.md)); isolation between sessions is missing
 - ✅ Client suites: Python, Node.js, Go, JDBC, dbt and Terraform run in CI

@@ -877,6 +877,12 @@ impl CatalogExec<'_> {
             full.map_or_else(|| name.clone(), |(_, full)| full.clone())
         };
         let store = self.store;
+        let versions: Vec<([String; 3], Vec<String>)> = (self.versions.borrow().iter())
+            .map(|old| {
+                let columns = old.input.columns.iter().map(|c| c.name.clone());
+                (old.input.name.clone(), columns.collect())
+            })
+            .collect();
         // What a data change calls the table that it changes has its columns.
         let changed: Option<Vec<String>> = target.map(|t| {
             let columns = t.columns.iter().map(|c| c.name.clone());
@@ -884,7 +890,10 @@ impl CatalogExec<'_> {
         });
         let columns = |full: &[String]| match full {
             [one] if one == snowmock_sql::TARGET => changed.clone(),
-            _ => columns_of(store, full),
+            _ => match versions.iter().find(|(name, _)| name == full) {
+                Some((_, columns)) => Some(columns.clone()),
+                None => columns_of(store, full),
+            },
         };
         on_stack(depth, || {
             let placed = query.with_argument_places(&resolve, &columns)?;

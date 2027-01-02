@@ -19,6 +19,7 @@ use snowmock_sql::script::{
 use snowmock_sql::script::{Operator, Simple};
 
 use crate::stage_exec;
+use crate::statements::Naming;
 use crate::variables::{self, sql_literal};
 use crate::{Bind, Column, Mode, QueryError, QueryOutcome, Service, Session, StatementKind};
 use crate::{new_query_id, output_formats};
@@ -439,6 +440,7 @@ impl Service {
         script: impl FnOnce(&mut Session) -> SfResult<Returned> + Send,
     ) -> Result<QueryOutcome, QueryError> {
         let query_id = session.next_id.take().unwrap_or_else(new_query_id);
+        let began = (mode == Mode::Execute).then(|| self.begins(session));
         session.blocks += 1;
         let done = if session.blocks > DEEPEST {
             Err(SfError::new(
@@ -482,8 +484,11 @@ impl Service {
                 after_others: false,
             }),
         };
-        if mode == Mode::Execute {
+        if let Some(began) = began {
             self.results.keep(session, &done, self.clock.now());
+            // Not what the last one in it was.
+            session.naming = Naming::Takes;
+            self.ran(session, began, &done);
         }
         done
     }
