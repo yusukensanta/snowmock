@@ -243,10 +243,28 @@ fn text_arguments(name: &str, count: usize) -> &'static [usize] {
         }
         "INSERT" => &[0, 3],
         "LPAD" | "RPAD" => &[0, 2],
-        "SPLIT_PART" => &[0, 1],
+        "REGEXP_REPLACE" => &[0, 1, 2],
+        // What follows the second is a number or the letters of the flags.
+        "EDITDISTANCE"
+        | "JAROWINKLER_SIMILARITY"
+        | "REGEXP_COUNT"
+        | "REGEXP_EXTRACT_ALL"
+        | "REGEXP_INSTR"
+        | "REGEXP_LIKE"
+        | "REGEXP_SUBSTR"
+        | "REGEXP_SUBSTR_ALL"
+        | "RLIKE"
+        | "SPLIT_PART"
+        | "STRTOK"
+        | "STRTOK_TO_ARRAY" => &[0, 1],
+        // The separator.
+        "ARRAY_TO_STRING" => &[1],
         "TO_CHAR" | "TO_VARCHAR" if count == 1 => &[0],
-        "HEX_ENCODE" | "INITCAP" | "LEFT" | "LEN" | "LENGTH" | "LOWER" | "MD5" | "REVERSE"
-        | "RIGHT" | "SHA1" | "SHA2" | "SUBSTR" | "SUBSTRING" | "UPPER" => &[0],
+        "BASE64_ENCODE" | "BIT_LENGTH" | "HEX_ENCODE" | "INITCAP" | "LEFT" | "LEN" | "LENGTH"
+        | "LOWER" | "MD5" | "MD5_BINARY" | "MD5_HEX" | "MD5_NUMBER_LOWER64"
+        | "MD5_NUMBER_UPPER64" | "OCTET_LENGTH" | "REPEAT" | "REVERSE" | "RIGHT"
+        | "RTRIMMED_LENGTH" | "SHA1" | "SHA1_BINARY" | "SHA1_HEX" | "SHA2" | "SHA2_BINARY"
+        | "SHA2_HEX" | "SUBSTR" | "SUBSTRING" | "UPPER" => &[0],
         _ => &[],
     }
 }
