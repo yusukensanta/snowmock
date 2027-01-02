@@ -3693,6 +3693,11 @@ pub(crate) fn transaction(
                 }
                 let (end, consumed) = (txn.log_end()?, txn.streams(exec.store)?);
                 txn.commit(exec.store, clock.as_ref())?;
+                // The statement itself can ask for what it has just committed.
+                if let Some((mark, versions)) = txn.take_committed() {
+                    exec.history.results.statements.ended(mark, versions);
+                    exec.streams.transaction.set(Some(mark));
+                }
                 exec.streams.after_commit_of(end, consumed);
             }
             Ok(None)

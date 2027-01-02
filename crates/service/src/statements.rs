@@ -27,7 +27,9 @@ pub(crate) enum Naming {
     /// It gives the version at which it ran.
     #[default]
     Takes,
-    /// It begins or ends a transaction or writes rows in one, and stands for that.
+    /// It begins a transaction, and stands for that.
+    Begin,
+    /// It ends a transaction or writes rows in one, and stands for that.
     Transaction,
     /// It is refused.
     Refuses,

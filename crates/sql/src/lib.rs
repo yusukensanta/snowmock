@@ -818,6 +818,9 @@ pub enum Compiled {
         comment: Option<String>,
         /// The table that is cloned.
         source: ObjName,
+        /// A query that reads the source with the `AT` or `BEFORE` behind it, which says
+        /// what version is cloned.
+        version: Option<Box<SqlQuery>>,
     },
     /// `DROP { DATABASE | SCHEMA | TABLE } [IF EXISTS] name`
     Drop {

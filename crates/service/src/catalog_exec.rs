@@ -814,7 +814,15 @@ impl CatalogExec<'_> {
                 kind,
                 comment,
                 source,
-            } => self.create_table_clone(&name, mode, kind, comment, &source, check_only),
+                version,
+            } => self.create_table_clone(
+                &name,
+                mode,
+                kind,
+                comment,
+                (&source, version.as_deref()),
+                check_only,
+            ),
             _ => Err(SfError::internal("not a CREATE TABLE")),
         }
     }
@@ -1041,7 +1049,7 @@ impl CatalogExec<'_> {
         Ok(Self::created(created, "Table", &name))
     }
 
-    /// `CREATE TABLE ... CLONE source`: the source as it is now, with its
+    /// `CREATE TABLE ... CLONE source`: the source as it is now, or in a version, with its
     /// rows, keys and settings, and without its load history (recorded
     /// 2026-12-26). The clone lists the source's partition files. That is safe
     /// because a file is never changed, and nothing removes one.
@@ -1051,13 +1059,16 @@ impl CatalogExec<'_> {
         mode: CreateMode,
         kind: TableKind,
         comment: Option<String>,
-        source: &ObjName,
+        (source, version): (&ObjName, Option<&snowmock_sql::SqlQuery>),
         check_only: bool,
     ) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "CREATE TABLE")?;
         if self.is_information_schema(&database, &schema)? {
             return Err(no_privileges("schema", &schema));
         }
+        // Before the locks, which nobody holds who waits for the engine. What is wrong
+        // with it comes after all else (recorded 2027-01-01).
+        let version = version.map(|version| self.version_to_clone(version, check_only));
         // Neither the source's definition nor its rows may change between the
         // two reads: values of an identity column that are taken in between
         // would be handed out again by the clone.
@@ -1096,8 +1107,11 @@ impl CatalogExec<'_> {
         if exists && same_store && (&database, &schema, &name) == (&d, &s, &t) {
             return Err(already_exists(&name));
         }
+        let parts = match version.transpose()?.flatten() {
+            Some(cut) => self.as_of(&mut table, cut)?,
+            None => self.store.partitions((&d, &s, &t))?,
+        };
         constraint::drop_dead(self.store, &mut table)?;
-        let parts = self.store.partitions((&d, &s, &t))?;
         // The columns keep their ids, by which the files are read, and an
         // identity column goes on where the source's stands. Keys keep their
         // names and what they refer to; their comments stay behind.
