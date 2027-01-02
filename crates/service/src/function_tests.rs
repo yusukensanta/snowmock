@@ -2738,3 +2738,49 @@ fn check_json_names_a_colon_that_more_follows() {
     let cases: Vec<(&str, &str)> = cases.iter().map(|(e, w)| (&**e, &**w)).collect();
     values(&session, "", &cases);
 }
+
+/// `DATE` reads the text of a value that is no date or timestamp, and `TIME` casts
+/// most as a `VARIANT` (recorded 2027-01-01, #1716).
+#[test]
+fn date_and_time_read_other_values_than_to_date_and_to_time() {
+    let session = session();
+    let cases = [
+        ("date(31536000)::varchar", "'1971-01-01'"),
+        ("date(-2)::varchar", "'1969-12-31'"),
+        ("date(to_variant('2024-03-04'))::varchar", "'2024-03-04'"),
+        (
+            "date(to_variant('2024-03-04'::date))::varchar",
+            "'2024-03-04'",
+        ),
+        ("date('2024-03-04'::date)::varchar", "'2024-03-04'"),
+        ("time('2024-03-04'::date)::varchar", "'00:00:00'"),
+        ("time(to_variant('01:02:03'))::varchar", "'01:02:03'"),
+        ("time('12')::varchar", "'00:00:12'"),
+        ("date(null)", "NULL"),
+        ("time(null)", "NULL"),
+    ];
+    values(&session, "", &cases);
+    for (expr, code) in [
+        ("date(1.5)", "100040"),
+        ("date(1.5::float)", "100040"),
+        ("date(true)", "100040"),
+        ("date('1'::time)", "001010"),
+        ("date(x'ab')", "001044"),
+        ("date(object_construct())", "001044"),
+        ("date(array_construct())", "001044"),
+        ("time(1)", "100071"),
+        ("time(1.5::float)", "100071"),
+        ("time(object_construct())", "100071"),
+        ("time(true)", "100108"),
+        ("time('1'::time)", "001010"),
+        ("time(x'ab')", "001044"),
+        ("to_date(1)", "001007"),
+        ("to_time('2024-03-04'::date)", "001007"),
+    ] {
+        let got = column(&session, &format!("select {expr}"));
+        assert!(
+            got.as_ref().is_err_and(|e| e.code == code),
+            "{expr}: {got:?}"
+        );
+    }
+}
