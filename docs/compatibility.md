@@ -117,6 +117,7 @@ How far each Snowflake command and function is supported is tracked in `registry
 - Functions of texts (`SUBSTR`, `SPLIT_PART`, `TRIM`, `CONTAINS`, `REGEXP_…` and others) take a boolean, a date, a time or a timestamp as its text, as on Snowflake; up to v0.26.0 many of them were `SNOWMOCK-0001` ([functions](internals/functions.md), #1716).
 - **Changed** (recorded 2027-01-02, #1716): `TO_BINARY(NULL, 'HEX')` fails with `000939` and `TRY_TO_BINARY(NULL)` with `001065`, as on Snowflake; up to v0.26.0 they were NULL ([casts](internals/casts.md)).
 - **Changed** (recorded 2027-01-02, #1716): `TRANSLATE` fails with `100078` where the third argument is longer than the second, and the last of two same characters in the second counts, as on Snowflake; up to v0.26.0 the rest was ignored and the first one counted ([functions](internals/functions.md)).
+- **Changed** (recorded 2027-01-02, #1716): `ROUND` of two texts is a `FLOAT`, as on Snowflake (`ROUND('1.55', '1')`), and `NULLIF` of a text and a value of another type, and `GREATEST` and `LEAST` of a text and a boolean, are `VARCHAR(134217728)`; up to v0.26.0 they were a `NUMBER`, and as long as the text or `VARCHAR(16777216)`. `ROUND` and `TRUNC` of a number with the places written as a text, as `ROUND(n, '1')`, keep the scale of the number (`1.50`, where it was `1.5`). A `ROUND` with a written `NULL` has the type of the call and not `VARCHAR`, so beside a text or a date in a `COALESCE` or `UNION`, or in a column of dates, it fails as there ([arithmetic](internals/arithmetic.md)).
 - **Changed** (recorded 2027-01-02, #1716): `TRUNC` of a text with a second argument that is no number, or of a `VARIANT` with one that is no `NULL`, fails as on Snowflake (`002150`, `002151` or `002016`), as only a number has places; up to v0.26.0 they were read as numbers. Cast the value first: `TRUNC(v::NUMBER(10,2), 1)` ([functions](internals/functions.md)).
 - **Changed** (recorded 2027-01-01, #1716): `TYPEOF` and the `IS_…` functions of a string, date, time, timestamp or binary value fail with `001044`, as on Snowflake; up to v0.26.0 they answered as for a `VARIANT` of it. Cast it first (`TYPEOF(s::VARIANT)`) ([semi-structured](internals/semi-structured.md)).
 - **Changed** (recorded 2027-01-01, #1716): `COALESCE` with one argument fails with `000938`, as on Snowflake; up to v0.26.0 it returned the argument. A view or a column default that has one fails where it is read or used.
@@ -356,6 +357,12 @@ How far each Snowflake command and function is supported is tracked in `registry
 Codes and SQLSTATEs follow recordings where a note says so; elsewhere they are snowmock's best knowledge (#36). Message text often differs:
 - Line and position are often 0.
 - Snowflake echoes values and calls as written (`[GETDATE(3)]`); snowmock shows the parsed name or value.
+
+## Conformance cases that fail
+
+The cases in `clients/conformance/cases/` are statements with Snowflake's recorded answers ([ADR 0021](adr/0021-conformance-cases.md)). Those that fail are listed in `clients/conformance/failing.txt` under these names:
+
+- **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`).
 
 ## Findings from recordings
 

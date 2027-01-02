@@ -1,6 +1,6 @@
 # ADR 0021: Conformance cases are text files with Snowflake's answers
 
-Status: proposed (2027-01-01)
+Status: accepted (2027-01-02)
 
 ## Context
 
@@ -17,7 +17,7 @@ The repository has recorded answers already, mainly in two forms:
 
 ```
 # What the file is about.
-@recorded 2027-01-01T18:00:00Z 10.44.109 SNOWMOCK_CLAUDE_DB.VERIFY_CONF
+@recorded 2027-01-01T18:00:00Z 10.44.109 REC_DB.REC_SCHEMA
 
 == joins.left_outer
 + CREATE OR REPLACE TABLE ~l (id INT, v VARCHAR(10))
@@ -47,9 +47,9 @@ error ["904","42000","SQL compilation error: error line 1 at position 7\ninvalid
 | `@any <JSON>` | before a statement: the values of the columns with these names aren't compared, such as `["created_on","schema_name"]` |
 | `@session <name>` | before a statement, setup included: it runs in this session of the case. Without it, statements run in the first one |
 
-`~` stands for `<database>.<schema>.` of the header, in statements and in answers. It has no escape: a case with a real `~` can't be written. The schema isn't the current one, so a case qualifies its names. A database or schema name alone, as `SHOW` gives it, goes under `@any`. A session parameter that a case needs is set in its setup; all others have Snowflake's default, except `TIMEZONE`, which is `UTC`.
+`~` stands for `<database>.<schema>.` of the header, in statements and in answers. The header has the placeholders `REC_DB.REC_SCHEMA` and not the real names, which a position in the text of an error still counts. `~` has no escape: a case with a real one can't be written. The schema isn't the current one, so a case qualifies its names. A database or schema name alone, as `SHOW` gives it, goes under `@any`. A session parameter that a case needs is set in its setup; all others have Snowflake's default, except `TIMEZONE`, which is `UTC`.
 
-A case makes what it needs, and no case depends on another one. The recorder drops what a case made before the next one runs, and each recording session has a schema of its own.
+A case makes what it needs, and no case depends on another one. The recorder drops what a case made and sets the session back before the next one runs, and each recording session has a schema of its own.
 
 **A value is text** in one fixed form, which session parameters don't change except inside JSON (below):
 
@@ -83,7 +83,7 @@ The section "Conformance cases that fail" in `docs/compatibility.md` has an entr
 
 **Suites.** `core` holds what somebody who uses a driver writes first, and only `core` counts for M3 and v1.0. Recordings for later milestones (#1700) go into suites of their own (`time_travel`, `streams`, `tasks`, …) in the same form. They are replayed in the same way and counted apart.
 
-**The runner** is a test of `snowmock-service` and runs without a network, each case in a fresh service. `cargo xtask registry coverage` writes the pass rate of each area into `docs/coverage.md`.
+**The runner** is a test of `snowmock-service` and runs without a network, each case in a fresh service. `cargo xtask registry coverage` writes the pass rate of each area into `docs/coverage.md`. This and the recording procedure come in pull requests after the one of the runner (#1701).
 
 **Recording** is a stored procedure, which `scripts/record/` holds. It takes the text of a case file without answers and gives all answers in one call. It runs with the caller's rights, since it sets session parameters. It replaces the schema's name with `~` and cuts the sentence of an error that names a role.
 

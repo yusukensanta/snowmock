@@ -362,7 +362,8 @@ impl ExprPlanner for Planner {
         {
             let mode = half_even::mode(args, schema)?;
             if mode == Mode::Null {
-                let null = unread(&expr.args, ScalarValue::Utf8(None));
+                let null = crate::round_types::null_round(&expr.args[..2], schema)?;
+                let null = unread(&expr.args, null);
                 return Ok(PlannerResult::Planned(null));
             }
             expr.args.truncate(2);
@@ -466,7 +467,9 @@ fn real_places(name: &str, args: &[Expr], schema: &DFSchema) -> Result<Option<Ex
     };
     let (input, ty) = (x.type_of(schema)?, places.type_of(schema)?);
     let fraction = matches!(ty, DataType::Decimal128(_, s) if s > 0);
-    if !(ty.is_floating() || input.is_floating() && fraction)
+    // Two texts are two `FLOAT`s (recorded 2027-01-01 and 2027-01-02, #1716).
+    let texts = input.is_string() && ty.is_string();
+    if !(ty.is_floating() || input.is_floating() && fraction || texts)
         || !(input.is_numeric() || input.is_string())
     {
         return Ok(None);
@@ -2096,8 +2099,8 @@ mod tests {
             value(&e, "trunc('1.567')"),
             Ok(snowmock_core::Value::Float(1.0))
         );
-        // A NULL input or scale gives a VARCHAR NULL.
-        for expr in ["trunc(1.567, NULL)", "round(NULL)", "trunc(NULL, 1)"] {
+        // A NULL input or scale gives a VARCHAR NULL in TRUNC.
+        for expr in ["trunc(1.567, NULL)", "trunc(NULL, 1)"] {
             let res = e
                 .query(&format!(r#"SELECT {expr} AS "X""#), vec![], T0)
                 .unwrap();

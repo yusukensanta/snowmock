@@ -1,0 +1,6 @@
+# The conformance cases that fail. Each group has the name of its explanation
+# in docs/compatibility.md, "Conformance cases that fail". A case that passes has
+# to leave this list.
+
+== refused-with-another-code
+sets.column_count

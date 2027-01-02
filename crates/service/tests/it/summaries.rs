@@ -447,7 +447,38 @@ fn statistics_of_two_read_a_text_as_a_number() {
             "2, NUMBER(18,0), NUMBER(19,0)",
         ),
         (&format!("select corr(x, ',') {from}"), "ERR 100038"),
-        // `REGR_COUNT` only asks whether a value is there, so any text counts.
+        // The first argument of `REGR_COUNT` only has to be there, whatever it is.
+        (
+            "select regr_count(d, i), regr_count(v, i), regr_count(b, i), regr_count(a, i), \
+             regr_count(',', i) from (select '2024-01-01'::date d, parse_json('null') v, true b, \
+             array_construct() a, 1 i union all select null, null, null, null, 2)",
+            "1, 1, 1, 1, 2",
+        ),
+        (
+            "select regr_count(d, i) over () from (select '2024-01-01'::date d, 1 i)",
+            "1",
+        ),
+        // The second is a number, read only where the first is there.
+        (
+            "select regr_count(i, s) from (select 1 i, '7' s union all select 2, null)",
+            "1",
+        ),
+        (
+            "select regr_count(i, s) from (select 1 i, 'abc' s)",
+            "ERR 100038",
+        ),
+        (
+            "select regr_count(y, x), regr_count(x, y) from (select null::int y, 'abc' x union \
+             all select 1, '2')",
+            "1, 1",
+        ),
+        // A volatile first argument is read once: what is counted is what was there.
+        (
+            "select regr_count(iff(uniform(0, 1, random()) = 0, null, 1), 1) between 400 and \
+             600 from table(generator(rowcount => 1000))",
+            "Boolean(true)",
+        ),
+        // Any text counts as the first argument.
         (
             "select regr_count(s, x) from (select 'abc' s, 1 x union all select '2', 3 union \
              all select null, 4)",

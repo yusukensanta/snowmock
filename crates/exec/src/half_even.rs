@@ -53,6 +53,8 @@ pub(crate) fn mode([x, places, mode]: &[Expr; 3], schema: &DFSchema) -> Result<M
             " error line 0 at position 0\ntoo many arguments for function [ROUND] expected 2, got 3",
         ));
     }
+    // A name that there isn't is that error.
+    mode.type_of(schema)?;
     let constant = constant_value(mode);
     let Some(text) = constant.as_ref().and_then(ScalarValue::try_as_str) else {
         let found = written(mode);
