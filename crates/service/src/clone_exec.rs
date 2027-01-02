@@ -431,8 +431,7 @@ impl CatalogExec<'_> {
         if let Some((cut, _)) = then {
             let pasts = self.store.object_pasts("SEQUENCE", &database, &name)?;
             let later = |o: &CatalogObject| {
-                let mut of_name = pasts.iter().filter(|(p, _)| p.key == o.key);
-                !of_name.any(|(p, _)| cut.had(self.now, p.created_on, None))
+                !objects.contains_key(&o.key) && !cut.had(self.now, o.created_on, None)
             };
             let read = |o: &CatalogObject| {
                 let text = sequence::default_text([&database, &name, &o.key.name]);

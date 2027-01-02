@@ -954,6 +954,15 @@ fn a_schema_clone_has_the_objects_of_then() {
         let sql = format!("create or replace schema c clone s at (statement => '{early}')");
         assert_eq!(s.get(&sql), "SNOWMOCK-0001");
         s.run("create or replace schema c clone s at (offset => 0)");
+        // Nor the one that took the name of a lost one.
+        s.run("create or replace table s.t (id int)");
+        let early = s.run("select 1");
+        let sql = format!("create or replace schema c clone s at (statement => '{early}')");
+        s.run(&sql);
+        s.run("create sequence s.lost");
+        assert_eq!(s.get(&sql), "SNOWMOCK-0001");
+        s.run("drop table s.l");
+        s.run("create or replace schema c clone s at (offset => 0)");
         // Two of one name: it can't be told which one was `GONE`.
         s.run("alter view s.stays rename to s.gone");
         assert_eq!(s.get(&clone), "SNOWMOCK-0001");
