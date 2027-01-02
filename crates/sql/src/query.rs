@@ -1860,6 +1860,19 @@ fn ceil_floor(expr: &mut Expr) {
             *expr = call("position", args);
             return;
         }
+        // Nor for `TRIM`, which the parser takes with any number of characters.
+        Expr::Trim {
+            expr: text,
+            trim_where: None,
+            trim_what: None,
+            trim_characters,
+        } => {
+            let null = Expr::Value(sqlparser::ast::Value::Null.into());
+            let mut args = vec![std::mem::replace(text.as_mut(), null)];
+            args.extend(std::mem::take(trim_characters).into_iter().flatten());
+            *expr = call("btrim", args);
+            return;
+        }
         // Nor for `SUBSTR`. In quotes, or the engine's parser makes this form of it again.
         // `FROM … FOR …` stays: without a `FROM` its length would be the start.
         Expr::Substring {

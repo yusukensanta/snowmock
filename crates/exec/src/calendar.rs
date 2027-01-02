@@ -369,22 +369,34 @@ impl Planner {
 
     fn months_between(&self, args: &[Expr], schema: &DFSchema) -> Result<Expr> {
         let which = Which::MonthsBetween;
-        for value in args {
-            match kind(value, schema)? {
-                Kind::Date | Kind::Timestamp(_) => {}
-                Kind::Text | Kind::Variant | Kind::Null => {
-                    let ty = type_name(value, schema)?;
-                    let message = format!("\nFunction EXTRACT does not support {ty} argument type");
-                    return Err(compile_error("002016", "22000", &message));
-                }
-                _ => {
-                    // Snowflake's own function takes them the other way.
-                    let turned = [args[1].clone(), args[0].clone()];
-                    return Err(refused("DATE_DIFFDATEINMONTHS", &turned, schema)?);
-                }
-            }
+        let kinds = [kind(&args[0], schema)?, kind(&args[1], schema)?];
+        let known = |of: &Kind| matches!(of, Kind::Date | Kind::Timestamp(_));
+        if kinds.iter().all(known) {
+            return Ok(self.call(which, args.to_vec()));
         }
-        Ok(self.call(which, args.to_vec()))
+        // A type that is none of these is refused first, but beside a NULL.
+        let other = |of: &Kind| matches!(of, Kind::Time | Kind::Other);
+        if kinds.iter().any(other) && !kinds.contains(&Kind::Null) {
+            // Snowflake's own function takes them the other way.
+            let turned = [args[1].clone(), args[0].clone()];
+            let function = if kinds.contains(&Kind::Date) {
+                "DATE_DIFFDATEINMONTHS"
+            } else {
+                "DATE_DIFFTIMESTAMPINMONTHS"
+            };
+            return Err(refused(function, &turned, schema)?);
+        }
+        // The message names the type of the second one before that of the first, and
+        // `NULL` only where nothing else is left.
+        let unread = [1, 0].into_iter().filter(|at| !known(&kinds[*at]));
+        let (nulls, typed): (Vec<_>, Vec<_>) = unread.partition(|at| kinds[*at] == Kind::Null);
+        let at = typed.first().or(nulls.first()).copied().unwrap_or(0);
+        let ty = match kinds[at] {
+            Kind::Null => "NULL".to_string(),
+            _ => type_name(&args[at], schema)?,
+        };
+        let message = format!("\nFunction EXTRACT does not support {ty} argument type");
+        Err(compile_error("002016", "22000", &message))
     }
 
     /// `TIME_SLICE(value, length, part [, 'START' | 'END'])`.
@@ -451,11 +463,15 @@ impl Planner {
         let count = args.len();
         if count == 2 && zone == Zone::Ntz {
             let (date, time) = (kind(&args[0], schema)?, kind(&args[1], schema)?);
-            let dated = matches!(
-                date,
-                Kind::Date | Kind::Timestamp(_) | Kind::Text | Kind::Null
-            );
-            if !dated || !matches!(time, Kind::Time | Kind::Text | Kind::Null) {
+            // A `VARIANT` is read as either, and of a timestamp its date or its time.
+            let either = |of| {
+                matches!(
+                    of,
+                    Kind::Timestamp(_) | Kind::Text | Kind::Variant | Kind::Null
+                )
+            };
+            let dated = date == Kind::Date || either(date);
+            if !dated || !(time == Kind::Time || either(time)) {
                 return Err(refused("TIMESTAMP_NTZ_FROM_DATE_TIME", args, schema)?);
             }
             let date = cast(&args[0], DataType::Date32);
@@ -474,6 +490,9 @@ impl Planner {
         }
         let mut parts = self.parts(&args[..count.min(7)], &function, schema)?;
         if let Some(name) = args.get(7) {
+            if !crate::argument_types::is_text(&name.type_of(schema)?) {
+                return Err(refused(&function, args, schema)?);
+            }
             if parts.len() < 7 {
                 parts.push(lit(0_i64));
             }

@@ -341,11 +341,50 @@ impl Kind {
     }
 }
 
+/// Whether `TRUNC` cuts a value of the type `ty` to a part of a date.
+pub(crate) fn takes(ty: &DataType) -> bool {
+    Kind::of(ty).is_some()
+}
+
+/// The error of `TRUNC(value, part)` where the value has neither places nor a date: the
+/// part is looked at first.
+pub(crate) fn no_date(value: &Expr, part: &Expr, schema: &DFSchema) -> Result<DataFusionError> {
+    let Some(name) = crate::arith::string_literal(part) else {
+        // What is no text is named as the call that makes one of it.
+        let (ty, part) = (part.type_of(schema)?, crate::mixed_bytes::written(part));
+        let part = match ty {
+            DataType::Boolean => format!("BOOLEAN_TO_TEXT({part})"),
+            ty if ty.is_string() => part,
+            _ => format!("TO_CHAR({part})"),
+        };
+        let message = format!(
+            "Date/time component [{part} ]for function TRUNC needs to be an identifier or a \
+             string literal."
+        );
+        return Ok(compile_error("002150", &message));
+    };
+    if Part::parse(name).is_none() {
+        let message = format!("['{name}'] is not a valid date/time component for function TRUNC.");
+        return Ok(compile_error("002151", &message));
+    }
+    let ty = crate::mixed_bytes::type_name(value, schema)?;
+    let message = format!("\nFunction TRUNC does not support {ty} argument type");
+    Ok(compile_error("002016", &message))
+}
+
 fn compile_error(code: &str, message: &str) -> DataFusionError {
     DataFusionError::External(Box::new(SfError::new(
         code,
-        if code == "002150" { "42601" } else { "22023" },
-        format!("SQL compilation error: {message}"),
+        match code {
+            "002150" => "42601",
+            "002016" => "22000",
+            _ => "22023",
+        },
+        if message.starts_with('\n') {
+            format!("SQL compilation error:{message}")
+        } else {
+            format!("SQL compilation error: {message}")
+        },
     )))
 }
 
