@@ -114,6 +114,7 @@ mod number_types;
 mod numbers_of_variants;
 mod old_routines;
 mod one_name;
+mod operand_codes;
 mod order_by_alias;
 mod parse_ip;
 mod percentile_over;
