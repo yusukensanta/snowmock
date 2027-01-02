@@ -231,6 +231,38 @@ pub(crate) fn rename(expr: &mut Expr) {
     }
 }
 
+/// The refusal of `MEDIAN(DISTINCT x)` and `VARIANCE(DISTINCT x)`, each with its own
+/// error; `VAR_SAMP`, `VAR_POP` and the like take it (recorded 2027-01-01, #1716).
+fn check_distinct_of_one(name: &Ident, f: &Function) -> SfResult<()> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Ok(());
+    };
+    let [argument] = list.args.as_slice() else {
+        return Ok(());
+    };
+    if list.duplicate_treatment != Some(DuplicateTreatment::Distinct) {
+        return Ok(());
+    }
+    if name.value.eq_ignore_ascii_case("median") {
+        return Err(SfError::new(
+            "001014",
+            "42601",
+            format!(
+                "SQL compilation error:\ninvalid use of 'distinct' for function 'MEDIAN(DISTINCT {})'",
+                argument.to_string().to_uppercase()
+            ),
+        ));
+    }
+    if name.value.eq_ignore_ascii_case("variance") {
+        return Err(SfError::new(
+            "000002",
+            "0A000",
+            "Unsupported feature 'VARIANCE(DISTINCT)'.",
+        ));
+    }
+    Ok(())
+}
+
 /// `000939` for `TO_CHAR` or `TO_VARCHAR` of a written `NULL` with a format: the
 /// untyped `NULL` takes none (recorded 2026-12-31).
 fn check_format_of_null(name: &Ident, f: &Function) -> SfResult<()> {
@@ -259,6 +291,7 @@ fn check_call(f: &Function) -> SfResult<()> {
         return Ok(());
     };
     check_format_of_null(name, f)?;
+    check_distinct_of_one(name, f)?;
     let Some(rules) = ALL.iter().find(|r| name.value.eq_ignore_ascii_case(r.name)) else {
         return Ok(());
     };

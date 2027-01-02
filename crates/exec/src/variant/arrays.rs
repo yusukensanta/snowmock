@@ -155,7 +155,7 @@ const FUNCTIONS: &[Spec] = &[
     spec("get_ignore_case", 2, &[Variant, Text], VARIANT),
     spec("check_json", 1, &[Text], GivesText),
     spec("json_extract_path_text", 2, &[Text, Text], GivesText),
-    spec("strip_null_value", 1, &[Variant], VARIANT),
+    spec("strip_null_value", 1, &[Converted], VARIANT),
     spec("as_array", 1, &[Converted], ARRAY),
     spec("as_object", 1, &[Converted], OBJECT),
     spec("as_boolean", 1, &[Converted], GivesBoolean),

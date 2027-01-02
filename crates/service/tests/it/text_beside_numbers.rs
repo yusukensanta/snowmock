@@ -91,14 +91,13 @@ const EXPRESSIONS: [&str; 40] = [
 ];
 
 /// Aggregates, which take no `group by 1`.
-const AGGREGATES: [&str; 8] = [
+const AGGREGATES: [&str; 7] = [
     "sum(x) + 1",
     "avg(x) * 2",
     "max(x) - min(x)",
     "count(x + 1)",
     "sum(x * 2)",
     "count(distinct x + 1)",
-    "median(distinct x + 1)",
     "listagg(x, ',') within group (order by x)",
 ];
 
