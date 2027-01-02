@@ -18,6 +18,7 @@ import sys
 from typing import Any
 
 from arrow_results import Lost
+from common import ID
 
 # The fields of a database, of a schema, of a table or a view with its columns and
 # constraints, of a stage, of a status and of an error.
@@ -38,7 +39,6 @@ KEPT = frozenset((
 
 HEADERS = ("Content-Type", "Link", "Location")
 
-ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 ORIGIN = re.compile(r"https?://[^/>\s\"]+")
 
 

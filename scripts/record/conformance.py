@@ -14,10 +14,10 @@ from __future__ import annotations
 
 import json
 import re
-import secrets
 import sys
 from pathlib import Path
 
+from common import run_name
 
 BODY = Path(__file__).with_name("conformance.js")
 
@@ -42,7 +42,7 @@ def ask(text: str, database: str, only: list[str]) -> str:
         sys.exit("$$ can't stand in a case")
     if not re.fullmatch(r"SNOWMOCK_[A-Z0-9_]{3,}", database):
         sys.exit("the name of the database has to start with SNOWMOCK_, in upper case")
-    schema = f"SNOWMOCK_RECORD_{secrets.token_hex(4).upper()}"
+    schema = run_name()
     return (
         "WITH RECORD_CASES AS PROCEDURE (IN_DATABASE VARCHAR, NAME VARCHAR, CASES VARCHAR)\n"
         f"RETURNS VARCHAR LANGUAGE JAVASCRIPT AS $$\n{body}$$\n"

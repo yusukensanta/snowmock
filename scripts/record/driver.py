@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import re
 import secrets
 import signal
 import sys
@@ -32,7 +31,8 @@ from typing import Any
 
 import snowflake.connector
 from arrow_results import Lost, arrow
-from record import Interrupted, check_warehouse, connect, scalar
+from common import SYSTEM_ROLES, Interrupted, interrupt, quoted, recording, replaced, run_name
+from record import check_warehouse, connect, scalar
 from rest_requests import rest
 from slow_requests import slow
 from snowflake.connector.network import SnowflakeRestful
@@ -88,10 +88,6 @@ def connect_and_listen(args: argparse.Namespace, **limits: Any) -> tuple[Any, di
     return conn, logins[-1] if logins else {}
 
 
-# Roles that every account has.
-SYSTEM_ROLES = {"ACCOUNTADMIN", "ORGADMIN", "PUBLIC", "SECURITYADMIN", "SYSADMIN", "USERADMIN"}
-
-
 # The type and the text of a value for a `?`.
 Bind = tuple[str, str | None]
 
@@ -122,10 +118,7 @@ class Recorder:
             return [self.clean(v) for v in value]
         if value is None or isinstance(value, (bool, int, float)):
             return value
-        text = str(value)
-        for name in sorted(self.names, key=len, reverse=True):
-            text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", lambda _, n=name: self.names[n], text, flags=re.IGNORECASE)
-        return text
+        return replaced(str(value), self.names)
 
     def own_roles(self, value: Any) -> Any:
         """The answer of CURRENT_SECONDARY_ROLES(), which lists all roles of the user, without those of the account."""
@@ -533,18 +526,14 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="default: recordings/<UTC date>-driver.jsonl")
     args = parser.parse_args()
     args.protocol = "http"
-    today = dt.datetime.now(dt.UTC).date().isoformat()
-    path = args.out or Path(__file__).resolve().parents[2] / "recordings" / f"{today}-driver.jsonl"
+    path = args.out or recording("driver")
     if path.exists():
         parser.error(f"{path} exists; move it away or name another file with --out")
     path.parent.mkdir(exist_ok=True)
 
-    def stop(signum: int, _frame: Any) -> None:
-        raise Interrupted(signal.Signals(signum).name)
-
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
-            signal.signal(getattr(signal, name), stop)
+            signal.signal(getattr(signal, name), interrupt)
 
     # Seconds. The driver also cancels a statement that runs longer, so this is
     # well above what any of them takes with a warehouse that has to resume.
@@ -565,7 +554,7 @@ def main() -> int:
                 return None
             raise
 
-    db = f"SNOWMOCK_RECORD_{secrets.token_hex(4).upper()}"
+    db = run_name()
     first = conn.role
     if not first:
         sys.exit("The connection has no role. Name one in connections.toml (role = ...).")
@@ -630,11 +619,6 @@ def main() -> int:
                 print("\n!!! Not cleaned up. Please run these yourself:", *(f"    {s};" for s in left), sep="\n", file=sys.stderr)
     print(f"wrote {path}{'' if complete else ' (incomplete)'}")
     return 0 if complete and not left else 2
-
-
-def quoted(name: str) -> str:
-    """`name` as SQL writes it."""
-    return name if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name) else '"' + name.replace('"', '""') + '"'
 
 
 def clean_up(conn: Any, statements: list[str]) -> list[str]:

@@ -10,12 +10,13 @@ replaced, and of a URL only its path and the names of its parameters.
 from __future__ import annotations
 
 import json
-import re
 import threading
 import time
 import uuid
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
+
+from common import ID
 
 KEPT = (
     "queryResultFormat", "rowtype", "rowset", "total", "returned", "statementTypeId",
@@ -24,8 +25,6 @@ KEPT = (
 
 # The parameters whose values say how often a request was sent.
 SHOWN_PARAMETERS = {"retryCount", "retryReason", "disableOfflineChunks"}
-
-ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
 def without_ids(value: Any) -> Any:

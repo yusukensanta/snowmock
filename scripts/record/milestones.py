@@ -18,7 +18,6 @@ import argparse
 import datetime as dt
 import json
 import re
-import secrets
 import signal
 import sys
 import threading
@@ -27,8 +26,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from common import ID, SYSTEM_ROLES, Interrupted, interrupt, quoted, recording, replaced, run_name
 from record import (
-    LOST_LIMIT, REPO, Case, CaseFileError, Interrupted, Statement, cleanup_statements, connect, dry_run, load_cases, run_statement, scalar, schema_for,
+    LOST_LIMIT, Case, CaseFileError, Statement, cleanup_statements, connect, dry_run, load_cases, run_statement, scalar, schema_for,
 )  # fmt: skip
 
 # What a case can say before a statement, with a value:
@@ -50,10 +50,7 @@ USER = re.compile(r"\bTHE_USER\b")
 # What the warehouse of a run may use in all, should nobody stop it.
 CREDITS = 2
 ROLES = ("REC_ROLE_A", "REC_ROLE_B")
-SYSTEM = {
-    "ACCOUNTADMIN", "ORGADMIN", "GLOBALORGADMIN", "PUBLIC", "SECURITYADMIN", "SYSADMIN", "USERADMIN",
-    "SNOWFLAKE", "SNOWFLAKE_SAMPLE_DATA",
-}  # fmt: skip
+SYSTEM = SYSTEM_ROLES | {"GLOBALORGADMIN", "SNOWFLAKE", "SNOWFLAKE_SAMPLE_DATA"}
 # Columns whose values name a person, a machine or a session.
 PRIVATE_COLUMNS = {
     "client_ip", "ip_address", "session_id", "user_id", "login_name", "email", "first_name", "last_name", "display_name",
@@ -62,17 +59,12 @@ PRIVATE_COLUMNS = {
     "stage_location", "file_name",
 }  # fmt: skip
 IP = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
-ID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.IGNORECASE)
+ID_WORD = re.compile(rf"\b{ID.pattern}\b", re.IGNORECASE)
 
 
 def log_in(args: argparse.Namespace) -> Any:
     # Without a limit, a statement whose connection is gone is asked for again for ever.
     return connect(args, query_timeout=args.statement_timeout + 60)
-
-
-def quoted(name: str) -> str:
-    """`name` as SQL writes it."""
-    return name if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name) else '"' + name.replace('"', '""') + '"'
 
 
 def say(*lines: str) -> None:
@@ -112,10 +104,9 @@ class Names:
         if not isinstance(value, str):
             return value
         text = re.sub(re.escape(self.prefix), "REC", value, flags=re.IGNORECASE)
-        for name in sorted(self.hidden, key=len, reverse=True):
-            text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", lambda _, n=name: self.hidden[n], text, flags=re.IGNORECASE)
+        text = replaced(text, self.hidden)
         # One id has one number all through the file, so that what belongs together shows.
-        return ID.sub(lambda m: self.ids.setdefault(m[0].lower(), f"<id {len(self.ids) + 1}>"), text)
+        return ID_WORD.sub(lambda m: self.ids.setdefault(m[0].lower(), f"<id {len(self.ids) + 1}>"), text)
 
     def left_in(self, text: str) -> bool:
         """Whether a cleaned text still has one of the names, also as a part of a longer word, or an IP address."""
@@ -415,19 +406,19 @@ def main() -> int:
         parser.error("--quick is for a local snowmock: on an account the waits are what is recorded")
     if args.host and not args.out:
         parser.error("--out is required with --host (recordings/ is for answers of a real account)")
-    path = args.out or REPO / "recordings" / f"{dt.datetime.now(dt.UTC):%Y-%m-%d}-{args.milestone}.jsonl"
+    path = args.out or recording(args.milestone)
     if path.exists():
         parser.error(f"{path} exists; move it away or name another file with --out")
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    def stop(signum: int, _frame: Any) -> None:
+    def stop(signum: int, frame: Any) -> None:
         ignore_signals()
-        raise Interrupted(signal.Signals(signum).name)
+        interrupt(signum, frame)
 
     for name in SIGNALS:
         signal.signal(name, stop)
 
-    prefix = f"SNOWMOCK_RECORD_{secrets.token_hex(4).upper()}"
+    prefix = run_name()
     first = log_in(args)
     owner, user = scalar(first, "SELECT CURRENT_ROLE()"), scalar(first, "SELECT CURRENT_USER()")
     if not owner:
