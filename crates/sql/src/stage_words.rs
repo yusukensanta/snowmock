@@ -221,13 +221,17 @@ fn given_twice(name: &str) -> SfError {
     )
 }
 
-/// Whether an option given twice is given the same value: then Snowflake takes it
-/// (recorded 2027-01-02). It compares some values by their case and some not, and
-/// the rule isn't known, so here none is: only a difference beyond it is refused.
-fn same(first: &OptionValue, second: &OptionValue) -> bool {
+/// Whether the option `key` given twice is given the same value: then Snowflake
+/// takes it (recorded 2027-01-02). It compares the values of `TYPE`, `COMPRESSION`
+/// and `BINARY_FORMAT` as they are written, and those of the others asked without
+/// their case; a number is its value, and one value is a list of one.
+fn same(key: &str, first: &OptionValue, second: &OptionValue) -> bool {
+    let cased = matches!(key, "BINARY_FORMAT" | "COMPRESSION" | "TYPE");
     let plain = |word: &str| {
         if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
             word.trim_start_matches('0').to_string()
+        } else if cased {
+            word.to_string()
         } else {
             word.to_uppercase()
         }
@@ -253,7 +257,7 @@ fn conflicting<'a>(options: impl Iterator<Item = &'a (String, OptionValue)>) -> 
             continue;
         }
         if let Some(first) = seen.insert(key, value)
-            && !same(first, value)
+            && !same(key, first, value)
         {
             return Some(key);
         }
