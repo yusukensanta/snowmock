@@ -180,6 +180,11 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo xtask registry check
+      # The cases themselves run in the job `test`. The rate follows from the
+      # list of those that fail, which that job checks (ADR 0021).
+      - name: Show the pass rate of the conformance cases
+        shell: bash # with pipefail
+        run: cargo xtask conformance stats | tee -a "$GITHUB_STEP_SUMMARY"
 
   deny:
     runs-on: ubuntu-24.04
