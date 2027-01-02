@@ -172,7 +172,8 @@ inconsistent data type for result columns for set operator input branches, expec
 > SELECT UPPER(x) r FROM ~m
 ERR 1044 42P13 SQL compilation error: error line 1 at position 7
 Invalid argument types for function 'UPPER': (BINARY(8388608))
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 1044 42P13 SQL compilation error: error line 0 at position 0
+Invalid argument types for function 'UPPER': (BINARY(8388608))
 
 > SELECT REPLACE(x, '5', '6') r FROM ~m
 ERR 1044 42P13 SQL compilation error: error line 1 at position 7

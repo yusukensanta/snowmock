@@ -50,6 +50,9 @@ use Kind::{Bytes, Number, Semi, Text};
 fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
     Some(match name {
         "round" => (1, &[Number, Number, Text]),
+        "abs" | "chr" => (1, &[Number]),
+        "ascii" | "lower" | "upper" => (1, &[Text]),
+        "character_length" | "octet_length" | "bit_length" | "reverse" => (1, &[Bytes]),
         "snowmock_ceil" | "snowmock_floor" => (1, &[Number, Number]),
         "atan2" | "log" | "power" => (2, &[Number, Number]),
         "date_from_parts" | "datefromparts" => (3, &[Number, Number, Number]),
@@ -66,7 +69,7 @@ fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
         "editdistance" | "parse_ip" => (2, &[Text, Text, Number]),
         "hex_encode" | "sha2" | "sha2_binary" => (1, &[Bytes, Number]),
         "base64_encode" => (1, &[Bytes, Number, Text]),
-        "btrim" | "ltrim" | "rtrim" => (1, &[Text, Text]),
+        "initcap" | "btrim" | "ltrim" | "rtrim" => (1, &[Text, Text]),
         "translate" => (3, &[Text, Text, Text]),
         "split_part" => (3, &[Text, Text, Number]),
         "regexp_count" => (2, &[Text, Text, Number, Text]),
@@ -136,6 +139,9 @@ fn refused(name: &str, args: &[Expr], schema: &DFSchema) -> Result<DataFusionErr
     }
     let name = match name {
         "right" => "RIGHT2".to_string(),
+        "character_length" => "LENGTH".to_string(),
+        // Snowflake counts the bits by the bytes.
+        "bit_length" => "OCTET_LENGTH".to_string(),
         "btrim" => "TRIM".to_string(),
         name => name.trim_start_matches("snowmock_").to_ascii_uppercase(),
     };
