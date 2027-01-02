@@ -455,6 +455,12 @@ impl Format {
         }
         // Without `S` or `MI` a sign comes before everything.
         if !signed && let Some(sign) = text.sign() {
+            // A format of hexadecimal digits alone takes no sign (recorded
+            // 2027-01-01, #1716).
+            let hex = matches!(self.digits, Digits::Hex { .. });
+            if hex && self.before.is_empty() && self.after.is_empty() {
+                return Ok(None);
+            }
             // Where it goes beside a literal or a space isn't recorded, nor a
             // sign of hexadecimal digits without `S`.
             let unclear = |i: &Item| matches!(i, Item::Text(_));
