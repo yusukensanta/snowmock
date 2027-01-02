@@ -40,6 +40,7 @@ mod split_to_table;
 pub(crate) mod typed;
 pub(crate) mod unread;
 mod url;
+mod xml;
 
 use crate::typing::TypeOf as _;
 pub(crate) use arrays::invalid_types;
@@ -108,7 +109,12 @@ pub(crate) fn register(ctx: &SessionContext) {
         .chain(as_number::functions())
         .chain(split_to_table::functions())
         .chain(compare::functions())
-        .chain([flatten::function(), url::function(), ip::function()])
+        .chain([
+            flatten::function(),
+            url::function(),
+            ip::function(),
+            xml::function(),
+        ])
         .chain(implicit::markers())
         .chain([implicit::ordered_function()]);
     for f in [

@@ -288,7 +288,7 @@ fn reads(name: &str, place: usize) -> Option<As> {
     if let "regr_valx" | "regr_valy" = name {
         return (place == usize::from(name == "regr_valx")).then_some(As::Float);
     }
-    if name == "width_bucket" && place == 3 {
+    if let ("width_bucket", 3) | ("xmlget", 2) = (name, place) {
         return Some(As::Fixed);
     }
     if FLOAT.contains(&name) {
