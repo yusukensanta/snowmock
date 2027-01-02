@@ -1,16 +1,175 @@
 //! `AT` and `BEFORE` behind the tables that a statement reads (recorded
 //! 2027-01-01, `docs/internals/time-travel.md`): what the value of a clause is,
-//! and which version it asks for. Only the one of now can be read so far.
+//! which version it asks for, and the partitions of that one, which the log of the
+//! table's changes gives (ADR 0022).
 
+use snowmock_catalog::{ColumnDef, PartitionMeta, Table, TableChange, TablePast, retention};
 use snowmock_core::stack::on_stack;
-use snowmock_core::{SfError, SfResult, SfType, Value};
+use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::{TableInput, stack_for};
 use snowmock_sql::stage::object_name;
-use snowmock_sql::{SqlQuery, VersionClause, VersionKey};
+use snowmock_sql::{ObjName, SqlQuery, VersionClause, VersionKey, version_table};
 
 use crate::catalog_exec::CatalogExec;
+use crate::statements::Naming;
 use crate::streams;
 use crate::views::{Expanded, Full};
+
+const DAY: i128 = 86_400_000_000_000;
+
+/// An old version of a table that a statement reads.
+#[derive(Debug)]
+pub(crate) struct OldVersion {
+    /// It under the name that it has in the query.
+    pub(crate) input: TableInput,
+    /// The table's own name.
+    full: Full,
+}
+
+/// What has come of the clauses of a query.
+pub(super) struct Asked {
+    versions: Versions,
+    /// The first error of a value or a version.
+    pub(super) failed: Option<SfError>,
+}
+
+impl Asked {
+    pub(super) fn new(versions: Versions) -> Self {
+        Self {
+            versions,
+            failed: None,
+        }
+    }
+}
+
+/// Which changes a version has.
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    /// Those that are committed, and the session's own.
+    Now,
+    /// Those up to a time in nanoseconds since 1970, or `before` it, the session's own
+    /// among them.
+    Time { at: i128, before: bool },
+    /// Those up to the time when a statement of another session ran.
+    Ran(Timestamp),
+    /// Those up to a version, which a statement that ran `at` a time stands for.
+    Version { last: u64, at: Timestamp },
+}
+
+impl Cut {
+    fn has(self, change: &TableChange, own: Option<u32>) -> bool {
+        let is_own = own.is_some() && change.transaction == own;
+        let in_time = |time: Timestamp, at: i128, before: bool| {
+            let time = nanos_of(time);
+            time < at || (time == at && !before)
+        };
+        match (self, change.committed) {
+            (Self::Now, Some(_)) => true,
+            (Self::Now, None) => is_own,
+            (Self::Time { at, before }, Some(moment)) => in_time(moment.time, at, before),
+            (Self::Time { at, before }, None) => is_own && in_time(change.made_on, at, before),
+            (Self::Ran(at), Some(moment)) => moment.time <= at,
+            (Self::Version { last, .. }, Some(moment)) => moment.version <= last,
+            (Self::Ran(_) | Self::Version { .. }, None) => false,
+        }
+    }
+}
+
+fn nanos_of(time: Timestamp) -> i128 {
+    i128::from(time.as_micros()) * 1000
+}
+
+/// The partitions of `past` with the changes that `cut` has.
+///
+/// # Errors
+/// `SNOWMOCK-0001` for a version that the log can't give, and for one with a row
+/// that has no value for a column of today.
+fn partitions(past: TablePast, cut: Cut, own: Option<u32>) -> SfResult<Vec<PartitionMeta>> {
+    let TablePast {
+        table,
+        partitions,
+        history,
+    } = past;
+    let Some(history) = history else {
+        return Ok(partitions);
+    };
+    let stays = |change: &TableChange| cut.has(change, own);
+    let undone = || history.changes.iter().filter(|change| !stays(change));
+    if undone().next().is_none() {
+        return Ok(partitions);
+    }
+    let Some(partitions) = history.undone(partitions, &stays) else {
+        return Err(unreadable(
+            &table,
+            "another session has changed rows of an open transaction since",
+        ));
+    };
+    let before = || undone().filter_map(|change| change.before.as_ref());
+    // Their columns are found by name, and it can have been another one's.
+    let old = |part: &PartitionMeta| part.columns.iter().any(|stats| stats.id == 0);
+    if before().next().is_some() && partitions.iter().any(old) {
+        return Err(unreadable(
+            &table,
+            "its columns have changed since, and it has partitions without column ids",
+        ));
+    }
+    for column in &table.columns {
+        let was = || {
+            let all = before().flat_map(|definition| &definition.columns);
+            all.filter(|was| was.id == column.id)
+        };
+        // What it had is on Snowflake in the rows from before it.
+        let other_default = was().any(|was| was.default != column.default);
+        // Nothing says that the older values fit.
+        if was().any(|was| is_narrower(column.ty, was.ty)) {
+            return Err(unreadable(&table, "the type of a column is narrower now"));
+        }
+        for part in partitions.iter().filter(|part| part.row_count > 0) {
+            let bad = match part.columns.iter().find(|stats| is_of(stats, column)) {
+                Some(found) => !column.nullable && found.null_count > 0,
+                None => other_default || has_no_value(column),
+            };
+            if bad {
+                return Err(unreadable(
+                    &table,
+                    "it has rows without a value for a column that needs one now",
+                ));
+            }
+        }
+    }
+    Ok(partitions)
+}
+
+fn is_of(stats: &snowmock_catalog::ColumnStats, column: &ColumnDef) -> bool {
+    stats.id == column.id || (stats.id == 0 && stats.name == column.name)
+}
+
+/// Whether a row from before `column` has no value for it that is known. Of an identity
+/// column it is `NULL` (recorded 2027-01-02).
+fn has_no_value(column: &ColumnDef) -> bool {
+    let of_sequence = |default: &str| snowmock_catalog::sequence::default_sequence(default);
+    let default = column.default.as_deref();
+    default.is_some_and(|default| of_sequence(default).is_some())
+        || (default.is_none() && !column.nullable)
+}
+
+fn is_narrower(now: SfType, was: SfType) -> bool {
+    match (now, was) {
+        (SfType::Number { precision, .. }, SfType::Number { precision: old, .. }) => {
+            precision < old
+        }
+        (SfType::Varchar { length }, SfType::Varchar { length: old })
+        | (SfType::Binary { length }, SfType::Binary { length: old }) => length < old,
+        _ => false,
+    }
+}
+
+fn unreadable(table: &Table, why: &str) -> SfError {
+    SfError::not_supported(format!(
+        "Time Travel to this version of table {}: {why}",
+        table.name
+    ))
+}
 
 /// What a statement does with the versions that its query asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,61 +286,84 @@ fn nanos(value: &Value) -> Option<i128> {
 }
 
 impl CatalogExec<'_> {
-    /// `query` with its clauses taken into `clauses`, `None` if it has none.
-    pub(super) fn without_versions(
+    /// `query` with the old versions that its clauses ask for in the place of their
+    /// tables, `None` if it has none. What is wrong with one is for later
+    /// ([`Asked::failed`]): such a query is only planned.
+    #[inline(never)]
+    pub(super) fn with_versions(
+        &self,
         query: &SqlQuery,
         depth: usize,
-        clauses: &mut Vec<VersionClause>,
+        action: &str,
+        asked: &mut Asked,
     ) -> SfResult<Option<Expanded>> {
-        let Some((query, found)) = on_stack(depth, || query.without_versions())?? else {
+        let clauses = on_stack(depth, || query.version_clauses())??;
+        if clauses.is_empty() {
             return Ok(None);
+        }
+        let mut tables = Vec::with_capacity(clauses.len());
+        for clause in &clauses {
+            let table = match self.old_version(clause, asked.versions, action) {
+                Ok(table) => table,
+                Err(error) => {
+                    asked.failed.get_or_insert(error);
+                    None
+                }
+            };
+            tables.push(table);
+        }
+        // Before the other thread, which can't reach the session.
+        let names: Vec<_> = Self::catalog_tables(query)
+            .filter_map(|name| {
+                let (d, s, t) = self.resolve_table(&name, action).ok()?;
+                Some((name, [d, s, t]))
+            })
+            .collect();
+        let full = |name: &ObjName| {
+            // That of a table that was put in just now.
+            if let [d, s, t] = name.0.as_slice() {
+                return Some([d, s, t].map(Clone::clone));
+            }
+            let found = names.iter().find(|(written, _)| written == name);
+            found.map(|(_, full)| full.clone())
         };
-        clauses.extend(found);
+        let query = on_stack(depth, || query.with_version_tables(&tables, &full))?;
         Ok(Some(Expanded::new(query, depth)))
     }
 
-    /// Checks the clauses of a statement whose query, which reads the tables as
-    /// they are now, is `query`: that one compiles first, then come the values
-    /// in their order (recorded 2027-01-01).
-    ///
-    /// # Errors
-    /// Those of the query and of the values, and `SNOWMOCK-0001` for a version
-    /// that isn't the one of now.
-    #[inline(never)]
-    pub(super) fn check_versions(
+    /// The table that stands for the version that `clause` asks for, with the full name
+    /// of its own. `None` where the query reads that one: it is there once, or only its
+    /// columns count, or there is none, which the query then fails on.
+    fn old_version(
         &self,
-        clauses: &[VersionClause],
+        clause: &VersionClause,
         versions: Versions,
         action: &str,
-        (sql, tables): (&str, &[TableInput]),
-    ) -> SfResult<()> {
-        self.planned(sql, tables.to_vec())?;
-        for clause in clauses {
-            if clause.aggregate {
-                return Err(compilation(
-                    "002083",
-                    "42601",
-                    &format!(
-                        "Invalid aggregate function in ON clause [{}]",
-                        clause.written
-                    ),
-                ));
-            }
-            let (sql, tables) = self.prepare(&clause.value, "SELECT", None)?;
-            let Some(table) = &clause.table else {
-                self.planned(&sql, tables)?;
-                continue;
-            };
-            // A description without its binds has no values either.
-            if versions == Versions::Now || self.streams.lacks_bind.get() {
-                self.planned(&sql, tables)?;
-                continue;
-            }
-            let (d, s, t) = self.resolve_table(table, action)?;
-            let full = [d, s, t];
-            if self.store.table(&full[0], &full[1], &full[2])?.is_none()
-                && streams::find(self.store, &full)?.is_some()
-            {
+    ) -> SfResult<Option<(Full, Full)>> {
+        if clause.aggregate {
+            return Err(compilation(
+                "002083",
+                "42601",
+                &format!(
+                    "Invalid aggregate function in ON clause [{}]",
+                    clause.written
+                ),
+            ));
+        }
+        let (sql, tables) = self.prepare(&clause.value, "SELECT", None)?;
+        let Some(table) = &clause.table else {
+            self.planned(&sql, tables)?;
+            return Ok(None);
+        };
+        // A description without its binds has no values either.
+        if versions == Versions::Now || self.streams.lacks_bind.get() {
+            self.planned(&sql, tables)?;
+            return Ok(None);
+        }
+        let (d, s, t) = self.resolve_table(table, action)?;
+        let full = [d, s, t];
+        let Some(past) = self.store.past((&full[0], &full[1], &full[2]))? else {
+            if streams::find(self.store, &full)?.is_some() {
                 return Err(SfError::new(
                     "001857",
                     "01000",
@@ -192,9 +374,63 @@ impl CatalogExec<'_> {
                     ),
                 ));
             }
-            self.check_version(clause, &full, (&sql, tables))?;
+            return match self.cut(clause, &full, (&sql, tables))? {
+                Cut::Now => Ok(None),
+                _ => Err(SfError::not_supported(format!(
+                    "Time Travel (AT and BEFORE) of {}",
+                    full.join(".")
+                ))),
+            };
+        };
+        let cut = self.cut(clause, &full, (&sql, tables))?;
+        self.check_period(&past, cut, &full)?;
+        let columns = super::spec(&past.table);
+        let partitions = partitions(past, cut, self.store.open_transaction()?)?;
+        let mut versions = self.versions.borrow_mut();
+        let name = version_table(&full, versions.len());
+        versions.push(OldVersion {
+            input: TableInput {
+                name: name.clone(),
+                columns,
+                partitions,
+            },
+            full: full.clone(),
+        });
+        Ok(Some((name, full)))
+    }
+
+    /// Fails for a version from before what is known of the table, or from before the
+    /// days that it is retained for.
+    fn check_period(&self, past: &TablePast, cut: Cut, full: &Full) -> SfResult<()> {
+        let at = match cut {
+            Cut::Now => return Ok(()),
+            Cut::Time { at, .. } => at,
+            Cut::Ran(at) | Cut::Version { at, .. } => nanos_of(at),
+        };
+        let days = i128::from(retention::of_table(self.store, &past.table)?);
+        let known = past.history.as_ref().is_some_and(|history| match cut {
+            Cut::Now => true,
+            Cut::Time { at, before } => {
+                let since = nanos_of(history.since.time);
+                since < at || (since == at && !before)
+            }
+            Cut::Ran(at) => at >= history.since.time,
+            Cut::Version { last, .. } => last >= history.since.version,
+        });
+        let kept = days > 0 && at >= nanos_of(self.now) - days * DAY;
+        if !kept || !known || at < nanos_of(past.table.created_on) {
+            return Err(not_available(full));
         }
         Ok(())
+    }
+
+    /// `input` under its table's own name, if it stands for an old version.
+    pub(super) fn by_its_name(&self, mut input: TableInput) -> TableInput {
+        let versions = self.versions.borrow();
+        if let Some(old) = versions.iter().find(|old| old.input.name == input.name) {
+            input.name.clone_from(&old.full);
+        }
+        input
     }
 
     /// The value of a clause, which `sql` gives.
@@ -236,12 +472,13 @@ impl CatalogExec<'_> {
         Ok((value, ty))
     }
 
-    fn check_version(
+    /// Which version of `table` a clause asks for, whose value `sql` gives.
+    fn cut(
         &self,
         clause: &VersionClause,
         table: &Full,
         (sql, tables): (&str, Vec<TableInput>),
-    ) -> SfResult<()> {
+    ) -> SfResult<Cut> {
         let written = clause.written.as_str();
         let found = if clause.key == VersionKey::Timestamp {
             format!("CAST({written} AS TIMESTAMP_NTZ(9))")
@@ -264,7 +501,7 @@ impl CatalogExec<'_> {
                 let at = seconds
                     .checked_mul(1_000_000_000)
                     .and_then(|nanos| now.checked_add(nanos));
-                self.check_time(at, table)
+                self.time(at, clause.before, table)
             }
             VersionKey::Version => Err(Self::invalid_value(clause, &value)),
             VersionKey::Timestamp => {
@@ -298,11 +535,10 @@ impl CatalogExec<'_> {
                     }
                     at => at,
                 };
-                self.check_time(at, table)
+                self.time(at, clause.before, table)
             }
             VersionKey::Statement => match value {
-                Value::Text(id) if is_query_id(&id) => Err(Self::past()),
-                Value::Text(id) => Err(no_statement(&id)),
+                Value::Text(id) => self.statement_named(&id, clause.before, table),
                 _ => Err(no_statement("null")),
             },
             VersionKey::Stream => {
@@ -316,13 +552,9 @@ impl CatalogExec<'_> {
                         format!("Time travel AT(STREAM => _) expected a stream name, got {got}."),
                     ));
                 };
-                self.check_stream(name)
+                Err(self.stream_named(name))
             }
         }
-    }
-
-    fn past() -> SfError {
-        SfError::not_supported("Time Travel (AT and BEFORE) to an old version of a table")
     }
 
     fn invalid_value(clause: &VersionClause, value: &Value) -> SfError {
@@ -335,13 +567,13 @@ impl CatalogExec<'_> {
         )
     }
 
-    /// Whether `table` can be read as it was at a time, in nanoseconds since 1970.
-    fn check_time(&self, at: Option<i128>, table: &Full) -> SfResult<()> {
+    /// The version of a time, in nanoseconds since 1970.
+    fn time(&self, at: Option<i128>, before: bool, table: &Full) -> SfResult<Cut> {
         // Snowflake counts in 64 bits (recorded 2027-01-01).
         let Some(at) = at.filter(|at| i64::try_from(*at).is_ok()) else {
             return Err(not_available(table));
         };
-        let now = i128::from(self.now.as_micros()) * 1000;
+        let now = nanos_of(self.now);
         if at > now {
             return Err(SfError::new(
                 "000708",
@@ -349,31 +581,87 @@ impl CatalogExec<'_> {
                 format!("Future data is not yet available for table {}.", table[2]),
             ));
         }
-        if at == now {
-            return Ok(());
-        }
-        let [d, s, t] = table;
-        match self.store.table(d, s, t)? {
-            Some(table_now) if at < i128::from(table_now.created_on.as_micros()) * 1000 => {
-                Err(not_available(table))
-            }
-            _ => Err(Self::past()),
-        }
+        // Whatever the clock did since.
+        Ok(if at == now {
+            Cut::Now
+        } else {
+            Cut::Time { at, before }
+        })
     }
 
-    /// Whether there is a stream of this name, as the session finds one.
-    fn check_stream(&self, name: &str) -> SfResult<()> {
-        let unknown = || SfError::new("091111", "02000", format!("Stream '{name}' not found."));
-        if !streams::is_plain_name(name) {
-            return Err(unknown());
+    /// The version that the statement `id` stands for. One that has changed a table, in
+    /// its transaction or alone, is that change. Any other gives what was there when it
+    /// ran, also behind a `BEFORE` (recorded 2027-01-01).
+    fn statement_named(&self, id: &str, before: bool, table: &Full) -> SfResult<Cut> {
+        let uuid = uuid::Uuid::parse_str(id).ok().filter(|_| is_query_id(id));
+        let Some(uuid) = uuid else {
+            return Err(no_statement(id));
+        };
+        let [d, s, t] = table;
+        // Their versions count apart.
+        let is_temporary = self.temporary.session((d, s, t))?.is_some();
+        let logged = if is_temporary {
+            self.temporary.named_change(id)?
+        } else {
+            self.store.named_change(id)?
+        };
+        let ran = self.history.results.statements.find(uuid);
+        let refuses = match (&logged, &ran) {
+            (_, Some((ran, _))) => ran.naming == Naming::Refuses,
+            (Some(logged), None) => !logged.nameable,
+            (None, None) => return Err(no_statement(id)),
+        };
+        if refuses {
+            return Err(SfError::new(
+                "000713",
+                "22023",
+                format!("Statement {id} cannot be used to specify time for time travel query."),
+            ));
         }
-        let parts = object_name(name).map_err(|_| unknown())?;
-        let (d, s, t) = self
-            .resolve_table(&parts, "SELECT")
-            .map_err(|_| unknown())?;
-        if streams::find(self.store, &[d, s, t])?.is_none() {
-            return Err(unknown());
+        let store = usize::from(is_temporary);
+        let committed = logged.and_then(|logged| logged.committed);
+        // The versions of another session's temporary tables say nothing of these.
+        if let (None, true, Some((ran, _))) = (committed, is_temporary, &ran)
+            && ran.session != self.temporary.id()
+        {
+            return Ok(Cut::Ran(ran.at));
         }
-        Err(Self::past())
+        let made = committed.or_else(|| {
+            let (_, ended) = ran?;
+            ended[store].map(|moment| (moment.version, moment))
+        });
+        Ok(match (made, ran) {
+            (Some((first, moment)), ran) => Cut::Version {
+                last: if before { first - 1 } else { moment.version },
+                at: ran.map_or(moment.time, |(ran, _)| ran.at),
+            },
+            (None, Some((ran, _))) => Cut::Version {
+                last: ran.versions[store].version,
+                at: ran.at,
+            },
+            // Its transaction is open, so this server has forgotten it meanwhile.
+            (None, None) => Cut::Version {
+                last: u64::MAX,
+                at: self.now,
+            },
+        })
+    }
+
+    /// The error of a clause that names a stream: whether there is one of this name, as
+    /// the session finds one.
+    fn stream_named(&self, name: &str) -> SfError {
+        let known = || -> SfResult<bool> {
+            if !streams::is_plain_name(name) {
+                return Ok(false);
+            }
+            let parts = object_name(name)?;
+            let (d, s, t) = self.resolve_table(&parts, "SELECT")?;
+            Ok(streams::find(self.store, &[d, s, t])?.is_some())
+        };
+        if known().unwrap_or(false) {
+            SfError::not_supported("AT and BEFORE with a stream")
+        } else {
+            SfError::new("091111", "02000", format!("Stream '{name}' not found."))
+        }
     }
 }

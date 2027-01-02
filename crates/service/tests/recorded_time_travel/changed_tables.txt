@@ -12,26 +12,21 @@ ok
 
 > select * from ~d at (statement => '{q1}')
 [{"ID":1,"V":"a","W":7,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d before (statement => '{q2}')
 ERR 713 22023 Statement {q2} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d at (statement => '{q2}')
 ERR 713 22023 Statement {q2} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d at (timestamp => '{t1} +0000'::timestamp_tz)
 [{"ID":1,"V":"a","W":7,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~d drop column w
 [{"status":"Statement executed successfully."}]
 
 > select * from ~d at (statement => '{q1}')
 [{"ID":1,"V":"a","X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select w from ~d at (statement => '{q1}')
 ERR 904 42000 SQL compilation error: error line 1 at position 7
@@ -46,7 +41,6 @@ invalid identifier 'W'
 
 > select * from ~d at (statement => '{q1}')
 [{"ID":1,"VV":"a","X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select v from ~d at (statement => '{q1}')
 ERR 904 42000 SQL compilation error: error line 1 at position 7
@@ -60,29 +54,24 @@ invalid identifier 'V'
 
 > select * from ~d at (statement => '{q1}')
 [{"ID":1,"VV":"a","W":null,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select system$typeof(vv) from ~d at (statement => '{q1}')
 [{"SYSTEM$TYPEOF(VV)":"VARCHAR(50)[LOB]"}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~d (id, w) values (2, 'new')
 [{"#rows inserted":1}]
 
 > select * from ~d at (statement => '{q1}')
 [{"ID":1,"VV":"a","W":null,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~d rename to ~d2
 [{"status":"Statement executed successfully."}]
 
 > select * from ~d2 at (statement => '{q1}')
 [{"ID":1,"VV":"a","W":null,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d2 at (timestamp => '{t1} +0000'::timestamp_tz)
 [{"ID":1,"VV":"a","W":null,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d at (statement => '{q1}')
 ERR 2003 42S02 SQL compilation error:
@@ -93,7 +82,6 @@ ok
 
 > select * from ~d2 at (statement => '{q1}')
 ERR 707 02000 Time travel data is not available for table D2. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d2 at (timestamp => '{t1} +0000'::timestamp_tz)
 ERR 707 02000 Time travel data is not available for table D2. The requested time is either beyond the allowed time travel period or before the object creation time.
@@ -103,7 +91,6 @@ ERR 707 02000 Time travel data is not available for table D2. The requested time
 
 > select * from ~d2 before (statement => '{q25}')
 ERR 713 22023 Statement {q25} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
 
 > drop table ~d2
 [{"status":"D2 successfully dropped."}]
@@ -123,12 +110,9 @@ Object '~D2' does not exist or not authorized.
 
 > select * from ~d2 at (statement => '{q1}')
 [{"ID":1,"VV":"a","W":null,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d2 at (timestamp => '{t1} +0000'::timestamp_tz)
 [{"ID":1,"VV":"a","W":null,"X":9}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d2 at (timestamp => '{t30} +0000'::timestamp_tz)
 [{"ID":1,"VV":"a","W":null,"X":9},{"ID":2,"VV":null,"W":"new","X":9}]
-snowmock: ERR SNOWMOCK-0001

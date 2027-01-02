@@ -62,11 +62,9 @@ snowmock: [{"LIVE":true,"name":"U","retention_time":"1"}]
 
 > select * from ~u at (statement => '{q6}')
 [{"ID":5}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~u before (statement => '{q17}')
 [{"ID":5}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~u (id int)
 ok
@@ -96,4 +94,3 @@ ok
 
 > select * from ~ut at (statement => '{q27}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001

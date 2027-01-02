@@ -29,11 +29,9 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~q before (statement => '{q6}')
 []
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~q at (statement => '{q6}')
 [{"ID":2,"N":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > update ~q set id = id where id = 99
 [{"#multi-joined rows updated":0,"#rows updated":0}]
@@ -49,7 +47,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~q before (statement => '{q13}')
 [{"ID":2,"N":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > use schema snowmock_claude_db.verify_tt
 [{"status":"Statement executed successfully."}]

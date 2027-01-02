@@ -15,7 +15,7 @@ use snowmock_core::Timestamp;
 
 use crate::constraint::Renamed;
 use crate::grant::{Grant, NewOwner, Revoke};
-use crate::history::{Moment, TablePast, TransactionEnd};
+use crate::history::{Moment, NamedChange, TablePast, TransactionEnd};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
@@ -363,10 +363,15 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     fn past(&self, table: (&str, &str, &str)) -> SfResult<Option<TablePast>>;
     /// Ends the transaction with the mark of [`Author::transaction`] in the log of
     /// the changes. `clock` is read when the store has its lock.
+    /// Gives the version that the changes have then, if any are left.
     ///
     /// [`Author::transaction`]: crate::Author::transaction
-    fn settle_changes(&self, mark: u32, clock: &dyn Clock, end: TransactionEnd<'_>)
-    -> SfResult<()>;
+    fn settle_changes(
+        &self,
+        mark: u32,
+        clock: &dyn Clock,
+        end: TransactionEnd<'_>,
+    ) -> SfResult<Option<Moment>>;
     /// The same in the log of a session's temporary tables, which are in memory: for
     /// when what the permanent store has of the transaction is settled and kept.
     fn settle_temporary_changes(
@@ -374,9 +379,15 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         _mark: u32,
         _clock: &dyn Clock,
         _end: TransactionEnd<'_>,
-    ) -> SfResult<()> {
-        Ok(())
+    ) -> SfResult<Option<Moment>> {
+        Ok(None)
     }
+    /// The mark of the open transaction of whoever reads through this store.
+    fn open_transaction(&self) -> SfResult<Option<u32>> {
+        Ok(None)
+    }
+    /// What the log has of the statement with this id, in any table.
+    fn named_change(&self, statement: &str) -> SfResult<Option<NamedChange>>;
     /// When the last change became a version.
     fn last_moment(&self) -> SfResult<Moment>;
 

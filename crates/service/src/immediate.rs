@@ -134,6 +134,7 @@ impl Service {
             large: &self.large,
             turn: Cell::new(None),
             held: RefCell::default(),
+            versions: RefCell::default(),
             staging: None,
             copy_grants: false,
             table_options: snowmock_sql::TableOptions::default(),

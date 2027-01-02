@@ -12,7 +12,7 @@ use super::{
 use crate::PartitionMeta;
 use crate::constraint::{Constraint, Renamed, follow};
 use crate::history::{
-    Author, Definition, Moment, TableChange, TableEvent, TableHistory, TransactionEnd,
+    Author, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory, TransactionEnd,
 };
 
 /// The triggers run in an older version too, which has no log: SQLite keeps them in
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS table_changes (
 );
 CREATE INDEX IF NOT EXISTS table_changes_of ON table_changes (history, id);
 CREATE INDEX IF NOT EXISTS table_changes_defined ON table_changes (id) WHERE old_name IS NOT NULL;
+CREATE INDEX IF NOT EXISTS table_changes_by ON table_changes (statement) WHERE statement IS NOT NULL;
 CREATE INDEX IF NOT EXISTS table_changes_open ON table_changes (open) WHERE open IS NOT NULL;
 CREATE TABLE IF NOT EXISTS changed_partitions (
     id         INTEGER PRIMARY KEY,
@@ -562,7 +563,7 @@ pub(super) fn settle(
     mark: u32,
     clock: &dyn Clock,
     end: &TransactionEnd<'_>,
-) -> SfResult<()> {
+) -> SfResult<Option<Moment>> {
     let mark = server.mark_to_write(conn, mark)?;
     if let TransactionEnd::RolledBack { kept } = end {
         // What undid the changes has the mark too, and is no change beside them.
@@ -593,21 +594,21 @@ pub(super) fn settle(
 }
 
 /// Gives the changes with this mark a version.
-fn commit(conn: &Connection, mark: i64, at: Timestamp) -> SfResult<()> {
+fn commit(conn: &Connection, mark: i64, at: Timestamp) -> SfResult<Option<Moment>> {
     if !exists(
         conn,
         "SELECT 1 FROM table_changes WHERE open = ?1 LIMIT 1",
         &[&mark],
     )? {
-        return Ok(());
+        return Ok(None);
     }
     let committed = tick(conn, at)?;
     conn.execute(
         "UPDATE table_changes SET open = NULL, version = ?2, committed_on = ?3 WHERE open = ?1",
         params![mark, stored(committed.version), committed.time.as_micros()],
     )
-    .map(drop)
-    .map_err(|e| sql_err(&e))
+    .map_err(|e| sql_err(&e))?;
+    Ok(Some(committed))
 }
 
 /// What is known of a live table's past; `None` when it has no history or one that
@@ -674,6 +675,31 @@ fn changed_partitions(conn: &Connection, history: i64) -> SfResult<BTreeMap<i64,
         }
     }
     Ok(all)
+}
+
+/// What the log has of a statement.
+pub(super) fn named(conn: &Connection, statement: &str) -> SfResult<Option<NamedChange>> {
+    conn.prepare_cached(
+        "SELECT max(nameable), count(*) = count(version), min(version), max(version), \
+         max(committed_on) FROM table_changes WHERE statement = ?1 HAVING count(*) > 0",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([statement], |r| {
+            let all = r.get::<_, bool>(1)?;
+            let committed = match (r.get::<_, Option<i64>>(2)?, r.get(3)?, r.get(4)?) {
+                (Some(first), Some(last), Some(time)) if all => {
+                    Some((moment(first, time).version, moment(last, time)))
+                }
+                _ => None,
+            };
+            Ok(NamedChange {
+                nameable: r.get(0)?,
+                committed,
+            })
+        })
+        .optional()
+    })
+    .map_err(|e| sql_err(&e))
 }
 
 /// A row of `table_changes`.

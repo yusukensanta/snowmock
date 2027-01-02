@@ -153,6 +153,9 @@ pub(crate) struct CatalogExec<'a> {
     /// The rows of the `INFORMATION_SCHEMA` views the statement reads, kept
     /// until it ends (`info_schema.rs`).
     pub held: RefCell<Vec<snowmock_exec::HeldTable>>,
+    /// The old versions of tables that it reads, by the names that they have in its
+    /// queries.
+    pub versions: RefCell<Vec<crate::data_exec::OldVersion>>,
     /// Where staged files are, for a query that reads them.
     pub staging: Option<crate::stage_exec::Staging<'a>>,
     /// Whether the statement's `CREATE` has `COPY GRANTS`.

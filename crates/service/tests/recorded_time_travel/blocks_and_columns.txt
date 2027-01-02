@@ -1,0 +1,135 @@
+> create or replace table ~w1 (id int)
+ok
+
+> insert into ~w1 values (1)
+[{"#rows inserted":1}]
+
+> execute immediate 'begin insert into ~w1 values (2); insert into ~w1 values (3); return 1; end'
+[{"anonymous block":1}]
+
+> select * from ~w1 before (statement => '{q2}') order by id
+[]
+snowmock: [{"ID":1}]
+
+> select * from ~w1 at (statement => '{q2}') order by id
+[{"ID":1}]
+
+> create or replace procedure ~pw() returns int language sql as 'begin insert into ~w1 values (4); return 1; end'
+ok
+
+> call ~pw()
+[{"PW":1}]
+
+> select * from ~w1 before (statement => '{q6}') order by id
+[{"ID":1},{"ID":2}]
+snowmock: [{"ID":1},{"ID":2},{"ID":3}]
+
+> select * from ~w1 at (statement => '{q6}') order by id
+[{"ID":1},{"ID":2},{"ID":3}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~w1 values (5)
+[{"#rows inserted":1}]
+
+> update ~w1 set id = id where id = 99
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> select 1
+[{"1":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select * from ~w1 before (statement => '{q11}') order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
+
+> select * from ~w1 at (statement => '{q11}') order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5}]
+
+> select * from ~w1 before (statement => '{q12}') order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
+
+> select * from ~w1 at (statement => '{q12}') order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
+
+> drop table ~w1
+[{"status":"W1 successfully dropped."}]
+
+> select 2
+[{"2":2}]
+
+> undrop table ~w1
+[{"status":"Table W1 successfully restored."}]
+
+> select * from ~w1 at (statement => '{q19}') order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5}]
+
+> select * from ~w1 at (timestamp => '{t19} +0000'::timestamp_tz) order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5}]
+
+> create or replace table ~w2 (id int)
+ok
+
+> insert all into ~w1 into ~w2 select 6 id
+[{"#rows inserted into W1":1,"#rows inserted into W2":1}]
+
+> select * from ~w1 before (statement => '{q24}') order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5}]
+
+> select * from ~w2 before (statement => '{q24}') order by id
+[]
+
+> select * from ~w1 at (statement => '{q24}') order by id
+[{"ID":1},{"ID":2},{"ID":3},{"ID":4},{"ID":5},{"ID":6}]
+
+> alter table ~w1 add column n int default 7
+[{"status":"Statement executed successfully."}]
+
+> alter table ~w1 alter column n drop default
+ERR 1484 42601 Dropping default value is not allowed for column 'N' because the column was added after table was created.
+
+> select * from ~w1 join ~w1 at (offset => 0) on true
+ERR 2027 42601 SQL compilation error:
+duplicate alias 'W1'
+
+> drop procedure ~pw()
+[{"status":"PW successfully dropped."}]
+
+> truncate table ~w2
+[{"status":"Statement executed successfully."}]
+
+> select 3
+[{"3":3}]
+
+> insert into ~w2 values (123456)
+[{"#rows inserted":1}]
+
+> select 4
+[{"4":4}]
+
+> truncate table ~w2
+[{"status":"Statement executed successfully."}]
+
+> alter table ~w2 alter column id set data type number(3)
+[{"status":"Statement executed successfully."}]
+
+> select * from ~w2 at (statement => '{q35}')
+NO RESULT 100071
+snowmock: ERR SNOWMOCK-0001
+
+> truncate table ~w1
+[{"status":"Statement executed successfully."}]
+
+> alter table ~w1 add column k int identity(100,1)
+[{"status":"Statement executed successfully."}]
+
+> select * from ~w1 at (statement => '{q33}') order by id
+[{"ID":1,"K":null,"N":7},{"ID":2,"K":null,"N":7},{"ID":3,"K":null,"N":7},{"ID":4,"K":null,"N":7},{"ID":5,"K":null,"N":7},{"ID":6,"K":null,"N":7}]
+
+> drop table ~w1
+[{"status":"W1 successfully dropped."}]
+
+> drop table ~w2
+[{"status":"W2 successfully dropped."}]

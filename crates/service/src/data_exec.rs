@@ -42,6 +42,7 @@ use crate::txn::Writes;
 use crate::view_memo;
 use crate::views::{self, Expanded, Full, Starred, Views};
 use crate::{Bind, Column};
+pub(crate) use versions::OldVersion;
 use versions::Versions;
 
 #[cfg(test)]
@@ -473,7 +474,12 @@ impl CatalogExec<'_> {
             // Names that stand for the changed table and for staged records are
             // no names of the catalog.
             let made_up = matches!(name.0.as_slice(), [one] if one == snowmock_sql::TARGET)
-                || self.held.borrow().iter().any(|h| name.0 == h.input.name);
+                || self.held.borrow().iter().any(|h| name.0 == h.input.name)
+                || self
+                    .versions
+                    .borrow()
+                    .iter()
+                    .any(|v| name.0 == v.input.name);
             if made_up {
                 continue;
             }
@@ -630,8 +636,8 @@ impl CatalogExec<'_> {
             0
         };
         let query = expanded.as_ref().and_then(Expanded::query).unwrap_or(query);
-        let mut clauses = Vec::new();
-        let current = Self::without_versions(query, depth, &mut clauses)?;
+        let mut asked = versions::Asked::new(versions);
+        let current = self.with_versions(query, depth, action, &mut asked)?;
         let query = current.as_ref().and_then(Expanded::query).unwrap_or(query);
         let placed = self.with_argument_places(query, depth, action, target)?;
         let query = placed.as_ref().and_then(Expanded::query).unwrap_or(query);
@@ -643,7 +649,7 @@ impl CatalogExec<'_> {
         };
         let query = called.as_ref().and_then(Expanded::query).unwrap_or(query);
         // Those of the views that functions read.
-        let current = Self::without_versions(query, depth, &mut clauses)?;
+        let current = self.with_versions(query, depth, action, &mut asked)?;
         let query = current.as_ref().and_then(Expanded::query).unwrap_or(query);
         // Those that views and functions brought; the statement's own are answered.
         let brought = if expanded.is_some() || called.is_some() {
@@ -711,8 +717,10 @@ impl CatalogExec<'_> {
         let pivoted = self.with_pivot_values(query, &names, &inputs, depth)?;
         let query = pivoted.as_ref().unwrap_or(query);
         let sql = self.engine_sql(query, &names, &inputs, depth)?;
-        if !clauses.is_empty() {
-            self.check_versions(&clauses, versions, action, (&sql, &inputs))?;
+        if let Some(error) = asked.failed {
+            // What is wrong with the query itself comes first (recorded 2027-01-01).
+            self.planned(&sql, inputs)?;
+            return Err(error);
         }
         Ok((sql, inputs))
     }
@@ -724,6 +732,10 @@ impl CatalogExec<'_> {
         let is_target = matches!(name.0.as_slice(), [one] if one == snowmock_sql::TARGET);
         if let Some(target) = target.filter(|_| is_target) {
             return Some(numbered(target));
+        }
+        let versions = self.versions.borrow();
+        if let Some(old) = versions.iter().find(|old| name.0 == old.input.name) {
+            return Some(old.input.clone());
         }
         let held = self.held.borrow();
         let held = held.iter().find(|held| name.0 == held.input.name);
@@ -1460,7 +1472,10 @@ impl CatalogExec<'_> {
         let columns = self
             .engine
             .describe_as(&sql, tables.clone(), time, planning)?;
-        Ok((columns, tables))
+        Ok((
+            columns,
+            tables.into_iter().map(|t| self.by_its_name(t)).collect(),
+        ))
     }
 
     /// Has the engine plan `sql` without running it.

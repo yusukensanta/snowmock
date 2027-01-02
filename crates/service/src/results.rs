@@ -15,6 +15,7 @@ use snowmock_sql::{ObjName, Results, SqlQuery};
 use uuid::Uuid;
 
 use crate::catalog_exec::CatalogExec;
+use crate::statements::Statements;
 use crate::{Column, QueryError, QueryOutcome, QueryStatus, Session, StatementKind};
 
 /// The database and schema of the tables that hold a result, for the query
@@ -68,7 +69,11 @@ struct Entries {
 
 /// The results that the service keeps.
 #[derive(Debug, Default)]
-pub(crate) struct Kept(Mutex<Entries>);
+pub(crate) struct Kept {
+    entries: Mutex<Entries>,
+    /// What `AT (STATEMENT => …)` can name.
+    pub(crate) statements: Statements,
+}
 
 /// About how many bytes `rows` take, or `None` for more than `most`.
 fn weight(columns: &[Column], rows: &[Vec<Value>], most: usize) -> Option<usize> {
@@ -111,7 +116,7 @@ fn distinct_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 impl Kept {
     fn entries(&self) -> MutexGuard<'_, Entries> {
         // Nothing here can leave the entries half changed.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes a statement of `session` that ran, and keeps its result.
