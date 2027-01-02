@@ -270,11 +270,14 @@ fn window_widened(window: Window) -> Result<Window> {
             Width::of_expr(value, input)?,
             Width::of_expr(default, input)?,
         ];
+        // Beside a written `NULL` a text is as long as can be, as in a conditional; one
+        // with a type of its own has that type's length (recorded 2027-01-02).
+        let rule = match default {
+            Expr::Literal(null, _) if null.is_null() => Rule::Conditional,
+            _ => Rule::Union,
+        };
         if let Some((_, field)) = fields.get_mut(offset + j) {
-            *field = Arc::new(widths::field_with(
-                field,
-                widths::widest(&widths, Rule::Union),
-            ));
+            *field = Arc::new(widths::field_with(field, widths::widest(&widths, rule)));
         }
     }
     Ok(Window {
