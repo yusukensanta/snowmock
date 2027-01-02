@@ -45,10 +45,13 @@ use datafusion::logical_expr::{
 use datafusion::prelude::lit;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 
+use snowmock_core::Value;
+
 use super::compare::key_call;
 use super::functions::{is_binary, json_type, scalar_call, to_kind_call, to_variant_call};
 use super::rewrite::{kind, target};
 use super::{Kind, extreme};
+use crate::argument_types::unread_columns;
 use crate::concat;
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
@@ -64,6 +67,8 @@ pub(super) fn with_binary(args: &[Expr], schema: &DFSchema) -> bool {
 pub(super) enum As {
     Text,
     Float,
+    /// As the text of a whole number, which a function of bits rounds.
+    Fixed,
     Boolean,
     /// The value's text, marked as a `VARIANT`'s, for [`crate::percentile`].
     Ordered,
@@ -76,13 +81,20 @@ pub(crate) const VARIANT_TEXT: &str = "snowmock.variant_text";
 pub(super) const ORDERED: &str = "snowmock_variant_ordered";
 
 impl As {
-    const ALL: [Self; 4] = [Self::Text, Self::Float, Self::Boolean, Self::Ordered];
+    const ALL: [Self; 5] = [
+        Self::Text,
+        Self::Float,
+        Self::Fixed,
+        Self::Boolean,
+        Self::Ordered,
+    ];
 
     /// The function that marks an argument to be read so ([`Argument`]).
     const fn marker(self) -> &'static str {
         match self {
             Self::Text => "snowmock_text_argument",
             Self::Float => "snowmock_float_argument",
+            Self::Fixed => "snowmock_fixed_argument",
             Self::Boolean => "snowmock_boolean_argument",
             Self::Ordered => "snowmock_ordered_argument",
         }
@@ -90,7 +102,7 @@ impl As {
 
     fn data_type(self) -> DataType {
         match self {
-            Self::Text | Self::Ordered => DataType::Utf8,
+            Self::Text | Self::Fixed | Self::Ordered => DataType::Utf8,
             Self::Float => DataType::Float64,
             Self::Boolean => DataType::Boolean,
         }
@@ -101,6 +113,7 @@ impl As {
         match self {
             Self::Text => scalar_call(value, "VARCHAR"),
             Self::Float => cast(scalar_call(value, "REAL"), DataType::Float64),
+            Self::Fixed => scalar_call(value, "FIXED"),
             Self::Boolean => cast(scalar_call(value, "BOOLEAN"), DataType::Boolean),
             Self::Ordered => ordered_function().call(vec![value]),
         }
@@ -123,23 +136,6 @@ fn is_temporal(t: &DataType) -> bool {
 const TEXT: &[(&str, &[usize])] = &[
     ("ascii", &[]),
     ("bit_length", &[]),
-    ("bit_and", &[]),
-    ("bit_or", &[]),
-    ("bit_xor", &[]),
-    ("bit_not", &[]),
-    ("bit_shiftleft", &[]),
-    ("bit_shiftright", &[]),
-    ("bitand", &[]),
-    ("bitor", &[]),
-    ("bitxor", &[]),
-    ("bitnot", &[]),
-    ("bitshiftleft", &[]),
-    ("bitshiftright", &[]),
-    ("getbit", &[]),
-    ("bitmap_bucket_number", &[]),
-    ("bitmap_bit_position", &[]),
-    ("bitmap_absolute_position", &[]),
-    ("width_bucket", &[]),
     ("btrim", &[]),
     ("character_length", &[]),
     ("char_length", &[]),
@@ -213,6 +209,26 @@ const TEXT: &[(&str, &[usize])] = &[
     ("uuid_string", &[]),
 ];
 
+/// Functions of whole numbers (recorded 2027-01-01, #1716).
+const FIXED: &[&str] = &[
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bit_not",
+    "bit_shiftleft",
+    "bit_shiftright",
+    "bitand",
+    "bitor",
+    "bitxor",
+    "bitnot",
+    "bitshiftleft",
+    "bitshiftright",
+    "getbit",
+    "bitmap_bucket_number",
+    "bitmap_bit_position",
+    "bitmap_absolute_position",
+];
+
 /// Functions of numbers.
 const FLOAT: &[&str] = &[
     "haversine",
@@ -248,6 +264,7 @@ const FLOAT: &[&str] = &[
     "tan",
     "tanh",
     "trunc",
+    "width_bucket",
     "zeroifnull",
     "snowmock_ceil",
     "snowmock_floor",
@@ -261,8 +278,15 @@ fn reads(name: &str, place: usize) -> Option<As> {
     if let "regr_valx" | "regr_valy" = name {
         return (place == usize::from(name == "regr_valx")).then_some(As::Float);
     }
+    if name == "width_bucket" && place == 3 {
+        return Some(As::Fixed);
+    }
     if FLOAT.contains(&name) {
         return Some(As::Float);
+    }
+    if FIXED.contains(&name) {
+        // The third argument is the side that the shorter of two binaries is padded on.
+        return Some(if place == 2 { As::Text } else { As::Fixed });
     }
     let (_, numbers) = TEXT.iter().find(|(text, _)| *text == name)?;
     Some(if numbers.contains(&place) {
@@ -449,6 +473,45 @@ pub(super) fn read_variant(value: &mut Expr, how: As, schema: &DFSchema) -> bool
     is_variant
 }
 
+/// Whether `expr` is a written text that is a number.
+fn is_constant_number(expr: &Expr) -> bool {
+    let text = match expr {
+        Expr::Literal(value, _) => value.try_as_str().flatten(),
+        _ => None,
+    };
+    text.is_some_and(|text| Value::numeric_literal(text.trim()).is_some())
+}
+
+/// Beside a NULL without a type, a function of numbers doesn't read a text or a
+/// `VARIANT`: `MOD('abc', NULL)` is NULL (recorded 2027-01-01, #1716). `DIV0NULL`
+/// and `ZEROIFNULL` make a 0 of that NULL.
+fn nulls_of_numbers(name: &str, args: &mut [Expr], schema: &DFSchema) {
+    let is_fixed = match reads(name, 0) {
+        Some(As::Float) if !matches!(name, "div0null" | "zeroifnull") => false,
+        Some(As::Fixed) => true,
+        _ => return,
+    };
+    let types: Vec<Option<DataType>> = args.iter().map(|a| a.type_of(schema).ok()).collect();
+    if !types.contains(&Some(DataType::Null)) {
+        return;
+    }
+    for (arg, ty) in args.iter_mut().zip(types.iter().flatten()) {
+        let is_variant = Kind::of(ty) == Some(Kind::Variant);
+        let null = match is_fixed {
+            _ if !is_variant && !is_text(ty) => continue,
+            false => ScalarValue::Float64(None),
+            // A constant number keeps its digits, which the result has.
+            true if is_constant_number(arg) => continue,
+            // The width of the result is that of a `NUMBER(2,0)`, and here of 18 digits.
+            true if is_variant && name != "bitmap_absolute_position" => {
+                ScalarValue::Decimal128(None, 2, 0)
+            }
+            true => ScalarValue::Utf8(None),
+        };
+        *arg = unread_columns(std::slice::from_ref(arg), null);
+    }
+}
+
 /// Makes the operands of `+` and the like numbers where one is a `VARIANT`.
 fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     // Beside a date or time it stays one, for `001044` (#540).
@@ -477,6 +540,25 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     }
 }
 
+/// The second argument of `NULLIF` read as the type of the first, where one of them is a
+/// boolean and the other a string, and `001038` for an array or object beside another
+/// type (recorded 2027-01-01, #1716).
+fn null_if_mixed(value: &Expr, other: &mut Expr, schema: &DFSchema) -> Result<()> {
+    let (first, second) = (value.type_of(schema)?, other.type_of(schema)?);
+    if first.is_null() || second.is_null() {
+        return Ok(());
+    }
+    if Kind::of(&first) != Kind::of(&second) {
+        return Err(mixed_bytes::unlike(value, other, schema)?);
+    }
+    let boolean = |ty: &DataType| *ty == DataType::Boolean;
+    if boolean(&first) && is_text(&second) || is_text(&first) && boolean(&second) {
+        let inner = std::mem::replace(other, lit(ScalarValue::Null));
+        *other = cast(inner, first);
+    }
+    Ok(())
+}
+
 /// The place and type of the first of `results` that isn't an untyped NULL.
 fn first_typed(results: &[&mut Expr], schema: &DFSchema) -> Result<Option<(usize, DataType)>> {
     for (i, result) in results.iter().enumerate() {
@@ -502,6 +584,35 @@ fn cast_variants(results: &mut [&mut Expr], kind: Kind, schema: &DFSchema) {
     }
 }
 
+/// Reads a `VARIANT` and what stands beside it as booleans where a boolean is the first
+/// of `results` and the others are numbers or booleans. They are joined from the last to
+/// the first, so a number before a `VARIANT` is one by then, and 1 fails as in one, but
+/// not where a boolean stands between them (recorded 2027-01-02, #1716). Whether it did.
+fn booleans(results: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
+    let types = results.iter().map(|e| e.type_of(schema));
+    let types = types.collect::<Result<Vec<_>>>()?;
+    let is_variant = |ty: &DataType| Kind::of(ty) == Some(Kind::Variant);
+    let mut known = types.iter().filter(|ty| !ty.is_null());
+    let first = known.next() == Some(&DataType::Boolean);
+    let taken = |ty: &DataType| *ty == DataType::Boolean || ty.is_numeric() || is_variant(ty);
+    if !first || !known.all(taken) || !types.iter().any(is_variant) {
+        return Ok(false);
+    }
+    let mut before_variant = false;
+    for (result, ty) in results.iter_mut().zip(&types).rev() {
+        if ty.is_numeric() && before_variant {
+            let inner = std::mem::replace(&mut **result, lit(ScalarValue::Null));
+            **result = As::Boolean.read(to_variant_call(inner));
+        } else if is_variant(ty) {
+            read_variant(result, As::Boolean, schema);
+            before_variant = true;
+        } else if *ty == DataType::Boolean {
+            before_variant = false;
+        }
+    }
+    Ok(true)
+}
+
 /// [`one_type`] for the results of a conditional. Snowflake joins them from the
 /// last to the first, as `IFNULL(a, IFNULL(b, c))`, and the first of two
 /// decides where one is an `ARRAY` or an `OBJECT` (recorded 2026-12-26).
@@ -510,6 +621,9 @@ pub(super) fn conditional(results: &mut [&mut Expr], schema: &DFSchema) -> Resul
         .iter()
         .any(|e| matches!(semi(e, schema), Some(Kind::Array | Kind::Object)));
     if !containers {
+        if booleans(results, schema)? {
+            return Ok(());
+        }
         return one_type(results, schema);
     }
     let Some((at, first)) = first_typed(results, schema)? else {
@@ -554,6 +668,29 @@ fn extremes(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
                 return Err(mixed_bytes::unlike(&*results[at], next, schema)?);
             }
         }
+    }
+    // Behind a boolean a `VARIANT` is one (recorded 2027-01-01, #1716).
+    let types = results.iter().map(|e| e.type_of(schema));
+    let types = types.collect::<Result<Vec<_>>>()?;
+    let is_variant = |ty: &DataType| Kind::of(ty) == Some(Kind::Variant);
+    let before = types.iter().take_while(|ty| !is_variant(ty));
+    let (mut boolean, mut other) = (false, false);
+    for ty in before {
+        boolean |= *ty == DataType::Boolean;
+        other |= *ty != DataType::Boolean && !ty.is_numeric() && !ty.is_null();
+    }
+    if boolean && !other {
+        // Beside a NULL without a type none is read.
+        let null = types.contains(&DataType::Null);
+        for (result, ty) in results.iter_mut().zip(&types) {
+            if null && is_variant(ty) {
+                let args = std::slice::from_ref(&**result);
+                **result = unread_columns(args, ScalarValue::Boolean(None));
+            } else {
+                read_variant(result, As::Boolean, schema);
+            }
+        }
+        return Ok(());
     }
     // What stands before the string that makes all of it text is a `VARIANT`
     // by then, if one of them is.
@@ -863,6 +1000,7 @@ impl ExprPlanner for Planner {
                         Some(Box::new(value.clone())),
                     ))));
                 }
+                null_if_mixed(value, other, schema)?;
             }
             // `NULLIF(value, 0)`; the engine crate's `zero_funcs` has the other types.
             ("nullifzero", [value]) => {
@@ -878,9 +1016,14 @@ impl ExprPlanner for Planner {
                     let name = name.to_ascii_uppercase();
                     return Err(mixed_bytes::no_such_arguments(&name, args, schema)?);
                 }
+                nulls_of_numbers(name, args, schema);
                 for (place, arg) in args.iter_mut().enumerate() {
                     if let Some(how) = reads(name, place) {
                         read_variant(arg, how, schema);
+                    }
+                    if name == "atan2" && arg.type_of(schema).is_ok_and(|t| is_text(&t)) {
+                        let text = std::mem::replace(arg, lit(ScalarValue::Null));
+                        *arg = cast(text, DataType::Float64);
                     }
                 }
             }

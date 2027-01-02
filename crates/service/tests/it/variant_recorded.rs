@@ -430,7 +430,8 @@ fn functions_over_arrays() {
             r#"select array_to_string(array_construct(1, 'a', null, 1.5, true, parse_json('{"k":1}')), ','), array_to_string([1], null), array_to_string(array_construct(1e1::float), ',')"#,
             r#"1,a,,1.5,true,{"k":1}|-|10"#,
         ),
-        ("select array_to_string([[1,2], 3], '-')", "100071"),
+        // Recorded 2027-01-01. Up to then this was 100071 here.
+        ("select array_to_string([[1,2], 3], '-')", "[1,2]-3"),
         // Recorded 2026-12-30: a key twice fails whatever the values, and the
         // keys are read in order, so the first wrong one decides.
         ("select arrays_to_object(['a', 'a'], [1, 2])", "100103"),
@@ -721,7 +722,7 @@ fn numbers_at_the_end_of_the_range() {
         ),
         (
             "select array_slice([1, 2], 0, parse_json('170141183460469231731687303715884105727'))",
-            "[1,2]",
+            "100046",
         ),
         (
             "select array_size(array_repeat(1, 3)), array_repeat('ab', 2)",

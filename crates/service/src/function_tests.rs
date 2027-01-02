@@ -2646,3 +2646,61 @@ fn numbers_and_booleans_are_read_without_a_cast() {
         );
     }
 }
+
+/// The functions of a `FLOAT` read a string as a number, and refuse any other type
+/// that isn't a number (recorded 2027-01-01, #1716).
+#[test]
+fn functions_of_floats_read_strings_and_refuse_other_types() {
+    let session = session();
+    let cases = [
+        ("round(sin('  1  '), 6)", "0.841471"),
+        ("round(atan2(1, '2'), 6)", "0.463648"),
+        ("round(degrees(to_variant(1)), 6)", "57.29578"),
+        ("exp(null)", "NULL"),
+    ];
+    values(&session, "", &cases);
+    for function in [
+        "acos",
+        "acosh",
+        "asin",
+        "asinh",
+        "atan",
+        "atanh",
+        "cbrt",
+        "cos",
+        "cosh",
+        "cot",
+        "degrees",
+        "exp",
+        "factorial",
+        "ln",
+        "radians",
+        "sin",
+        "sinh",
+        "sqrt",
+        "tan",
+        "tanh",
+    ] {
+        for arg in ["true", "'2024-02-29'::date", "x'ab'", "object_construct()"] {
+            let got = column(&session, &format!("select {function}({arg})"));
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.code == "001044" && e.sqlstate == "42P13"),
+                "{function}({arg}): {got:?}"
+            );
+        }
+    }
+    for (expr, code) in [
+        ("sin('a')", "100038"),
+        ("atan2(1, true)", "001044"),
+        ("sin()", "000938"),
+        ("sin(1, 2)", "000939"),
+        ("ln()", "000938"),
+    ] {
+        let got = column(&session, &format!("select {expr}"));
+        assert!(
+            got.as_ref().is_err_and(|e| e.code == code),
+            "{expr}: {got:?}"
+        );
+    }
+}
