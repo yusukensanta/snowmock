@@ -14,6 +14,7 @@ mod argument_types;
 mod array_arguments;
 mod as_resource;
 mod as_variant_only;
+mod at_and_before;
 mod at_before_names;
 mod atomic;
 mod binary_formats;

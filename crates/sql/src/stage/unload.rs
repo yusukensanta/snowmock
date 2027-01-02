@@ -40,11 +40,12 @@ fn engine_query(sql: &str) -> SfResult<SqlQuery> {
     let marked = super::source::mark(sql)?;
     let sql = marked.as_ref();
     let mut statements = limits::parse(sql)?;
-    let (Some(Statement::Query(query)), None) = (statements.pop(), statements.pop()) else {
+    let (Some(Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else {
         return Err(syntax(
             "expected a query in COPY INTO <location> FROM (...)",
         ));
     };
+    crate::time_travel::settle(&mut *query)?;
     ignored::check(&query)?;
     crate::types::check_casts(&query)?;
     crate::truth_tests::check(&query, sql)?;

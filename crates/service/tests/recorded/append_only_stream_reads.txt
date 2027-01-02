@@ -41,7 +41,7 @@ invalid identifier 'METADATA$NOPE'
 
 > select * from s at(offset => 0)
 ERR 1857 01000 SQL compilation error: Cannot select from stream S: Selecting from streams with time travel is not supported in line 14 position {3}
-snowmock: ERR SNOWMOCK-0001 0A000 Time Travel (AT and BEFORE) is not supported by snowmock yet
+snowmock: ERR 1857 01000 SQL compilation error: Cannot select from stream S: Selecting from streams with time travel is not supported
 
 > select id, count(*) over () n from s qualify row_number() over (order by id) = 1
 [{"ID":2,"N":2}]
