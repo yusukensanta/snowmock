@@ -713,10 +713,11 @@ fn a_wrong_number_of_arguments_comes_first() {
 #[test]
 fn other_functions_of_numbers_and_texts_refuse_the_same() {
     let s = Session::new();
-    // `ABS` and `CHAR` read a text of `UUID_STRING` as a number.
-    let no_numeral: Vec<&str> = NO_NUMBER.into_iter().filter(|t| *t != "u").collect();
-    s.refuses("abs(?)", &no_numeral);
-    s.refuses("chr(?)", &no_numeral);
+    s.refuses("abs(?)", &NO_NUMBER);
+    s.refuses("chr(?)", &NO_NUMBER);
+    // Also where a NULL beside it leaves the value unread.
+    s.refuses("add_months(null, abs(?))", &["bo", "a"]);
+    s.refuses("dateadd(day, null, lower(?))", &["a"]);
     s.refuses("ascii(?)", &NO_TEXT);
     s.refuses("lower(?)", &NO_TEXT);
     s.refuses("upper(?)", &NO_TEXT);

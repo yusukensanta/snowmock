@@ -35,9 +35,6 @@ use crate::{date_trunc, int_args, uuid_type, variant};
 enum Kind {
     /// `NUMBER`, `FLOAT`, text, `VARIANT` and NULL.
     Number,
-    /// What a [`Number`] takes, and a text of `UUID_STRING`, which `ABS` reads as a
-    /// number like any other (recorded 2027-01-02, #1716).
-    Numeral,
     /// Everything but `BINARY`, `ARRAY` and `OBJECT`.
     Text,
     /// What a [`Text`] takes, and `BINARY`.
@@ -46,14 +43,14 @@ enum Kind {
     Semi,
 }
 
-use Kind::{Bytes, Number, Numeral, Semi, Text};
+use Kind::{Bytes, Number, Semi, Text};
 
 /// The parameters of the function with this name in the engine, and how many of
 /// them it needs.
 fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
     Some(match name {
         "round" => (1, &[Number, Number, Text]),
-        "abs" | "chr" => (1, &[Numeral]),
+        "abs" | "chr" => (1, &[Number]),
         "ascii" | "lower" | "upper" => (1, &[Text]),
         "character_length" | "octet_length" | "bit_length" | "reverse" => (1, &[Bytes]),
         "snowmock_ceil" | "snowmock_floor" => (1, &[Number, Number]),
@@ -110,8 +107,8 @@ impl Kind {
                 ty,
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView
             ),
-            Self::Number | Self::Numeral => {
-                let text = ty.is_string() && (self == Self::Numeral || !uuid_type::is_uuid(ty));
+            Self::Number => {
+                let text = ty.is_string() && !uuid_type::is_uuid(ty);
                 variant::Kind::of(ty).is_some() || *ty == DataType::Null || ty.is_numeric() || text
             }
         }
