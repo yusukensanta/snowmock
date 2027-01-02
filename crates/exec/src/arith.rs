@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use crate::argument_types::{holds_aggregate, unread};
 use crate::cast::numeric_not_recognized;
 use crate::int_args::is_text;
 use crate::{arith_chains, domains, iff, int_args, ltz, timestamp_tz};
@@ -282,6 +283,9 @@ impl Planner {
 
     fn plan(&self, op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result<Planned> {
         check_dates(op, &left, &right, schema)?;
+        if let Some(null) = aggregate_beside_null(&left, &right, schema) {
+            return Ok(Planned::Done(null));
+        }
         if let Some((left, right)) = beside_null(&left, &right, schema) {
             return Ok(Planned::Engine(left, right));
         }
@@ -666,6 +670,31 @@ fn type_name(operand: Operand) -> String {
         Operand::Null => "NUMBER(18,0)".into(),
         Operand::Number((p, s)) => format!("NUMBER({p},{s})"),
     }
+}
+
+/// NULL beside a string or `FLOAT` that holds an aggregate, which is read all the same
+/// (recorded 2027-01-02, #1716). The engine would drop it beside a NULL.
+fn aggregate_beside_null(left: &Expr, right: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let of = |e: &Expr| e.type_of(schema).ok();
+    // In casts too. What holds an aggregate is none, and can be a long chain.
+    let is_null = |e: &Expr| {
+        !holds_aggregate(e) && int_args::constant_value(e).is_some_and(|value| value.is_null())
+    };
+    let value = [(left, right), (right, left)]
+        .into_iter()
+        .find_map(|(value, null)| {
+            let (ty, of_null) = (of(value)?, of(null)?);
+            // A string beside a typed number is read as a number, in a function that the
+            // engine keeps.
+            let number = of_null.is_numeric() && !of_null.is_floating();
+            let of_float = of_null.is_floating() || is_text(&of_null) || of_null.is_null();
+            let is_read = is_text(&ty) && of_float || ty.is_floating() && (of_float || number);
+            // One without a type is a NULL whatever it is, as `(SELECT NULL)`.
+            let is_null = || of_null.is_null() || is_null(null);
+            (is_read && holds_aggregate(value) && is_null()).then_some(value)
+        })?;
+    let read = Expr::Cast(Cast::new(Box::new(value.clone()), DataType::Float64));
+    Some(unread(&[read], ScalarValue::Float64(None)))
 }
 
 /// Both sides as `FLOAT`s, if one is `NULL` and the other a string: Snowflake reads no

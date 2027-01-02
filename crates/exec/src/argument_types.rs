@@ -17,7 +17,7 @@
 use arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::TreeNode as _;
+use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
@@ -169,6 +169,20 @@ pub(crate) fn unread(args: &[Expr], null: ScalarValue) -> Expr {
 /// `MOD(s, NULL)`.
 pub(crate) fn unread_columns(args: &[Expr], null: ScalarValue) -> Expr {
     instead(args, null, true)
+}
+
+/// Whether an aggregate is in `expr`, and not in a window function there.
+pub(crate) fn holds_aggregate(expr: &Expr) -> bool {
+    let mut found = false;
+    let searched = expr.apply(|e| {
+        found |= matches!(e, Expr::AggregateFunction(_));
+        Ok(match e {
+            Expr::AggregateFunction(_) => TreeNodeRecursion::Stop,
+            Expr::WindowFunction(_) => TreeNodeRecursion::Jump,
+            _ => TreeNodeRecursion::Continue,
+        })
+    });
+    found || searched.is_err()
 }
 
 fn instead(args: &[Expr], null: ScalarValue, columns: bool) -> Expr {

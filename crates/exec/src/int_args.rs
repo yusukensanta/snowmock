@@ -780,7 +780,7 @@ fn not_recognized(text: &str) -> DataFusionError {
 }
 
 /// `100046`: `bits` is `SB8](18` or `SB4](9`.
-fn out_of_range(bits: &str, null: &str, value: &str) -> DataFusionError {
+pub(crate) fn out_of_range(bits: &str, null: &str, value: &str) -> DataFusionError {
     sf(SfError::new(
         "100046",
         "22003",
