@@ -18,7 +18,8 @@
 //!
 //! An integer input is `NUMBER(d,0)`, `d` being a literal's digits. A string
 //! literal is converted as arithmetic does (`NUMBER(18,s)` at least); with no
-//! scale it is a `FLOAT`. A `NULL` input or scale gives a `VARCHAR` `NULL`.
+//! scale it is a `FLOAT`. A `NULL` input or scale gives a
+//! `VARCHAR` `NULL` in `TRUNC`, and in `ROUND` one of [`null_round`]'s type.
 //! A string that isn't a literal is read as `NUMBER(18,5)`, or as a `FLOAT`
 //! without a scale. A `FLOAT` input is left to the engine. A `FLOAT` scale
 //! (`1.5::FLOAT`), and a fraction over a `FLOAT` input, are real exponents,
@@ -84,6 +85,8 @@ pub(crate) fn scale_of(scale: &Expr) -> Option<Scale> {
                     Scale::Variable
                 })
             }
+            // A written text counts as a column (recorded 2027-01-02, #1716).
+            ScalarValue::Utf8(Some(_)) => Some(Scale::Variable),
             _ => None,
         },
         Expr::Negative(inner) => match scale_of(inner)? {
@@ -92,6 +95,38 @@ pub(crate) fn scale_of(scale: &Expr) -> Option<Scale> {
         },
         _ => Some(Scale::Variable),
     }
+}
+
+/// The NULL that `ROUND` of `args` is, one of which is NULL, or its mode: of the type
+/// that the call has without the NULL, whose place counts as one from a column (recorded
+/// 2027-01-01 and 2027-01-02, #1716).
+pub(crate) fn null_round(args: &[Expr], schema: &DFSchema) -> Result<ScalarValue> {
+    let null = |(p, s): Fixed| ScalarValue::Decimal128(None, p, i8::try_from(s).unwrap_or(0));
+    let Some(value) = args.first() else {
+        return Ok(ScalarValue::Null);
+    };
+    let places = args.get(1);
+    let no_place = places.is_some_and(is_null);
+    let scale = match places {
+        Some(places) if !no_place => scale_of(places).unwrap_or(Scale::Variable),
+        Some(_) => Scale::Variable,
+        None => Scale::Constant(0),
+    };
+    let ty = value.type_of(schema)?;
+    let of_places = places.map(|p| p.type_of(schema)).transpose()?;
+    let real = of_places.is_some_and(|p| p.is_floating() || p.is_string() && ty.is_string());
+    Ok(match operand(value, schema) {
+        _ if real => ScalarValue::Float64(None),
+        _ if ty.is_null() => null((if no_place { 38 } else { 18 }, 0)),
+        // A text is read as in the call with a place.
+        _ if ty.is_string() && !no_place => null(result_type((18, 5), scale)),
+        Some(Operand::Number(input)) if !ty.is_string() => null(result_type(input, scale)),
+        _ => ScalarValue::Float64(None),
+    })
+}
+
+fn is_null(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(value, _) if value.is_null())
 }
 
 /// The call, the engine's `round` or `trunc` over `args` (the scale already
@@ -104,11 +139,15 @@ pub(crate) fn plan(
     raw_scale: Option<&Expr>,
     schema: &DFSchema,
 ) -> Result<Option<Expr>> {
-    let null = |e: &Expr| matches!(e, Expr::Literal(v, _) if v.is_null());
-    if args.first().is_some_and(null) || raw_scale.is_some_and(null) {
+    if args.first().is_some_and(is_null) || raw_scale.is_some_and(is_null) {
         let first = args.first().into_iter().chain(raw_scale).cloned();
         let args: Vec<Expr> = first.collect();
-        return Ok(Some(unread(&args, ScalarValue::Utf8(None))));
+        let null = if func.name() == "round" {
+            null_round(&args, schema)?
+        } else {
+            ScalarValue::Utf8(None)
+        };
+        return Ok(Some(unread(&args, null)));
     }
     let mut args = args.to_vec();
     let Some(first) = args.first() else {

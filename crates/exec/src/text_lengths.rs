@@ -506,7 +506,19 @@ fn branch_width(expr: &Expr, schema: &DFSchema) -> Result<Width> {
     if is_null(expr) {
         return Ok(Width::Null);
     }
+    if from_another_type(expr, schema)? {
+        return Ok(Width::Text(UNBOUNDED));
+    }
     Width::of_expr(expr, schema)
+}
+
+/// Whether `expr` is the engine's cast to text of a value of another type, which can be
+/// as long as a text can be.
+fn from_another_type(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    let Expr::Cast(cast) = expr else {
+        return Ok(false);
+    };
+    Ok(cast.field.data_type().is_string() && !cast.expr.type_of(schema)?.is_string())
 }
 
 /// The length `expr` counts for as an argument: its own for a string, the
