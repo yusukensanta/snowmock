@@ -73,10 +73,10 @@ fn variants_are_ordered_as_variants_and_read_as_whole_numbers() {
              ('null', 'null', 'null'), ('8', '8', null), (null, null, null)",
             format!("10000e-3 {n}, NULL {n}, NULL {n}"),
         ),
+        // `MEDIAN` takes no `DISTINCT` (recorded 2027-01-01, #1716).
         (
-            "select median(distinct to_variant(column1)), median(to_variant(column1)) \
-             from values (1.2), (1.4), (3)",
-            format!("1000e-3 {n}, 1000e-3 {n}"),
+            "select median(distinct to_variant(column1)) from values (1.2), (1.4), (3)",
+            "ERR 001014".into(),
         ),
         (
             "select median(parse_json(column1)) from values ('true'), ('false')",

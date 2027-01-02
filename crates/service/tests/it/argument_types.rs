@@ -271,6 +271,7 @@ fn trunc_and_add_months_have_rules_of_their_own() {
         ("add_months(1, null)", "null"),
         ("add_months(a, null)", "null"),
         ("add_months(d, null)", "null"),
+        ("add_months(t, null)", "null"),
         ("add_months(d, 1)", "2024-02-29"),
         ("add_months(d, '1')", "2024-02-29"),
         ("add_months(d, v)", "2024-03-31"),
@@ -347,6 +348,70 @@ fn the_message_names_what_snowflake_names() {
         let (_, message) = s.error(call);
         let text = format!("Invalid argument types for function {function}");
         assert!(message.ends_with(&text), "{call}: {message}");
+    }
+}
+
+/// What isn't read beside a NULL still makes the query one of an aggregate, but a
+/// column doesn't have to be in the `GROUP BY` (asked on Snowflake on 2027-01-01).
+#[test]
+fn an_aggregate_beside_a_null_stays_one() {
+    let s = Session::new();
+    let run = |sql: &str| s.0.execute(&s.1, sql);
+    run("insert into t select * from t").unwrap();
+    for call in [
+        "add_months(max(i), null)",
+        "add_months(max(t), null)",
+        "add_months(null, max(bo))",
+        "trunc(max(i), null)",
+        "trunc(null, max(i))",
+        "trunc(max(d), null)",
+        "round(max(i), null)",
+        "round(null, max(i))",
+        "ceil(max(i), null)",
+        "ceil(null, max(i))",
+        "floor(null, max(i))",
+        "power(max(i), null)",
+        "left(max(s), null)",
+        "repeat(max(s), null)",
+        "date_from_parts(max(i), null, 1)",
+        "dateadd(day, null, max(d))",
+        "dateadd(day, max(i), null)",
+        "datediff(day, max(d), null)",
+        "date_trunc(null, max(d))",
+        "last_day(max(d), null)",
+        "abs(round(max(i), null))",
+        "abs(max(null))",
+        "sign(max(null))",
+        "ceil(trunc(max(i), null))",
+        "floor(max(null), 1)",
+        "nullifzero(zeroifnull(trunc(max(i), null)))",
+        "to_date(trunc(max(i), null), 'YYYY')",
+        "to_timestamp(trunc(max(i), null), 'YYYY')",
+        "try_to_date(trunc(max(i), null), 'YYYY')",
+    ] {
+        for condition in ["", " where false"] {
+            let out = run(&format!("select {call} from t{condition}"));
+            let out = out.unwrap_or_else(|e| panic!("{call}: {}", e.error));
+            assert_eq!(out.rows, [[Value::Null]], "{call}{condition}");
+        }
+    }
+    for call in ["add_months", "round", "trunc"] {
+        let out = run(&format!("select {call}(sum(i) over (), null) from t"));
+        assert_eq!(out.unwrap().rows, vec![[Value::Null]; 2], "{call}");
+    }
+    for call in ["add_months", "round", "trunc"] {
+        let out = run(&format!(
+            "select nvl({call}(max(i), null), 5)::varchar from t"
+        ));
+        assert_eq!(out.unwrap().rows, [[Value::Text("5".into())]], "{call}");
+    }
+    for call in [
+        "add_months(s, null)",
+        "trunc(s, null)",
+        "dateadd(day, null, d)",
+    ] {
+        let out = run(&format!("select {call} from t group by i"));
+        assert_eq!(out.unwrap().rows, [[Value::Null]], "{call}");
     }
 }
 

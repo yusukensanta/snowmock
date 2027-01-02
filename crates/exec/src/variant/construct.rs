@@ -289,12 +289,13 @@ fn try_parse_json(array: &ArrayRef, mode: Duplicates) -> SfResult<ArrayRef> {
     if *array.data_type() == DataType::Null {
         return Ok(Kind::Variant.column(StringArray::new_null(array.len())));
     }
-    let text = cast(array, &DataType::Utf8).map_err(|e| SfError::internal(format!("text: {e}")))?;
-    let text = text.as_string::<i32>();
+    // A value that isn't a string is read as its text, as `PARSE_JSON` reads it.
     Ok(column(
         Kind::Variant,
-        text.iter()
-            .map(|t| t.and_then(|t| json::parse(t, mode).ok().flatten())),
+        values(array)?.into_iter().map(|v| {
+            let text = v.and_then(Json::varchar)?;
+            json::parse(&text, mode).ok().flatten()
+        }),
     ))
 }
 
@@ -356,8 +357,21 @@ impl Function {
                 let kind = Kind::of(first);
                 let null = **first == DataType::Null;
                 let known = match self.which {
-                    Which::TryParseJson => is_text(first) || null,
-                    Which::ArraySize => null || kind.is_some(),
+                    // What `PARSE_JSON` takes: any other value is read as its text.
+                    Which::TryParseJson => {
+                        if !convertible(first)
+                            || is_binary(first)
+                            || matches!(kind, Some(Kind::Object | Kind::Array))
+                        {
+                            return Err(sf(invalid_types(name, args)));
+                        }
+                        true
+                    }
+                    // A number or a boolean is a `VARIANT` that holds no array
+                    // (recorded 2027-01-01, #1716).
+                    Which::ArraySize => {
+                        null || kind.is_some() || first.is_numeric() || **first == DataType::Boolean
+                    }
                     Which::ObjectKeys => null || matches!(kind, Some(Kind::Object | Kind::Variant)),
                     // What a `VARIANT` of the value would answer. A value that is a
                     // string, a date, a time, a timestamp or bytes isn't one
