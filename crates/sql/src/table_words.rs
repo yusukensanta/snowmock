@@ -245,6 +245,56 @@ fn pairs<'a>(c: &mut Cursor<'a>) -> SfResult<Vec<(String, Written<'a>)>> {
     Ok(pairs)
 }
 
+/// `sql` with `edits`, which stand in their order; `None` without any.
+fn apply(sql: &str, edits: Vec<Edit>) -> Option<String> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut kept = 0;
+    for (start, end, with) in edits {
+        out.push_str(&sql[kept..start]);
+        if with.is_empty() {
+            // Blanks, with the lines as they were: errors name places.
+            out.extend(
+                sql[start..end]
+                    .chars()
+                    .map(|c| if c == '\n' { c } else { ' ' }),
+            );
+        } else {
+            out.push_str(&with);
+        }
+        kept = end;
+    }
+    out.push_str(&sql[kept..]);
+    Some(out)
+}
+
+/// The bracket that follows a column list written behind the name, which stands
+/// at `at`. Other brackets can come in front of the columns: `CLUSTER BY (a)(…)`.
+fn second_column_list<'a>(tokens: &[&'a TokenWithSpan], mut at: usize) -> Option<&'a Token> {
+    let is = |at: usize, word: &str| {
+        matches!(tokens.get(at).map(|t| &t.token), Some(Token::Word(w))
+            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    };
+    if is(at, "IF") && is(at + 1, "NOT") && is(at + 2, "EXISTS") {
+        at += 3;
+    }
+    // `IDENTIFIER(…)` is a name, not a name and its columns.
+    if is(at, "IDENTIFIER") && tokens.get(at + 1).map(|t| &t.token) == Some(&Token::LParen) {
+        at = value_end(tokens, at + 1)?;
+    }
+    while tokens.get(at + 1).map(|t| &t.token) == Some(&Token::Period) {
+        at += 2;
+    }
+    if tokens.get(at + 1)?.token != Token::LParen {
+        return None;
+    }
+    let end = value_end(tokens, at + 1)?;
+    let next = &tokens.get(end + 1)?.token;
+    (*next == Token::LParen).then_some(next)
+}
+
 /// The properties that a table is given once only (recorded 2027-01-01).
 const ONCE: [&str; 2] = ["COMMENT", "DATA_RETENTION_TIME_IN_DAYS"];
 
@@ -321,6 +371,8 @@ fn setting(sql: &str, written: &[&TokenWithSpan]) -> SfResult<Option<Edit>> {
             None => Ok(None),
         },
         "STAGE_FILE_FORMAT" if is_csv(&tokens) => blank,
+        // How Snowflake stores the table: no statement answers differently.
+        "ENABLE_DATA_COMPACTION" if flag(&tokens).is_some() => blank,
         what @ ("STAGE_FILE_FORMAT" | "STAGE_COPY_OPTIONS") => unsupported(what),
         _ => Ok(None),
     }
@@ -365,6 +417,9 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
     let mut depth = 0_usize;
     let mut at = table + 1;
     let mut seen = std::collections::BTreeSet::new();
+    if let Some(second) = second_column_list(&tokens, table + 1) {
+        return Err(unexpected(Some(second)));
+    }
     while at < tokens.len() {
         let closes_empty = depth == 1
             && token(at) == Some(&Token::RParen)
@@ -411,7 +466,9 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
         if let Some(key) = ONCE.iter().find(|key| is(at, key))
             && !seen.insert(*key)
         {
-            return Err(written_twice(key));
+            // As the statement writes it.
+            let written = token(at).map(ToString::to_string).unwrap_or_default();
+            return Err(written_twice(&written));
         }
         let Some(last) = value_end(&tokens, at + 2) else {
             break;
@@ -420,26 +477,16 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
             edits.push(edit);
         }
         at = last + 1;
-    }
-    if edits.is_empty() {
-        return Ok(None);
-    }
-    let mut out = String::with_capacity(sql.len());
-    let mut kept = 0;
-    for (start, end, with) in edits {
-        out.push_str(&sql[kept..start]);
-        if with.is_empty() {
-            // Blanks, with the lines as they were: errors name places.
-            out.extend(
-                sql[start..end]
-                    .chars()
-                    .map(|c| if c == '\n' { c } else { ' ' }),
-            );
-        } else {
-            out.push_str(&with);
+        // A comma may follow a property, also the last one, and no other clause.
+        if token(at) == Some(&Token::Comma) {
+            let comma = tokens[at].span;
+            edits.push((
+                offset(sql, comma.start),
+                offset(sql, comma.end),
+                String::new(),
+            ));
+            at += 1;
         }
-        kept = end;
     }
-    out.push_str(&sql[kept..]);
-    Ok(Some(out))
+    Ok(apply(sql, edits))
 }
