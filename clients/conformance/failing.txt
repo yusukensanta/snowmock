@@ -2,11 +2,6 @@
 # in docs/compatibility.md, "Conformance cases that fail". A case that passes has
 # to leave this list; then run `cargo xtask registry coverage` for the pass rate.
 
-<<<<<<< HEAD
-=======
-== dual
-select.dual
-
 == functions-and-clauses-missing
 semi_structured.parse_xml
 strings.collate
@@ -16,7 +11,6 @@ semi_structured.flatten_key_and_path
 semi_structured.flatten_recursive
 strings.split_to_table
 
->>>>>>> origin/main
 == refused-with-another-code
 aggregates.in_where_refused
 aggregates.nested_refused

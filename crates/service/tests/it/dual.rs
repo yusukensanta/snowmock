@@ -49,7 +49,7 @@ fn dual_is_one_row_whatever_else_has_the_name() {
     ] {
         assert_eq!(rows(sql), [[Value::Null]], "{sql}");
     }
-    assert!(rows("select * from dual sample (0 rows)").is_empty());
+    assert_eq!(rows("select * from dual sample (0 rows)").len(), 0);
     // Quoted and qualified names are the table.
     for sql in ["select * from \"DUAL\"", "select * from public.dual"] {
         assert_eq!(rows(sql), [[five.clone()]], "{sql}");

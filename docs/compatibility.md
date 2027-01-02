@@ -363,14 +363,9 @@ Codes and SQLSTATEs follow recordings where a note says so; elsewhere they are s
 
 The cases in `clients/conformance/cases/` are statements with Snowflake's recorded answers ([ADR 0021](adr/0021-conformance-cases.md)). Those that fail are listed in `clients/conformance/failing.txt` under these names:
 
-<<<<<<< HEAD
-- **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`); an `ORDER BY` position past the last column (`002024`); a subquery with two columns where one value is needed (`002096`, `001044`); an aggregate inside an aggregate (`002082`) or in `WHERE` (`002035`); a window function in `WHERE` (`002063`).
-=======
-- **dual**: `FROM DUAL` fails (`002003`, or `090105` without a current database), as snowmock has no table of that name. On Snowflake `SELECT 1 FROM DUAL` gives one row (#1780).
 - **functions-and-clauses-missing**: `PARSE_XML` is unknown (`002139`). `COLLATE` (#761) and `ALTER TABLE … SWAP WITH` are refused with `SNOWMOCK-0001`. `SAMPLE` behind a `VALUES` list without parentheses around it is a syntax error (`001003`); behind a table or `(VALUES …)` it works.
 - **lengths-of-table-functions**: the text columns of `FLATTEN` (`KEY`, `PATH`) and of `SPLIT_TO_TABLE` (`VALUE`) are `VARCHAR(16777216)`, on Snowflake `VARCHAR(134217728)`. The values are the same.
 - **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`); an `ORDER BY` position past the last column (`002024`); a subquery with two columns where one value is needed (`002096`, `001044`); an aggregate inside an aggregate (`002082`) or in `WHERE` (`002035`); a window function in `WHERE` (`002063`); a function with too few or too many arguments (`000938`, `000939`).
->>>>>>> origin/main
 - **skew-and-kurtosis**: `SKEW` and `KURTOSIS` differ here from about the 12th digit on, as Snowflake computes them in steps of its own. For other values the difference can start earlier ([aggregates](internals/aggregates.md)).
 - **types-in-a-recursive-query**: a column that the recursive branch takes from another table or `WITH` query has the type `NUMBER(38,0)`. Snowflake gives it the type that holds those of both branches, here `NUMBER(1,0)` (#1594). The values are the same.
 - **using-over-a-list-of-values**: `JOIN … USING` and `NATURAL JOIN` between two `VALUES` lists with column aliases join them. Snowflake doesn't find the aliases and fails with `002004`, or `001080` for `SELECT *` over a `NATURAL JOIN`. Over tables both work the same.
