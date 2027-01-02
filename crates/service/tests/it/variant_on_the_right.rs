@@ -44,18 +44,22 @@ fn a_variant_on_the_right_is_cast_to_the_left_side() {
     assert_eq!(
         row(
             "select true = parse_json('\"true\"'), parse_json('\"true\"') = true, \
-             equal_null(nullif(true, parse_json('\"true\"')), null)"
+             nullif(true, parse_json('\"true\"')) is null"
         ),
         bools(&[true, false, true])
     );
+    // `DECODE` compares as before: on Snowflake a text that is no truth value
+    // doesn't fail in it.
+    assert_eq!(
+        row("select decode(true, to_variant('x'), 'y', 'n') = 'n', \
+             decode(true, to_variant('yes'), 'y', 'n') = 'n'"),
+        bools(&[true, true])
+    );
     for sql in [
         "select true <> to_variant(2)",
-        "select true is distinct from to_variant(2)",
         "select case true when to_variant(2) then 1 end",
-        "select equal_null(true, parse_json('1'))",
         "select true = to_variant(7)",
         "select true in (to_variant(7), to_variant(8))",
-        "select equal_null(true, to_variant(7))",
         "select object_construct('a', 1) = to_variant('abc')",
     ] {
         let error = svc.execute(&token, sql).unwrap_err().error;

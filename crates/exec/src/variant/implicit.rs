@@ -381,13 +381,24 @@ pub(super) fn read_tz(value: Expr) -> Expr {
 /// The two sides of a comparison as the engine can compare them. `None` when
 /// neither is semi-structured, or Snowflake doesn't compare them.
 pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Option<(Expr, Expr)>> {
+    compared(left, right, schema, true)
+}
+
+/// [`sides`], where a `VARIANT` on the right is only cast to the left side's type
+/// with `casts`.
+fn compared(
+    left: &Expr,
+    right: &Expr,
+    schema: &DFSchema,
+    casts: bool,
+) -> Result<Option<(Expr, Expr)>> {
     let (l, r) = (semi(left, schema), semi(right, schema));
     let keys = || Some((key_call(left.clone()), key_call(right.clone())));
     let (variant, other, mirrored) = match (l, r) {
         (None, None) => return Ok(None),
         // A `VARIANT` on the right of an `ARRAY` or an `OBJECT` is cast to it. On the
         // left, the two are compared as `VARIANT`s (recorded 2027-01-01, #1716).
-        (Some(a @ (Kind::Array | Kind::Object)), Some(Kind::Variant)) => {
+        (Some(a @ (Kind::Array | Kind::Object)), Some(Kind::Variant)) if casts => {
             let read = to_kind_call(right.clone(), a);
             return Ok(Some((key_call(left.clone()), key_call(read))));
         }
@@ -406,7 +417,7 @@ pub(super) fn sides(left: &Expr, right: &Expr, schema: &DFSchema) -> Result<Opti
         return Ok(None);
     }
     // So is one on the right of a `BOOLEAN`.
-    let read = if mirrored && to == DataType::Boolean {
+    let read = if casts && mirrored && to == DataType::Boolean {
         As::Boolean.read(variant.clone())
     } else if is_text(&to) {
         As::Text.read(variant.clone())
@@ -444,7 +455,10 @@ pub(super) fn comparison(
     if !is_comparison(op) {
         return Ok(None);
     }
-    Ok(sides(left, right, schema)?
+    // `DECODE` has a rule of its own on Snowflake, and it is this operator here, as
+    // are `EQUAL_NULL` and `IS [NOT] DISTINCT FROM`: they compare as `VARIANT`s.
+    let casts = op != Operator::IsNotDistinctFrom;
+    Ok(compared(left, right, schema, casts)?
         .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
 }
 
