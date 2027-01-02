@@ -12,8 +12,8 @@ the two answers differ.
 
 ## What it needs
 
-- [uv](https://docs.astral.sh/uv/). Each script names its one dependency,
-  `snowflake-connector-python`, in its header, pinned: `record.py` and
+- [uv](https://docs.astral.sh/uv/). The three scripts that connect name their one dependency,
+  `snowflake-connector-python`, in their header, pinned: `record.py` and
   `milestones.py` to 5.4.0, the version `clients/python` tests with, `driver.py`
   to 4.x ([why](#put-get-typed-binds-parameters-and-grants-between-roles)).
   `uv run` installs it into a cache; nothing is installed into the repo. Without
@@ -101,15 +101,16 @@ created, and a suspended warehouse with `AUTO_RESUME` resumes for it.
 
 **Clean-up.** What a run made is dropped at the end, also after Ctrl-C, SIGTERM, a
 lost connection or an error of the script. If something is left, the last lines
-printed say how to drop it, and the exit code is 2 (1 when `record.py` ended in an
-error of its own).
+printed say how to drop it, and the exit code is 2 (1 when `record.py` or
+`driver.py` ended in an error of its own; the traceback then follows those lines).
 
-- When the terminal is closed, `driver.py` and `milestones.py` clean up too.
-  `record.py` doesn't ([#1812](https://github.com/yusukensanta/snowmock/issues/1812)).
+- When the terminal is closed, only `milestones.py` is sure to clean up. `record.py`
+  doesn't, and `driver.py` may stop halfway
+  ([#1812](https://github.com/yusukensanta/snowmock/issues/1812)).
 - When the process is killed or the computer goes off, nothing is dropped. Run the
-  printed statements. Without them, look for the names:
-  `SHOW DATABASES LIKE 'SNOWMOCK_RECORD_%'`, and the same for `WAREHOUSES`, `ROLES`
-  and `RESOURCE MONITORS`. After `milestones.py` do it at once: its
+  printed statements; `record.py` has printed none before its clean-up. Without them,
+  look for the names: `SHOW DATABASES LIKE 'SNOWMOCK_RECORD_%'`, and the same for
+  `WAREHOUSES`, `ROLES`, `USERS`, `RESOURCE MONITORS` and `INTEGRATIONS`. After `milestones.py` do it at once: its
   warehouse [can keep running](#milestones-several-sessions-roles-waits).
 - A login in the browser is asked for each time a script signs in again.
 
