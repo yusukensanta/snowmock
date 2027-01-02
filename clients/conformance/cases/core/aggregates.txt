@@ -1,0 +1,227 @@
+# Aggregate functions and GROUP BY.
+@recorded 2027-01-01T17:34:00Z 10.44.109 REC_DB.REC_SCHEMA
+
+== aggregates.count
+> SELECT COUNT(*) AS a, COUNT(x) AS b, COUNT(DISTINCT x) AS c FROM VALUES (1), (1), (2), (NULL) t(x)
+columns [["A","NUMBER(18,0)",false],["B","NUMBER(18,0)",false],["C","NUMBER(18,0)",false]]
+row ["4","3","2"]
+> SELECT COUNT(x, y) AS a, COUNT(DISTINCT x, y) AS b FROM VALUES (1, 1), (1, 1), (1, NULL) t(x, y)
+columns [["A","NUMBER(18,0)",false],["B","NUMBER(18,0)",false]]
+row ["2","1"]
+
+== aggregates.sum_types
+> SELECT SUM(x) AS a FROM VALUES (1), (2), (NULL) t(x)
+columns [["A","NUMBER(13,0)",true]]
+row ["3"]
+> SELECT SUM(x) AS a FROM VALUES (1.25), (2.5) t(x)
+columns [["A","NUMBER(15,2)",true]]
+row ["3.75"]
+> SELECT SUM(x::FLOAT) AS a FROM VALUES (1.25), (2.5) t(x)
+columns [["A","FLOAT",true]]
+row ["3.75"]
+> SELECT SUM(x) AS a FROM VALUES ('1'), ('2.5') t(x)
+columns [["A","FLOAT",true]]
+row ["3.5"]
+
+== aggregates.avg_types
+> SELECT AVG(x) AS a FROM VALUES (1), (2), (2) t(x)
+columns [["A","NUMBER(19,6)",true]]
+row ["1.666667"]
+> SELECT AVG(x) AS a FROM VALUES (1.25), (2.5) t(x)
+columns [["A","NUMBER(21,8)",true]]
+row ["1.87500000"]
+> SELECT AVG(x::FLOAT) AS a FROM VALUES (1), (2) t(x)
+columns [["A","FLOAT",true]]
+row ["1.5"]
+> SELECT AVG(x::NUMBER(38,10)) AS a FROM VALUES (1), (2) t(x)
+columns [["A","NUMBER(38,12)",true]]
+row ["1.500000000000"]
+
+== aggregates.min_max
+> SELECT MIN(x) AS a, MAX(x) AS b FROM VALUES (3), (1), (NULL) t(x)
+columns [["A","NUMBER(1,0)",true],["B","NUMBER(1,0)",true]]
+row ["1","3"]
+> SELECT MIN(s) AS a, MAX(s) AS b FROM VALUES ('b'), ('B'), ('abc') t(s)
+columns [["A","VARCHAR(3)",true],["B","VARCHAR(3)",true]]
+row ["B","b"]
+> SELECT MIN(d) AS a, MAX(d) AS b FROM (SELECT '2024-01-01'::DATE AS d UNION ALL SELECT '2023-05-06'::DATE)
+columns [["A","DATE",true],["B","DATE",true]]
+row ["2023-05-06","2024-01-01"]
+
+== aggregates.empty_input
+> SELECT COUNT(*) AS a, SUM(x) AS b, AVG(x) AS c, MIN(x) AS d FROM VALUES (1) t(x) WHERE x > 5
+columns [["A","NUMBER(18,0)",false],["B","NUMBER(13,0)",true],["C","NUMBER(19,6)",true],["D","NUMBER(1,0)",true]]
+row ["0",null,null,null]
+> SELECT x, COUNT(*) AS n FROM VALUES (1) t(x) WHERE x > 5 GROUP BY x
+columns [["X","NUMBER(1,0)",false],["N","NUMBER(18,0)",false]]
+
+== aggregates.group_by
+> SELECT g, SUM(x) AS s, COUNT(*) AS n FROM VALUES ('a', 1), ('b', 2), ('a', 3), (NULL, 4), (NULL, 5) t(g, x) GROUP BY g ORDER BY g
+columns [["G","VARCHAR(1)",true],["S","NUMBER(13,0)",true],["N","NUMBER(18,0)",false]]
+row ["a","4","2"]
+row ["b","2","1"]
+row [null,"9","2"]
+> SELECT x % 2 AS odd, SUM(x) AS s FROM VALUES (1), (2), (3) t(x) GROUP BY odd ORDER BY odd
+columns [["ODD","NUMBER(2,0)",false],["S","NUMBER(13,0)",true]]
+row ["0","2"]
+row ["1","4"]
+> SELECT x % 2 AS odd, SUM(x) AS s FROM VALUES (1), (2), (3) t(x) GROUP BY 1 ORDER BY 1
+columns [["ODD","NUMBER(2,0)",false],["S","NUMBER(13,0)",true]]
+row ["0","2"]
+row ["1","4"]
+
+== aggregates.ungrouped_column
+> SELECT g, x, COUNT(*) FROM VALUES ('a', 1) t(g, x) GROUP BY g
+error ["1104","42601","SQL compilation error: error line 1 at position 10\n'T.X' in select clause is neither an aggregate nor in the group by clause."]
+
+== aggregates.rollup
+> SELECT a, b, SUM(x) AS s FROM VALUES ('p', 'x', 1), ('p', 'y', 2), ('q', 'x', 4) t(a, b, x) GROUP BY ROLLUP (a, b) ORDER BY a, b
+columns [["A","VARCHAR(1)",true],["B","VARCHAR(1)",true],["S","NUMBER(13,0)",true]]
+row ["p","x","1"]
+row ["p","y","2"]
+row ["p",null,"3"]
+row ["q","x","4"]
+row ["q",null,"4"]
+row [null,null,"7"]
+
+== aggregates.cube
+> SELECT a, b, SUM(x) AS s FROM VALUES ('p', 'x', 1), ('p', 'y', 2), ('q', 'x', 4) t(a, b, x) GROUP BY CUBE (a, b) ORDER BY a, b
+columns [["A","VARCHAR(1)",true],["B","VARCHAR(1)",true],["S","NUMBER(13,0)",true]]
+row ["p","x","1"]
+row ["p","y","2"]
+row ["p",null,"3"]
+row ["q","x","4"]
+row ["q",null,"4"]
+row [null,"x","5"]
+row [null,"y","2"]
+row [null,null,"7"]
+
+== aggregates.grouping_sets
+> SELECT a, b, GROUPING(a) AS ga, GROUPING(b) AS gb, SUM(x) AS s FROM VALUES ('p', 'x', 1), ('q', 'x', 4) t(a, b, x) GROUP BY GROUPING SETS ((a), (b), ()) ORDER BY ga, gb, a, b
+columns [["A","VARCHAR(1)",true],["B","VARCHAR(1)",true],["GA","NUMBER(18,0)",false],["GB","NUMBER(18,0)",false],["S","NUMBER(13,0)",true]]
+row ["p",null,"0","1","1"]
+row ["q",null,"0","1","4"]
+row [null,"x","1","0","5"]
+row [null,null,"1","1","5"]
+
+== aggregates.listagg
+> SELECT LISTAGG(s, ',') WITHIN GROUP (ORDER BY s) AS a FROM VALUES ('b'), ('a'), (NULL), ('c') t(s)
+columns [["A","VARCHAR(134217728)",false]]
+row ["a,b,c"]
+> SELECT LISTAGG(DISTINCT s, '-') WITHIN GROUP (ORDER BY s DESC) AS a FROM VALUES ('b'), ('a'), ('b') t(s)
+columns [["A","VARCHAR(134217728)",false]]
+row ["b-a"]
+> SELECT LISTAGG(x) WITHIN GROUP (ORDER BY x) AS a FROM VALUES (1), (2) t(x)
+columns [["A","VARCHAR(134217728)",false]]
+row ["12"]
+> SELECT LISTAGG(s, ',') AS a FROM VALUES ('b') t(s) WHERE FALSE
+columns [["A","VARCHAR(134217728)",false]]
+row [""]
+
+== aggregates.array_agg
+> SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY x DESC) AS a FROM VALUES (1), (3), (NULL), (2) t(x)
+columns [["A","ARRAY",false]]
+row ["[3,2,1]"]
+> SELECT ARRAY_AGG(DISTINCT x) WITHIN GROUP (ORDER BY x) AS a FROM VALUES (1), (3), (1) t(x)
+columns [["A","ARRAY",false]]
+row ["[1,3]"]
+> SELECT ARRAY_AGG(x) AS a FROM VALUES (1) t(x) WHERE FALSE
+columns [["A","ARRAY",false]]
+row ["[]"]
+
+== aggregates.object_agg
+> SELECT OBJECT_AGG(k, v) AS a FROM VALUES ('b', 1), ('a', 2), ('c', NULL) t(k, v)
+columns [["A","OBJECT",false]]
+row ["{\"a\":2,\"b\":1}"]
+> SELECT OBJECT_AGG(k, v) AS a FROM VALUES ('b', 1), ('b', 2) t(k, v)
+error ["100103","22000","Duplicate field key 'b'"]
+
+== aggregates.count_if
+> SELECT COUNT_IF(x > 1) AS a, COUNT_IF(x > 9) AS b FROM VALUES (1), (2), (3), (NULL) t(x)
+columns [["A","NUMBER(13,0)",true],["B","NUMBER(13,0)",true]]
+row ["2","0"]
+
+== aggregates.any_value
+> SELECT g, ANY_VALUE(x) AS a FROM VALUES ('a', 7), ('a', 7) t(g, x) GROUP BY g
+columns [["G","VARCHAR(1)",false],["A","NUMBER(1,0)",true]]
+row ["a","7"]
+
+== aggregates.stddev_variance
+> SELECT STDDEV(x) AS a, STDDEV_POP(x) AS b, VARIANCE(x) AS c, VAR_POP(x) AS d FROM VALUES (1), (2), (4) t(x)
+columns [["A","FLOAT",true],["B","FLOAT",true],["C","NUMBER(38,6)",true],["D","NUMBER(38,6)",true]]
+row ["1.5275251225429978","1.2472193070987956","2.333333","1.555556"]
+> SELECT STDDEV(x) AS a, VARIANCE(x) AS b FROM VALUES (1) t(x)
+columns [["A","FLOAT",true],["B","NUMBER(38,6)",true]]
+row [null,null]
+
+== aggregates.median
+> SELECT MEDIAN(x) AS a FROM VALUES (1), (2), (4), (9) t(x)
+columns [["A","NUMBER(4,3)",true]]
+row ["3.000"]
+> SELECT MEDIAN(x) AS a FROM VALUES (1), (2), (4) t(x)
+columns [["A","NUMBER(4,3)",true]]
+row ["2.000"]
+
+== aggregates.percentile
+> SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY x) AS a, PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY x) AS b FROM VALUES (1), (2), (4), (9) t(x)
+columns [["A","NUMBER(4,3)",true],["B","NUMBER(1,0)",true]]
+row ["1.750","1"]
+
+== aggregates.max_by
+> SELECT MAX_BY(s, x) AS a, MIN_BY(s, x) AS b FROM VALUES ('p', 1), ('q', 5), ('r', NULL) t(s, x)
+columns [["A","VARCHAR(1)",true],["B","VARCHAR(1)",true]]
+row ["q","p"]
+> SELECT MAX_BY(s, x, 2) AS a FROM VALUES ('p', 1), ('q', 5), ('r', 3) t(s, x)
+columns [["A","ARRAY",true]]
+row ["[\"q\",\"r\"]"]
+
+== aggregates.mode
+> SELECT MODE(x) AS a FROM VALUES (1), (2), (2) t(x)
+columns [["A","NUMBER(1,0)",false]]
+row ["2"]
+
+== aggregates.boolean
+> SELECT BOOLAND_AGG(x) AS a, BOOLOR_AGG(x) AS b, BOOLXOR_AGG(x) AS c FROM VALUES (TRUE), (FALSE), (NULL) t(x)
+columns [["A","BOOLEAN",true],["B","BOOLEAN",true],["C","BOOLEAN",true]]
+row ["false","true","true"]
+
+== aggregates.bit
+> SELECT BITAND_AGG(x) AS a, BITOR_AGG(x) AS b, BITXOR_AGG(x) AS c FROM VALUES (12), (10) t(x)
+columns [["A","NUMBER(2,0)",true],["B","NUMBER(2,0)",true],["C","NUMBER(2,0)",true]]
+row ["8","14","6"]
+
+== aggregates.corr
+> SELECT CORR(y, x) AS a, COVAR_SAMP(y, x) AS b, COVAR_POP(y, x) AS c, REGR_SLOPE(y, x) AS d, REGR_INTERCEPT(y, x) AS e FROM VALUES (1, 2), (2, 4), (3, 7) t(x, y)
+columns [["A","FLOAT",true],["B","FLOAT",true],["C","FLOAT",true],["D","FLOAT",true],["E","FLOAT",true]]
+row ["0.99339926779878274","2.5","1.6666666666666667","2.5000000000000004","-0.66666666666666785"]
+
+== aggregates.approx_count_distinct
+> SELECT APPROX_COUNT_DISTINCT(x) AS a FROM VALUES (1), (2), (2), (NULL) t(x)
+columns [["A","NUMBER(18,0)",false]]
+row ["2"]
+
+== aggregates.nested_refused
+> SELECT SUM(COUNT(*)) FROM VALUES (1) t(x)
+error ["2082","42601","SQL compilation error: \nAggregate functions cannot be nested: [COUNT(*)] nested in [SUM(COUNT(*))]"]
+> SELECT x FROM VALUES (1) t(x) WHERE SUM(x) > 0
+error ["2035","42601","SQL compilation error:\nInvalid aggregate function in where clause [SUM(T.X)]"]
+
+== aggregates.sum_distinct
+> SELECT SUM(DISTINCT x) AS a, AVG(DISTINCT x) AS b FROM VALUES (1), (1), (4) t(x)
+columns [["A","NUMBER(13,0)",true],["B","NUMBER(16,3)",true]]
+row ["5","2.500"]
+
+== aggregates.expression_over_aggregates
+> SELECT SUM(x) / COUNT(*) AS a, SUM(x) * 1.0 AS b, MAX(x) - MIN(x) AS c FROM VALUES (1), (2), (4) t(x)
+columns [["A","NUMBER(19,6)",true],["B","NUMBER(14,0)",true],["C","NUMBER(2,0)",true]]
+row ["2.333333","7","3"]
+
+== aggregates.skew_kurtosis
+> SELECT SKEW(x) AS a, KURTOSIS(x) AS b FROM VALUES (1), (2), (4), (9) t(x)
+columns [["A","FLOAT",true],["B","NUMBER(38,12)",true]]
+row ["1.3309376797113219","1.499999210525"]
+
+== aggregates.expression_names
+> SELECT COUNT(*), SUM(x), AVG(x) FROM VALUES (1), (3) t(x)
+columns [["COUNT(*)","NUMBER(18,0)",false],["SUM(X)","NUMBER(13,0)",true],["AVG(X)","NUMBER(19,6)",true]]
+row ["2","4","2.000000"]
