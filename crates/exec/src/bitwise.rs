@@ -31,6 +31,7 @@ use snowmock_core::SfError;
 
 use crate::args::{self, Texts};
 use crate::arith;
+use crate::int_args::{self, format_g};
 use crate::ltz::{input_schema, map_named};
 use crate::null_args;
 use crate::typing::{IsBytes as _, TypeOf as _};
@@ -497,11 +498,6 @@ fn parameter(value: &str, reason: &str) -> DataFusionError {
     failed(SfError::new("100050", "22023", message))
 }
 
-fn out_of_range(value: &str) -> DataFusionError {
-    let message = format!("Numeric value '{value}' is out of range");
-    failed(SfError::new("100039", "22003", message))
-}
-
 /// Whether `ty` is one that is read as a whole number.
 pub(crate) fn is_number(ty: &DataType) -> bool {
     ty.is_integer()
@@ -540,7 +536,7 @@ pub(crate) fn wholes(array: &ArrayRef) -> Result<Vec<Option<i128>>> {
             let array = cast(array, &DataType::Float64)?;
             let values = array.as_primitive::<Float64Type>().iter();
             values
-                .map(|v| v.map(|v| float(v.round())).transpose())
+                .map(|v| v.map(float).transpose())
                 .collect::<Result<_>>()?
         }
         ty if ty.is_string() => {
@@ -558,13 +554,17 @@ pub(crate) fn wholes(array: &ArrayRef) -> Result<Vec<Option<i128>>> {
     })
 }
 
+/// A `FLOAT`, rounded, as a whole number of 18 digits (recorded 2027-01-02, #1716).
 #[allow(clippy::cast_possible_truncation)]
 fn float(value: f64) -> Result<i128> {
-    if value.is_finite() && value.abs() < 1.7e38 {
-        Ok(value as i128)
-    } else {
-        Err(out_of_range(&value.to_string()))
+    if value.round().abs() < 1e18 {
+        return Ok(value.round() as i128);
     }
+    Err(int_args::out_of_range(
+        "SB8](18",
+        "not null",
+        &format_g(value),
+    ))
 }
 
 /// The digits of `value`.
