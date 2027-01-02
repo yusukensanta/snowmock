@@ -1563,7 +1563,7 @@
 - { id: 'fn.to_variant', kind: function, name: 'TO_VARIANT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_variant', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_xml', kind: function, name: 'TO_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_xml', level: L0, crate: null }
 - { id: 'fn.transform', kind: function, name: 'TRANSFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/transform', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
-- { id: 'fn.translate', kind: function, name: 'TRANSLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate', level: L0, measured: same, crate: null }
+- { id: 'fn.translate', kind: function, name: 'TRANSLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.translate_snowflake_cortex', kind: function, name: 'TRANSLATE (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.trim', kind: function, name: 'TRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trim', level: L0, measured: same, crate: null }
 - { id: 'fn.trunc', kind: function, name: 'TRUNCATE , TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trunc', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }

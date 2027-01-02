@@ -2126,7 +2126,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
 | [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Emulated |
-| [`TRANSLATE`](https://docs.snowflake.com/en/sql-reference/functions/translate) | Works |
+| [`TRANSLATE`](https://docs.snowflake.com/en/sql-reference/functions/translate) | Emulated |
 | [`TRANSLATE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex) | Not supported |
 | [`TRIM`](https://docs.snowflake.com/en/sql-reference/functions/trim) | Works |
 | [`TRUE_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_true_count) | Not supported |
