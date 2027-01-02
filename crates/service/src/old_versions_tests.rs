@@ -978,8 +978,9 @@ fn a_schema_clone_fails_for_a_table_whose_log_is_cleaned() {
         s.run("insert into s.t values (1)");
         s.clock.advance_micros(HOUR);
         s.run("drop table s.t");
-        s.clock.advance_micros(30 * HOUR);
+        s.clock.advance_micros(20 * HOUR);
         s.run("undrop table s.t");
+        s.clock.advance_micros(10 * HOUR);
         s.run("insert into s.t values (2)");
         let clone = "create schema c clone s at (offset => -110000)";
         assert_eq!(s.get(clone), "000707");
@@ -987,6 +988,110 @@ fn a_schema_clone_fails_for_a_table_whose_log_is_cleaned() {
             "{clone} ignore tables with insufficient data retention"
         ));
         assert_eq!(s.get("select * from c.t"), "002003");
+    }
+}
+
+/// What was dropped longer ago than its days can't be restored.
+#[test]
+fn undrop_has_a_period() {
+    for s in Server::each() {
+        for sql in [
+            "create table one as select 1 id",
+            "create table five (id int) data_retention_time_in_days = 5",
+            "create transient table short as select 1 id",
+            "create schema s1",
+            "create schema s5 data_retention_time_in_days = 5",
+            "create table s5.five as select 5 id",
+            "create table s5.one (id int) data_retention_time_in_days = 1",
+            "create database d1",
+            "create database d5 data_retention_time_in_days = 5",
+            "use schema d.public",
+        ] {
+            s.run(sql);
+        }
+        s.run("drop table s5.five");
+        s.run("drop table s5.one");
+        for sql in [
+            "drop table one",
+            "drop table five",
+            "drop table short",
+            "drop schema s1",
+            "drop schema s5",
+            "drop database d1",
+            "drop database d5",
+        ] {
+            s.run(sql);
+        }
+        s.clock.advance_micros(25 * HOUR);
+        for (sql, answer) in [
+            ("undrop table one", "090025"),
+            ("undrop table five", ""),
+            ("undrop table short", "090025"),
+            ("undrop schema s1", "090025"),
+            ("undrop schema s5", ""),
+            ("undrop table s5.five", ""),
+            ("undrop table s5.one", "090025"),
+            ("undrop database d1", "090025"),
+            ("undrop database d5", ""),
+        ] {
+            let got = s.as_(&s.token, sql).err().unwrap_or_default();
+            assert_eq!(got, answer, "{sql}");
+        }
+    }
+}
+
+/// Of several, the last one dropped whose days aren't over comes back. The days are those
+/// that apply now, and one at least.
+#[test]
+fn undrop_restores_the_last_one_in_its_period() {
+    for s in Server::each() {
+        s.run("create table t data_retention_time_in_days = 5 as select 5 id");
+        s.run("create or replace table t data_retention_time_in_days = 1 as select 1 id");
+        s.run("drop table t");
+        s.clock.advance_micros(25 * HOUR);
+        s.run("undrop table t");
+        assert_eq!(s.get("select * from t"), "5");
+
+        for (kind, table) in [("schema", "k.t"), ("database", "k.public.t")] {
+            for days in [5, 1] {
+                s.run(&format!(
+                    "create or replace {kind} k data_retention_time_in_days = {days}"
+                ));
+                s.run(&format!("create table {table} as select {days} id"));
+            }
+            s.run(&format!("drop {kind} k"));
+            s.clock.advance_micros(25 * HOUR);
+            s.run(&format!("undrop {kind} k"));
+            assert_eq!(s.get(&format!("select * from {table}")), "5", "{kind}");
+            s.run("use schema d.public");
+        }
+
+        s.run("create schema s");
+        s.run("create table s.t as select 1 id");
+        s.run("drop table s.t");
+        s.run("alter schema s set data_retention_time_in_days = 0");
+        s.clock.advance_micros(23 * HOUR);
+        s.run("undrop table s.t");
+        s.run("alter schema s set data_retention_time_in_days = 1");
+        s.run("drop table s.t");
+        s.clock.advance_micros(25 * HOUR);
+        assert_eq!(s.get("undrop table s.t"), "090025");
+        s.run("alter schema s set data_retention_time_in_days = 2");
+        s.run("undrop table s.t");
+    }
+}
+
+/// A temporary table whose day is over leaves the name to the permanent one.
+#[test]
+fn undrop_of_a_temporary_table_has_a_period() {
+    for s in Server::each() {
+        s.run("create table t data_retention_time_in_days = 5 as select 5 id");
+        s.run("drop table t");
+        s.run("create temporary table t as select 0 id");
+        s.run("drop table t");
+        s.clock.advance_micros(25 * HOUR);
+        s.run("undrop table t");
+        assert_eq!(s.get("select * from t"), "5");
     }
 }
 

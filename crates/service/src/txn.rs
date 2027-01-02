@@ -942,11 +942,15 @@ impl MetadataStore for Recording<'_> {
         self.inner.amend_dropped(table, created_on, amend)
     }
     fn dropped_on(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Timestamp>> {
+        // Its clock says whose days are over.
+        let _writing = self.writing()?;
         let table = (database, schema, name);
         let own = self.temporary.tables.dropped_on(self.inner, table)?;
         Ok(own.max(self.inner.dropped_on(database, schema, name)?))
     }
     fn undrops_temporary(&self, database: &str, schema: &str, name: &str) -> SfResult<bool> {
+        // Its clock says whose days are over.
+        let _writing = self.writing()?;
         let table = (database, schema, name);
         let own = self.temporary.tables.dropped_on(self.inner, table)?;
         // The one dropped last: a permanent one when both went at once.

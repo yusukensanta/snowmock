@@ -92,7 +92,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
 
     /// Creates a schema. Errors with 002003 if the database does not exist.
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created>;
-    /// Restores the database of this name that was dropped last, with
+    /// Restores the database of this name that was dropped last, if its days aren't over
+    /// ([`crate::retention`]), or the one before, with
     /// everything it had. Errors with 002002 if a database has the name and
     /// 090025 if none was dropped.
     fn undrop_database(&self, name: &str) -> SfResult<()>;
@@ -163,7 +164,8 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         created_on: Timestamp,
         amend: &mut dyn FnMut(&mut DroppedVersion),
     ) -> SfResult<bool>;
-    /// Restores the table of this name that was dropped last. Errors with
+    /// Restores the table of this name that was dropped last and whose days aren't over,
+    /// as [`Self::undrop_database`]. Errors with
     /// 002002 if a table has the name and 090025 if none was dropped.
     fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()>;
     /// Looks up a table, to use it.

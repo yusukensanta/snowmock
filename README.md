@@ -169,7 +169,7 @@ snow object list table -c snowmock --database d --schema s
 | Streams | A `SELECT` reads an append-only stream on a table, and a statement that writes consumes it; of the others only the definition is kept ([note](docs/internals/micro-partitions.md#the-log-of-added-rows)) |
 | Tasks, dynamic tables, materialized views, policies | `CREATE` succeeds, but they have no effect and can't be read or run |
 | External stages (`URL`) | Definitions only: nothing reaches cloud storage, so their files can't be listed, loaded or queried ([decision](docs/adr/0017-external-stages-are-definitions.md)) |
-| Time Travel (`AT`, `BEFORE`) | In queries, by time, offset or statement, within the retention period, and in the `CLONE` of a table or a schema; not yet of a database or with a stream. `UNDROP` of a table, schema or database works |
+| Time Travel (`AT`, `BEFORE`) | In queries, by time, offset or statement, within the retention period, and in the `CLONE` of a table or a schema; not yet of a database or with a stream. `UNDROP` of a table, schema or database works within that period too |
 | Geospatial types and functions (other than `HAVERSINE`) | Not yet |
 
 ### When something isn't supported

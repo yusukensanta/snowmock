@@ -146,7 +146,7 @@ Not verified against Snowflake either: who owns the cloned objects (snowmock: th
 
 ## `UNDROP TABLE`
 
-A table that is dropped, or replaced by any `CREATE OR REPLACE`, is kept by the store with its partitions, load history and grants. `UNDROP TABLE` puts back the one of the name that was dropped last (`undrop_table` in `catalog_exec.rs`). The partition files never left the store.
+A table that is dropped, or replaced by any `CREATE OR REPLACE`, is kept by the store with its partitions, load history and grants. `UNDROP TABLE` puts back the one of the name that was dropped last, within [its period](#the-period-of-undrop) (`undrop_table` in `catalog_exec.rs`). The partition files never left the store.
 
 Recorded 2026-12-26:
 
@@ -154,7 +154,7 @@ Recorded 2026-12-26:
 - **Foreign keys do not come back:** neither its own nor those of other tables that referred to it. Primary and unique keys do. To that end they are made anew, so `SHOW PRIMARY KEYS` gives them the time of the `UNDROP` (not recorded).
 - A transaction of another session that changed the table before the `DROP` can still roll back: the kept table changes. So does an identity column that an `INSERT` takes values from while the table is dropped.
 - The one dropped last comes first. After it is renamed away, another `UNDROP` brings back the one before.
-- `002002` when a table or a view has the name. `090025` (`02000`), `Table T did not exist or was purged.`, when none is kept, also when its retention time was 0 as it was dropped. A transient table can be restored. A missing schema is `002003`, and `IF EXISTS` is `001003`.
+- `002002` when a table or a view has the name. `090025` (`02000`), `Table T did not exist or was purged.`, when none is kept, also when its retention time was 0 as it was dropped, and when that time has passed ([below](#the-period-of-undrop)). A transient table can be restored. A missing schema is `002003`, and `IF EXISTS` is `001003`.
 
 A temporary table is kept in its session. Of a temporary and a permanent one of the name, the one dropped last comes back.
 
@@ -162,7 +162,7 @@ A temporary table is kept in its session. Of a temporary and a permanent one of 
 
 Differences: a table that was dropped with a retention time of 0 isn't kept, so the list doesn't have it, where Snowflake still shows it for a while. Dropped temporary tables aren't listed; what Snowflake does isn't recorded. `SHOW SCHEMAS HISTORY` and `SHOW DATABASES HISTORY` are `SNOWMOCK-0001`.
 
-Not modelled: the retention period, which never ends here; a table's staged files (`@%t`) across `DROP` and `UNDROP` are not recorded on Snowflake.
+Not modelled: what is kept is never deleted, also when its days are over; a table's staged files (`@%t`) across `DROP` and `UNDROP` are not recorded on Snowflake.
 
 ## `UNDROP SCHEMA` and `UNDROP DATABASE`
 
@@ -177,6 +177,12 @@ Recorded 2026-12-26 for a schema:
 - The schema does not become the current one.
 
 `UNDROP DATABASE` does the same. **It is not verified against Snowflake:** no database was made on the account.
+
+### The period of `UNDROP`
+
+What was dropped longer ago than its `DATA_RETENTION_TIME_IN_DAYS` is `090025` (`retention::is_over`). The days are those that apply now, and one at least, because a table whose schema goes to 0 days after the `DROP` can be restored (recorded 2027-01-01). That a longer or shorter value after the `DROP` counts otherwise isn't verified. Of several versions of one name, the last one dropped whose days aren't over comes back. Nothing is deleted, so a longer value of the schema or database makes a permanent table without a value of its own restorable again. A view, a stage or another object has no period.
+
+When a schema or database was dropped is in `dropped_container_times`, a table of its own, which v0.26.0 and earlier don't read. One that such a release dropped has the time of the next start.
 
 A schema or database with a retention time of 0 can still be restored, as recorded for a schema. Temporary tables of the session go with their schema when the session next looks for them, and are not brought back for certain; what Snowflake does with them is not recorded.
 
@@ -234,7 +240,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 - **`SHOW COLUMNS` doesn't know a view's columns.** `SHOW COLUMNS IN VIEW v` is `SNOWMOCK-0001`, and a schema's or a database's list leaves out the columns of its views without saying so. The views of `INFORMATION_SCHEMA` have theirs, listed only when the schema or the view is named; whether Snowflake lists them for a whole database is not recorded. The JSON of `BOOLEAN`, `DATE`, `TIME`, `VARIANT`, `OBJECT` and `ARRAY` is not recorded either.
 - `ALTER TABLE … ALTER CONSTRAINT` takes `RELY` and `NORELY` only (`SNOWMOCK-0001` for others).
 - Tables of a catalog from before constraints were kept show their primary key as `SYS_CONSTRAINT_1` and each `UNIQUE` column as a key of its own.
-- A clustering key (`CLUSTER BY`, `DROP CLUSTERING KEY`, `SUSPEND | RESUME RECLUSTER`) and `DATA_RETENTION_TIME_IN_DAYS` (also `ALTER TABLE … SET | UNSET`) are kept with a table and shown by `SHOW TABLES` and `INFORMATION_SCHEMA.TABLES`; nothing is clustered or retained. Recorded 2026-12-26:
+- A clustering key (`CLUSTER BY`, `DROP CLUSTERING KEY`, `SUSPEND | RESUME RECLUSTER`) and `DATA_RETENTION_TIME_IN_DAYS` (also `ALTER TABLE … SET | UNSET`) are kept with a table and shown by `SHOW TABLES` and `INFORMATION_SCHEMA.TABLES`; nothing is clustered. Recorded 2026-12-26:
   - the key is shown as `LINEAR` and the brackets as written, or from the word `LINEAR` on when that was written; `LIKE` copies it, resumed, and not the retention.
   - errors: an unknown column `000904`; an aggregate or `RANDOM()` `003215`; a `VARIANT`, `OBJECT` or `ARRAY` column `003300`; dropping a column of the key `003203`; `SUSPEND`/`RESUME` without a key `003205`; more than 1 day for a transient or temporary table `001008`, more than 90 days `001048`.
 - `ALTER DATABASE | SCHEMA` reads only `DATA_RETENTION_TIME_IN_DAYS`, alone; with another property it is `SNOWMOCK-0001` or a syntax error.

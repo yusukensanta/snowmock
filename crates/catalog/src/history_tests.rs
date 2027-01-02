@@ -779,6 +779,27 @@ fn a_start_cleans_the_log() {
     assert_eq!(file.rows("changed_partitions"), 1);
 }
 
+/// A schema that an older release dropped counts as dropped at the next start.
+#[test]
+fn a_start_times_what_was_dropped_before() {
+    let file = File::new("dropped-before");
+    let store = file.open();
+    filled(&store);
+    store.drop_schema(T.0, T.1).unwrap();
+    assert_eq!(file.rows("dropped_container_times"), 0);
+    drop(store);
+    let store = file.open();
+    store.begin_histories(time(5 * DAY)).unwrap();
+    store.begin_histories(time(9 * DAY)).unwrap();
+    assert_eq!(file.rows("dropped_container_times"), 1);
+    let undrop = |at| by("undrop", at, || store.undrop_schema(T.0, T.1));
+    assert_eq!(undrop(6 * DAY + 1).unwrap_err().code, "090025");
+    undrop(6 * DAY).unwrap();
+    // The time goes with it, as the next one can have its id.
+    assert_eq!(file.rows("dropped_container_times"), 0);
+    assert!(store.table(T.0, T.1, T.2).unwrap().is_some());
+}
+
 #[test]
 fn a_running_server_keeps_its_open_transactions() {
     let file = File::new("two");

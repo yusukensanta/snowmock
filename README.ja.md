@@ -169,7 +169,7 @@ snow object list table -c snowmock --database d --schema s
 | ストリーム | テーブルの追加専用（append-only）ストリームは `SELECT` で読み取れ、書き込む文（`INSERT`、`MERGE`、`CREATE TABLE … AS` など）で消費できます。ほかのストリームは定義だけを保存します（[ノート](docs/internals/micro-partitions.md#the-log-of-added-rows)） |
 | タスク、動的テーブル、マテリアライズドビュー、ポリシー | `CREATE` は成功しますが、効果はなく、読み取りも実行もできません |
 | 外部ステージ（`URL`） | 定義だけです。クラウドストレージには接続しないので、そのファイルは、一覧も、取り込みも、問い合わせもできません（[決定の記録](docs/adr/0017-external-stages-are-definitions.md)） |
-| Time Travel（`AT`、`BEFORE`） | クエリで、保持期間内の時刻、オフセット、ステートメントを指定できます。テーブルやスキーマの `CLONE` でも使えます。データベースのクローンとストリームの指定は未対応。テーブル、スキーマ、データベースの `UNDROP` は動きます |
+| Time Travel（`AT`、`BEFORE`） | クエリで、保持期間内の時刻、オフセット、ステートメントを指定できます。テーブルやスキーマの `CLONE` でも使えます。データベースのクローンとストリームの指定は未対応。テーブル、スキーマ、データベースの `UNDROP` も、保持期間内であれば動きます |
 | 地理空間の型と関数（`HAVERSINE` 以外） | 未対応 |
 
 ### 対応していないものに当たったとき

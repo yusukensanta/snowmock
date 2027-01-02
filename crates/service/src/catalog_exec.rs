@@ -2359,7 +2359,7 @@ impl CatalogExec<'_> {
     }
 
     /// `UNDROP TABLE`: the table of this name that was dropped or replaced
-    /// last, with its rows. Its foreign keys do not come back, nor do those
+    /// last within its retention time, with its rows. Its foreign keys do not come back, nor do those
     /// that referred to it (recorded 2026-12-26).
     fn undrop_table(&mut self, name: &ObjName) -> SfResult<Output> {
         let (database, schema, name) = self.resolve_table(name, "UNDROP TABLE")?;
@@ -2393,7 +2393,7 @@ impl CatalogExec<'_> {
     }
 
     /// `UNDROP SCHEMA`: the schema of this name that was dropped or replaced
-    /// last, with everything it had (recorded 2026-12-26). It does not become
+    /// last within its retention time, with everything it had (recorded 2026-12-26). It does not become
     /// the current one.
     fn undrop_schema(&mut self, name: &ObjName) -> SfResult<Output> {
         let (database, schema) = self.resolve_schema(name, "UNDROP SCHEMA")?;

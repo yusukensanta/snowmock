@@ -18,6 +18,7 @@ use crate::model::{
 };
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
+use crate::retention;
 use crate::store::{DroppedVersion, MetadataStore, TableVersion};
 use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
@@ -155,6 +156,25 @@ struct KeptContainer<T> {
     entry: T,
     objects: Vec<ObjectEntry>,
     grants: Vec<Grant>,
+    /// When it was dropped, if the one who did it has a clock.
+    at: Option<Timestamp>,
+}
+
+impl<T> KeptContainer<T> {
+    /// Whether it is called `name` and can still be restored, with its `days`.
+    fn restores(&self, name: &str, days: u64) -> bool {
+        self.name == name && !self.at.is_some_and(|at| retention::is_over(at, days))
+    }
+}
+
+impl DatabaseEntry {
+    /// The place of the table in `schema` that `UNDROP` restores.
+    fn last_dropped(&self, schema: &SchemaEntry, name: &str) -> Option<usize> {
+        schema.dropped.iter().rposition(|d| {
+            let days = || retention::of_table_in(Some(&self.info), schema.info.as_ref(), &d.table);
+            d.table.name == name && !retention::is_over(d.at, days())
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -604,6 +624,7 @@ impl MemoryStore {
             entry,
             objects: inside,
             grants,
+            at: Author::current().map(|author| author.clock.now()),
         })
     }
 
@@ -849,7 +870,7 @@ impl MetadataStore for MemoryStore {
         let mut dropped = self.lock_dropped()?;
         let at = dropped
             .iter()
-            .rposition(|k| k.name == name)
+            .rposition(|k| k.restores(name, retention::of_database(&k.entry.info)))
             .ok_or_else(|| not_to_restore("Database", name))?;
         grant::dropped_container(&mut *self.lock_grants()?, name, None);
         let entry = self.put_back(dropped.remove(at))?;
@@ -865,10 +886,14 @@ impl MetadataStore for MemoryStore {
         if db.schemas.get(name).is_some_and(|s| s.info.is_some()) {
             return Err(already_exists(name));
         }
+        let days = |schema: &SchemaEntry| {
+            let info = schema.info.as_ref();
+            info.map_or(0, |info| retention::of_schema(Some(&db.info), info))
+        };
         let at = db
             .dropped_schemas
             .iter()
-            .rposition(|k| k.name == name)
+            .rposition(|k| k.restores(name, days(&k.entry)))
             .ok_or_else(|| not_to_restore("Schema", name))?;
         grant::dropped_container(&mut *self.lock_grants()?, database, Some(name));
         let entry = self.put_back(db.dropped_schemas.remove(at))?;
@@ -1050,12 +1075,14 @@ impl MetadataStore for MemoryStore {
     }
 
     fn dropped_on(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Timestamp>> {
-        Ok(self
-            .lock()?
+        let dbs = self.lock()?;
+        let found = dbs
             .get(database)
-            .and_then(|db| db.schemas.get(schema))
-            .and_then(|s| s.dropped.iter().rfind(|d| d.table.name == name))
-            .map(|d| d.at))
+            .and_then(|db| Some((db, db.schemas.get(schema)?)));
+        Ok(found.and_then(|(db, schema)| {
+            let at = db.last_dropped(schema, name)?;
+            Some(schema.dropped[at].at)
+        }))
     }
 
     fn amend_dropped(
@@ -1129,18 +1156,16 @@ impl MetadataStore for MemoryStore {
 
     fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
         let mut dbs = self.lock()?;
-        let entry = dbs
-            .get_mut(database)
-            .and_then(|db| db.schemas.get_mut(schema))
-            .ok_or_else(|| does_not_exist("Schema", &format!("{database}.{schema}")))?;
+        let no_schema = || does_not_exist("Schema", &format!("{database}.{schema}"));
+        let db = dbs.get_mut(database).ok_or_else(no_schema)?;
+        let entry = db.schemas.get(schema).ok_or_else(no_schema)?;
         if entry.tables.contains_key(name) {
             return Err(already_exists(name));
         }
-        let at = entry
-            .dropped
-            .iter()
-            .rposition(|d| d.table.name == name)
+        let at = db
+            .last_dropped(entry, name)
             .ok_or_else(|| not_to_restore("Table", name))?;
+        let entry = db.schemas.get_mut(schema).ok_or_else(no_schema)?;
         let dropped = entry.dropped.remove(at);
         grant::restored(
             &mut *self.lock_grants()?,

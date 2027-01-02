@@ -12,7 +12,9 @@ use snowmock_core::{Clock, SfError, SfResult, SfType, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, Grantee, NewOwner, Revoke, Securable};
-use crate::history::{Definition, Moment, NamedChange, SchemaPast, TablePast, TransactionEnd};
+use crate::history::{
+    Author, Definition, Moment, NamedChange, SchemaPast, TablePast, TransactionEnd,
+};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
     Changed, ColumnDef, CreateMode, Created, Database, Schema, Table, TableSettings,
@@ -20,6 +22,7 @@ use crate::model::{
 };
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::{ColumnStats, PartitionMeta};
+use crate::retention;
 use crate::store::{DroppedVersion, MetadataStore, TableVersion, TextChange};
 use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
@@ -219,6 +222,12 @@ CREATE TABLE IF NOT EXISTS dropped_containers (
     database TEXT NOT NULL,
     schema   TEXT,
     name     TEXT NOT NULL
+);
+-- When each was dropped (ADR 0022). One that an older release dropped has no row until the
+-- next start. It goes with what it is of, because SQLite gives an id again.
+CREATE TABLE IF NOT EXISTS dropped_container_times (
+    container  INTEGER PRIMARY KEY REFERENCES dropped_containers(id) ON DELETE CASCADE,
+    dropped_on INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS dropped_container_grants (
     id           INTEGER PRIMARY KEY,
@@ -1371,13 +1380,46 @@ fn set_aside_table(
     Ok(true)
 }
 
-/// The kept version of a table that was dropped last, and when that was.
+/// The kept version of a table that was dropped last and whose days aren't over, and when
+/// that was.
 fn last_dropped(conn: &Connection, name: [&str; 3]) -> SfResult<Option<(i64, Timestamp)>> {
+    let sql = format!(
+        "SELECT {TABLE_COLUMNS}, id AS found, dropped_on AS gone FROM dropped_tables \
+         WHERE database = ?1 AND schema = ?2 AND name = ?3 ORDER BY id DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| sql_err(&e))?;
+    let rows = stmt.query_map(name, |r| {
+        let gone = Timestamp::from_micros(r.get("gone")?);
+        Ok((r.get("found")?, gone, row_table(r)?))
+    });
+    let (database, schema) = (read_database(conn, name[0])?, read_schema(conn, name)?);
+    for row in rows.map_err(|e| sql_err(&e))? {
+        let (id, gone, raw) = row.map_err(|e| sql_err(&e))?;
+        let table = table_from_raw(raw)?;
+        let days = retention::of_table_in(database.as_ref(), schema.as_ref(), &table);
+        if !retention::is_over(gone, days) {
+            return Ok(Some((id, gone)));
+        }
+    }
+    Ok(None)
+}
+
+fn read_database(conn: &Connection, name: &str) -> SfResult<Option<Database>> {
     conn.query_row(
-        "SELECT id, dropped_on FROM dropped_tables \
-         WHERE database = ?1 AND schema = ?2 AND name = ?3 ORDER BY id DESC LIMIT 1",
-        name,
-        |r| Ok((r.get(0)?, Timestamp::from_micros(r.get(1)?))),
+        "SELECT name, created_on, owner, comment, transient, retention_days FROM databases WHERE name = ?1",
+        [name],
+        row_database,
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))
+}
+
+/// The schema that the first two of `name` say.
+fn read_schema(conn: &Connection, [database, name, ..]: [&str; 3]) -> SfResult<Option<Schema>> {
+    conn.query_row(
+        "SELECT database, name, created_on, owner, comment, transient, retention_days FROM schemas WHERE database = ?1 AND name = ?2",
+        [database, name],
+        row_schema,
     )
     .optional()
     .map_err(|e| sql_err(&e))
@@ -1458,6 +1500,13 @@ fn hide(tx: &Transaction<'_>, database: &str, schema: Option<&str>) -> SfResult<
     )
     .map_err(|e| sql_err(&e))?;
     let id = tx.last_insert_rowid();
+    if let Some(author) = Author::current() {
+        tx.execute(
+            "INSERT INTO dropped_container_times (container, dropped_on) VALUES (?1, ?2)",
+            [id, author.clock.now().as_micros()],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
     // With a part that can't be guessed: a quoted name can hold any character.
     let random: String = tx
         .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
@@ -1485,21 +1534,39 @@ fn hide(tx: &Transaction<'_>, database: &str, schema: Option<&str>) -> SfResult<
 }
 
 /// Puts back the database, or the schema of it, that [`hide`] took last under
-/// this name.
+/// this name and whose days aren't over.
 fn restore(tx: &Transaction<'_>, database: &str, schema: Option<&str>) -> SfResult<()> {
     let name = schema.unwrap_or(database);
     // For a schema, `database` of the kept one is the one it is in; for a
     // database it is the hidden name.
-    let found: Option<(i64, String)> = tx
-        .query_row(
-            "SELECT id, coalesce(schema, database) FROM dropped_containers \
+    let mut stmt = tx
+        .prepare(
+            "SELECT id, coalesce(schema, database), dropped_on FROM dropped_containers \
+             LEFT JOIN dropped_container_times ON container = id \
              WHERE name = ?2 AND (schema IS NULL) = ?3 AND (?3 OR database = ?1) \
-             ORDER BY id DESC LIMIT 1",
-            params![database, name, schema.is_none()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+             ORDER BY id DESC",
         )
-        .optional()
         .map_err(|e| sql_err(&e))?;
+    let kept: Vec<(i64, String, Option<i64>)> = stmt
+        .query_map(params![database, name, schema.is_none()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .and_then(Iterator::collect)
+        .map_err(|e| sql_err(&e))?;
+    let mut found = None;
+    for (id, hidden, gone) in kept {
+        let days = if schema.is_none() {
+            read_database(tx, &hidden)?.map_or(0, |database| retention::of_database(&database))
+        } else {
+            let above = read_database(tx, database)?;
+            read_schema(tx, [database, &hidden, ""])?
+                .map_or(0, |schema| retention::of_schema(above.as_ref(), &schema))
+        };
+        if !gone.is_some_and(|on| retention::is_over(Timestamp::from_micros(on), days)) {
+            found = Some((id, hidden));
+            break;
+        }
+    }
     let kind = if schema.is_none() {
         "Database"
     } else {
@@ -1900,14 +1967,7 @@ impl MetadataStore for SqliteStore {
     }
 
     fn database(&self, name: &str) -> SfResult<Option<Database>> {
-        self.conn()?
-            .query_row(
-                "SELECT name, created_on, owner, comment, transient, retention_days FROM databases WHERE name = ?1",
-                [name],
-                row_database,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))
+        read_database(&*self.conn()?, name)
     }
 
     fn databases(&self) -> SfResult<Vec<Database>> {
@@ -2013,14 +2073,7 @@ impl MetadataStore for SqliteStore {
     }
 
     fn schema(&self, database: &str, name: &str) -> SfResult<Option<Schema>> {
-        self.conn()?
-            .query_row(
-                "SELECT database, name, created_on, owner, comment, transient, retention_days FROM schemas WHERE database = ?1 AND name = ?2",
-                [database, name],
-                row_schema,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))
+        read_schema(&*self.conn()?, [database, name, ""])
     }
 
     fn schemas(&self, database: Option<&str>) -> SfResult<Vec<Schema>> {
@@ -2734,6 +2787,21 @@ impl MetadataStore for SqliteStore {
 
     fn begin_histories(&self, at: Timestamp) -> SfResult<()> {
         let conn = self.conn()?;
+        // What an older release dropped counts from here on.
+        let kept = "SELECT id FROM dropped_containers \
+                    WHERE id NOT IN (SELECT container FROM dropped_container_times)";
+        if exists(&conn, kept, &[])? {
+            let tx = self.begin(&conn)?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO dropped_container_times (container, dropped_on) \
+                     SELECT id, ?1 FROM ({kept})"
+                ),
+                [at.as_micros()],
+            )
+            .map_err(|e| sql_err(&e))?;
+            tx.commit().map_err(|e| sql_err(&e))?;
+        }
         if !history::to_begin(&conn, at)? {
             return Ok(());
         }
