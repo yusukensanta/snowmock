@@ -90,6 +90,7 @@ mod insert_multi;
 mod insert_overwrite;
 mod is_null_errors;
 mod join_order;
+mod leading_group_separator;
 mod like_any_forms;
 mod like_over_booleans;
 mod long_chains;

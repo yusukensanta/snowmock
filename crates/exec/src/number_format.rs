@@ -339,8 +339,14 @@ fn decimal(text: &str, digits: &str, exponent: bool) -> Result<Digits, Refused> 
     if most + after > 38 {
         return Err(model("too many digits in numeric format", text));
     }
-    if whole.starts_with(',') || fraction.is_some_and(|f| f.contains(',') && after > 0) {
-        // A leading separator matches nothing that is recorded.
+    // A separator before every digit is a blank when it is a `G`, which is recorded;
+    // one written `,` shows, which isn't understood.
+    let upper = text.to_ascii_uppercase();
+    let leading = upper.trim_start_matches("FM").trim_start_matches('$');
+    let first_is_g = leading.starts_with('G') && !leading[1..].starts_with(['G', ',']);
+    if (whole.starts_with(',') && !first_is_g)
+        || fraction.is_some_and(|f| f.contains(',') && after > 0)
+    {
         return Err(Refused::Unknown);
     }
     let least = whole.find('0').map_or(1, |at| number(&whole[at..]).max(1));
