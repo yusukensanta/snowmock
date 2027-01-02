@@ -546,6 +546,26 @@ fn statistics_of_two_read_a_variant() {
              values (1), (2), (3))",
             "1, 0.6667",
         ),
+        // `REGR_R2` reads both in every row.
+        ("select regr_r2('abc', null)", "ERR 100038"),
+        ("select regr_r2(null::int, 'abc')", "ERR 100038"),
+        (
+            "select regr_r2(s, n) from (select 'abc' s, null::int n union all select '2', 1)",
+            "ERR 100038",
+        ),
+        (
+            "select regr_r2(parse_json('\"abc\"'), null::int)",
+            "ERR 100071",
+        ),
+        // So does `REGR_SXY`, unless the other is a written `NULL`.
+        (
+            "select regr_sxy(s, n) from (select 'abc' s, null::int n union all select '2', 1)",
+            "ERR 100038",
+        ),
+        (
+            "select regr_sxy('abc', null) is null, regr_sxy(null::int, 'abc') is null",
+            "Boolean(true), Boolean(true)",
+        ),
         // Only there or not, whatever it is.
         (
             "select regr_sxx(d, i), regr_avgx(v, i), regr_avgy(i, d) from (select current_date \
