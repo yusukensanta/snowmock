@@ -55,6 +55,8 @@ fn a_stage_takes_and_refuses_the_words_as_snowflake_does() {
             "encryption = (type = 'snowflake_sse') copy_options = (on_error = continue)",
             "url = 's3://b/p/' credentials = (aws_key_id = 'k' aws_secret_key = 's')",
             "url = 's3://b/p/' use_privatelink_endpoint = false",
+            "file_format = (type = csv type = csv trim_space = true trim_space = TRUE)",
+            "file_format = (type = csv) file_format = (type = csv)",
         ],
         &[
             ("garbage", "001003"),
@@ -98,6 +100,8 @@ fn a_file_format_takes_and_refuses_the_words_as_snowflake_does() {
             "type = parquet binary_as_text = false",
             "parse_header = true skip_header = 0 binary_format = utf8",
             "comment = 'a' comment = 'b' type = csv",
+            "skip_header = 1 skip_header = 01",
+            "type = csv type = csv null_if = ('a') null_if = 'a' compression = gzip compression = 'gzip'",
         ],
         &[
             ("garbage", "001003"),
@@ -119,6 +123,7 @@ fn a_file_format_takes_and_refuses_the_words_as_snowflake_does() {
             ("type = csv binary_as_text = true", "002135"),
             ("type = csv header = true", "001006"),
             ("type = csv type = json", "002308"),
+            ("null_if = ('a') null_if = ('b')", "002308"),
             ("binary_format = nosuch", "002104"),
             ("parse_header = true skip_header = 1", "002350"),
         ],

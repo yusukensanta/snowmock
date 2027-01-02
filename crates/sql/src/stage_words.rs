@@ -2,13 +2,13 @@
 //! recorded 2027-01-01): `[WITH] KEY = value [,]`, a comma between two only, and
 //! tags for a stage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use snowmock_core::{SfError, SfResult};
 use sqlparser::tokenizer::Token;
 
 use crate::generic::Cursor;
-use crate::stage::{OptionValue, format_options};
+use crate::stage::{OptionValue, format_options, list_items};
 use crate::tag_words::{at_end, is_property, value};
 
 /// The properties of a stage.
@@ -221,15 +221,56 @@ fn given_twice(name: &str) -> SfError {
     )
 }
 
+/// Whether an option given twice is given the same value: then Snowflake takes it
+/// (recorded 2027-01-02). It compares some values by their case and some not, and
+/// the rule isn't known, so here none is: only a difference beyond it is refused.
+fn same(first: &OptionValue, second: &OptionValue) -> bool {
+    let plain = |word: &str| {
+        if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+            word.trim_start_matches('0').to_string()
+        } else {
+            word.to_uppercase()
+        }
+    };
+    // One value is a list of one.
+    let items = |value: &OptionValue| match value {
+        OptionValue::Word(word) | OptionValue::Text(word) => Some(vec![plain(word)]),
+        OptionValue::List(items) => Some(items.iter().map(|item| plain(item)).collect()),
+        // A bound value isn't known here.
+        OptionValue::Bind(_) | OptionValue::Options(_) => None,
+    };
+    match (items(first), items(second)) {
+        (Some(first), Some(second)) => first == second,
+        _ => true,
+    }
+}
+
+/// The first option of `options` that stands there again with another value.
+fn conflicting<'a>(options: impl Iterator<Item = &'a (String, OptionValue)>) -> Option<&'a str> {
+    let mut seen: BTreeMap<&str, &OptionValue> = BTreeMap::new();
+    for (key, value) in options {
+        if key == "COMMENT" {
+            continue;
+        }
+        if let Some(first) = seen.insert(key, value)
+            && !same(first, value)
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
 /// The options of a file format: its `TYPE` and what goes with it. A message
 /// names an option as `written` has it.
 fn format(options: &[(String, OptionValue)], written: &BTreeMap<String, String>) -> SfResult<()> {
-    let name = |key: &str| written.get(key).map_or(key, String::as_str).to_string();
-    let mut seen = BTreeSet::new();
-    if let Some((key, _)) = options
-        .iter()
-        .find(|(key, _)| key != "COMMENT" && !seen.insert(key.as_str()))
-    {
+    // Of an option inside brackets the spelling isn't kept.
+    let name = |key: &str| {
+        written
+            .get(key)
+            .map_or_else(|| key.to_ascii_lowercase(), Clone::clone)
+    };
+    if let Some(key) = conflicting(options.iter()) {
         return Err(given_twice(&name(key)));
     }
     let named = options.iter().any(|(key, _)| key == "FORMAT_NAME");
@@ -371,9 +412,14 @@ pub(crate) fn check(mut c: Cursor<'_>, stage: bool) -> SfResult<()> {
             }
             (found, _) => found,
         };
+        let mut found = found;
         if c.peek() == Some(&Token::LParen) {
             let mut probe = c.clone();
-            groups.push((key.clone(), probe.group_text()?));
+            let group = probe.group_text()?;
+            if let Ok(items) = list_items(&group) {
+                found = OptionValue::List(items);
+            }
+            groups.push((key.clone(), group));
         }
         value(&mut c)?;
         written.push((key, spelled, found));
@@ -423,14 +469,14 @@ fn judge(stage: bool, written: Vec<Written>, groups: &[(String, String)]) -> SfR
         return Err(error("002029", "42601", "Missing option(s): type"));
     }
     if stage {
-        // Two formats are two types.
-        if written
+        // Two formats conflict where they give one option two values.
+        let formats: Vec<_> = groups
             .iter()
-            .filter(|(key, ..)| key == "FILE_FORMAT")
-            .count()
-            > 1
-        {
-            return Err(given_twice("type"));
+            .filter(|(key, _)| key == "FILE_FORMAT")
+            .filter_map(|(_, text)| format_options(text).ok())
+            .collect();
+        if let Some(key) = conflicting(formats.iter().flatten()) {
+            return Err(given_twice(&key.to_ascii_lowercase()));
         }
         groups.iter().try_for_each(|(key, text)| nested(key, text))
     } else {
