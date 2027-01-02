@@ -5,15 +5,28 @@
 //
 // IN_DATABASE: where the schema is made. NAME: of the schema. CASES: the text of the cases.
 
-// What a case may say. Anything that isn't known to stay inside the schema is refused:
-// `refusal` gives the reason, or null. It reads the text, so a statement that a block puts
-// together while it runs gets past it. The empty database and the role are the real fence.
-const VIEWS = ['TABLES', 'COLUMNS', 'VIEWS', 'SCHEMATA', 'SEQUENCES', 'FUNCTIONS', 'PROCEDURES', 'TABLE_CONSTRAINTS'];
-const KINDS = ['TABLE', 'VIEW', 'SEQUENCE', 'FUNCTION', 'PROCEDURE'];
+// What a case may say. Only these forms are taken, one statement at a time:
+//   SELECT and WITH … SELECT; SET and UNSET of a variable; BEGIN, COMMIT, ROLLBACK;
+//   INSERT INTO ~t, INSERT ALL/FIRST … INTO ~t, UPDATE ~t, DELETE FROM ~t, MERGE INTO ~t, TRUNCATE ~t;
+//   CREATE, ALTER, DROP and UNDROP of TABLE, VIEW and SEQUENCE ~x; COMMENT ON one of them or its column;
+//   DESCRIBE TABLE or VIEW ~x; SHOW of what is in the schema or in ~t;
+//   ALTER SESSION SET or UNSET of one of PARAMETERS.
+// Code in a string (EXECUTE IMMEDIATE, the body of a routine) can't be checked by reading it,
+// so it is refused. `refusal` gives the reason, or null.
+const VIEWS = ['TABLES', 'COLUMNS', 'VIEWS', 'SCHEMATA', 'SEQUENCES', 'TABLE_CONSTRAINTS'];
+const KINDS = ['TABLE', 'VIEW', 'SEQUENCE'];
 const MODIFIERS = ['OR', 'REPLACE', 'TEMP', 'TEMPORARY', 'TRANSIENT', 'SECURE', 'RECURSIVE', 'LOCAL', 'GLOBAL', 'VOLATILE'];
-// Words that change something. A block or the body of a function may hold none of them.
-const WRITES = ['CREATE', 'DROP', 'ALTER', 'UNDROP', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'TRUNCATE', 'COPY', 'PUT', 'GET', 'REMOVE', 'RM',
-  'GRANT', 'REVOKE', 'USE', 'CALL', 'COMMENT', 'EXECUTE'];
+const PARAMETERS = ['TIMEZONE', 'WEEK_START', 'WEEK_OF_YEAR_POLICY', 'TIMESTAMP_TYPE_MAPPING', 'BINARY_INPUT_FORMAT', 'BINARY_OUTPUT_FORMAT',
+  ...['DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMP_NTZ', 'TIMESTAMP_LTZ', 'TIMESTAMP_TZ'].map((x) => `${x}_OUTPUT_FORMAT`),
+  ...['DATE', 'TIME', 'TIMESTAMP'].map((x) => `${x}_INPUT_FORMAT`),
+  'ERROR_ON_NONDETERMINISTIC_MERGE', 'ERROR_ON_NONDETERMINISTIC_UPDATE', 'NO_SUCH_PARAMETER'];
+// Words that no query has, unless as a quoted name.
+const NOT_IN_A_QUERY = ['CREATE', 'DROP', 'ALTER', 'UNDROP', 'UPDATE', 'DELETE', 'MERGE', 'COPY', 'PUT', 'REMOVE', 'GRANT', 'REVOKE', 'USE', 'CALL',
+  'EXECUTE', 'PROCEDURE', 'FUNCTION'];
+// The functions that TABLE(…) may hold.
+const TABLE_FUNCTIONS = ['FLATTEN', 'GENERATOR', 'SPLIT_TO_TABLE', 'STRTOK_SPLIT_TO_TABLE', 'RESULT_SCAN'];
+// Functions that tell about the account or the session.
+const TELLS = /^(SYSTEM\$(?!TYPEOF$).*|CURRENT_(?!(DATE|TIME|TIMESTAMP|VERSION)$).*|ALL_USER_NAMES|INVOKER_.*|IS_.*(ROLE|SESSION|GROUP).*|.*_HISTORY.*|GETVARIABLE|IDENTIFIER_.*)$/;
 
 // Strings, quoted names, words, numbers and single characters, without the comments.
 const tokens = (sql) => {
@@ -32,94 +45,83 @@ const refusal = (sql) => {
   // Whether a name of the case's own schema starts at `i`.
   const mine = (i) => (t[i] === '~' && name(t[i + 1]) && t[i + 2] !== '.')
     || (t.slice(i, i + 4).join('') === 'REC_DB.REC_SCHEMA.' && name(t[i + 4]) && t[i + 5] !== '.');
-  // `~t.a` is a column where it isn't the target of anything.
   const column = (i) => t[i] === '~' && name(t[i + 1]) && t[i + 2] === '.' && name(t[i + 3]) && t[i + 4] !== '.';
   const skip = (i, words) => { while (words.includes(t[i])) i += 1; return i; };
   const exists = (i) => skip(i, ['IF', 'NOT', 'EXISTS']);
 
-  // In every statement.
-  if (t.some((x) => x === "'" || x === '"')) return 'a string or a name without an end';
+  if (/rec_(db|schema)/i.test(sql.replace(/REC_(DB|SCHEMA)/g, ''))) return 'REC_DB or REC_SCHEMA in another spelling';
   for (let i = 0; i < t.length; i += 1) {
-    if (t[i] === ';') return 'more than one statement';
-    if (t[i] === '@') return 'a stage';
-    if (t[i] === '.' && t[i + 1] === '.') return 'a name with two dots';
-    if (word(t[i]) && t[i].startsWith('SYSTEM$') && t[i] !== 'SYSTEM$TYPEOF') return t[i];
-    if (/^CURRENT_/.test(t[i]) && !/^CURRENT_(DATE|TIME|TIMESTAMP|VERSION)$/.test(t[i])) return `${t[i]}, which differs here or names the account`;
-    if ((t[i] === 'IDENTIFIER' || t[i] === 'TABLE') && t[i + 1] === '(' && !/^[A-Z_~]/.test(t[i + 2]) && !/^'~[\w"]+'$/.test(t[i + 2])) return `a name in a string (${t[i + 2]})`;
-    if (t[i] === 'IDENTIFIER' && t[i + 1] === '(' && t[i + 2][0] !== "'") return 'a name that is computed';
-    // A name with three parts, and one with two where a table is read.
-    if (name(t[i]) && !['.', '~', ':'].includes(t[i - 1]) && t[i + 1] === '.' && name(t[i + 2])) {
-      const db = t[i] === 'REC_DB';
-      const view = db && t[i + 2] === 'INFORMATION_SCHEMA' && t[i + 3] === '.' && VIEWS.includes(t[i + 4]) && t[i + 5] !== '(';
-      const own = db && t[i + 2] === 'REC_SCHEMA' && (t[i + 3] !== '.' || mine(i));
-      const source = ['FROM', 'JOIN', 'USING', 'LIKE', 'CLONE', 'INTO', 'UPDATE', 'REFERENCES', 'WITH', 'TO', 'IN'].includes(t[i - 1]) && t[i - 2] !== 'DISTINCT';
-      if (!view && !own && (db || source || (t[i + 3] === '.' && name(t[i + 4])))) return `a name in another schema (${t.slice(i, i + 5).join('')})`;
-    }
-    if (['INTO', 'CLONE', 'REFERENCES'].includes(t[i]) && !mine(i + 1)) return `${t[i]} without a name that starts with ~`;
+    const [x, after] = [t[i], t[i + 1]];
+    if (x === "'" || x === '"') return 'a string or a name without an end';
+    if (x === '/' && after === '*') return 'a comment without an end';
+    if (x === ';' || (x === '-' && after === '>' && t[i + 2] === '>')) return 'more than one statement';
+    if (x === '@') return 'a stage';
+    if (x === '.' && after === '.') return 'a name with two dots';
+    if (word(x) && TELLS.test(x)) return `${x}, which tells about the account or the session`;
+    if (x[0] === '"' && after === '(' && !['~', 'AS', 'WITH', 'RECURSIVE'].includes(t[i - 1])) return 'a function with a quoted name';
+    if (x === 'IDENTIFIER' && after === '(' && !/^'~[A-Za-z_]\w*'$/.test(t[i + 2])) return 'IDENTIFIER of something else than a string with ~';
+    if (x === 'TABLE' && after === '(' && !TABLE_FUNCTIONS.includes(t[i + 2]) && !/^'~[A-Za-z_]\w*'$/.test(t[i + 2])) return 'TABLE(…) of something that isn\'t known';
+    if (['INTO', 'CLONE', 'REFERENCES'].includes(x) && !mine(i + 1)) return `${x} without a name that starts with ~`;
+    // The database is empty, so PUBLIC and INFORMATION_SCHEMA are all that a name could reach in it.
+    if (x === 'INFORMATION_SCHEMA' && (t.slice(i - 2, i).join('') !== 'REC_DB.' || t[i - 3] === '.' || after !== '.' || !VIEWS.includes(t[i + 2]) || t[i + 3] === '(')) return 'INFORMATION_SCHEMA for something else than its usual views';
+    if (/^"?PUBLIC"?$/.test(x) && after === '.') return 'the schema PUBLIC';
+    if (x === 'REC_DB' && !(after === '.' && ['REC_SCHEMA', 'INFORMATION_SCHEMA'].includes(t[i + 2]))) return 'another schema of the database';
+    // Three parts are a name with its database, but for a path into a VARIANT (v:a.b.c).
+    if (name(x) && x !== 'REC_DB' && !['.', '~', ':'].includes(t[i - 1]) && after === '.' && name(t[i + 2]) && t[i + 3] === '.' && name(t[i + 4])) return `a name in another database (${t.slice(i, i + 5).join('')})`;
   }
 
-  // A block or a body in a string: its words, without those in its own strings.
-  const body = (string) => {
-    const inner = string.slice(1, -1).replace(/''/g, "'").replace(/\\([\s\S])/g, '$1');
-    const words = tokens(inner);
-    const bad = words.find((x) => WRITES.includes(x));
-    if (bad) return `${bad} inside a string that runs`;
-    // The checks above, statement by statement.
-    const parts = words.reduce((all, x) => { if (x === ';') all.push([]); else all[all.length - 1].push(x); return all; }, [[]]);
-    for (const part of parts) {
-      const why = part.length ? refusal(`SELECT ${part.filter((x) => x !== 'INTO').join(' ')}`) : null;
-      if (why) return why;
-    }
-    return null;
+  const i = t[0] === '(' ? t.findIndex((x) => x !== '(') : 0;
+  const query = () => {
+    const bad = t.find((x) => NOT_IN_A_QUERY.includes(x));
+    return bad ? `a query with ${bad}` : null;
   };
-
-  let i = 0;
-  while (t[i] === '(') i += 1;
-  const verb = t[i];
-  i += 1;
-  switch (verb) {
-    case 'SELECT': case 'WITH': case 'SET': case 'UNSET': case 'COMMIT': case 'ROLLBACK': return null;
-    case 'BEGIN': case 'START': return i === t.length || t[i] === 'TRANSACTION' ? null : 'a block that isn\'t in a string';
-    case 'INSERT':
-      return t.includes('INTO') ? null : 'an INSERT without INTO'; // Each INTO is checked above.
-    case 'MERGE': return t[i] === 'INTO' ? null : 'a MERGE without INTO';
-    case 'UPDATE': return mine(i) ? null : 'an UPDATE of a name that doesn\'t start with ~';
-    case 'DELETE': return t[i] === 'FROM' && mine(i + 1) ? null : 'a DELETE from a name that doesn\'t start with ~';
-    case 'TRUNCATE': return mine(exists(skip(i, ['TABLE']))) ? null : 'a TRUNCATE of a name that doesn\'t start with ~';
-    case 'CALL': return mine(i) ? null : 'a CALL of a name that doesn\'t start with ~';
-    case 'COMMENT':
-      i = exists(i);
-      if (t[i] !== 'ON' || ![...KINDS, 'COLUMN'].includes(t[i + 1])) return 'a COMMENT on something else than a table, a view, a column, a sequence or a routine';
-      return mine(exists(i + 2)) || (t[i + 1] === 'COLUMN' && column(i + 2)) ? null : 'a COMMENT on a name that doesn\'t start with ~';
+  switch (t[i]) {
+    case 'SELECT': return query();
+    case 'WITH': return t.includes('SELECT') ? query() : 'a WITH without SELECT';
+    case 'SET': return query();
+    case 'UNSET': return t.length === 2 && word(t[1]) ? null : 'an UNSET of more than one variable';
+    case 'COMMIT': case 'ROLLBACK': return t.length === 1 ? null : `a ${t[i]} with more words`;
+    case 'BEGIN': return t.length === 1 || (t.length === 2 && t[1] === 'TRANSACTION') ? null : 'a block';
+    case 'INSERT': {
+      const at = skip(1, ['OVERWRITE']);
+      if (!['INTO', 'ALL', 'FIRST'].includes(t[at]) || !t.includes('INTO')) return 'an INSERT without INTO';
+      return query(); // Each INTO is checked above.
+    }
+    case 'MERGE': return t[1] === 'INTO' ? null : 'a MERGE without INTO';
+    case 'UPDATE': return mine(1) ? null : 'an UPDATE of a name that doesn\'t start with ~';
+    case 'DELETE': return t[1] === 'FROM' && mine(2) ? null : 'a DELETE from a name that doesn\'t start with ~';
+    case 'TRUNCATE': return mine(exists(skip(1, ['TABLE']))) ? null : 'a TRUNCATE of a name that doesn\'t start with ~';
+    case 'COMMENT': {
+      const at = exists(1);
+      if (t[at] !== 'ON' || ![...KINDS, 'COLUMN'].includes(t[at + 1])) return 'a COMMENT on something else than a table, a view, a sequence or a column';
+      return (t[at + 1] === 'COLUMN' ? column : mine)(exists(at + 2)) ? null : 'a COMMENT on a name that doesn\'t start with ~';
+    }
     case 'DESCRIBE': case 'DESC':
-      return KINDS.includes(t[i]) && mine(i + 1) ? null : 'a DESCRIBE of something else than a name that starts with ~';
+      return ['TABLE', 'VIEW'].includes(t[1]) && mine(2) ? null : 'a DESCRIBE of something else than a table or a view with ~';
     case 'SHOW': {
       const at = t.lastIndexOf('IN');
-      if (!['TABLES', 'VIEWS', 'COLUMNS', 'SEQUENCES', 'OBJECTS'].includes(t[i]) || at < 0) return 'a SHOW of something else than what is in the schema';
-      return t.slice(at + 1).join('') === 'SCHEMAREC_DB.REC_SCHEMA' || (['TABLE', 'VIEW'].includes(t[at + 1]) && mine(at + 2)) ? null : 'a SHOW in another place';
+      if (!['TABLES', 'VIEWS', 'COLUMNS', 'SEQUENCES', 'OBJECTS'].includes(t[1]) || at < 0) return 'a SHOW of something else than what is in the schema';
+      const where = t.slice(at + 1).join('');
+      return where === 'SCHEMAREC_DB.REC_SCHEMA' || (['TABLE', 'VIEW'].includes(t[at + 1]) && mine(at + 2) && /^(TABLE|VIEW)(~|REC_DB\.REC_SCHEMA\.)("[^"]*"|\w+)$/.test(where)) ? null : 'a SHOW in another place';
     }
-    case 'EXECUTE':
-      return t[i] === 'IMMEDIATE' && t[i + 1] && t[i + 1][0] === "'" && t.length === i + 2 ? body(t[i + 1]) : 'an EXECUTE of something else than one string';
     case 'ALTER':
-      if (t[i] === 'SESSION') return ['SET', 'UNSET'].includes(t[i + 1]) && t[i + 2] !== 'AUTOCOMMIT' ? null : 'an ALTER SESSION of another kind';
+      if (t[1] === 'SESSION') {
+        const set = t[2] === 'SET' && t[4] === '=' && (t.length === 6 || (t.length === 7 && t[5] === '-'));
+        return PARAMETERS.includes(t[3]) && (set || (t[2] === 'UNSET' && t.length === 4)) ? null : 'an ALTER SESSION of something else than one known parameter';
+      }
       // falls through
     case 'CREATE': case 'DROP': case 'UNDROP': {
-      const kind = skip(i, MODIFIERS);
-      if (!KINDS.includes(t[kind])) return `${verb} of something else than a table, a view, a sequence or a routine`;
-      if (!mine(exists(kind + 1))) return `${verb} of a name that doesn't start with ~`;
+      const kind = skip(1, MODIFIERS);
+      if (!KINDS.includes(t[kind])) return `${t[0]} of something else than a table, a view or a sequence`;
+      if (!mine(exists(kind + 1))) return `${t[0]} of a name that doesn't start with ~`;
+      const end = exists(kind + 1) + (t[exists(kind + 1)] === '~' ? 2 : 5);
+      if (t[end] === 'LIKE' && !mine(end + 1)) return 'LIKE without a name that starts with ~';
       for (let j = kind; j < t.length; j += 1) {
         if ((t[j] === 'RENAME' && t[j + 1] === 'TO' && !mine(j + 2)) || (t[j] === 'SWAP' && !mine(j + 2))) return 'a new name that doesn\'t start with ~';
       }
-      if (['FUNCTION', 'PROCEDURE'].includes(t[kind]) && verb === 'CREATE') {
-        const last = t[t.length - 1];
-        if (last[0] !== "'" || t[t.length - 2] !== 'AS') return 'a routine whose body isn\'t one string at the end';
-        const language = t.indexOf('LANGUAGE');
-        if (language >= 0 && t[language + 1] !== 'SQL') return 'a routine in another language than SQL';
-        return body(last);
-      }
       return null;
     }
-    default: return `a statement that starts with ${verb}`;
+    default: return `a statement that starts with ${t[i]}`;
   }
 };
 
@@ -176,7 +178,9 @@ const record = () => {
   const others = list(`SHOW SCHEMAS IN DATABASE ${IN_DATABASE}`, 'name').map(([n]) => n).filter((n) => !['PUBLIC', 'INFORMATION_SCHEMA'].includes(n));
   if (others.includes(NAME)) throw new Error(`The schema ${NAME} exists already`);
   if (others.length > 0) throw new Error(`${IN_DATABASE} isn't empty: it has other schemas`);
-  if (list(`SHOW OBJECTS IN DATABASE ${IN_DATABASE}`, 'name').length > 0) throw new Error(`${IN_DATABASE} isn't empty: it has tables or views`);
+  for (const kind of ['OBJECTS', 'SEQUENCES', 'STAGES', 'USER FUNCTIONS', 'USER PROCEDURES']) {
+    if (list(`SHOW ${kind} IN DATABASE ${IN_DATABASE}`, 'name').length > 0) throw new Error(`${IN_DATABASE} isn't empty: it has ${kind}`);
+  }
 
   // Each case has a schema of its own. Only one that this run made is dropped:
   // CREATE SCHEMA fails when there is one of the name.

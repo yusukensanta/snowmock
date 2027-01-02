@@ -11,7 +11,7 @@ const NAMES = {U: 'THE_USER', R: 'THE_ROLE', W: 'THE_WAREHOUSE', A: 'THE_ACCOUNT
 
 // A stand-in for the account. It keeps what it is sent and knows which schemas exist.
 // `results`: statement => {columns: [[name, type, nullable]], rows}. `fail`: statement => whether it fails.
-const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = [], parameters = [], results = {}, fail = () => false, scanned = (rows) => rows} = {}) => {
+const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = {}, parameters = [], results = {}, fail = () => false, scanned = (rows) => rows} = {}) => {
   const a = {sent: [], schemas: [...schemas], variables: [], ids: []};
   const answer = (sql) => {
     a.sent.push(sql);
@@ -20,7 +20,7 @@ const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = [], para
     if ((m = /^CREATE SCHEMA \w+\.(\w+)$/.exec(sql))) { a.schemas.push(m[1]); return []; }
     if ((m = /^DROP SCHEMA \w+\.(\w+)$/.exec(sql))) { a.schemas.splice(a.schemas.indexOf(m[1]), 1); return []; }
     if (sql.startsWith('SHOW SCHEMAS')) return a.schemas.map((name) => ({name}));
-    if (sql.startsWith('SHOW OBJECTS IN DATABASE')) return objects.map((name) => ({name}));
+    if ((m = /^SHOW (.*) IN DATABASE \w+$/.exec(sql))) return (objects[m[1]] || []).map((name) => ({name}));
     if (sql === 'SHOW VARIABLES') return a.variables.map((name) => ({name}));
     if (sql.startsWith('SHOW PARAMETERS')) return parameters;
     if (sql.startsWith('SELECT CURRENT_USER()')) return [NAMES];
@@ -69,6 +69,21 @@ const REFUSED = [
   "EXECUTE IMMEDIATE 'BEGIN USE OTHER; END'", "EXECUTE IMMEDIATE 'GRANT ROLE A TO USER B'", "EXECUTE IMMEDIATE $v", "EXECUTE IMMEDIATE 'SELECT * FROM D2.S.T'",
   "EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''DROP TABLE T''; END'", "CREATE PROCEDURE ~p() RETURNS INT LANGUAGE SQL AS 'BEGIN DROP TABLE OTHER.T; END'",
   "CREATE PROCEDURE ~p() RETURNS INT LANGUAGE JAVASCRIPT AS 'return 1;'", "CREATE FUNCTION ~f() RETURNS INT LANGUAGE PYTHON AS 'x'",
+  'SELECT 1; SELECT 2', 'SELECT * FROM OTHER..T', "WITH p AS PROCEDURE () RETURNS INT LANGUAGE SQL AS 'x' SELECT 1",
+  'SELECT 1 ->> DROP DATABASE D2', 'COMMIT ->> USE ROLE R', 'CREATE TABLE ~t (a INT) ->> DROP TABLE PUBLIC.T', 'SELECT 1 - /* x */ > > SELECT 2',
+  "WITH p AS PROCEDURE () RETURNS VARCHAR LANGUAGE JAVASCRIPT AS 'x' CALL p()", "WITH p AS PROCEDURE () RETURNS VARCHAR LANGUAGE SQL AS 'BEGIN SELECT 1; END' CALL p()",
+  'WITH a AS (SELECT 1) DELETE FROM T', "SELECT 1 /* open", 'COMMIT WORK AND CHAIN', 'UNSET (a, b)', 'BEGIN SELECT 1',
+  // Code in a string, whatever it says.
+  "EXECUTE IMMEDIATE 'BEGIN -- x\\nDROP DATABASE D2; END'", "EXECUTE IMMEDIATE '\\x44ROP DATABASE D2'", "EXECUTE IMMEDIATE 'SELECT 1'", "EXECUTE IMMEDIATE 'SHOW USERS'",
+  "CREATE PROCEDURE ~p() RETURNS INT LANGUAGE SQL AS 'BEGIN RETURN 1; END'", "CREATE FUNCTION ~f() RETURNS INT AS '1'", 'CALL ~p(1)', 'SELECT * FROM TABLE(~f(1))', 'DROP FUNCTION ~f(INT)',
+  // Another spelling of the placeholders, which would reach the account as it is.
+  'DROP TABLE rec_db.rec_schema.t', 'DROP TABLE REC_DB.rec_schema.t', 'SELECT * FROM Rec_Db.INFORMATION_SCHEMA.TABLES', 'DROP TABLE "REC_DB"."REC_SCHEMA"."T"',
+  // The session.
+  'ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 1', 'ALTER SESSION SET ROWS_PER_RESULTSET = 1', 'ALTER SESSION SET WEEK_START = 1 AUTOCOMMIT = FALSE', 'ALTER SESSION SET "AUTOCOMMIT" = FALSE',
+  'ALTER SESSION UNSET WEEK_START, AUTOCOMMIT', 'ALTER SESSION ABORT ALL QUERIES',
+  // Names in PUBLIC and functions that tell about the account.
+  'SELECT * FROM PUBLIC.T', 'SELECT * FROM ~t, INFORMATION_SCHEMA.DATABASES', 'SELECT * FROM (INFORMATION_SCHEMA.APPLICABLE_ROLES)', 'SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())',
+  'SELECT * FROM TABLE(PUBLIC.P())', 'SELECT ALL_USER_NAMES()', 'SELECT "SYSTEM$ABORT_SESSION"(1)', "SELECT IS_ROLE_IN_SESSION('X')", "SELECT GETVARIABLE('X')", 'SELECT INVOKER_ROLE()',
   // What tells about the account.
   'SHOW USERS', 'SHOW DATABASES', 'SHOW TABLES', 'SHOW TABLES IN ACCOUNT', 'SHOW TABLES IN SCHEMA OTHER.S', 'DESC USER X', 'SELECT CURRENT_USER()', 'SELECT CURRENT_SCHEMA()',
   'SELECT * FROM TABLE(REC_DB.INFORMATION_SCHEMA.QUERY_HISTORY())', 'SELECT * FROM REC_DB.INFORMATION_SCHEMA.APPLICABLE_ROLES', 'SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.USERS',
@@ -85,7 +100,9 @@ const TAKEN = [
   'SELECT a.x, v:a.b.c FROM ~t a JOIN ~u b ON a.x = b.x', "SELECT TO_DATE('07.05.2024', 'DD.MM.YYYY'), 'it''s -- no comment'", 'SELECT 1 FROM ~t a WHERE a.x IS DISTINCT FROM a.y',
   'SELECT * FROM REC_DB.INFORMATION_SCHEMA.TABLES', 'SHOW TABLES IN SCHEMA REC_DB.REC_SCHEMA', 'SELECT ~s.NEXTVAL', "SELECT * FROM IDENTIFIER('~t')", "SELECT * FROM TABLE('~t')",
   'UPDATE ~t SET v = s.v FROM ~u s WHERE ~t.id = s.id', 'DROP TABLE REC_DB.REC_SCHEMA.T', 'ALTER TABLE ~t RENAME TO ~u', "COMMENT ON COLUMN ~t.a IS 'x'", 'CREATE OR REPLACE TEMPORARY TABLE ~t CLONE ~u',
-  "EXECUTE IMMEDIATE 'DECLARE x INT; BEGIN SELECT MAX(a) INTO :x FROM t; RETURN x; END'", "CREATE PROCEDURE ~p(a INT) RETURNS INT LANGUAGE SQL AS 'BEGIN RETURN a; END'", 'CALL ~p(1)', 'BEGIN TRANSACTION', 'ROLLBACK',
+  'BEGIN TRANSACTION', 'ROLLBACK', "ALTER SESSION SET TIMEZONE = 'Asia/Tokyo'", 'ALTER SESSION UNSET WEEK_START', 'WITH RECURSIVE r (n) AS (SELECT 1) SELECT n FROM r', 'SELECT 1 - 2 > 3, INSERT(\'abc\', 1, 1, \'x\')',
+  "SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'))) f", 'INSERT ALL WHEN x > 1 THEN INTO ~t ELSE INTO ~u SELECT 1 AS x', 'MERGE INTO ~t t USING ~u u ON t.a = u.a WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED THEN INSERT VALUES (1)',
+  "SELECT comment FROM REC_DB.INFORMATION_SCHEMA.TABLES WHERE table_schema = 'REC_SCHEMA'", 'SELECT * FROM (VALUES (1)) AS "V" ("a b")',
 ];
 for (const sql of TAKEN) {
   const a = account();
@@ -102,7 +119,9 @@ const untouched = (a, why, ...args) => {
 };
 untouched(account({schemas: ['PUBLIC', NAME]}), /exists already/);
 untouched(account({schemas: ['PUBLIC', 'OTHER']}), /isn't empty: it has other schemas/);
-untouched(account({objects: ['T']}), /isn't empty: it has tables/);
+for (const kind of ['OBJECTS', 'SEQUENCES', 'STAGES', 'USER FUNCTIONS', 'USER PROCEDURES']) {
+  untouched(account({objects: {[kind]: ['X']}}), new RegExp(`isn't empty: it has ${kind}`));
+}
 for (const name of ['PUBLIC', 'SNOWMOCK_RECORD_', `${NAME}; DROP SCHEMA X`]) untouched(account(), /is no name/, name);
 for (const db of ['MY_DB', 'SNOWMOCK_A$$B', 'snowmock_x', 'SNOWMOCK_X; DROP']) untouched(account(), /has to start with SNOWMOCK_/, NAME, db);
 untouched(account({parameters: [{key: 'WEEK_START', value: '7', default: '0', level: 'ACCOUNT'}]}), /WEEK_START isn't Snowflake's default/);
@@ -136,15 +155,15 @@ assert.deepStrictEqual(a.record('== a.b\n+ SET x = 1\n> SELECT * FROM ~t\n> SELE
   ['SELECT nope', {error: ['1003', '42000', 'no: SELECT nope']}],
 ]]]);
 // An answer with a name of the account, in another order or of an unknown type is none.
-for (const [name, why] of [['the_user', /user/], ['THE_ROLE', /role/], ['x the_organization y', /organization/]]) {
+for (const [name, why] of [['the_user', /user/], ['THE_ROLE', /role/], ['THE_WAREHOUSE', /warehouse/], ['a THE_ACCOUNT b', /account/], ['THE_ACCOUNT_NAME', /account/], ['x the_organization y', /organization/]]) {
   a = account({results: {'SELECT 1': {...ONE, rows: [[name]]}}});
   assert.throws(() => a.record('== a.b\n> SELECT 1'), why);
   assert(!a.schemas.includes(NAME));
 }
 a = account({results: {'SELECT 1': {...ONE, rows: [['1'], ['2']]}}, scanned: (rows) => [...rows].reverse()});
 assert.throws(() => a.record('== a.b\n> SELECT 1'), /another order/);
-a = account({results: {'SELECT 1': {...ONE, rows: [['1'], ['2']]}}, scanned: (rows) => rows.slice(1)});
-assert.throws(() => a.record('== a.b\n> SELECT 1'), /another order|missing/);
+a = account({results: {'SELECT 1': {...ONE, rows: [['1'], ['2']]}}, scanned: (rows) => rows.slice(0, 1)});
+assert.throws(() => a.record('== a.b\n> SELECT 1'), /rows are missing/);
 a = account({results: {'SELECT 1': {...ONE, columns: [['A', 'GEOGRAPHY', true]]}}});
 assert.throws(() => a.record('== a.b\n> SELECT 1'), /no form for a type/);
 
@@ -165,4 +184,15 @@ a.record(setup('SELECT 1'));
 assert(a.sent.indexOf('UNSET "OLD"') < a.sent.indexOf('SELECT 1') && a.sent.includes('ALTER SESSION UNSET WEEK_START'));
 assert(!a.sent.some((s) => s.includes('AUTOCOMMIT')));
 assert.throws(() => account().record('== a.b\n@session two\n+ SELECT 1'), /one session/);
+// Each case has its own schema, and the first one that fails ends the run.
+a = account({results: {'SELECT 1': ONE, 'SELECT 2': ONE}});
+assert.deepStrictEqual(a.record('== a.b\n> SELECT 1\n\n== a.c\n> SELECT 2').map(([id]) => id), ['a.b', 'a.c']);
+assert.deepStrictEqual(a.changes(), [`ALTER SESSION SET TIMEZONE = 'UTC'`, `CREATE SCHEMA ${SCHEMA}`, 'ROLLBACK', `DROP SCHEMA ${SCHEMA}`, `ALTER SESSION SET TIMEZONE = 'UTC'`,
+  `CREATE SCHEMA ${SCHEMA}`, 'ROLLBACK', `DROP SCHEMA ${SCHEMA}`, `ALTER SESSION SET TIMEZONE = 'UTC'`]);
+a = account({results: {'SELECT 1': {...ONE, columns: [['A', 'GEOGRAPHY', true]]}, 'SELECT 2': ONE}});
+assert.throws(() => a.record('== a.b\n> SELECT 1\n\n== a.c\n> SELECT 2'), /a\.b: no form/);
+assert(!a.sent.includes('SELECT 2') && !a.schemas.includes(NAME));
+// The sentence about the role is cut from an error.
+a = account({fail: (sql) => { if (sql === 'SELECT x') throw Object.assign(new Error('no x. Your primary role THE_ROLE must\nhave it'), {code: 2003, state: '42S02'}); return false; }});
+assert.deepStrictEqual(a.record('== a.b\n> SELECT x')[0][1][0][1], {error: ['2003', '42S02', 'no x.']});
 console.log(`ok: ${REFUSED.length} statements refused, ${TAKEN.length} taken`);

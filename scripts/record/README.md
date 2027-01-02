@@ -309,9 +309,19 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
 
 > **Not run on an account yet.** The tests use a stand-in. Start with one small case, then one with a column of each type, and look at the account after each.
 
-1. Make a database for this alone, with a name that starts with `SNOWMOCK_`, and a role that owns it, may use a warehouse, and has no other right. The recorder starts only when the database is empty.
+1. Make a database for this alone, with a name that starts with `SNOWMOCK_`, and a role for it with these rights and no other, above all none on the account:
+
+   ```sql
+   CREATE DATABASE SNOWMOCK_TRIAL;
+   CREATE ROLE SNOWMOCK_RECORDER;
+   GRANT USAGE, CREATE SCHEMA ON DATABASE SNOWMOCK_TRIAL TO ROLE SNOWMOCK_RECORDER;
+   GRANT USAGE ON WAREHOUSE <an X-Small one> TO ROLE SNOWMOCK_RECORDER;
+   GRANT ROLE SNOWMOCK_RECORDER TO USER <you>;
+   ```
+
+   The role owns the schemas that it makes, so it needs nothing for them. It can't drop the database. Send the statement with this role and with secondary roles off (`USE SECONDARY ROLES NONE`): they would add your other rights.
 2. Write the cases without answers, under a line `@recorded <time> <CURRENT_VERSION()> REC_DB.REC_SCHEMA`.
-3. With that role, print the statement for all cases of a file or for those named, send it, and save the one value that comes back as `answers.json`:
+3. Print the statement for all cases of a file or for those named, send it, and save the one value that comes back as `answers.json`:
 
    ```sh
    python3 scripts/record/conformance.py ask clients/conformance/cases/core/joins.txt SNOWMOCK_TRIAL joins.left
@@ -319,18 +329,28 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
    ```
 
 4. Run the runner, and read the file through before you commit it.
-5. Drop the database and the role.
+5. Drop the database and the role. Look first at what is in the database.
 
 What the statement does on the account (`conformance.js`):
 
-- **Creates** for each case a schema `SNOWMOCK_RECORD_<8 random hex digits>` in the database, and in it what the case makes.
-- **Drops** that schema after the case, also when something fails, and no other one. When the statement is cancelled, runs into a timeout or loses its connection, the schema can stay: drop it. Time Travel and the query history keep what they keep of every schema and statement.
-- **Takes** only statements that it knows to stay in the schema: queries, DML, `CREATE`, `ALTER` and `DROP` of tables, views, sequences and routines in SQL, blocks that change nothing, `ALTER SESSION`. The target has to be written as `~name`. Everything else is refused before anything is sent, with the reason. A case about a missing schema (`ddl.drop_missing`) or about `USE` can't be recorded this way, nor can one with a string that has no end.
-- **Session:** before each case and at the end it unsets the variables and parameters of its session.
+- **Starts** only when the name of the schema is one that `ask` made, no schema has it, and the database is empty: no schema but `PUBLIC` and `INFORMATION_SCHEMA`, and no table, view, sequence, stage, function or procedure, as far as the role can see.
+- **Creates** for each case a schema `SNOWMOCK_RECORD_<8 random hex digits>` in the database, and in it the tables, views and sequences of the case.
+- **Drops** that schema after the case, also when something fails, and no other one. The first case that fails ends the run.
+- **Takes** only these statements, and refuses all others before it sends anything:
+  - `SELECT` and `WITH … SELECT`; `SET` and `UNSET` of a variable; `BEGIN`, `COMMIT`, `ROLLBACK`
+  - `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` of `~name`
+  - `CREATE`, `ALTER`, `DROP` and `UNDROP` of a table, a view or a sequence `~name`; `COMMENT ON` one of them or a column
+  - `DESCRIBE TABLE` and `VIEW` of `~name`; `SHOW TABLES`, `VIEWS`, `COLUMNS`, `SEQUENCES` and `OBJECTS` in the schema or in `~name`
+  - `ALTER SESSION` with one of the parameters in the list `PARAMETERS`
+- **Session:** before each case and at the end it unsets the variables and parameters of its session, and sets `TIMEZONE` to `UTC`.
+
+It doesn't take code in a string, as reading can't tell what that does: `EXECUTE IMMEDIATE`, functions and procedures. So the cases of `scripting`, those with a function and a few about missing schemas and `USE` can't be recorded again with it. Name the others to `ask`.
+
+**When the connection drops, or the statement is cancelled or runs into a timeout,** the schema of the one case that ran can stay, with what the case made. Nothing else can. `SHOW SCHEMAS LIKE 'SNOWMOCK_RECORD%' IN DATABASE SNOWMOCK_TRIAL` shows it, and `DROP SCHEMA SNOWMOCK_TRIAL.SNOWMOCK_RECORD_…` removes it; until then the recorder doesn't start again. Time Travel and the query history keep what they keep of every schema and statement.
 
 The check of the statements reads their text. The empty database and the role are what protects the account.
 
-It stops, and gives no answers at all, at an answer with the name of the user, the role, the warehouse, the account or the organization, at a value it can't read, at a type without a form, and at a parameter that the account or the user sets to another value than Snowflake's default. The files say `REC_DB` and `REC_SCHEMA` for the database and the schema. While it records, the schema is the current one, which it isn't in the runner: write every name with `~`.
+It stops, and gives no answers at all, at an answer with the name of the user, the role, the warehouse, the account or the organization, at a value it can't read, at a type without a form, and at a parameter that the account or the user sets to another value than Snowflake's default. It doesn't know other names, so read the answers before you commit them. The files say `REC_DB` and `REC_SCHEMA` for the database and the schema. While it records, the schema is the current one, which it isn't in the runner: write every name with `~`.
 
 The tests: `node scripts/record/conformance_test.js` and `python3 scripts/record/conformance_test.py`.
 
