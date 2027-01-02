@@ -5,8 +5,8 @@
 //! computes in 256 bits, at the result's scale, so that no value is lost. A
 //! median that does not fit the result fails `100046`, and a result scale past
 //! 38 fails `001814`, as on Snowflake (recorded 2026-12-23). A string's median
-//! is that of [`crate::percentile`], and that of a date or timestamp is `001010`
-//! (recorded 2026-12-27). Other types go to the engine unchanged.
+//! is that of [`crate::percentile`], and that of a type without a middle is `001010`
+//! (recorded 2026-12-27 and 2027-01-02). Other types go to the engine unchanged.
 
 use std::cmp::min;
 use std::sync::Arc;
@@ -30,6 +30,7 @@ use crate::instants::is_ntz_or_ltz;
 use crate::now;
 use crate::percentile::{self, Ordered};
 use crate::timestamp_tz::is_timestamp_tz;
+use crate::variant::Kind;
 
 /// The engine's `median` with Snowflake's types for fixed-point numbers.
 pub(crate) fn function() -> AggregateUDF {
@@ -39,13 +40,21 @@ pub(crate) fn function() -> AggregateUDF {
     })
 }
 
-/// Whether `ty` is a date or a timestamp.
-fn timed(ty: &DataType) -> bool {
-    *ty == DataType::Date32 || is_ntz_or_ltz(ty) || is_timestamp_tz(ty)
+/// Whether `ty` is a type that has an order and no middle: a date, a time, a timestamp,
+/// binary, an `OBJECT` or an `ARRAY`. Not a `BOOLEAN`, which Snowflake fails with an
+/// internal error.
+pub(crate) fn unordered(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Date32 | DataType::Time64(_) | DataType::Binary
+    ) || is_ntz_or_ltz(ty)
+        || is_timestamp_tz(ty)
+        || matches!(Kind::of(ty), Some(Kind::Object | Kind::Array))
 }
 
-/// `001010` for a `MEDIAN` of a date or a timestamp (recorded 2026-12-27, #918).
-fn incompatible(field: &Field) -> Result<DataFusionError> {
+/// `001010` for a `MEDIAN` or `PERCENTILE_CONT` of such a type (recorded 2026-12-27,
+/// #918, and 2027-01-02, #1716).
+pub(crate) fn incompatible(field: &Field) -> Result<DataFusionError> {
     let ty = if is_timestamp_tz(field.data_type()) {
         SfType::TimestampTz {
             scale: scale_of(field),
@@ -128,7 +137,7 @@ impl AggregateUDFImpl for Median {
         }
         // Refused below, where the column's scale is known.
         if let [ty] = types
-            && timed(ty)
+            && unordered(ty)
         {
             return Ok(types.to_vec());
         }
@@ -137,7 +146,7 @@ impl AggregateUDFImpl for Median {
 
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
         if let [field] = arg_fields
-            && timed(field.data_type())
+            && unordered(field.data_type())
         {
             return Err(incompatible(field)?);
         }

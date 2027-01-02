@@ -94,9 +94,22 @@ impl AggregateUDFImpl for PercentileCont {
             ty if ty.is_integer() => DataType::Decimal128(38, 0),
             ty if ty.is_string() => DataType::Utf8,
             ty if ty.is_floating() || *ty == DataType::Null => DataType::Float64,
+            // Refused below, where the column's scale is known.
+            ty if median::unordered(ty) => ty.clone(),
             ty => return datafusion::common::plan_err!("PERCENTILE_CONT of {ty}"),
         };
         Ok(vec![value, DataType::Float64])
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        if let Some(field) = arg_fields.first()
+            && median::unordered(field.data_type())
+        {
+            return Err(median::incompatible(field)?);
+        }
+        let types: Vec<_> = arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let ty = self.return_type(&types)?;
+        Ok(Arc::new(Field::new(self.name(), ty, true)))
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
