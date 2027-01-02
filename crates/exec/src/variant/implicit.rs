@@ -512,7 +512,10 @@ fn casting(left: &Expr, op: Operator, right: &Expr, schema: &DFSchema) -> Result
 /// text `true` with that one, and the two are compared as `VARIANT`s here (recorded
 /// 2027-01-02, #1716).
 fn decoding(left: &Expr, op: Operator, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
-    let constant = left.column_refs().is_empty()
+    // A value that is evaluated once stands in for one of columns (`decode.rs`).
+    let once = matches!(left, Expr::ScalarFunction(f) if f.func.name() == crate::decode::SUBJECT);
+    let constant = !once
+        && left.column_refs().is_empty()
         && left.type_of(schema)? == DataType::Boolean
         && !matches!(left, Expr::Literal(ScalarValue::Boolean(Some(false)), _));
     Ok(compared(left, right, schema, !constant)?

@@ -115,6 +115,19 @@ fn a_decode_of_a_column_casts_as_a_comparison_does() {
     .remove(0);
     // The last two have a constant TRUE, whose rule is another one.
     assert_eq!(row, ["y", "y", "y", "y", "n", "n"].map(text));
+    // A value that holds a long conditional is evaluated once, and casts too.
+    let list = (1..=40)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let long = format!("case when 1 in ({list}) then b else b end");
+    let row = run(&format!(
+        "select decode({long}, v, 'y', false, 'f', 'n') from t"
+    ))
+    .unwrap()
+    .rows
+    .remove(0);
+    assert_eq!(row, [text("y")]);
     run("update t set v = to_variant('x')").unwrap();
     for sql in [
         "select decode(b, v, 'y', 'n') from t",
