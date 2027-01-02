@@ -177,7 +177,9 @@ fn one_of(key: &str, value: &OptionValue, known: &[&str]) -> SfResult<()> {
 fn format_option(key: &str, value: &OptionValue, file_type: &str) -> SfResult<()> {
     let flag = |word: &str| word.eq_ignore_ascii_case("true") || word.eq_ignore_ascii_case("false");
     let number = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
-    if OF_CSV.contains(&key) && file_type != "CSV"
+    // The type of a named format isn't known here: the options beside it are
+    // checked where the format is read.
+    if OF_CSV.contains(&key) && !matches!(file_type, "CSV" | "")
         || NOT_OF_CSV.contains(&key) && file_type == "CSV"
     {
         let detail = format!("Option {key} is not valid for file format type {file_type}.");
@@ -230,7 +232,8 @@ fn format(options: &[(String, OptionValue)], written: &BTreeMap<String, String>)
     {
         return Err(given_twice(&name(key)));
     }
-    let mut file_type = "CSV".to_string();
+    let named = options.iter().any(|(key, _)| key == "FORMAT_NAME");
+    let mut file_type = if named { "" } else { "CSV" }.to_string();
     if let Some((_, value)) = options.iter().find(|(key, _)| key == "TYPE") {
         one_of(
             "TYPE",

@@ -22,6 +22,13 @@ fn run(kind: &str, forms: &[&str], refused: &[(&str, &str)]) {
     for sql in ["create database d", "use schema d.public"] {
         svc.execute(&token, sql).unwrap();
     }
+    for sql in [
+        "create file format j type = json",
+        "create stage named file_format = (format_name = j strip_outer_array = true)",
+    ] {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    }
     for clauses in forms {
         let sql = format!("create or replace {kind} o {clauses};");
         svc.execute(&token, &sql)
