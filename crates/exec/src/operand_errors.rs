@@ -1,5 +1,5 @@
-//! The engine's words for an operator over types that it doesn't take, as Snowflake's
-//! `001044`.
+//! The engine's words for an operator, or a sum or variance, over types that it doesn't
+//! take, as Snowflake's `001044`.
 //!
 //! Only a statement that the engine has already failed comes here, so nothing is refused
 //! by this. A pair that Snowflake may well take stays `SNOWMOCK-0001`: dates, times and
@@ -7,7 +7,8 @@
 
 use snowmock_core::SfError;
 
-/// `001044` if `text` is the engine refusing the types of an operator.
+/// `001044` if `text` is the engine refusing the types of an operator or of an aggregate
+/// that adds or squares.
 pub(crate) fn error(text: &str) -> Option<SfError> {
     let after = |words: &str| text.split_once(words).map(|(_, rest)| rest);
     if let Some(rest) = after("logical boolean operation ") {
@@ -30,7 +31,51 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
     if let Some(rest) = after("Unary operator 'NOT' requires a boolean expression, got ") {
         return Some(invalid("NOT", &[type_at(rest)?]));
     }
-    None
+    aggregate(text)
+}
+
+/// `SUM` and `AVG` add, and Snowflake names `SUM` for both (`AVG` with `DISTINCT`, which
+/// the engine doesn't say). The variances and `REGR_R2` multiply a value by itself, and
+/// it names `*`.
+fn aggregate(text: &str) -> Option<SfError> {
+    // The types of timestamps are structs and bytes to the engine.
+    let text = crate::instants::with_names(text);
+    let after = |words: &str| text.split_once(words).map(|(_, rest)| rest);
+    let refused = |ty: &&str| {
+        let names = [
+            "Boolean",
+            "Date",
+            "Time",
+            "TIMESTAMP",
+            "Binary",
+            "FixedSizeBinary",
+            "Struct(\"array\"",
+            "Struct(\"object\"",
+        ];
+        names.iter().any(|name| ty.starts_with(name))
+    };
+    for name in ["sum", "avg"] {
+        if let Some(rest) = after(&format!("Function '{name}' failed to match any signature"))
+            && let Some((_, rest)) = rest.split_once("but received ")
+        {
+            let ty = type_at(rest).filter(refused)?;
+            return Some(invalid("SUM", &[ty]));
+        }
+    }
+    let squared = |ty| Some(invalid("*", &[ty, ty]));
+    for name in ["stddev", "stddev_pop", "var", "var_pop", "regr_r2"] {
+        if let Some(rest) = after(&format!("call to '{name}' function: coercion from ")) {
+            let first = type_at(rest)?;
+            let second = rest
+                .get(first.len()..)
+                .and_then(|r| r.strip_prefix(' '))
+                .and_then(type_at);
+            // A comma stays on the first of two.
+            let first = first.trim_end_matches(',');
+            return squared([Some(first), second].into_iter().flatten().find(refused)?);
+        }
+    }
+    squared(type_at(after("a variance of ")?).filter(refused)?)
 }
 
 /// Whether Snowflake has no `left op right`: an `ARRAY`, an `OBJECT`, a `BOOLEAN` or a
@@ -93,8 +138,8 @@ fn shown(ty: &str) -> String {
         "Struct" => "VARIANT",
         "Utf8" | "Utf8View" => "VARCHAR",
         "Boolean" => "BOOLEAN",
-        "Date32" => "DATE",
-        "Time64" => "TIME",
+        "Date32" | "Date" => "DATE",
+        "Time64" | "Time" => "TIME",
         "Timestamp" => "TIMESTAMP",
         "Binary" | "FixedSizeBinary" => "BINARY",
         "Float64" => "FLOAT",
