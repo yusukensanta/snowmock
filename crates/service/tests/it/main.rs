@@ -83,6 +83,7 @@ mod get_keys;
 mod getnextval;
 mod greatest_null;
 mod group_keys;
+mod hex_number_sign;
 mod hidden_argument_checks;
 mod higher_order;
 mod ignore_nulls;
