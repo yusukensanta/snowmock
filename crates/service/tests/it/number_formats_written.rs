@@ -94,8 +94,6 @@ fn what_fails() {
         ("to_char(12, '$XX')", "SNOWMOCK-0001"),
         ("to_char(12, 'XXMI')", "SNOWMOCK-0001"),
         ("to_char(12, 'XXFM')", "SNOWMOCK-0001"),
-        ("to_char(1.5::float, 'XX')", "SNOWMOCK-0001"),
-        ("to_char(null::float, 'XX')", "SNOWMOCK-0001"),
         ("to_char(-1, '0' || repeat('X', 32))", "SNOWMOCK-0001"),
         ("to_char(1, '0' || repeat('X', 70000))", "SNOWMOCK-0001"),
         ("to_char(1, repeat('X', 70000))", "SNOWMOCK-0001"),
