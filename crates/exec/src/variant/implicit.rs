@@ -487,12 +487,7 @@ pub(super) fn comparison(
 }
 
 /// [`comparison`], where a `VARIANT` on the right isn't cast to the left side's type.
-fn as_variants(
-    left: &Expr,
-    op: Operator,
-    right: &Expr,
-    schema: &DFSchema,
-) -> Result<Option<Expr>> {
+fn as_variants(left: &Expr, op: Operator, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     Ok(compared(left, right, schema, false)?
         .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
 }
