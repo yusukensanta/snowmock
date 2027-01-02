@@ -186,6 +186,7 @@ mod timestamp_tz_columns;
 mod to_char_length;
 mod to_char_of_null;
 mod translate;
+mod true_events;
 mod truth_tests;
 mod try_cast_sources;
 mod typed_texts;

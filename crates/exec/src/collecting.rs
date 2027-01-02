@@ -165,7 +165,7 @@ pub(crate) fn prepare(plan: LogicalPlan) -> Result<LogicalPlan> {
                     variant::check_array_union(args, &schema)?;
                 }
                 if name == events::TRUE {
-                    let changed = condition(&mut args[0], &schema)?;
+                    let changed = event_condition(&mut args[0], &schema)?;
                     return Ok(Transformed::new_transformed(expr, changed));
                 }
                 let Some(which) = Which::of(&name) else {
@@ -317,6 +317,34 @@ fn condition(value: &mut Expr, schema: &DFSchema) -> Result<bool> {
         let shown = mixed_bytes::written(value);
         let what = format!("invalid type [TO_BOOLEAN({shown})] for parameter 'TO_BOOLEAN'");
         return Err(compile("001007", "22023", &what));
+    }
+    if ty == DataType::Boolean {
+        return Ok(false);
+    }
+    read_as(value, DataType::Boolean);
+    Ok(true)
+}
+
+/// The condition of `CONDITIONAL_TRUE_EVENT`, which differs from that of the boolean
+/// aggregates: a `FLOAT` is one, true unless it is 0, and a type that is none is
+/// `001044` (recorded 2027-01-02).
+fn event_condition(value: &mut Expr, schema: &DFSchema) -> Result<bool> {
+    let ty = value.type_of(schema)?;
+    let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
+    if is_temporal(&ty) || is_timestamp_tz(&ty) || ty == DataType::Binary || container {
+        // A difference of two timestamps is no type of snowmock's.
+        let shown = match crate::sf_type_of(&ty) {
+            Ok(shown) => shown.to_string(),
+            Err(_) => "INTERVAL DAY(9) TO SECOND(9)".into(),
+        };
+        return Err(sf(
+            "001044",
+            "42P13",
+            format!(
+                "SQL compilation error: error line 0 at position 0\nInvalid argument types for \
+                 function 'CONDITIONAL_TRUE_EVENT': ({shown})"
+            ),
+        ));
     }
     if ty == DataType::Boolean {
         return Ok(false);
