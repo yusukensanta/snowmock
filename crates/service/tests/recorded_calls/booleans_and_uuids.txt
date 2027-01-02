@@ -28,7 +28,6 @@ TO_BOOLEAN('maybe') => ERR 100037 22018 Boolean value 'maybe' is not recognized
 TO_BOOLEAN('2') => ERR 100037 22018 Boolean value '2' is not recognized
 TO_BOOLEAN('') => ERR 100037 22018 Boolean value '' is not recognized
 TO_BOOLEAN(1.5::FLOAT) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_BOOLEAN(TO_DOUBLE(1.5))] for parameter 'TO_BOOLEAN'
-snowmock: ERR 1007 22023 SQL compilation error:\ninvalid type [TO_BOOLEAN(DECIMAL128(1.5,2,1))] for parameter 'TO_BOOLEAN'
 TO_BOOLEAN(f) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_BOOLEAN(K.F)] for parameter 'TO_BOOLEAN'
 TO_BOOLEAN(d) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_BOOLEAN(K.D)] for parameter 'TO_BOOLEAN'
 TO_BOOLEAN(b) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_BOOLEAN(K.B)] for parameter 'TO_BOOLEAN'
