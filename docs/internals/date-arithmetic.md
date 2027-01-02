@@ -49,7 +49,7 @@ References: [DATEADD](https://docs.snowflake.com/en/sql-reference/functions/date
 - **`DAYNAME` and `MONTHNAME`** are three letters, `VARCHAR(3)`.
 - **`TIME_SLICE(x, n, part [, 'START' | 'END'])`** is the start of the slice of `x`, or of the next one: `n` years, quarters, months, weeks, days, hours, minutes or seconds, counted from 1970-01-01, weeks from the first day of its week. It takes a `DATE` (without the parts of a time, `002152`) or a `TIMESTAMP_NTZ` alone, and `n` is a whole number above 0.
   `n` can be any whole-number expression, checked in each row (`001008` below 1, NULL gives NULL); the part and `'START'` / `'END'` have to be written out (`002150`). Recorded 2026-12-28, #735.
-- **`DATE_FROM_PARTS`, `TIME_FROM_PARTS`, `TIMESTAMP_…_FROM_PARTS`** round each part, which may be past its range: month 13 is the next January, a day 0 the last of the month before. A time wraps at midnight. `TIMESTAMP_FROM_PARTS` is `_NTZ_`, which also takes a date and a time. `_TZ_` takes a time zone as its eighth argument (`100094` for an unknown one).
+- **`DATE_FROM_PARTS`, `TIME_FROM_PARTS`, `TIMESTAMP_…_FROM_PARTS`** round each part, which may be past its range: month 13 is the next January, a day 0 the last of the month before. A time wraps at midnight. `TIMESTAMP_FROM_PARTS` is `_NTZ_`, which also takes a date and a time: a timestamp for either, of which its date or time counts, a text and a `VARIANT` too (recorded 2027-01-02, #1716; up to v0.26.0 a timestamp for the time and a `VARIANT` were `001044`). `_TZ_` takes a time zone as its eighth argument (`100094` for an unknown one).
 
 ## How snowmock does it
 
