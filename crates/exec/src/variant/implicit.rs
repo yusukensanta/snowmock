@@ -486,6 +486,17 @@ pub(super) fn comparison(
         .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
 }
 
+/// [`comparison`], where a `VARIANT` on the right isn't cast to the left side's type.
+fn as_variants(
+    left: &Expr,
+    op: Operator,
+    right: &Expr,
+    schema: &DFSchema,
+) -> Result<Option<Expr>> {
+    Ok(compared(left, right, schema, false)?
+        .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
+}
+
 /// `value` read as `how` if it is a `VARIANT`.
 pub(super) fn read_variant(value: &mut Expr, how: As, schema: &DFSchema) -> bool {
     let is_variant = semi(value, schema) == Some(Kind::Variant);
@@ -820,7 +831,8 @@ pub(crate) fn case(mut case: Case, schema: &DFSchema) -> Result<Case> {
     if compared && let Some(operand) = case.expr.clone() {
         let mut whens = Vec::new();
         for (when, _) in &case.when_then_expr {
-            whens.push(comparison(&operand, Operator::Eq, when, schema)?);
+            // On Snowflake `CASE x WHEN` has the rule of `DECODE`, not that of `=`.
+            whens.push(as_variants(&operand, Operator::Eq, when, schema)?);
         }
         // All of them, or the operand stays for the ones that are left.
         if whens.iter().all(Option::is_some) {

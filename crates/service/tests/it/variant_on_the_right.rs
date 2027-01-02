@@ -48,6 +48,12 @@ fn a_variant_on_the_right_is_cast_to_the_left_side() {
         ),
         bools(&[true, false, true])
     );
+    // `CASE x WHEN` too has the rule of `DECODE`.
+    assert_eq!(
+        row("select case true when to_variant('x') then 'y' else 'n' end = 'n', \
+             case true when to_variant('1') then 'y' else 'n' end = 'n'"),
+        bools(&[true, true])
+    );
     // `DECODE` compares as before: on Snowflake a text that is no truth value
     // doesn't fail in it.
     assert_eq!(
@@ -57,7 +63,6 @@ fn a_variant_on_the_right_is_cast_to_the_left_side() {
     );
     for sql in [
         "select true <> to_variant(2)",
-        "select case true when to_variant(2) then 1 end",
         "select true = to_variant(7)",
         "select true in (to_variant(7), to_variant(8))",
         "select object_construct('a', 1) = to_variant('abc')",
