@@ -153,6 +153,7 @@ mod sign;
 mod sized;
 mod stamp_cast;
 mod stamp_guard;
+mod stat_args;
 mod stored;
 mod stored_paths;
 mod stream_columns;
@@ -1505,6 +1506,8 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     // After the planners that look at an argument as it was written.
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(stat_args::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(whole_counts::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
