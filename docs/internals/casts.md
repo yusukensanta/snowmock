@@ -365,6 +365,10 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 - Of `TO_NUMBER`, `TO_DOUBLE` and the `TRY_` forms (#650): a precision of 0 is `SNOWMOCK-0001`. The messages of `001007`, `001015` and `001016` show an expression as the engine prints it.
 - A filter on a `FLOAT` column cast to `NUMBER` reads every micro-partition: the statistics would be rounded as the engine rounds, which isn't Snowflake's way.
 - `'1e40'::NUMBER` is `100039`, where Snowflake has `100038`.
+- **`CASE` and `IFF` of a `DATE` with a `TIME`, or of a timestamp with a binary value**, are `SNOWMOCK-0001`, where Snowflake fails `001038` (recorded 2027-01-02, #1716). The engine refuses the pair only when it types the plan, so `EXPLAIN`, `DESCRIBE` of a view and `GET_DDL` of one run here; refusing it earlier for the code would stop those.
+- **`COALESCE`, `NVL` and `IFF` convert a value only in the rows that give it.** Snowflake's `COALESCE(i, s)` runs or fails `100038` on a text that is no number by what the rows hold (recorded 2027-01-02): over the row `(i, s)` = `(1, 'abc')` it gives 1; with the row `(NULL, '2')` added it fails for the `'abc'` beside the 1; `CASE WHEN i IS NOT NULL THEN i ELSE s END` over those two rows runs. snowmock runs all three.
+- **A `FLOAT` casts to `BOOLEAN`** with `CAST` and `::`, where Snowflake fails `001007` whatever the value (recorded 2027-01-02, #1716). It stays because a value that is `FLOAT` here, such as a scripting variable set to `1.5`, need not be one there.
+- **`TO_CHAR` with a format that starts with a period**, such as `'.99'`, is refused. Snowflake prints a tenth of the value for one (`TO_CHAR(0.5, '.99')` is `' .05'`; recorded 2027-01-02).
 
 ## Try it
 
