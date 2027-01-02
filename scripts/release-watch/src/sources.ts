@@ -1,3 +1,4 @@
+import { GITHUB_API, RELEASE_NOTES } from './addresses.ts';
 import { parseBundles } from './parse/bundles.ts';
 import { parseReleases, type ReleaseFeed } from './parse/releases.ts';
 import { parseServerIndex } from './parse/server.ts';
@@ -10,22 +11,19 @@ export interface Source {
   parse: (text: string) => Parsed;
 }
 
-// Snowflake publishes these Markdown pages and indexes for automated readers.
-const DOCS = 'https://docs.snowflake.com/en/release-notes';
-
 const releases = (source: SourceId, repo: string, product: string): Source => {
   const feed: ReleaseFeed = { source, repo, product };
   return {
     id: source,
-    url: `https://api.github.com/repos/${repo}/releases?per_page=50`,
+    url: `${GITHUB_API}/repos/${repo}/releases?per_page=50`,
     parse: (text) => parseReleases(text, feed),
   };
 };
 
 export const SOURCES: Source[] = [
-  { id: 'server', url: `${DOCS}/llms.txt`, parse: parseServerIndex },
-  { id: 'behavior-bundle', url: `${DOCS}/behavior-changes.md`, parse: parseBundles },
-  { id: 'behavior-unbundled', url: `${DOCS}/bcr-bundles/un-bundled/unbundled-behavior-changes.md`, parse: parseUnbundled },
+  { id: 'server', url: `${RELEASE_NOTES}/llms.txt`, parse: parseServerIndex },
+  { id: 'behavior-bundle', url: `${RELEASE_NOTES}/behavior-changes.md`, parse: parseBundles },
+  { id: 'behavior-unbundled', url: `${RELEASE_NOTES}/bcr-bundles/un-bundled/unbundled-behavior-changes.md`, parse: parseUnbundled },
   releases('driver-node', 'snowflakedb/snowflake-connector-nodejs', 'Node.js driver'),
   releases('driver-python', 'snowflakedb/snowflake-connector-python', 'Python connector'),
   releases('driver-go', 'snowflakedb/gosnowflake', 'Go driver'),
