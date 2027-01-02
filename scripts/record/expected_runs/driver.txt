@@ -1,0 +1,1103 @@
+=== plain: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     BEGIN
+2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
+2 closed
+1 ok     SELECT COUNT(*) FROM c
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+--- recordings/<date>-driver.jsonl
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 83>", "TIMEZONE": "UTC"}}
+{"part": "session", "sql": "CREATE TABLE c (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = FALSE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = FALSE", "parameters": {"AUTOCOMMIT": false}}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = TRUE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = TRUE", "parameters": {"AUTOCOMMIT": true}}
+{"part": "session", "with_block": ["BEGIN", "INSERT INTO c VALUES (1)"]}
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== grants: driver.py --connection trial --part grants
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_A TO ROLE BIG_ROLE
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_B TO ROLE BIG_ROLE
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE SECONDARY ROLES NONE
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g (id INT)
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g TO ROLE SNOWMOCK_RECORD_00000001_A WITH GRANT OPTION
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE ROLE BIG_ROLE
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g
+1 ok     REVOKE SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     REVOKE SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A RESTRICT
+1 ok     REVOKE GRANT OPTION FOR SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g
+1 ok     REVOKE SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A CASCADE
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g
+1 ok     GRANT SELECT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT SELECT, INSERT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B WITH GRANT OPTION
+1 ok     GRANT ALL ON FUTURE TABLES IN DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT USAGE ON FUTURE SCHEMAS IN DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SHOW FUTURE GRANTS IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     SHOW FUTURE GRANTS IN DATABASE SNOWMOCK_RECORD_00000001
+1 ok     SHOW FUTURE GRANTS TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.PUBLIC.f (id INT)
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.f
+1 ok     REVOKE OWNERSHIP ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     REVOKE SELECT, INSERT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     REVOKE SELECT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SHOW FUTURE GRANTS IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     USE SECONDARY ROLES ALL
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES NONE
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_A
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_A, SNOWMOCK_RECORD_00000001_B
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES ALL, SNOWMOCK_RECORD_00000001_A
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_MISSING
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES ALL
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE ROLE BIG_ROLE
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_A, SNOWMOCK_RECORD_00000001_B
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE ROLE BIG_ROLE
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES NONE
+1 ok     REVOKE ALL ON FUTURE TABLES IN DATABASE SNOWMOCK_RECORD_00000001 FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.LATER
+1 ok     SHOW GRANTS ON SCHEMA SNOWMOCK_RECORD_00000001.LATER
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.LATER.r (id INT)
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.LATER.r TO ROLE SNOWMOCK_RECORD_00000001_A WITH GRANT OPTION
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.LATER.r TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE ROLE BIG_ROLE
+1 ok     ALTER ROLE SNOWMOCK_RECORD_00000001_A RENAME TO SNOWMOCK_RECORD_00000001_C
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.LATER.r
+1 ok     GRANT OWNERSHIP ON TABLE SNOWMOCK_RECORD_00000001.LATER.r TO ROLE SNOWMOCK_RECORD_00000001_C COPY CURRENT GRANTS
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.LATER.r
+1 ok     DROP ROLE SNOWMOCK_RECORD_00000001_C
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.LATER.r
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C;
+recording grants ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+--- recordings/<date>-driver.jsonl
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+{"part": "grants", "sql": "CREATE ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT ROLE ROLE_A TO ROLE ROLE_FIRST", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT ROLE ROLE_B TO ROLE ROLE_FIRST", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON DATABASE REC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON SCHEMA REC.PUBLIC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON DATABASE REC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON SCHEMA REC.PUBLIC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE TABLE REC.PUBLIC.g (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.PUBLIC.g TO ROLE ROLE_A WITH GRANT OPTION", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.PUBLIC.g TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_FIRST", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.g", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A RESTRICT", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE GRANT OPTION FOR SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.g", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A CASCADE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.g", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT, INSERT ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_B WITH GRANT OPTION", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT ALL ON FUTURE TABLES IN DATABASE REC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON FUTURE SCHEMAS IN DATABASE REC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS IN SCHEMA REC.PUBLIC", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS IN DATABASE REC", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS TO ROLE ROLE_A", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE TABLE REC.PUBLIC.f (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.f", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE OWNERSHIP ON FUTURE TABLES IN SCHEMA REC.PUBLIC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT, INSERT ON FUTURE TABLES IN SCHEMA REC.PUBLIC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON FUTURE TABLES IN SCHEMA REC.PUBLIC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS IN SCHEMA REC.PUBLIC", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ALL", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ROLE_A, ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ALL, ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_MISSING", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ALL", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_FIRST", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ROLE_A, ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_FIRST", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "<text of 36>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE ALL ON FUTURE TABLES IN DATABASE REC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE SCHEMA REC.LATER", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON SCHEMA REC.LATER", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE TABLE REC.LATER.r (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.LATER.r TO ROLE ROLE_A WITH GRANT OPTION", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.LATER.r TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_FIRST", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "ALTER ROLE ROLE_A RENAME TO ROLE_C", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.LATER.r", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT OWNERSHIP ON TABLE REC.LATER.r TO ROLE ROLE_C COPY CURRENT GRANTS", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.LATER.r", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "DROP ROLE ROLE_C", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.LATER.r", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== stages: driver.py --connection trial --part stages
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE STAGE s
+1 ok     CREATE TABLE t (id NUMBER, name VARCHAR)
+1 ok     PUT file://<tmp>/<random>/src/a.csv @s
+1 ok     PUT 'file://<tmp>/<random>/src/a.csv' @s
+1 ok     PUT file://<tmp>/<random>/src/a.csv @s OVERWRITE = TRUE AUTO_COMPRESS = FALSE
+1 ok     PUT file://<tmp>/<random>/src/b.csv @s/dir
+1 ok     PUT file://<tmp>/<random>/src/b.csv @s/dir/
+1 ok     PUT file://<tmp>/<random>/src/c.csv @s/other/
+1 failed PUT file://<tmp>/<random>/src/a.csv @no_such_stage
+1 ok     PUT file://<tmp>/<random>/src/a.csv @s PARALLEL = 0
+1 ok     PUT file://<tmp>/<random>/src/a.csv @s PARALLEL = 100
+1 ok     PUT file://<tmp>/<random>/src/a.csv @s OVERWRITE = maybe
+1 ok     PUT file://<tmp>/<random>/src/a.csv @s SOURCE_COMPRESSION = rar
+1 ok     PUT file://<tmp>/<random>/src/a.csv @s COLOR = red
+1 ok     PUT file://<tmp>/<random>/nothing*.csv @s
+1 ok     PUT 'file://C:\\temp\\x.csv' @s
+1 ok     LIST @s
+1 ok     GET @s file://<tmp>/<random>/out000002
+1 ok     GET @s/dir file://<tmp>/<random>/out000003
+1 ok     GET @s/dir/b.csv.gz file://<tmp>/<random>/out000004
+1 ok     GET @s/nothing file://<tmp>/<random>/out000005
+1 ok     GET @s file://<tmp>/<random>/out000006 PATTERN = '.*[.]gz'
+1 ok     GET @s/dir file://<tmp>/<random>/out000007 PATTERN = 'b.*'
+1 ok     GET @s file://<tmp>/<random>/out000008 PARALLEL = 0
+1 ok     GET @s file://<tmp>/<random>/out000009 PARALLEL = 100
+1 ok     PUT 'file://<tmp>/<random>/src/a.csv' ? -- [('TEXT', '@s/bound/')]
+1 ok     COPY INTO t FROM @s/dir/
+1 ok     SELECT COUNT(*) FROM t
+1 ok     COPY INTO t FROM @s/dir/
+1 ok     PUT file://<tmp>/<random>/src/b.csv @s/dir/ OVERWRITE = TRUE
+1 ok     COPY INTO t FROM @s/dir/
+1 ok     COPY INTO @s/unload/ FROM t
+1 ok     REMOVE @s/other/
+1 ok     SHOW TERSE STAGES
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording stages ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+--- recordings/<date>-driver.jsonl
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+{"part": "stages", "sql": "CREATE STAGE s", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "CREATE TABLE t (id NUMBER, name VARCHAR)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @s", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT 'file:///tmp/rec/src/a.csv' @s", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @s OVERWRITE = TRUE AUTO_COMPRESS = FALSE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/b.csv @s/dir", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/b.csv @s/dir/", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/c.csv @s/other/", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @no_such_stage", "describe": false, "error": {"code": "3001", "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of ROLE_FIRST on '<ACCOUNT>' (01c976f7-c805-b936-0006-11ba0022232e)"}, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": "42501", "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @s PARALLEL = 0", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @s PARALLEL = 100", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @s OVERWRITE = maybe", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @s SOURCE_COMPRESSION = rar", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/a.csv @s COLOR = red", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT file:///tmp/rec/nothing*.csv @s", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "PUT 'file://C:\\\\temp\\\\x.csv' @s", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "LIST @s", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "GET @s file:///tmp/rec/out", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "GET @s/dir file:///tmp/rec/out", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "GET @s/dir/b.csv.gz file:///tmp/rec/out", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "GET @s/nothing file:///tmp/rec/out", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "GET @s file:///tmp/rec/out PATTERN = '.*[.]gz'", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "GET @s/dir file:///tmp/rec/out PATTERN = 'b.*'", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "GET @s file:///tmp/rec/out PARALLEL = 0", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "GET @s file:///tmp/rec/out PARALLEL = 100", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}, "files": []}
+{"part": "stages", "sql": "PUT 'file:///tmp/rec/src/a.csv' ?", "describe": false, "binds": [["TEXT", "@s/bound/"]], "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "COPY INTO t FROM @s/dir/", "describe": true, "columns": [["status", 2]], "statement_type_id": 4096}
+{"part": "stages", "sql": "SELECT COUNT(*) FROM t", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "COPY INTO t FROM @s/dir/", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "PUT file:///tmp/rec/src/b.csv @s/dir/ OVERWRITE = TRUE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096, "data": {"statementTypeId": 4096, "sqlState": null, "command": "UPLOAD", "stageInfo": {"location": "<text of 13>", "creds": {"AWS_KEY": "<text of 6>"}}}}
+{"part": "stages", "sql": "COPY INTO t FROM @s/dir/", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "COPY INTO @s/unload/ FROM t", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "REMOVE @s/other/", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "stages", "sql": "SHOW TERSE STAGES", "describe": false, "columns": [["name", 2], ["size", 2]], "rows": [], "rowcount": 0, "statement_type_id": 4096}
+
+=== a system role: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     BEGIN
+2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
+2 closed
+1 ok     SELECT COUNT(*) FROM c
+1 ok     USE ROLE ACCOUNTADMIN
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE ACCOUNTADMIN;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+--- recordings/<date>-driver.jsonl
+9 lines, the last:
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== a local snowmock: driver.py --host 127.0.0.1 --part session --out out.jsonl
+--- the account gets
+1 login  {"account": "snowmock", "enable_server_session_keep_alive_auto_detection": false, "host": "127.0.0.1", "login_timeout": 30, "network_timeout": 120, "password": "tester", "port": 8080, "protocol": "http", "user": "tester"}
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"account": "snowmock", "enable_server_session_keep_alive_auto_detection": false, "host": "127.0.0.1", "login_timeout": 30, "network_timeout": 120, "password": "tester", "port": 8080, "protocol": "http", "user": "tester"}
+2 ok     BEGIN
+2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
+2 closed
+1 ok     SELECT COUNT(*) FROM c
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote out.jsonl
+--- printed as errors
+--- out.jsonl
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 83>", "TIMEZONE": "UTC"}}
+{"part": "session", "sql": "CREATE TABLE c (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = FALSE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = FALSE", "parameters": {"AUTOCOMMIT": false}}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = TRUE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = TRUE", "parameters": {"AUTOCOMMIT": true}}
+{"part": "session", "with_block": ["BEGIN", "INSERT INTO c VALUES (1)"]}
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== a file that exists: driver.py --connection trial --part session --out out.jsonl
+--- the account gets
+--- left on the account
+--- exit status
+2
+--- printed
+--- printed as errors
+driver.py: error: out.jsonl exists; move it away or name another file with --out
+--- out.jsonl
+old
+--- recordings/<date>-round1.jsonl
+old
+
+=== a larger warehouse: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+Warehouse HOUSE_WH is Small, not X-Small. Use an X-Small one, or pass --any-warehouse-size.
+
+=== a larger warehouse that is allowed: driver.py --connection trial --part session --any-warehouse-size
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     BEGIN
+2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
+2 closed
+1 ok     SELECT COUNT(*) FROM c
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+--- recordings/<date>-driver.jsonl
+9 lines, the last:
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== a name that can't be read: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 failed SELECT CURRENT_ORGANIZATION_NAME()
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+Traceback ...
+Error: 3001 (42501): SQL access control error:
+Insufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)
+
+=== the drop is refused: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     BEGIN
+2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
+2 closed
+1 ok     SELECT COUNT(*) FROM c
+1 ok     USE ROLE BIG_ROLE
+1 failed DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+3 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+3 ok     USE ROLE BIG_ROLE
+3 failed DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+3 closed
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (Error 3001)
+trying again on a new connection ...
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (Error 3001)
+
+!!! Not cleaned up. Please run these yourself:
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+--- recordings/<date>-driver.jsonl
+9 lines, the last:
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== the second login fails: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT COUNT(*) FROM c
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+--- recordings/<date>-driver.jsonl
+9 lines, the last:
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== the connection is gone in the clean-up: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     BEGIN
+2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
+2 closed
+1 ok     SELECT COUNT(*) FROM c
+1 lost   USE ROLE BIG_ROLE
+1 lost   DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+3 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+3 lost   USE ROLE BIG_ROLE
+3 lost   DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+3 closed
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+`USE ROLE BIG_ROLE` failed (Error 250002)
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (Error 250002)
+trying again on a new connection ...
+`USE ROLE BIG_ROLE` failed (Error 250002)
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (Error 250002)
+
+!!! Not cleaned up. Please run these yourself:
+    USE ROLE BIG_ROLE;
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+--- recordings/<date>-driver.jsonl
+9 lines, the last:
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== the connection is gone in the clean-up, and no other to have: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
+1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     BEGIN
+2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
+2 closed
+1 ok     SELECT COUNT(*) FROM c
+1 ok     USE ROLE BIG_ROLE
+1 lost   DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+3 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl
+--- printed as errors
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (Error 250002)
+trying again on a new connection ...
+could not connect (Error)
+
+!!! Not cleaned up. Please run these yourself:
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+--- recordings/<date>-driver.jsonl
+9 lines, the last:
+{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+
+=== SIGINT in a statement: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+- SIGINT
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: 
+--- recordings/<date>-driver.jsonl
+2 lines, the last:
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 83>", "TIMEZONE": "UTC"}}
+
+=== SIGTERM in a statement: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+- SIGTERM
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: SIGTERM
+--- recordings/<date>-driver.jsonl
+2 lines, the last:
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 83>", "TIMEZONE": "UTC"}}
+
+=== SIGHUP in a statement: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+- SIGHUP
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: SIGHUP
+--- recordings/<date>-driver.jsonl
+2 lines, the last:
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 83>", "TIMEZONE": "UTC"}}
+
+=== two signals at once: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+- SIGINT+SIGTERM
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: SIGTERM
+--- recordings/<date>-driver.jsonl
+2 lines, the last:
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 83>", "TIMEZONE": "UTC"}}
+
+=== SIGINT when the database is made: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- SIGINT
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: 
+--- recordings/<date>-driver.jsonl
+1 lines, the last:
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+
+=== SIGTERM when the database is made: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- SIGTERM
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: SIGTERM
+--- recordings/<date>-driver.jsonl
+1 lines, the last:
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+
+=== SIGHUP when the database is made: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- SIGHUP
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: SIGHUP
+--- recordings/<date>-driver.jsonl
+1 lines, the last:
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+
+=== SIGINT again in the clean-up: driver.py --connection trial --part grants
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_A TO ROLE BIG_ROLE
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_B TO ROLE BIG_ROLE
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE SECONDARY ROLES NONE
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g (id INT)
+- SIGINT
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+- SIGINT
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
+1 closed
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     USE ROLE BIG_ROLE
+2 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
+2 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C;
+recording grants ...
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: 
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (KeyboardInterrupt )
+trying again on a new connection ...
+--- recordings/<date>-driver.jsonl
+10 lines, the last:
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+
+=== SIGTERM again in the clean-up: driver.py --connection trial --part grants
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_A TO ROLE BIG_ROLE
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_B TO ROLE BIG_ROLE
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE SECONDARY ROLES NONE
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g (id INT)
+- SIGINT
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+- SIGTERM
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
+1 closed
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     USE ROLE BIG_ROLE
+2 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
+2 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C;
+recording grants ...
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: 
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (Interrupted )
+trying again on a new connection ...
+--- recordings/<date>-driver.jsonl
+10 lines, the last:
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+
+=== SIGHUP again in the clean-up: driver.py --connection trial --part grants
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_A TO ROLE BIG_ROLE
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_B TO ROLE BIG_ROLE
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE SECONDARY ROLES NONE
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g (id INT)
+- SIGINT
+1 ok     USE ROLE BIG_ROLE
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+- SIGHUP
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
+1 closed
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+2 ok     USE ROLE BIG_ROLE
+2 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+2 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
+2 closed
+--- left on the account
+--- exit status
+2
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C;
+recording grants ...
+wrote <tmp>/recordings/<date>-driver.jsonl (incomplete)
+--- printed as errors
+stopped: 
+`DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001` failed (Interrupted )
+trying again on a new connection ...
+--- recordings/<date>-driver.jsonl
+10 lines, the last:
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+
