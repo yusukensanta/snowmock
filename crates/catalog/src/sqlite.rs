@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread::{self, ThreadId};
 
@@ -379,6 +380,8 @@ pub struct SqliteStore {
     owner: Mutex<Option<ThreadId>>,
     /// Told when `owner` is `None` again.
     freed: Condvar,
+    /// The last version when that one began, and `i64::MAX` while there is none.
+    joint_from: AtomicI64,
     /// Entries of open transactions that the file doesn't have. Locked after
     /// `conn`.
     held: Mutex<Vec<streams::Held>>,
@@ -416,6 +419,8 @@ struct Transaction<'c> {
     open: bool,
     /// What the counters of the histories were.
     counted: history::Counted,
+    /// What was logged after this version is in the same commit ([`MetadataStore::atomically`]).
+    joint_from: i64,
 }
 
 impl<'c> Transaction<'c> {
@@ -438,6 +443,7 @@ impl<'c> Transaction<'c> {
             outermost,
             open: true,
             counted: history::Counted::default(),
+            joint_from: i64::MAX,
         })
     }
 
@@ -489,6 +495,7 @@ impl Drop for Alone<'_> {
         {
             tracing::warn!("metadata store: {e}");
         }
+        self.0.joint_from.store(i64::MAX, Ordering::Relaxed);
         if let Ok(mut owner) = self.0.owner.lock() {
             *owner = None;
             self.0.freed.notify_all();
@@ -612,6 +619,7 @@ impl SqliteStore {
             server,
             owner: Mutex::new(None),
             freed: Condvar::new(),
+            joint_from: AtomicI64::new(i64::MAX),
             held: Mutex::new(Vec::new()),
             #[cfg(feature = "test-util")]
             hooks: Hooks::default(),
@@ -661,7 +669,9 @@ impl SqliteStore {
                 run()?;
             }
         }
-        Transaction::begin(conn)
+        let mut tx = Transaction::begin(conn)?;
+        tx.joint_from = self.joint_from.load(Ordering::Relaxed);
+        Ok(tx)
     }
 
     /// The connection, once no other thread is inside `atomically`.
@@ -1765,6 +1775,9 @@ impl MetadataStore for SqliteStore {
         *owner = Some(thread::current().id());
         drop(owner);
         let _alone = Alone(self);
+        let last = history::last(&*self.conn()?)?.version;
+        let last = i64::try_from(last).unwrap_or(i64::MAX);
+        self.joint_from.store(last, Ordering::Relaxed);
         let held = self.held()?.clone();
         let done = work().and_then(|()| {
             self.conn()?
@@ -2696,7 +2709,7 @@ impl MetadataStore for SqliteStore {
 
     fn begin_histories(&self, at: Timestamp) -> SfResult<()> {
         let conn = self.conn()?;
-        if !history::to_begin(&conn)? {
+        if !history::to_begin(&conn, at)? {
             return Ok(());
         }
         let tx = self.begin(&conn)?;

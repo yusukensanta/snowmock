@@ -1,7 +1,8 @@
 //! `DATA_RETENTION_TIME_IN_DAYS` as it applies: an object without a value of
 //! its own has that of what it is in (recorded 2026-12-27 for schemas and
-//! tables). Nothing is retained for that long; the value is shown, and a table
-//! with 0 days can't be restored.
+//! tables). Time Travel reads within it, and the log of a table's changes is cleaned
+//! behind it (ADR 0022). `UNDROP` has no period, but a table with 0 days can't be
+//! restored.
 
 use snowmock_core::SfResult;
 

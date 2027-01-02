@@ -9,11 +9,12 @@ use super::server::{Server, number_of};
 use super::{
     StoredColumn, Transaction, columns_json_of, exists, partition, sql_err, stored_columns,
 };
-use crate::PartitionMeta;
 use crate::constraint::{Constraint, Renamed, follow};
 use crate::history::{
-    Author, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory, TransactionEnd,
+    Author, Cleaning, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory,
+    TransactionEnd,
 };
+use crate::{PartitionMeta, TableSettings};
 
 /// The triggers run in an older version too, which has no log: SQLite keeps them in
 /// the file. This version puts the counter back with each of its own transactions
@@ -233,6 +234,7 @@ fn forget(conn: &Connection, (database, schema, table): Name<'_>) -> SfResult<()
 /// write of an older version, and forgets those without a table. What a stopped
 /// server left open is in the tables, and is committed now: at the time when it was
 /// made, versions were read without it. What one that runs has open is left alone.
+/// Then the log is cleaned, also of tables that nobody writes.
 pub(super) fn begin_all(tx: &Transaction<'_>, server: &Server, at: Timestamp) -> SfResult<()> {
     let marks: Vec<i64> = tx
         .prepare(
@@ -250,6 +252,9 @@ pub(super) fn begin_all(tx: &Transaction<'_>, server: &Server, at: Timestamp) ->
     }
     let run = |sql: &str| tx.execute(sql, []).map_err(|e| sql_err(&e));
     run("DELETE FROM table_histories WHERE unlogged > 0 OR (tbl IS NULL AND dropped IS NULL)")?;
+    for history in all_to_clean(tx, at)? {
+        clean(tx, history, at)?;
+    }
     let without = "FROM tables t WHERE NOT EXISTS (SELECT 1 FROM table_histories h \
                    WHERE h.database = t.database AND h.schema = t.schema AND h.tbl = t.name)";
     if !exists(tx, &format!("SELECT 1 {without} LIMIT 1"), &[])? {
@@ -268,7 +273,10 @@ pub(super) fn begin_all(tx: &Transaction<'_>, server: &Server, at: Timestamp) ->
 }
 
 /// Whether [`begin_all`] has something to do.
-pub(super) fn to_begin(conn: &Connection) -> SfResult<bool> {
+pub(super) fn to_begin(conn: &Connection, at: Timestamp) -> SfResult<bool> {
+    if !all_to_clean(conn, at)?.is_empty() {
+        return Ok(true);
+    }
     exists(
         conn,
         "SELECT 1 FROM table_histories WHERE unlogged > 0 OR (tbl IS NULL AND dropped IS NULL) \
@@ -298,7 +306,90 @@ pub(super) fn log(
             begin(tx, table, since)?
         }
     };
-    enter(tx, server, history, entry, &author)
+    enter(tx, server, history, entry, &author)?;
+    // A table that goes or comes back is left alone.
+    match entry.event {
+        None => clean(tx, history, author.clock.now()),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Takes the changes of a live table out of the log that are older than its retention
+/// period: its own, or that of what it is in. The history is known from the last of them
+/// on. Those of an open transaction stay.
+fn clean(conn: &Connection, history: i64, now: Timestamp) -> SfResult<()> {
+    let Some(until) = to_clean(conn, history, now)? else {
+        return Ok(());
+    };
+    // Before the changes go. An open one has no time.
+    conn.execute(
+        "UPDATE table_histories SET (since_version, since_time) = \
+             (SELECT max(version), max(committed_on) FROM table_changes \
+              WHERE history = ?1 AND committed_on < ?2) WHERE id = ?1",
+        [history, until.as_micros()],
+    )
+    .and_then(|_| {
+        conn.execute(
+            "DELETE FROM table_changes WHERE history = ?1 AND committed_on < ?2",
+            [history, until.as_micros()],
+        )
+    })
+    .map(drop)
+    .map_err(|e| sql_err(&e))
+}
+
+/// Until when [`clean`] would take changes out of a history, if it is time for it.
+fn to_clean(conn: &Connection, history: i64, now: Timestamp) -> SfResult<Option<Timestamp>> {
+    let first: Option<i64> = conn
+        .prepare_cached(
+            "SELECT committed_on FROM table_changes \
+             WHERE history = ?1 AND committed_on IS NOT NULL ORDER BY id LIMIT 1",
+        )
+        .and_then(|mut stmt| stmt.query_row([history], |r| r.get(0)).optional())
+        .map_err(|e| sql_err(&e))?;
+    let is_due = |cleaning: Cleaning| first.is_some_and(|at| at < cleaning.due.as_micros());
+    // Nearly always, and without a look at the periods.
+    if !is_due(Cleaning::at(now, None)) {
+        return Ok(None);
+    }
+    let found: Option<(Option<String>, Option<u32>)> = conn
+        .query_row(
+            "SELECT t.settings, coalesce(s.retention_days, d.retention_days) \
+             FROM table_histories h \
+             JOIN tables t ON t.database = h.database AND t.schema = h.schema AND t.name = h.tbl \
+             JOIN schemas s ON s.database = t.database AND s.name = t.schema \
+             JOIN databases d ON d.name = t.database WHERE h.id = ?1",
+            [history],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let Some((settings, above)) = found else {
+        return Ok(None);
+    };
+    let settings = settings.and_then(|json| serde_json::from_str::<TableSettings>(&json).ok());
+    let own = settings.and_then(|settings| settings.retention_days);
+    let cleaning = Cleaning::at(now, own.or(above.map(u64::from)));
+    Ok(is_due(cleaning).then_some(cleaning.until))
+}
+
+/// The live tables' histories that are to be cleaned. Those in a dropped schema or
+/// database, whose hidden name begins with a control character, aren't.
+fn all_to_clean(conn: &Connection, now: Timestamp) -> SfResult<Vec<i64>> {
+    let live: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM table_histories WHERE tbl IS NOT NULL \
+             AND char(1) NOT IN (substr(database, 1, 1), substr(schema, 1, 1))",
+        )
+        .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| sql_err(&e))?;
+    let mut found = Vec::new();
+    for history in live {
+        if to_clean(conn, history, now)?.is_some() {
+            found.push(history);
+        }
+    }
+    Ok(found)
 }
 
 /// Logs a change of a table that is out of sight, if it has a history: the kept
@@ -362,7 +453,10 @@ fn enter(
     };
     let committed = match open {
         Some(_) => None,
-        None => Some(tick(tx, now)?),
+        None => match joined(tx, author)? {
+            Some(moment) => Some(moment),
+            None => Some(tick(tx, now)?),
+        },
     };
     let before = entry.before.as_ref();
     let old = |at: usize| before.map(|b| b.name[at].as_str());
@@ -441,6 +535,26 @@ fn enter(
         .map_err(|e| sql_err(&e))?;
     }
     Ok(())
+}
+
+/// The last version, if the same statement has made it in the same commit: then all that
+/// it writes there is one version, as the tables of an `INSERT ALL`.
+fn joined(tx: &Transaction<'_>, author: &Author) -> SfResult<Option<Moment>> {
+    let Some(statement) = author.statement.as_deref() else {
+        return Ok(None);
+    };
+    tx.prepare_cached(
+        "SELECT version, committed_on FROM table_changes \
+         WHERE statement = ?1 AND version = (SELECT version FROM history_clock) AND version > ?2 \
+         LIMIT 1",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row(params![statement, tx.joint_from], |r| {
+            Ok(moment(r.get(0)?, r.get(1)?))
+        })
+        .optional()
+    })
+    .map_err(|e| sql_err(&e))
 }
 
 /// Takes the history of a table along when it is dropped: to the kept version
