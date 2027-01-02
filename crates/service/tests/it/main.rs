@@ -3,6 +3,7 @@
 //! The recorded answers the tests read stay in `tests/`.
 
 mod aggregate_casts;
+mod aggregate_codes;
 mod aggregate_types;
 mod aggregates;
 mod alias_columns;

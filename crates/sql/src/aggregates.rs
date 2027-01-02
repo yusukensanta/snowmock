@@ -231,18 +231,31 @@ pub(crate) fn rename(expr: &mut Expr) {
     }
 }
 
-/// The refusal of `MEDIAN(DISTINCT x)` and `VARIANCE(DISTINCT x)`, each with its own
-/// error; `VAR_SAMP`, `VAR_POP` and the like take it (recorded 2027-01-01, #1716).
+/// The refusal of `MEDIAN(DISTINCT x)`, `VARIANCE(DISTINCT x)` and
+/// `REGR_COUNT(DISTINCT y, x)`; `VAR_SAMP`, `VAR_POP` and the like take it (recorded 2027-01-01, #1716).
 fn check_distinct_of_one(name: &Ident, f: &Function) -> SfResult<()> {
     let FunctionArguments::List(list) = &f.args else {
-        return Ok(());
-    };
-    let [argument] = list.args.as_slice() else {
         return Ok(());
     };
     if list.duplicate_treatment != Some(DuplicateTreatment::Distinct) {
         return Ok(());
     }
+    // `REGR_COUNT` takes none either, with its two arguments (recorded 2027-01-02).
+    if let [y, x] = list.args.as_slice()
+        && name.value.eq_ignore_ascii_case("regr_count")
+    {
+        return Err(SfError::new(
+            "001014",
+            "42601",
+            format!(
+                "SQL compilation error:\ninvalid use of 'distinct' for function 'REGR_COUNT(DISTINCT {})'",
+                format!("{y}, {x}").to_uppercase()
+            ),
+        ));
+    }
+    let [argument] = list.args.as_slice() else {
+        return Ok(());
+    };
     if name.value.eq_ignore_ascii_case("median") {
         return Err(SfError::new(
             "001014",
