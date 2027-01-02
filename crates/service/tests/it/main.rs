@@ -190,6 +190,7 @@ mod values_cells;
 mod variant;
 mod variant_leftovers;
 mod variant_medians;
+mod variant_on_the_right;
 mod variant_recorded;
 mod variant_scales;
 mod variant_typed;
