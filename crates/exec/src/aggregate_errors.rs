@@ -1,5 +1,5 @@
-//! The engine's words for a sum or a variance over a type that it doesn't take, as
-//! Snowflake's `001044`.
+//! The engine's words for an aggregate over a type that it doesn't take, as Snowflake's
+//! `001044` for a sum or a variance, and `001007` for a statistic of two columns.
 //!
 //! Only a statement that the engine has already failed comes here, so nothing is refused
 //! by this. A type that Snowflake may well take, such as a `VARIANT`, stays as it was.
@@ -21,22 +21,51 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
             return Some(invalid("SUM", &[refused(type_at(rest))?]));
         }
     }
+    for (name, reads) in STATISTICS {
+        if let Some(rest) = after(&format!("call to '{name}' function: coercion from ")) {
+            let (first, second) = two(rest);
+            let types = [first, second].into_iter().zip(reads);
+            return types
+                .filter(|(_, read)| *read)
+                .find_map(|(ty, _)| refused(ty?))
+                .map(unread);
+        }
+    }
     let squared = |ty| Some(invalid("*", &[ty, ty]));
     for name in ["stddev", "stddev_pop", "var", "var_pop", "regr_r2"] {
         if let Some(rest) = after(&format!("call to '{name}' function: coercion from ")) {
-            let first = type_at(rest);
-            let second = rest
-                .get(first.len()..)
-                .and_then(|r| r.strip_prefix(' '))
-                .map(type_at);
-            // A comma stays on the first of two.
-            let first = first.trim_end_matches(',');
-            return squared(refused(first).or_else(|| refused(second?))?);
+            let (first, second) = two(rest);
+            return squared(first.and_then(refused).or_else(|| refused(second?))?);
         }
     }
     squared(refused(type_at(after(
         "coercion failed with: Error during planning: a variance of ",
     )?))?)
+}
+
+/// The statistics of two columns, and which of the two each reads as a number; of the
+/// other it only asks whether it is there.
+const STATISTICS: [(&str, [bool; 2]); 9] = [
+    ("corr", [true, true]),
+    ("covar_pop", [true, true]),
+    ("covar_samp", [true, true]),
+    ("regr_slope", [true, true]),
+    ("regr_intercept", [true, true]),
+    ("regr_syy", [true, true]),
+    ("regr_sxx", [false, true]),
+    ("regr_avgx", [false, true]),
+    ("regr_avgy", [true, false]),
+];
+
+/// The two types that `text` begins with, as `coercion from` lists them.
+fn two(text: &str) -> (Option<&str>, Option<&str>) {
+    let first = type_at(text);
+    let second = text
+        .get(first.len()..)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .map(type_at);
+    // A comma stays on the first.
+    (Some(first.trim_end_matches(',')), second)
 }
 
 /// The name that a message has for `ty`, if it is a type that Snowflake doesn't add.
@@ -72,6 +101,15 @@ fn type_at(text: &str) -> &str {
         }
     }
     text
+}
+
+/// `001007` for a value of `ty` where a number is read.
+fn unread(ty: &str) -> SfError {
+    SfError::new(
+        "001007",
+        "22023",
+        format!("SQL compilation error:\ninvalid type [{ty}] for parameter 'TO_DOUBLE'"),
+    )
 }
 
 fn invalid(function: &str, types: &[&str]) -> SfError {
@@ -118,11 +156,13 @@ mod tests {
              function matches",
             "'*': (DATE, DATE)",
         );
+        let corr = error("call to 'corr' function: coercion from Int64, Date32 to").unwrap();
+        assert_eq!(corr.code, "001007");
         for text in [
             "a variance of Utf8. No function",
             r#"call to 'stddev' function: coercion from Struct("variant": Utf8) to"#,
             "call to 'regr_r2' function: coercion from Int64, Utf8 to",
-            "call to 'corr' function: coercion from Boolean, Int64 to",
+            "call to 'regr_sxx' function: coercion from Date32, Int64 to",
             "table 'a variance of Date' not found",
         ] {
             assert!(super::error(text).is_none(), "{text}");
