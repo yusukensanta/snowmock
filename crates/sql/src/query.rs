@@ -313,6 +313,7 @@ impl VisitorMut for Normalize<'_> {
         crate::session_functions::call_current_user(expr);
         path_access(expr);
         semi_structured_constant(expr);
+        decfloat_cast(expr);
         sized_cast(expr);
         if self.staged {
             crate::staged::field(expr);
@@ -1190,6 +1191,33 @@ pub const CAST_VARCHAR_LENGTH: u32 = 134_217_728;
 /// The length of a cast to `BINARY` written without one. A table column
 /// declared that way is `BINARY(8388608)`.
 pub const CAST_BINARY_LENGTH: u32 = 67_108_864;
+
+/// A cast to `DECFLOAT`, which the engine has no type for, as the function that refuses it
+/// by the type of its argument (#1819).
+fn decfloat_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    if !data_type
+        .to_string()
+        .to_ascii_uppercase()
+        .starts_with("DECFLOAT")
+    {
+        return;
+    }
+    let function = match kind {
+        CastKind::TryCast | CastKind::SafeCast => "snowmock_try_cast_decfloat",
+        CastKind::Cast | CastKind::DoubleColon => "snowmock_cast_decfloat",
+    };
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call(function, vec![source]);
+}
 
 /// A cast to a string or binary type, as the engine function that keeps its
 /// length (`snowmock_cast_varchar(x, n, try)`, `snowmock_cast_binary(…)`): the
