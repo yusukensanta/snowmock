@@ -7,9 +7,14 @@ use snowmock_core::{SfError, SfResult, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
+use crate::history::{
+    Author, Definition, Moment, TableChange, TableEvent, TableHistory, TablePast, TransactionEnd,
+    difference,
+};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
-    CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist, not_to_restore,
+    ColumnDef, CreateMode, Created, Database, Schema, Table, already_exists, does_not_exist,
+    not_to_restore,
 };
 use crate::object::{CatalogObject, ObjectKey};
 use crate::partition::PartitionMeta;
@@ -26,6 +31,8 @@ struct SchemaEntry {
     loads: BTreeMap<String, Vec<LoadedFile>>,
     /// The table's number in the log of the streams, for one that is in it.
     sources: BTreeMap<String, u64>,
+    /// What is known of each table's past (ADR 0022).
+    histories: BTreeMap<String, Option<TableHistory>>,
     /// The tables that `UNDROP` can restore, in the order they were dropped.
     dropped: Vec<DroppedTable>,
 }
@@ -36,20 +43,23 @@ struct DroppedTable {
     partitions: Vec<PartitionMeta>,
     loads: Vec<LoadedFile>,
     source: Option<u64>,
+    history: Option<TableHistory>,
     grants: Vec<Grant>,
     at: Timestamp,
 }
 
 impl SchemaEntry {
     /// Takes the table `name` out, and keeps it for `UNDROP` with `grants`
-    /// unless its retention time is 0. `of_database` is that of the database.
+    /// unless its retention time is 0. `of_database` is that of the database, and
+    /// `log` enters the drop in its history.
     fn set_aside(
         &mut self,
         name: &str,
         grants: Vec<Grant>,
         at: Timestamp,
         of_database: Option<u64>,
-    ) -> bool {
+        log: impl FnOnce(&mut Option<TableHistory>) -> SfResult<()>,
+    ) -> SfResult<bool> {
         // What a table without a value of its own has.
         let inherited = self
             .info
@@ -59,20 +69,23 @@ impl SchemaEntry {
         let partitions = self.partitions.remove(name).unwrap_or_default();
         let loads = self.loads.remove(name).unwrap_or_default();
         let source = self.sources.remove(name);
+        let mut history = self.histories.remove(name).flatten();
         let Some(table) = self.tables.remove(name) else {
-            return false;
+            return Ok(false);
         };
         if table.settings.retention_days.or(inherited) != Some(0) {
+            log(&mut history)?;
             self.dropped.push(DroppedTable {
                 table,
                 partitions,
                 loads,
                 source,
+                history,
                 grants,
                 at,
             });
         }
-        true
+        Ok(true)
     }
 }
 
@@ -317,7 +330,7 @@ fn offsets(dbs: &Databases, dropped: &DroppedDatabases, objects: &[ObjectEntry])
 /// A [`MetadataStore`] that keeps everything in memory.
 ///
 /// Lock order: `dbs` before `dropped_databases` before `objects` before
-/// `grants` before `log`.
+/// `grants` before `log` before `moment`.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     /// The databases that `UNDROP` can restore.
@@ -326,6 +339,23 @@ pub struct MemoryStore {
     objects: Mutex<Vec<ObjectEntry>>,
     grants: Mutex<Vec<Grant>>,
     log: Mutex<Log>,
+    /// When the last change became a version.
+    moment: Mutex<Moment>,
+}
+
+/// The log's entry for a change, without when it was committed.
+fn entry(author: Author) -> TableChange {
+    TableChange {
+        made_on: author.at,
+        committed: None,
+        transaction: author.transaction,
+        statement: author.statement,
+        nameable: author.nameable,
+        added: Vec::new(),
+        removed: Vec::new(),
+        before: None,
+        event: None,
+    }
 }
 
 impl MemoryStore {
@@ -378,6 +408,115 @@ impl MemoryStore {
         self.log
             .lock()
             .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+
+    fn lock_moment(&self) -> SfResult<std::sync::MutexGuard<'_, Moment>> {
+        self.moment
+            .lock()
+            .map_err(|_| SfError::internal("metadata store poisoned"))
+    }
+
+    /// Gives the next moment.
+    fn tick(&self, at: Timestamp) -> SfResult<Moment> {
+        let mut moment = self.lock_moment()?;
+        *moment = moment.next(at);
+        Ok(*moment)
+    }
+
+    /// An empty history that is known from now on.
+    fn begun(&self, at: Timestamp) -> SfResult<TableHistory> {
+        Ok(TableHistory {
+            since: self.tick(at)?,
+            changes: Vec::new(),
+        })
+    }
+
+    /// Enters `change` in `history`, with a version unless it is in an open
+    /// transaction. DDL doesn't wait for the commit of that.
+    fn enter(&self, history: &mut TableHistory, mut change: TableChange) -> SfResult<()> {
+        if change.before.is_some() || change.event.is_some() {
+            change.transaction = None;
+        }
+        if change.transaction.is_none() {
+            change.committed = Some(self.tick(change.made_on)?);
+        }
+        history.changes.push(change);
+        Ok(())
+    }
+
+    /// Logs what made `after` out of `before` in a table's list of partitions.
+    fn log_rows(
+        &self,
+        history: &mut Option<TableHistory>,
+        before: &[PartitionMeta],
+        after: &[PartitionMeta],
+    ) -> SfResult<()> {
+        let (added, removed) = difference(before, after);
+        if added.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        self.log(history, |change| {
+            change.added = added;
+            change.removed = removed;
+        })
+    }
+
+    /// Logs a change of a table, which `tell` fills in. A change without an author
+    /// ends the history, and one with an author begins it where there is none: known
+    /// from before the change, which is undone then.
+    fn log(
+        &self,
+        history: &mut Option<TableHistory>,
+        tell: impl FnOnce(&mut TableChange),
+    ) -> SfResult<()> {
+        let Some(author) = Author::current() else {
+            *history = None;
+            return Ok(());
+        };
+        let mut change = entry(author);
+        tell(&mut change);
+        let history = match history {
+            Some(history) => history,
+            None => history.insert(self.begun(change.made_on)?),
+        };
+        self.enter(history, change)
+    }
+
+    /// Appends `parts` to the partitions of a table, in the log too.
+    fn append(
+        &self,
+        schema: &mut SchemaEntry,
+        name: &str,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<()> {
+        // Not the difference of two lists, of which each of many rows would make one.
+        if !parts.is_empty() {
+            let added = parts.iter().map(|p| p.path.clone()).collect();
+            let history = schema.histories.entry(name.to_string()).or_default();
+            self.log(history, |change| change.added = added)?;
+        }
+        let current = schema.partitions.entry(name.to_string()).or_default();
+        current.extend(parts);
+        Ok(())
+    }
+
+    /// Puts `parts` in the place of the partitions of a table, in the log too.
+    fn swap(
+        &self,
+        schema: &mut SchemaEntry,
+        name: &str,
+        parts: Vec<PartitionMeta>,
+    ) -> SfResult<()> {
+        let before = schema.partitions.remove(name).unwrap_or_default();
+        let history = schema.histories.entry(name.to_string()).or_default();
+        self.log_rows(history, &before, &parts)?;
+        schema.partitions.insert(name.to_string(), parts);
+        Ok(())
+    }
+
+    /// Logs what happened to a table as a whole.
+    fn log_event(&self, history: &mut Option<TableHistory>, event: TableEvent) -> SfResult<()> {
+        self.log(history, |change| change.event = Some(event))
     }
 
     fn lock_dropped(&self) -> SfResult<std::sync::MutexGuard<'_, DroppedDatabases>> {
@@ -510,6 +649,15 @@ fn grantee_changed<'a>(
             None => grant::dropped(grants, key),
         }
     }
+}
+
+/// The definitions in the log of the tables of a schema, also of the dropped ones.
+fn logged(schema: &mut SchemaEntry) -> impl Iterator<Item = &mut Definition> {
+    let dropped = schema.dropped.iter_mut().filter_map(|d| d.history.as_mut());
+    let live = schema.histories.values_mut().filter_map(Option::as_mut);
+    let histories = live.chain(dropped);
+    let changes = histories.flat_map(|history| &mut history.changes);
+    changes.filter_map(|change| change.before.as_mut())
 }
 
 /// The name of the table that is the source `id`.
@@ -775,7 +923,8 @@ impl MetadataStore for MemoryStore {
         let mut grants = self.lock_grants()?;
         if outcome == Some(Created::Replaced) {
             let kept = grant::set_aside(&mut grants, &key);
-            schema.set_aside(&table.name, kept, table.created_on, of_database);
+            let log = |history: &mut _| self.log_event(history, TableEvent::Dropped);
+            schema.set_aside(&table.name, kept, table.created_on, of_database, log)?;
         }
         if let Some(owner) = grant::future_owner(&grants, &key) {
             table.owner = owner;
@@ -784,6 +933,9 @@ impl MetadataStore for MemoryStore {
         drop(grants);
         schema.partitions.remove(&table.name);
         schema.loads.remove(&table.name);
+        let history = Author::current().map(|author| self.begun(author.at));
+        let history = history.transpose()?;
+        schema.histories.insert(table.name.clone(), history);
         schema.tables.insert(table.name.clone(), table);
         Ok(outcome.unwrap_or(Created::New))
     }
@@ -800,12 +952,13 @@ impl MetadataStore for MemoryStore {
             &mut *self.lock_grants()?,
             &grant::table_key(database, schema, name),
         );
-        Ok(dbs.get_mut(database).is_some_and(|db| {
-            let of_database = db.info.retention_days;
-            db.schemas
-                .get_mut(schema)
-                .is_some_and(|s| s.set_aside(name, kept, at, of_database))
-        }))
+        let Some(db) = dbs.get_mut(database) else {
+            return Ok(false);
+        };
+        let of_database = db.info.retention_days;
+        let log = |history: &mut _| self.log_event(history, TableEvent::Dropped);
+        let schema = db.schemas.get_mut(schema);
+        schema.map_or(Ok(false), |s| s.set_aside(name, kept, at, of_database, log))
     }
 
     fn dropped_on(&self, database: &str, schema: &str, name: &str) -> SfResult<Option<Timestamp>> {
@@ -831,13 +984,15 @@ impl MetadataStore for MemoryStore {
         let mut gone = Vec::new();
         for (out_of_sight, entry) in all_schemas(&mut dbs, &mut dropped) {
             for d in &mut entry.dropped {
-                tables.push((&mut d.table, &mut d.partitions, &mut d.loads));
+                let history = Some(&mut d.history);
+                tables.push((&mut d.table, &mut d.partitions, &mut d.loads, history));
             }
             if out_of_sight {
                 let SchemaEntry {
                     tables: live,
                     partitions,
                     loads,
+                    histories,
                     ..
                 } = entry;
                 // Each table has its entry in both maps, or gets one now.
@@ -847,9 +1002,10 @@ impl MetadataStore for MemoryStore {
                 }
                 let mut partitions: BTreeMap<_, _> = partitions.iter_mut().collect();
                 let mut loads: BTreeMap<_, _> = loads.iter_mut().collect();
+                let mut histories: BTreeMap<_, _> = histories.iter_mut().collect();
                 for (name, table) in live {
                     if let (Some(p), Some(l)) = (partitions.remove(name), loads.remove(name)) {
-                        gone.push((table, p, l));
+                        gone.push((table, p, l, histories.remove(name)));
                     }
                 }
             }
@@ -863,7 +1019,7 @@ impl MetadataStore for MemoryStore {
             .iter()
             .rposition(|(t, ..)| named(t))
             .or(tables.len().checked_sub(1));
-        let Some((table, partitions, loads)) = at.map(|at| tables.swap_remove(at)) else {
+        let Some((table, partitions, loads, history)) = at.map(|at| tables.swap_remove(at)) else {
             return Ok(false);
         };
         let mut version = DroppedVersion {
@@ -871,7 +1027,12 @@ impl MetadataStore for MemoryStore {
             partitions: std::mem::take(partitions),
             loads: std::mem::take(loads),
         };
+        let before = version.partitions.clone();
         amend(&mut version);
+        // One that isn't known doesn't begin while the table is gone.
+        if let Some(history) = history.filter(|history| history.is_some()) {
+            self.log_rows(history, &before, &version.partitions)?;
+        }
         *table = version.table;
         *partitions = version.partitions;
         *loads = version.loads;
@@ -905,6 +1066,9 @@ impl MetadataStore for MemoryStore {
         if let Some(source) = dropped.source {
             entry.sources.insert(name.to_string(), source);
         }
+        let mut history = dropped.history;
+        self.log_event(&mut history, TableEvent::Restored)?;
+        entry.histories.insert(name.to_string(), history);
         entry.tables.insert(name.to_string(), dropped.table);
         Ok(())
     }
@@ -974,16 +1138,19 @@ impl MetadataStore for MemoryStore {
     fn replace_defaults(&self, old: &str, new: &str) -> SfResult<()> {
         let mut dbs = self.lock()?;
         let mut dropped = self.lock_dropped()?;
-        let replace = |table: &mut Table| {
-            for column in &mut table.columns {
+        let replace = |columns: &mut Vec<ColumnDef>| {
+            for column in columns {
                 if column.default.as_deref() == Some(old) {
                     column.default = Some(new.to_string());
                 }
             }
         };
         for (_, entry) in all_schemas(&mut dbs, &mut dropped) {
-            entry.tables.values_mut().for_each(replace);
-            entry.dropped.iter_mut().for_each(|d| replace(&mut d.table));
+            let dropped = entry.dropped.iter_mut();
+            let tables = entry.tables.values_mut();
+            let tables = tables.chain(dropped.map(|d| &mut d.table));
+            tables.for_each(|table| replace(&mut table.columns));
+            logged(entry).for_each(|definition| replace(&mut definition.columns));
         }
         Ok(())
     }
@@ -995,6 +1162,9 @@ impl MetadataStore for MemoryStore {
             for table in entry.tables.values_mut() {
                 follow(&mut table.constraints, renamed);
             }
+            logged(entry).for_each(|definition| {
+                follow(&mut definition.constraints, renamed);
+            });
         }
         Ok(())
     }
@@ -1050,8 +1220,13 @@ impl MetadataStore for MemoryStore {
         let mut parts = Vec::new();
         let mut loads = Vec::new();
         let mut source = None;
+        let mut history = None;
+        let mut before = None;
         if let Some(s) = dbs.get_mut(db).and_then(|d| d.schemas.get_mut(sc)) {
-            let old = s.tables.remove(name).and_then(|old| old.changed);
+            let old = s.tables.remove(name);
+            before = old.as_ref().map(Definition::of);
+            let old = old.and_then(|old| old.changed);
+            history = s.histories.remove(name).flatten();
             if let (Some(old), Some(new)) = (old, table.changed.as_mut()) {
                 new.altered_on = new.altered_on.max(old.altered_on);
             }
@@ -1073,6 +1248,10 @@ impl MetadataStore for MemoryStore {
             if let Some(source) = source {
                 s.sources.insert(table.name.clone(), source);
             }
+            if let Some(before) = before.filter(|before| before.differs(&table)) {
+                self.log(&mut history, |change| change.before = Some(before))?;
+            }
+            s.histories.insert(table.name.clone(), history);
             s.tables.insert(table.name.clone(), table);
         }
         Ok(())
@@ -1215,12 +1394,7 @@ impl MetadataStore for MemoryStore {
             .filter(|s| s.tables.contains_key(name))
             .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
         self.lock_log()?.add(schema, name, &parts, &added);
-        schema
-            .partitions
-            .entry(name.to_string())
-            .or_default()
-            .extend(parts);
-        Ok(())
+        self.append(schema, name, parts)
     }
 
     fn replace_partitions(
@@ -1242,7 +1416,7 @@ impl MetadataStore for MemoryStore {
             return Ok(false);
         }
         self.lock_log()?.add(schema, name, &parts, &added);
-        schema.partitions.insert(name.to_string(), parts);
+        self.swap(schema, name, parts)?;
         Ok(true)
     }
 
@@ -1262,8 +1436,7 @@ impl MetadataStore for MemoryStore {
         match partitions {
             Partitions::Append { parts, added } => {
                 self.lock_log()?.add(schema, name, &parts, &added);
-                let current = schema.partitions.entry(name.to_string()).or_default();
-                current.extend(parts);
+                self.append(schema, name, parts)?;
             }
             Partitions::Replace {
                 expected,
@@ -1275,7 +1448,7 @@ impl MetadataStore for MemoryStore {
                     return Ok(false);
                 }
                 self.lock_log()?.add(schema, name, &parts, &added);
-                schema.partitions.insert(name.to_string(), parts);
+                self.swap(schema, name, parts)?;
             }
         }
         let loads = schema.loads.entry(name.to_string()).or_default();
@@ -1491,6 +1664,84 @@ impl MetadataStore for MemoryStore {
         }
         log.purge(&mut dbs, &mut dropped, &objects);
         Ok(())
+    }
+
+    fn begin_histories(&self, at: Timestamp) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        let mut dropped = self.lock_dropped()?;
+        let mut since = None;
+        for (_, entry) in all_schemas(&mut dbs, &mut dropped) {
+            for name in entry.tables.keys() {
+                let history = entry.histories.entry(name.clone()).or_default();
+                if history.is_none() {
+                    let since = match since {
+                        Some(since) => since,
+                        None => *since.insert(self.tick(at)?),
+                    };
+                    *history = Some(TableHistory {
+                        since,
+                        changes: Vec::new(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn past(&self, (db, sc, name): (&str, &str, &str)) -> SfResult<Option<TablePast>> {
+        let dbs = self.lock()?;
+        let schema = dbs.get(db).and_then(|d| d.schemas.get(sc));
+        let found = schema.and_then(|s| Some((s, s.tables.get(name)?)));
+        Ok(found.map(|(schema, table)| TablePast {
+            table: table.clone(),
+            partitions: schema.partitions.get(name).cloned().unwrap_or_default(),
+            history: schema.histories.get(name).cloned().flatten(),
+        }))
+    }
+
+    fn settle_changes(&self, mark: u32, at: Timestamp, end: TransactionEnd<'_>) -> SfResult<()> {
+        let mut dbs = self.lock()?;
+        let mut dropped = self.lock_dropped()?;
+        let mut committed = None;
+        let mut settle = |made: Timestamp, history: &mut TableHistory| {
+            let own = |change: &TableChange| change.transaction == Some(mark);
+            if !history.changes.iter().any(own) {
+                return Ok(());
+            }
+            if let TransactionEnd::RolledBack { kept } = end
+                && !kept.contains(&made)
+            {
+                history.changes.retain(|change| !own(change));
+                return Ok(());
+            }
+            let moment = match committed {
+                Some(moment) => moment,
+                None => *committed.insert(self.tick(at)?),
+            };
+            for change in history.changes.iter_mut().filter(|change| own(change)) {
+                change.transaction = None;
+                change.committed = Some(moment);
+            }
+            Ok::<_, SfError>(())
+        };
+        for (_, entry) in all_schemas(&mut dbs, &mut dropped) {
+            for (name, history) in &mut entry.histories {
+                let made = entry.tables.get(name).map(|table| table.created_on);
+                if let (Some(made), Some(history)) = (made, history) {
+                    settle(made, history)?;
+                }
+            }
+            for table in &mut entry.dropped {
+                if let Some(history) = &mut table.history {
+                    settle(table.table.created_on, history)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn last_moment(&self) -> SfResult<Moment> {
+        Ok(*self.lock_moment()?)
     }
 
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {

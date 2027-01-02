@@ -1,0 +1,126 @@
+# Arithmetic and the functions of numbers.
+@recorded 2027-01-01T17:34:22Z 10.44.109 REC_DB.REC_SCHEMA
+
+== numbers.arithmetic_types
+> SELECT 1 + 2 AS a, 1.5 + 2.25 AS b, 3 * 1.5 AS c, 7 - 10 AS d, 1.1 * 1.1 AS e
+columns [["A","NUMBER(2,0)",false],["B","NUMBER(5,2)",false],["C","NUMBER(3,1)",false],["D","NUMBER(3,0)",false],["E","NUMBER(4,2)",false]]
+row ["3","3.75","4.5","-3","1.21"]
+
+== numbers.division
+> SELECT 7 / 2 AS a, 1 / 3 AS b, 2 / 3 AS c, 10.0 / 4 AS d, 1 / 3::FLOAT AS e, 1.000 / 7 AS f
+columns [["A","NUMBER(7,6)",false],["B","NUMBER(7,6)",false],["C","NUMBER(7,6)",false],["D","NUMBER(8,6)",false],["E","FLOAT",false],["F","NUMBER(7,6)",false]]
+row ["3.500000","0.333333","0.666667","2.500000","0.33333333333333331","0.142857"]
+> SELECT 1 / 0
+error ["100051","22012","Division by zero"]
+> SELECT 1 / 0::FLOAT
+error ["100051","22012","Division by zero"]
+> SELECT DIV0(1, 0) AS a, DIV0(6, 4) AS b, DIV0NULL(1, NULL) AS c
+columns [["A","NUMBER(7,6)",false],["B","NUMBER(7,6)",false],["C","NUMBER(7,6)",false]]
+row ["0.000000","1.500000","0.000000"]
+
+== numbers.modulo
+> SELECT 7 % 3 AS a, -7 % 3 AS b, MOD(7.5, 2) AS c, 5 % 0.3 AS d
+columns [["A","NUMBER(2,0)",false],["B","NUMBER(2,0)",false],["C","NUMBER(3,1)",false],["D","NUMBER(3,1)",false]]
+row ["1","-1","1.5","0.2"]
+> SELECT 1 % 0
+error ["100051","22012","Division by zero"]
+
+== numbers.round
+> SELECT ROUND(2.5) AS a, ROUND(-2.5) AS b, ROUND(1.255, 2) AS c, ROUND(1234.5, -2) AS d, ROUND(2.5::FLOAT) AS e, ROUND(1.5, 5) AS f
+columns [["A","NUMBER(3,0)",false],["B","NUMBER(3,0)",false],["C","NUMBER(5,2)",false],["D","NUMBER(6,0)",false],["E","FLOAT",false],["F","NUMBER(2,1)",false]]
+row ["3","-3","1.26","1200","3","1.5"]
+> SELECT ROUND(2.5, 0, 'HALF_TO_EVEN') AS a, ROUND(3.5, 0, 'HALF_TO_EVEN') AS b
+columns [["A","NUMBER(3,0)",false],["B","NUMBER(3,0)",false]]
+row ["2","4"]
+
+== numbers.floor_ceil_trunc
+> SELECT FLOOR(1.7) AS a, FLOOR(-1.2) AS b, CEIL(1.2) AS c, CEIL(-1.7) AS d, TRUNC(1.79, 1) AS e, TRUNCATE(-1.79) AS f, FLOOR(123.456, 1) AS g, CEIL(123.456, -1) AS h
+columns [["A","NUMBER(3,0)",false],["B","NUMBER(3,0)",false],["C","NUMBER(3,0)",false],["D","NUMBER(3,0)",false],["E","NUMBER(4,1)",false],["F","NUMBER(4,0)",false],["G","NUMBER(7,1)",false],["H","NUMBER(7,0)",false]]
+row ["1","-2","2","-1","1.7","-1","123.4","130"]
+
+== numbers.abs_sign
+> SELECT ABS(-3) AS a, ABS(2.5) AS b, SIGN(-9) AS c, SIGN(0) AS d, SIGN(2.5::FLOAT) AS e
+columns [["A","NUMBER(2,0)",false],["B","NUMBER(3,1)",false],["C","NUMBER(2,0)",false],["D","NUMBER(2,0)",false],["E","FLOAT",false]]
+row ["3","2.5","-1","0","1"]
+
+== numbers.power_operator_refused
+> SELECT POWER(2, 10) AS a, SQRT(2) AS b, SQUARE(3) AS c, CBRT(27) AS d, EXP(1) AS e, LN(10) AS f, LOG(10, 1000) AS g, 2 ** 3 AS h
+error ["1003","42000","SQL compilation error:\nsyntax error line 1 at position 119 unexpected '**'."]
+
+== numbers.sqrt_of_negative
+> SELECT SQRT(-1)
+error ["100044","22P01","Invalid floating point operation: sqrt(-1)"]
+
+== numbers.trigonometry
+> SELECT SIN(1) AS a, COS(1) AS b, TAN(1) AS c, ATAN2(1, 2) AS d, PI() AS e, DEGREES(PI()) AS f, RADIANS(180) AS g, ASIN(1) AS h
+columns [["A","FLOAT",false],["B","FLOAT",false],["C","FLOAT",false],["D","FLOAT",false],["E","FLOAT",false],["F","FLOAT",false],["G","FLOAT",false],["H","FLOAT",false]]
+row ["0.8414709848078965","0.54030230586813977","1.5574077246549023","0.46364760900080609","3.1415926535897931","180","3.1415926535897931","1.5707963267948966"]
+
+== numbers.greatest_least
+> SELECT GREATEST(1, 5, 3) AS a, LEAST(1.5, 2) AS b, GREATEST(1, NULL) AS c, GREATEST('a', 'B') AS d, GREATEST_IGNORE_NULLS(1, NULL, 2) AS e
+columns [["A","NUMBER(1,0)",false],["B","NUMBER(2,1)",false],["C","NUMBER(1,0)",true],["D","VARCHAR(1)",false],["E","NUMBER(1,0)",true]]
+row ["5","1.5",null,"a","2"]
+
+== numbers.bits
+> SELECT BITAND(12, 10) AS a, BITOR(12, 10) AS b, BITXOR(12, 10) AS c, BITNOT(1) AS d, BITSHIFTLEFT(1, 4) AS e, BITSHIFTRIGHT(16, 2) AS f
+columns [["A","NUMBER(2,0)",false],["B","NUMBER(3,0)",false],["C","NUMBER(2,0)",false],["D","NUMBER(2,0)",false],["E","NUMBER(38,0)",false],["F","NUMBER(2,0)",false]]
+row ["8","14","6","-2","16","4"]
+
+== numbers.literals
+> SELECT 1e3 AS a, 1.0 AS b, .5 AS c, 00012 AS d, 1.5e-3 AS e, 12345678901234567890 AS f, +7 AS g
+columns [["A","NUMBER(4,0)",false],["B","NUMBER(1,0)",false],["C","NUMBER(2,1)",false],["D","NUMBER(2,0)",false],["E","NUMBER(5,4)",false],["F","NUMBER(20,0)",false],["G","NUMBER(2,0)",false]]
+row ["1000","1","0.5","12","0.0015","12345678901234567890","7"]
+
+== numbers.factorial
+> SELECT FACTORIAL(5) AS a, FACTORIAL(0) AS b
+columns [["A","NUMBER(37,0)",false],["B","NUMBER(37,0)",false]]
+row ["120","1"]
+
+== numbers.compare
+> SELECT 1 = 1.0 AS a, 0.1 + 0.2 = 0.3 AS b, 0.1::FLOAT + 0.2::FLOAT = 0.3::FLOAT AS c, 2 > 10 AS d, '2' > '10' AS e, 2 > '10' AS f
+columns [["A","BOOLEAN",true],["B","BOOLEAN",true],["C","BOOLEAN",true],["D","BOOLEAN",true],["E","BOOLEAN",true],["F","BOOLEAN",true]]
+row ["true","true","false","false","true","false"]
+
+== numbers.nan
+> SELECT 'NaN'::FLOAT = 'NaN'::FLOAT AS a, 'NaN'::FLOAT > 1e300::FLOAT AS b, 'inf'::FLOAT > 1 AS c
+columns [["A","BOOLEAN",true],["B","BOOLEAN",true],["C","BOOLEAN",true]]
+row ["true","true","true"]
+
+== numbers.integer_types
++ CREATE OR REPLACE TABLE ~n (a TINYINT, b SMALLINT, c INTEGER, d BIGINT, e BYTEINT, f DECIMAL, g NUMERIC(10,3), h NUMBER, i DOUBLE PRECISION, j FLOAT4)
+> DESCRIBE TABLE ~n
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["A","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["B","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["C","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["D","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["E","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["F","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["G","NUMBER(10,3)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["H","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["I","FLOAT","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["J","FLOAT","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+> INSERT INTO ~n SELECT 1, 2, 3, 4, 5, 6.7, 1.2345, 8.5, 9.5, 10.5
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~n
+columns [["A","NUMBER(38,0)",true],["B","NUMBER(38,0)",true],["C","NUMBER(38,0)",true],["D","NUMBER(38,0)",true],["E","NUMBER(38,0)",true],["F","NUMBER(38,0)",true],["G","NUMBER(10,3)",true],["H","NUMBER(38,0)",true],["I","FLOAT",true],["J","FLOAT",true]]
+row ["1","2","3","4","5","7","1.235","9","9.5","10.5"]
+
+== numbers.haversine
+> SELECT ROUND(HAVERSINE(40.7127, -74.0059, 34.0500, -118.2500), 3) AS a
+columns [["A","FLOAT",false]]
+row ["3936.3850000000002"]
+
+== numbers.powers
+> SELECT POWER(2, 10) AS a, SQRT(2) AS b, SQUARE(3) AS c, CBRT(27) AS d, EXP(1) AS e, LN(10) AS f, LOG(10, 1000) AS g
+columns [["A","FLOAT",false],["B","FLOAT",false],["C","FLOAT",false],["D","FLOAT",false],["E","FLOAT",false],["F","FLOAT",false],["G","FLOAT",false]]
+row ["1024","1.4142135623730951","9","3.0000000000000004","2.7182818284590451","2.3025850929940459","2.9999999999999996"]
+
+== numbers.width_bucket
+> SELECT x, WIDTH_BUCKET(x, 0, 10, 5) AS a FROM VALUES (-1), (0), (3.9), (10) t(x) ORDER BY x
+columns [["X","NUMBER(3,1)",false],["A","NUMBER(2,0)",false]]
+row ["-1.0","0"]
+row ["0.0","1"]
+row ["3.9","2"]
+row ["10.0","6"]

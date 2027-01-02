@@ -1,0 +1,131 @@
+# Dates, times and timestamps.
+@recorded 2027-01-01T17:37:36Z 10.44.109 REC_DB.REC_SCHEMA
+
+== dates.dateadd
+> SELECT DATEADD(day, 1, '2024-02-28'::DATE) AS a, DATEADD(month, 1, '2024-01-31'::DATE) AS b, DATEADD(year, 1, '2024-02-29'::DATE) AS c, DATEADD(hour, 5, '2024-01-01'::DATE) AS d, DATEADD(minute, -1, '2024-01-01 00:00:00'::TIMESTAMP_NTZ) AS e, DATEADD(week, 1, '2024-01-01'::DATE) AS f
+columns [["A","DATE",false],["B","DATE",false],["C","DATE",false],["D","TIMESTAMP_NTZ(9)",false],["E","TIMESTAMP_NTZ(9)",false],["F","DATE",false]]
+row ["2024-02-29","2024-02-29","2025-02-28","2024-01-01 05:00:00.000000000","2023-12-31 23:59:00.000000000","2024-01-08"]
+
+== dates.datediff
+> SELECT DATEDIFF(day, '2024-01-01'::DATE, '2024-03-01'::DATE) AS a, DATEDIFF(month, '2024-01-31'::DATE, '2024-02-01'::DATE) AS b, DATEDIFF(year, '2023-12-31'::DATE, '2024-01-01'::DATE) AS c, DATEDIFF(hour, '2024-01-01 00:59:00'::TIMESTAMP_NTZ, '2024-01-01 01:00:00'::TIMESTAMP_NTZ) AS d, DATEDIFF('second', '2024-01-01'::TIMESTAMP_NTZ, '2024-01-02'::TIMESTAMP_NTZ) AS e
+columns [["A","NUMBER(9,0)",false],["B","NUMBER(9,0)",false],["C","NUMBER(9,0)",false],["D","NUMBER(9,0)",false],["E","NUMBER(18,0)",false]]
+row ["60","1","1","1","86400"]
+
+== dates.subtract
+> SELECT '2024-03-01'::DATE - '2024-02-01'::DATE AS a, '2024-03-01'::DATE - 1 AS b, '2024-03-01'::DATE + 30 AS c
+columns [["A","NUMBER(9,0)",false],["B","DATE",false],["C","DATE",false]]
+row ["29","2024-02-29","2024-03-31"]
+
+== dates.interval
+> SELECT '2024-01-31'::DATE + INTERVAL '1 month' AS a, '2024-01-01'::TIMESTAMP_NTZ + INTERVAL '1 day, 2 hours' AS b, '2024-01-01'::DATE - INTERVAL '1 year' AS c, '2024-01-01'::DATE + INTERVAL '3 hours' AS d
+columns [["A","DATE",false],["B","TIMESTAMP_NTZ(9)",false],["C","DATE",false],["D","TIMESTAMP_NTZ(9)",false]]
+row ["2024-02-29","2024-01-02 02:00:00.000000000","2023-01-01","2024-01-01 03:00:00.000000000"]
+
+== dates.date_trunc
+> SELECT DATE_TRUNC('month', '2024-05-17'::DATE) AS a, DATE_TRUNC('quarter', '2024-05-17'::DATE) AS b, DATE_TRUNC('week', '2024-05-17'::DATE) AS c, DATE_TRUNC('hour', '2024-05-17 10:20:30'::TIMESTAMP_NTZ) AS d, TRUNC('2024-05-17'::DATE, 'year') AS e
+columns [["A","DATE",false],["B","DATE",false],["C","DATE",false],["D","TIMESTAMP_NTZ(9)",false],["E","DATE",false]]
+row ["2024-05-01","2024-04-01","2024-05-13","2024-05-17 10:00:00.000000000","2024-01-01"]
+
+== dates.parts
+> SELECT YEAR('2024-05-17'::DATE) AS a, MONTH('2024-05-17'::DATE) AS b, DAY('2024-05-17'::DATE) AS c, QUARTER('2024-05-17'::DATE) AS d, DAYOFWEEK('2024-05-19'::DATE) AS e, DAYOFWEEKISO('2024-05-19'::DATE) AS f, DAYOFYEAR('2024-12-31'::DATE) AS g, WEEK('2024-01-01'::DATE) AS h, WEEKISO('2021-01-01'::DATE) AS i, YEAROFWEEKISO('2021-01-01'::DATE) AS j
+columns [["A","NUMBER(4,0)",false],["B","NUMBER(2,0)",false],["C","NUMBER(2,0)",false],["D","NUMBER(2,0)",false],["E","NUMBER(2,0)",false],["F","NUMBER(2,0)",false],["G","NUMBER(4,0)",false],["H","NUMBER(2,0)",false],["I","NUMBER(2,0)",false],["J","NUMBER(4,0)",false]]
+row ["2024","5","17","2","0","7","366","1","53","2020"]
+
+== dates.extract
+> SELECT EXTRACT(year FROM '2024-05-17'::DATE) AS a, DATE_PART(month, '2024-05-17'::DATE) AS b, DATE_PART('epoch_second', '2024-01-01'::TIMESTAMP_NTZ) AS c, HOUR('10:20:30'::TIME) AS d, MINUTE('2024-01-01 10:20:30'::TIMESTAMP_NTZ) AS e, SECOND('2024-01-01 10:20:30'::TIMESTAMP_NTZ) AS f
+columns [["A","NUMBER(4,0)",false],["B","NUMBER(2,0)",false],["C","NUMBER(18,0)",false],["D","NUMBER(2,0)",false],["E","NUMBER(2,0)",false],["F","NUMBER(2,0)",false]]
+row ["2024","5","1704067200","10","20","30"]
+
+== dates.names
+> SELECT DAYNAME('2024-05-17'::DATE) AS a, MONTHNAME('2024-05-17'::DATE) AS b
+columns [["A","VARCHAR(3)",false],["B","VARCHAR(3)",false]]
+row ["Fri","May"]
+
+== dates.last_next_previous
+> SELECT LAST_DAY('2024-02-10'::DATE) AS a, LAST_DAY('2024-02-10'::DATE, 'year') AS b, NEXT_DAY('2024-05-17'::DATE, 'mo') AS c, PREVIOUS_DAY('2024-05-17'::DATE, 'fr') AS d
+columns [["A","DATE",false],["B","DATE",false],["C","DATE",false],["D","DATE",false]]
+row ["2024-02-29","2024-12-31","2024-05-20","2024-05-10"]
+
+== dates.add_months_between
+> SELECT ADD_MONTHS('2024-01-31'::DATE, 1) AS a, ADD_MONTHS('2024-02-29'::DATE, 1) AS b, MONTHS_BETWEEN('2024-03-31'::DATE, '2024-02-29'::DATE) AS c, MONTHS_BETWEEN('2024-03-15'::DATE, '2024-02-01'::DATE) AS d
+columns [["A","DATE",false],["B","DATE",false],["C","NUMBER(27,6)",false],["D","NUMBER(27,6)",false]]
+row ["2024-02-29","2024-03-31","1.000000","1.451613"]
+
+== dates.from_parts
+> SELECT DATE_FROM_PARTS(2024, 2, 29) AS a, DATE_FROM_PARTS(2024, 13, 1) AS b, TIME_FROM_PARTS(10, 20, 30) AS c, TIMESTAMP_NTZ_FROM_PARTS(2024, 1, 2, 3, 4, 5) AS d, TIMESTAMP_NTZ_FROM_PARTS('2024-01-02'::DATE, '03:04:05'::TIME) AS e
+columns [["A","DATE",false],["B","DATE",false],["C","TIME(9)",false],["D","TIMESTAMP_NTZ(9)",false],["E","TIMESTAMP_NTZ(9)",false]]
+row ["2024-02-29","2025-01-01","10:20:30.000000000","2024-01-02 03:04:05.000000000","2024-01-02 03:04:05.000000000"]
+
+== dates.to_char
+> SELECT TO_CHAR('2024-05-07'::DATE, 'YYYY/MM/DD') AS a, TO_CHAR('2024-05-07 15:04:05'::TIMESTAMP_NTZ, 'DD-MON-YYYY HH12:MI AM') AS b, TO_CHAR('2024-05-07'::DATE, 'DY, MMMM DD') AS c, TO_VARCHAR('10:20:30'::TIME, 'HH24MISS') AS d
+columns [["A","VARCHAR(134217728)",false],["B","VARCHAR(134217728)",false],["C","VARCHAR(134217728)",false],["D","VARCHAR(134217728)",false]]
+row ["2024/05/07","07-May-2024 03:04 PM","Tue, May 07","102030"]
+
+== dates.to_date_formats
+> SELECT TO_DATE('07.05.2024', 'DD.MM.YYYY') AS a, TO_DATE('20240507', 'YYYYMMDD') AS b, TO_TIMESTAMP_NTZ('07/05/2024 15:04', 'DD/MM/YYYY HH24:MI') AS c, TRY_TO_DATE('x') AS d, TRY_TO_TIMESTAMP_NTZ('2024-01-02 3:04') AS e
+columns [["A","DATE",false],["B","DATE",false],["C","TIMESTAMP_NTZ(9)",false],["D","DATE",true],["E","TIMESTAMP_NTZ(9)",true]]
+row ["2024-05-07","2024-05-07","2024-05-07 15:04:00.000000000",null,"2024-01-02 03:04:00.000000000"]
+> SELECT TO_DATE('2024-05-07', 'DD.MM.YYYY')
+error ["100097","22007","Can't parse '2024-05-07' as date with format 'DD.MM.YYYY'"]
+
+== dates.to_timestamp_epoch
+> SELECT TO_TIMESTAMP_NTZ(1700000000) AS a, TO_TIMESTAMP_NTZ(1700000000123, 3) AS b, TO_TIMESTAMP_NTZ('1700000000') AS c, TO_DATE('1700000000') AS d
+columns [["A","TIMESTAMP_NTZ(0)",false],["B","TIMESTAMP_NTZ(3)",false],["C","TIMESTAMP_NTZ(9)",false],["D","DATE",false]]
+row ["2023-11-14 22:13:20.000000000","2023-11-14 22:13:20.123000000","2023-11-14 22:13:20.000000000","2023-11-14"]
+
+== dates.convert_timezone
+> SELECT CONVERT_TIMEZONE('UTC', 'America/New_York', '2024-07-01 12:00:00'::TIMESTAMP_NTZ) AS a, CONVERT_TIMEZONE('Asia/Tokyo', '2024-07-01 12:00:00 +0000'::TIMESTAMP_TZ) AS b
+columns [["A","TIMESTAMP_NTZ(9)",false],["B","TIMESTAMP_TZ(9)",false]]
+row ["2024-07-01 08:00:00.000000000","2024-07-01 21:00:00.000000000 +0900"]
+
+== dates.timezones_compare
+> SELECT '2024-01-01 12:00:00 +0200'::TIMESTAMP_TZ = '2024-01-01 10:00:00 +0000'::TIMESTAMP_TZ AS a, '2024-01-01 12:00:00 +0200'::TIMESTAMP_TZ::TIMESTAMP_LTZ AS b
+columns [["A","BOOLEAN",true],["B","TIMESTAMP_LTZ(9)",false]]
+row ["true","2024-01-01 10:00:00.000000000 Z"]
+
+== dates.time_slice
+> SELECT TIME_SLICE('2024-05-17 10:20:30'::TIMESTAMP_NTZ, 15, 'MINUTE') AS a, TIME_SLICE('2024-05-17'::DATE, 2, 'WEEK', 'END') AS b
+columns [["A","TIMESTAMP_NTZ(9)",false],["B","DATE",false]]
+row ["2024-05-17 10:15:00.000000000","2024-05-20"]
+
+== dates.timeadd_timediff
+> SELECT TIMEADD(hour, 2, '23:00'::TIME) AS a, TIMEDIFF(minute, '10:00'::TIME, '11:30'::TIME) AS b, TIMESTAMPADD(second, 90, '2024-01-01'::TIMESTAMP_NTZ) AS c, TIMESTAMPDIFF(month, '2024-01-01'::DATE, '2025-01-01'::DATE) AS d
+columns [["A","TIME(9)",false],["B","NUMBER(9,0)",false],["C","TIMESTAMP_NTZ(9)",false],["D","NUMBER(9,0)",false]]
+row ["01:00:00.000000000","90","2024-01-01 00:01:30.000000000","12"]
+
+== dates.compare_string
+> SELECT '2024-01-02'::DATE > '2024-01-01' AS a, '2024-01-02'::DATE = '2024-01-02 00:00:00'::TIMESTAMP_NTZ AS b
+columns [["A","BOOLEAN",true],["B","BOOLEAN",true]]
+row ["true","true"]
+
+== dates.current_functions_types
+> SELECT CURRENT_DATE() = CURRENT_TIMESTAMP()::DATE AS a, TYPEOF(CURRENT_TIMESTAMP()::VARIANT) AS b, CURRENT_DATE <= CURRENT_DATE() AS c
+columns [["A","BOOLEAN",true],["B","VARCHAR(134217728)",false],["C","BOOLEAN",true]]
+row ["true","TIMESTAMP_LTZ","true"]
+
+== dates.default_timestamp_type
++ CREATE OR REPLACE TABLE ~t (a TIMESTAMP, b DATETIME, c TIMESTAMP_LTZ(3), d TIME(0), e DATE, f TIMESTAMP_TZ)
+> DESCRIBE TABLE ~t
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["A","TIMESTAMP_NTZ(9)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["B","TIMESTAMP_NTZ(9)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["C","TIMESTAMP_LTZ(3)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["D","TIME(0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["E","DATE","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["F","TIMESTAMP_TZ(9)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+> INSERT INTO ~t VALUES ('2024-01-02 03:04:05.123456', '2024-01-02', '2024-01-02 03:04:05.9876', '10:20:30.9', '2024-01-02', '2024-01-02 03:04:05 +0100')
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~t
+columns [["A","TIMESTAMP_NTZ(9)",true],["B","TIMESTAMP_NTZ(9)",true],["C","TIMESTAMP_LTZ(3)",true],["D","TIME(0)",true],["E","DATE",true],["F","TIMESTAMP_TZ(9)",true]]
+row ["2024-01-02 03:04:05.123456000","2024-01-02 00:00:00.000000000","2024-01-02 03:04:05.987000000 Z","10:20:30.000000000","2024-01-02","2024-01-02 03:04:05.000000000 +0100"]
+
+== dates.bad_part
+> SELECT DATEADD(fortnight, 1, '2024-01-01'::DATE)
+error ["2151","22023","SQL compilation error: ['FORTNIGHT'] is not a valid date/time component for function DATEADD."]
+
+== dates.order_and_group
+> SELECT DATE_TRUNC('month', d) AS m, COUNT(*) AS n FROM (SELECT '2024-01-05'::DATE AS d UNION ALL SELECT '2024-01-20' UNION ALL SELECT '2024-02-01') GROUP BY m ORDER BY m
+columns [["M","DATE",false],["N","NUMBER(18,0)",false]]
+row ["2024-01-01","2"]
+row ["2024-02-01","1"]

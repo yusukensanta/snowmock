@@ -2,13 +2,29 @@
 # in docs/compatibility.md, "Conformance cases that fail". A case that passes has
 # to leave this list; then run `cargo xtask registry coverage` for the pass rate.
 
-== dual-without-a-database
+== dual
 select.dual
 
+== functions-and-clauses-missing
+semi_structured.parse_xml
+strings.collate
+
+== lengths-of-table-functions
+semi_structured.flatten_key_and_path
+semi_structured.flatten_recursive
+strings.split_to_table
+
 == refused-with-another-code
+aggregates.in_where_refused
+aggregates.nested_refused
 select.order_by_position_out_of_range
 sets.column_count
+strings.wrong_argument_count
 subqueries.two_columns
+windows.in_where_refused
+
+== skew-and-kurtosis
+aggregates.skew_kurtosis
 
 == types-in-a-recursive-query
 ctes.recursive_tree

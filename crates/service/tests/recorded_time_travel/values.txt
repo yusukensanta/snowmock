@@ -1,0 +1,297 @@
+> create or replace table ~v1 (id int)
+ok
+
+> insert into ~v1 values (0)
+[{"#rows inserted":1}]
+
+> select * from ~v1 at (offset => (select id from ~v1))
+ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found '(SELECT 0 AS "ID" FROM ~V1 AS V1)'
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~v1 at (offset => (select max(id) from ~v1))
+[{"ID":0}]
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~v1 at (offset => max(0))
+ERR 2083 42601 SQL compilation error:
+Invalid aggregate function in ON clause [MAX(0)]
+
+> select * from ~v1 at (offset => (select 0 where false))
+ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found '(SELECT 0 AS "0" FROM (VALUES (null)) DUAL WHERE FALSE)'
+snowmock: ERR 2038 22000 SQL compilation error:
+Invalid data type [null] in AT(OFFSET => null)
+
+> select * from ~v1 at (offset => (select column1 from values (0),(0)))
+ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found '(SELECT 0 AS "COLUMN1" FROM (VALUES (0), (0)) "VALUES")'
+snowmock: ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found '(SELECT column1 FROM (VALUES (0), (0)))'
+
+> select * from ~v1 at (offset => (select 0, 0))
+ERR 2096 42601 SQL compilation error: error line 1 at position 61
+Unsupported: Scalar subquery with multi-column SELECT clause.
+snowmock: ERR SNOWMOCK-0001
+
+> select * from ~v1 at (offset => parse_json('0'))
+ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found 'PARSE_JSON('0')'
+
+> select * from ~v1 at (offset => 5-1)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [4] in AT(OFFSET => 4)
+
+> select * from ~v1 at (offset => abs(-3))
+ERR 2038 22000 SQL compilation error:
+Invalid data type [3] in AT(OFFSET => 3)
+
+> select * from ~v1 at (offset => 0.5-0.5)
+[{"ID":0}]
+
+> select * from ~v1 at (offset => null::int)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [null] in AT(OFFSET => null)
+
+> select * from ~v1 at (offset => null::variant)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [null] in AT(OFFSET => null)
+
+> select * from ~v1 at (offset => seq8())
+ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found 'SEQ8()'
+
+> select * from ~v1 at (offset => 1/0)
+ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found '1 / 0'
+
+> select * from ~v1 at (offset => array_construct())
+ERR 1015 22023 SQL compilation error:
+argument OFFSET to function AT needs to be constant, found 'ARRAY_CONSTRUCT()'
+
+> select * from ~v1 at (offset => to_binary('00'))
+ERR 2038 22000 SQL compilation error:
+Invalid data type [X'00'] in AT(OFFSET => X'00')
+
+> select * from ~v1 at (offset => 1::float)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [1.0] in AT(OFFSET => 1.0)
+
+> select * from ~v1 at (offset => 2.50)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [2.5] in AT(OFFSET => 2.5)
+
+> select * from ~v1 at (offset => 1e1)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [10] in AT(OFFSET => 10)
+
+> select * from ~v1 at (offset => nofunc(1))
+ERR 2139 02000 SQL compilation error:
+Unknown function NOFUNC.
+
+> select * from ~v1 before (offset => 7)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [7] in BEFORE(OFFSET => 7)
+
+> select * from ~v1 at (statement => true)
+ERR 709 02000 Statement null not found
+
+> select * from ~v1 at (statement => 1.5)
+ERR 709 02000 Statement null not found
+
+> select * from ~v1 at (statement => current_date())
+ERR 709 02000 Statement null not found
+
+> select * from ~v1 at (statement => parse_json('1'))
+ERR 1015 22023 SQL compilation error:
+argument JOBID to function AT needs to be constant, found 'PARSE_JSON('1')'
+
+> select * from ~v1 at (statement => id)
+ERR 904 42000 SQL compilation error: error line 1 at position 63
+invalid identifier 'ID'
+
+> select * from ~v1 at (statement => uuid_string())
+ERR 1015 22023 SQL compilation error:
+argument JOBID to function AT needs to be constant, found 'UUID_STRING()'
+
+> select * from ~v1 before (statement => uuid_string())
+ERR 1015 22023 SQL compilation error:
+argument JOBID to function BEFORE needs to be constant, found 'UUID_STRING()'
+
+> select * from ~v1 at (stream => 1)
+ERR 716 42804 Time travel AT(STREAM => _) expected a stream name, got 1.
+
+> select * from ~v1 at (stream => 1.5)
+ERR 716 42804 Time travel AT(STREAM => _) expected a stream name, got 1.5.
+
+> select * from ~v1 at (stream => true)
+ERR 716 42804 Time travel AT(STREAM => _) expected a stream name, got TRUE.
+
+> select * from ~v1 at (stream => null)
+ERR 716 42804 Time travel AT(STREAM => _) expected a stream name, got NULL.
+
+> select * from ~v1 before (stream => 1)
+ERR 716 42804 Time travel AT(STREAM => _) expected a stream name, got 1.
+
+> select * from ~v1 at (stream => id)
+ERR 904 42000 SQL compilation error: error line 1 at position 60
+invalid identifier 'ID'
+
+> select * from ~v1 at (stream => uuid_string())
+ERR 1015 22023 SQL compilation error:
+argument STREAM to function AT needs to be constant, found 'UUID_STRING()'
+
+> select * from ~v1 at (timestamp => parse_json('1'))
+ERR 1015 22023 SQL compilation error:
+argument TIMESTAMP to function AT needs to be constant, found 'CAST(PARSE_JSON('1') AS TIMESTAMP_NTZ(9))'
+
+> select * from ~v1 at (timestamp => 1.5)
+ERR 707 02000 Time travel data is not available for table V1. The requested time is either beyond the allowed time travel period or before the object creation time.
+
+> select * from ~v1 at (timestamp => current_time())
+ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(CURRENT_TIME())] for parameter 'TO_TIMESTAMP_NTZ'
+
+> select * from ~v1 at (timestamp => random())
+ERR 1015 22023 SQL compilation error:
+argument TIMESTAMP to function AT needs to be constant, found 'CAST(RANDOM() AS TIMESTAMP_NTZ(0))'
+snowmock: ERR 1015 22023 SQL compilation error:
+argument TIMESTAMP to function AT needs to be constant, found 'CAST(RANDOM() AS TIMESTAMP_NTZ(9))'
+
+> select * from ~v1 at (timestamp => array_construct())
+ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(ARRAY_CONSTRUCT())] for parameter 'TO_TIMESTAMP_NTZ'
+
+> select * from ~v1 at (timestamp => object_construct())
+ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(OBJECT_CONSTRUCT())] for parameter 'TO_TIMESTAMP_NTZ'
+
+> select * from ~v1 at (timestamp => to_binary('00'))
+ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(TO_BINARY('00'))] for parameter 'TO_TIMESTAMP_NTZ'
+
+> select * from ~v1 at (timestamp => 1.5::float)
+ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(TO_DOUBLE(1.5))] for parameter 'TO_TIMESTAMP_NTZ'
+snowmock: ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(1.5::FLOAT)] for parameter 'TO_TIMESTAMP_NTZ'
+
+> select * from ~v1 at (timestamp => null::boolean)
+ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(SYSTEM$NULL_TO_BOOLEAN(NULL))] for parameter 'TO_TIMESTAMP_NTZ'
+snowmock: ERR 1007 22023 SQL compilation error:
+invalid type [TO_TIMESTAMP(NULL::BOOLEAN)] for parameter 'TO_TIMESTAMP_NTZ'
+
+> select * from ~v1 before (timestamp => 'garbage')
+ERR 1015 22023 SQL compilation error:
+argument TIMESTAMP to function BEFORE needs to be constant, found 'CAST('garbage' AS TIMESTAMP_NTZ(9))'
+
+> select * from ~v1 at (version => null)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [null] in AT(VERSION => null)
+
+> select * from ~v1 at (version => random())
+ERR 1015 22023 SQL compilation error:
+argument VERSION to function AT needs to be constant, found 'RANDOM()'
+
+> select * from ~v1 at (version => id)
+ERR 904 42000 SQL compilation error: error line 1 at position 61
+invalid identifier 'ID'
+
+> select nocol from ~v1 at (offset => 5)
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'NOCOL'
+
+> select nocol from ~v1 at (statement => 'nope')
+ERR 904 42000 SQL compilation error: error line 1 at position 7
+invalid identifier 'NOCOL'
+
+> select * from ~v1 at (offset => 5) join ~nope on true
+ERR 2003 42S02 SQL compilation error:
+Object '~NOPE' does not exist or not authorized.
+
+> select * from ~nope join ~v1 at (offset => 5) on true
+ERR 2003 42S02 SQL compilation error:
+Object '~NOPE' does not exist or not authorized.
+
+> select * from ~v1 at (offset => 5) a join ~v1 at (statement => 'nope') b on true
+ERR 2038 22000 SQL compilation error:
+Invalid data type [5] in AT(OFFSET => 5)
+
+> create or replace view ~vb as select * from ~v1 at (offset => 5)
+ok
+
+> select * from ~vb
+ERR 2038 22000 SQL compilation error:
+Invalid data type [5] in AT(OFFSET => 5)
+
+> create or replace view ~vn as select * from ~nope at (offset => 5)
+ERR 2003 42S02 SQL compilation error:
+Object '~NOPE' does not exist or not authorized.
+
+> create or replace view ~vc as select * from ~v1 at (offset => id)
+ERR 904 42000 SQL compilation error: error line 1 at position 118
+invalid identifier 'ID'
+
+> create or replace view ~vr as select * from ~v1 at (offset => random())
+ok
+
+> create or replace view ~ve as select nocol from ~v1 at (offset => -1)
+ERR 904 42000 SQL compilation error: error line 1 at position 65
+invalid identifier 'NOCOL'
+
+> with c as (select 1 x) select * from c at (offset => 5)
+[{"X":1}]
+
+> with c as (select 1 x) select * from c at (offset => nocol)
+ERR 904 42000 SQL compilation error: error line 1 at position 53
+invalid identifier 'NOCOL'
+
+> with c as (select 1 x) select * from c at (offset => random())
+[{"X":1}]
+
+> create or replace view ~vo as select 1 one
+ok
+
+> select * from ~vo at (offset => 5)
+[{"ONE":1}]
+
+> select * from ~vo at (statement => 'nope')
+[{"ONE":1}]
+
+> select * from ~vo at (offset => nocol)
+[{"ONE":1}]
+
+> select * from ~vo at (offset => nofunc())
+[{"ONE":1}]
+
+> explain select * from ~v1 at (offset => 5)
+ERR 2038 22000 SQL compilation error:
+Invalid data type [5] in AT(OFFSET => 5)
+
+> create or replace function ~ff() returns int as 'select max(id) from ~v1'
+ok
+
+> create or replace view ~wf as select ~ff() x
+ok
+
+> select * from ~wf at (offset => 5)
+[{"X":0}]
+
+> select * from ~wf at (offset => -86400)
+[{"X":0}]
+
+> with c as (select 5 x) select * from ~v1 at (offset => (select x from c))
+ERR 2038 22000 SQL compilation error:
+Invalid data type [5] in AT(OFFSET => 5)
+snowmock: ERR SNOWMOCK-0001
+
+> create or replace view ~bad as select * from ~v1 at (foo => 1)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 113 unexpected '=>'.
+snowmock: ok
+
+> create or replace view ~bd2 as select * from ~v1 at (offset => nofunc())
+ERR 2139 02000 SQL compilation error:
+Unknown function NOFUNC.
+snowmock: ok

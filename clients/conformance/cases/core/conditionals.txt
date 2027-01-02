@@ -1,0 +1,50 @@
+# CASE, IFF, COALESCE and their relatives.
+@recorded 2027-01-01T17:37:11Z 10.44.109 REC_DB.REC_SCHEMA
+
+== conditionals.iff
+> SELECT IFF(1 > 2, 'a', 'bcd') AS a, IFF(NULL, 1, 2) AS b, IFF(TRUE, 1, 2.5) AS c
+columns [["A","VARCHAR(3)",false],["B","NUMBER(1,0)",false],["C","NUMBER(2,1)",false]]
+row ["bcd","2","1.0"]
+
+== conditionals.coalesce
+> SELECT COALESCE(NULL, 2, 3) AS a, COALESCE(NULL, NULL) AS b, NVL(NULL, 'x') AS c, IFNULL(1, 2) AS d, COALESCE(NULL, 1.5, 2) AS e
+columns [["A","NUMBER(1,0)",false],["B","VARCHAR(0)",true],["C","VARCHAR(134217728)",false],["D","NUMBER(1,0)",false],["E","NUMBER(2,1)",false]]
+row ["2",null,"x","1","1.5"]
+
+== conditionals.nvl2_nullif
+> SELECT NVL2(NULL, 1, 2) AS a, NVL2(0, 1, 2) AS b, NULLIF(1, 1) AS c, NULLIF(1, 2) AS d
+columns [["A","NUMBER(1,0)",false],["B","NUMBER(1,0)",false],["C","NUMBER(1,0)",true],["D","NUMBER(1,0)",true]]
+row ["2","1",null,"1"]
+
+== conditionals.decode
+> SELECT DECODE(2, 1, 'one', 2, 'two', 'other') AS a, DECODE(9, 1, 'one', 'other') AS b, DECODE(9, 1, 'one') AS c, DECODE(NULL, NULL, 'null') AS d
+columns [["A","VARCHAR(5)",false],["B","VARCHAR(5)",false],["C","VARCHAR(134217728)",true],["D","VARCHAR(134217728)",true]]
+row ["two","other",null,"null"]
+
+== conditionals.zeroifnull
+> SELECT ZEROIFNULL(NULL) AS a, ZEROIFNULL(5) AS b, NULLIFZERO(0) AS c
+columns [["A","NUMBER(2,0)",false],["B","NUMBER(2,0)",false],["C","NUMBER(1,0)",true]]
+row ["0","5",null]
+
+== conditionals.case_types
+> SELECT CASE WHEN FALSE THEN 1 ELSE 2.25 END AS a, CASE WHEN TRUE THEN 1 ELSE 2.25 END AS b
+columns [["A","NUMBER(3,2)",false],["B","NUMBER(3,2)",false]]
+row ["2.25","1.00"]
+> SELECT CASE WHEN TRUE THEN 1 ELSE 'x' END AS a
+columns [["A","NUMBER(18,5)",false]]
+row ["1.00000"]
+
+== conditionals.is_true_refused
+> SELECT 1 IS NULL AS a, NULL IS NOT NULL AS b, TRUE IS TRUE AS c, NULL::BOOLEAN IS NOT TRUE AS d
+error ["1003","42000","SQL compilation error:\nsyntax error line 1 at position 51 unexpected 'IS'.\nsyntax error line 1 at position 59 unexpected 'AS'."]
+
+== conditionals.boolean_functions
+> SELECT BOOLAND(1, 0) AS a, BOOLOR(1, 0) AS b, BOOLXOR(1, 1) AS c, BOOLNOT(0) AS d
+columns [["A","BOOLEAN",false],["B","BOOLEAN",false],["C","BOOLEAN",false],["D","BOOLEAN",false]]
+row ["false","true","false","true"]
+
+== conditionals.case_lazy
+> SELECT CASE WHEN x = 0 THEN 0 ELSE 10 / x END AS a FROM VALUES (0), (4) t(x) ORDER BY x
+columns [["A","NUMBER(8,6)",false]]
+row ["0.000000"]
+row ["2.500000"]

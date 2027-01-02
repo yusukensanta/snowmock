@@ -353,7 +353,6 @@ mod tests {
     fn forms_out_of_scope_are_rejected_by_name() {
         for (sql, what) in [
             ("truncate table t, u", "several tables"),
-            ("delete from t at (offset => -60) where a = 1", ""),
             ("update t join u on t.k = u.k set t.a = 1", "join"),
             ("update t from u set a = 1", "before SET"),
         ] {

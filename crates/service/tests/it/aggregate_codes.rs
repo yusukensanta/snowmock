@@ -59,3 +59,69 @@ fn an_aggregate_over_a_type_it_doesnt_take_is_001044() {
         .unwrap_err();
     assert_eq!(refused.error.code, "001014");
 }
+
+/// The statistics of two columns read both as numbers, but some of them only ask whether
+/// one of the two is there (recorded 2027-01-02, #1716).
+#[test]
+fn a_statistic_of_two_over_a_type_it_doesnt_read_is_001007() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let login = svc.login(
+        &Credentials {
+            account: Some("acme".into()),
+            user: Some("tester".into()),
+        },
+        &RequestedContext::default(),
+    );
+    let token = login.unwrap().session_token;
+    let from = "from (select true b, current_date d, '1:00'::time t, '2024-01-01'::timestamp_ntz \
+                n, '2024-01-01'::timestamp_ltz l, '2024-01-01 +01:00'::timestamp_tz z, \
+                to_binary('00') y, object_construct() o, array_construct() a, 1 i)";
+    // `{c}` is the argument of the type, which the call reads as a number.
+    let calls = [
+        "corr({c}, i)",
+        "corr(i, {c})",
+        "corr({c}, 'abc')",
+        "corr({c}, i) over ()",
+        "covar_pop({c}, i)",
+        "covar_samp(i, {c})",
+        "regr_slope({c}, i)",
+        "regr_intercept(i, {c})",
+        "regr_syy({c}, i)",
+        "regr_syy(i, {c})",
+        "regr_sxx(i, {c})",
+        "regr_avgx(i, {c})",
+        "regr_avgy({c}, i)",
+    ];
+    let mut wrong = Vec::new();
+    for column in ["b", "d", "t", "n", "l", "z", "y", "o", "a"] {
+        for call in calls {
+            let call = call.replace("{c}", column);
+            match svc.execute(&token, &format!("select {call} {from}")) {
+                Err(e) if e.error.code == "001007" && e.error.sqlstate == "22023" => {}
+                Err(e) => wrong.push(format!("{}: {call}", e.error.code)),
+                Ok(_) => wrong.push(format!("answered: {call}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // With another number of arguments, the count is what is wrong.
+    for call in [
+        "corr(d)",
+        "corr(d, i, i)",
+        "regr_slope(d)",
+        "stddev(d, i)",
+        "regr_r2(d)",
+    ] {
+        let error = svc
+            .execute(&token, &format!("select {call} {from}"))
+            .unwrap_err()
+            .error;
+        assert!(
+            !["001007", "001044"].contains(&error.code.as_str()),
+            "{call}: {}",
+            error.code
+        );
+    }
+}

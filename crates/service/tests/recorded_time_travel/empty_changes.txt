@@ -70,15 +70,12 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~q at (timestamp => '2200-01-01'::timestamp_ntz)
 ERR 708 02000 Future data is not yet available for table Q.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~q at (timestamp => '2262-01-01'::timestamp_ntz)
 ERR 708 02000 Future data is not yet available for table Q.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~q at (timestamp => '2263-01-01'::timestamp_ntz)
 ERR 707 02000 Time travel data is not available for table Q. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > drop stream ~qs
 [{"status":"QS successfully dropped."}]

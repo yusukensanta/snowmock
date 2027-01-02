@@ -42,11 +42,13 @@ use crate::txn::Writes;
 use crate::view_memo;
 use crate::views::{self, Expanded, Full, Starred, Views};
 use crate::{Bind, Column};
+use versions::Versions;
 
 #[cfg(test)]
 mod consuming_tests;
 mod insert_multi;
 mod merge;
+mod versions;
 pub(crate) use merge::actions;
 #[cfg(test)]
 pub(crate) mod replaced_tests;
@@ -602,6 +604,17 @@ impl CatalogExec<'_> {
         action: &str,
         target: Option<&TableInput>,
     ) -> SfResult<(String, Vec<TableInput>)> {
+        self.prepare_in(query, action, target, Versions::Read)
+    }
+
+    /// [`Self::prepare`], with what an `AT` or a `BEFORE` in the query does.
+    fn prepare_in(
+        &self,
+        query: &SqlQuery,
+        action: &str,
+        target: Option<&TableInput>,
+        versions: Versions,
+    ) -> SfResult<(String, Vec<TableInput>)> {
         let statement = query;
         let answered = self.with_answers(query, 0)?;
         let query = answered.as_ref().unwrap_or(query);
@@ -617,6 +630,9 @@ impl CatalogExec<'_> {
             0
         };
         let query = expanded.as_ref().and_then(Expanded::query).unwrap_or(query);
+        let mut clauses = Vec::new();
+        let current = Self::without_versions(query, depth, &mut clauses)?;
+        let query = current.as_ref().and_then(Expanded::query).unwrap_or(query);
         let placed = self.with_argument_places(query, depth, action, target)?;
         let query = placed.as_ref().and_then(Expanded::query).unwrap_or(query);
         let called = self.with_functions(query, depth, action, target)?;
@@ -626,6 +642,9 @@ impl CatalogExec<'_> {
             depth
         };
         let query = called.as_ref().and_then(Expanded::query).unwrap_or(query);
+        // Those of the views that functions read.
+        let current = Self::without_versions(query, depth, &mut clauses)?;
+        let query = current.as_ref().and_then(Expanded::query).unwrap_or(query);
         // Those that views and functions brought; the statement's own are answered.
         let brought = if expanded.is_some() || called.is_some() {
             self.with_answers(query, depth)?
@@ -650,21 +669,8 @@ impl CatalogExec<'_> {
         let mut inputs: Vec<TableInput> = Vec::new();
         let mut streams: Vec<Full> = Vec::new();
         for name in Self::catalog_tables(query) {
-            // The records of staged files, for the INSERT of a COPY.
-            let held = self
-                .held
-                .borrow()
-                .iter()
-                .find(|h| name.0 == h.input.name)
-                .map(|h| h.input.clone());
-            let is_target = |t: &TableInput| {
-                matches!(name.0.as_slice(), [one] if one == snowmock_sql::TARGET)
-                    .then(|| numbered(t))
-            };
-            let input = if let Some(numbered) = target.and_then(is_target) {
-                numbered
-            } else if let Some(held) = held {
-                held
+            let input = if let Some(made_up) = self.made_up_input(&name, target) {
+                made_up
             } else {
                 let (d, s, t) = self.resolve_table(&name, action)?;
                 let full = [d, s, t];
@@ -696,17 +702,32 @@ impl CatalogExec<'_> {
                 let mut read = names.iter().filter(|(_, full)| streams.contains(full));
                 read.any(|(written, _)| written == name)
             };
-            if let Some(what) = on_stack(depth, || query.sample_of(&is))? {
-                let place = self.place_in(statement, &streams, action, true);
-                return Err(streams::sampled(what, place));
-            }
+            let sample = on_stack(depth, || query.sample_of(&is))?;
+            let place = || self.place_in(statement, &streams, action, true);
+            sample.map_or(Ok(()), |what| Err(streams::sampled(what, place())))?;
         }
         let staged = self.with_staged(query, depth, &mut names, &mut inputs)?;
         let query = staged.as_ref().and_then(Expanded::query).unwrap_or(query);
         let pivoted = self.with_pivot_values(query, &names, &inputs, depth)?;
         let query = pivoted.as_ref().unwrap_or(query);
         let sql = self.engine_sql(query, &names, &inputs, depth)?;
+        if !clauses.is_empty() {
+            self.check_versions(&clauses, versions, action, (&sql, &inputs))?;
+        }
         Ok((sql, inputs))
+    }
+
+    /// The table of a name that is none of the catalog's: the one that the statement
+    /// changes as [`snowmock_sql::TARGET`], and the records of staged files, for the
+    /// `INSERT` of a `COPY`.
+    fn made_up_input(&self, name: &ObjName, target: Option<&TableInput>) -> Option<TableInput> {
+        let is_target = matches!(name.0.as_slice(), [one] if one == snowmock_sql::TARGET);
+        if let Some(target) = target.filter(|_| is_target) {
+            return Some(numbered(target));
+        }
+        let held = self.held.borrow();
+        let held = held.iter().find(|held| name.0 == held.input.name);
+        held.map(|held| held.input.clone())
     }
 
     /// Where `statement` names one of `streams`, if it is known: with a
@@ -1333,7 +1354,7 @@ impl CatalogExec<'_> {
         let Some(query) = expanded.query() else {
             return Err(SfError::internal("a view without a query"));
         };
-        let (sql, tables) = self.prepared(query)?;
+        let (sql, tables) = self.prepare_in(&self.bound(query)?, "SELECT", None, Versions::Now)?;
         let planning = self.planning(stack_for(&sql, &tables));
         let described = self
             .engine
@@ -1354,7 +1375,7 @@ impl CatalogExec<'_> {
         else {
             return Err(SfError::internal("a view that is no query"));
         };
-        let (sql, tables) = self.prepared(&query)?;
+        let (sql, tables) = self.prepare_in(&self.bound(&query)?, "SELECT", None, Versions::Now)?;
         let planning = self.planning(stack_for(&sql, &tables));
         let described = self
             .engine
@@ -1556,7 +1577,8 @@ impl CatalogExec<'_> {
         }
         // A description has no values for its binds, as that of a query.
         let (sql, tables) = if check_only {
-            self.prepare(&self.described(&query)?, "SELECT", None)?
+            let query = self.described(&query)?;
+            self.prepare(&query, "SELECT", None)?
         } else {
             self.prepared(&query)?
         };

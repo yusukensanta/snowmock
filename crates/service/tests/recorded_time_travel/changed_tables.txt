@@ -36,12 +36,10 @@ snowmock: ERR SNOWMOCK-0001
 > select w from ~d at (statement => '{q1}')
 ERR 904 42000 SQL compilation error: error line 1 at position 7
 invalid identifier 'W'
-snowmock: ERR SNOWMOCK-0001
 
 > select w from ~d before (statement => '{q8}')
 ERR 904 42000 SQL compilation error: error line 1 at position 7
 invalid identifier 'W'
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~d rename column v to vv
 [{"status":"Statement executed successfully."}]
@@ -53,7 +51,6 @@ snowmock: ERR SNOWMOCK-0001
 > select v from ~d at (statement => '{q1}')
 ERR 904 42000 SQL compilation error: error line 1 at position 7
 invalid identifier 'V'
-snowmock: ERR SNOWMOCK-0001
 
 > alter table ~d alter column vv type varchar(50)
 [{"status":"Statement executed successfully."}]
@@ -90,7 +87,6 @@ snowmock: ERR SNOWMOCK-0001
 > select * from ~d at (statement => '{q1}')
 ERR 2003 42S02 SQL compilation error:
 Object '~D' does not exist or not authorized.
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~d2 (id int)
 ok
@@ -101,11 +97,9 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d2 at (timestamp => '{t1} +0000'::timestamp_tz)
 ERR 707 02000 Time travel data is not available for table D2. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d2 at (timestamp => '{t24} +0000'::timestamp_tz)
 ERR 707 02000 Time travel data is not available for table D2. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~d2 before (statement => '{q25}')
 ERR 713 22023 Statement {q25} cannot be used to specify time for time travel query.
@@ -117,7 +111,6 @@ snowmock: ERR SNOWMOCK-0001
 > select * from ~d2 at (timestamp => '{t1} +0000'::timestamp_tz)
 ERR 2003 42S02 SQL compilation error:
 Object '~D2' does not exist or not authorized.
-snowmock: ERR SNOWMOCK-0001
 
 > undrop table ~d2
 [{"status":"Table D2 successfully restored."}]
