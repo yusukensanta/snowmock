@@ -40,7 +40,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
   - A constant scale (a plain literal, `-2` and `1.0` included) of `s` or more changes nothing: `TRUNC(1.5, 40)` is `NUMBER(2,1)`.
   - A smaller one has scale `max(k, 0)` and precision `min(38, max(p + 1, s + 1 - k))`: `TRUNC(1.567, 1)` is `1.5`, `NUMBER(5,1)`, `TRUNC(1567, -2)` is `1500`, `NUMBER(5,0)`, and `TRUNC(123.4, -5)` is `0`, `NUMBER(7,0)`. Without a scale, `k` is 0. An integer literal is `NUMBER(d,0)` for its `d` digits, so `TRUNC(5)` is `NUMBER(1,0)`.
   - Any other scale keeps the input's scale `s`, with precision 18 for an input of up to 11 digits, else 38: a column, `1 + 1`, a cast (`1::NUMBER(10,0)`) and a fraction (`2.5`, rounded half away from zero to 3) all count, so `TRUNC(1.567, 2.5)` is `1.567`, `NUMBER(18,3)`, and `TRUNC(1.567, 1.9)` is `1.560`.
-  - A `FLOAT` input gives a `FLOAT`. A `NULL` input or scale gives a `NULL` the client sees as `VARCHAR`.
+  - A `FLOAT` input gives a `FLOAT`. A `NULL` input or scale gives a `NULL` the client sees as `VARCHAR` in `TRUNC`; in `ROUND` it has the type of the call ([arithmetic](arithmetic.md)).
   - A string literal is a number (`TRUNC('1.567', 1)` is `1.5`, `NUMBER(19,1)`: the string is `NUMBER(18,3)` at least, as in arithmetic); without a scale it is a `FLOAT`. One that isn't a number fails with `100038`.
   - `ROUND` follows the same rule, an integer input included (`ROUND(1567, -2)` is `1600`, `NUMBER(5,0)`).
 - `TRUNC` and `TRUNCATE` also cut a date, time or timestamp to a part: `TRUNC(<value>, '<part>')` (recorded 2026-12-19, #198). `snowmock-exec` (`date_trunc.rs`) plans a call whose first argument is one of those types as an engine function; numbers keep the path above.

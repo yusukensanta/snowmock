@@ -58,6 +58,7 @@ use crate::concat;
 use crate::int_args::constant_value;
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
+use crate::widths::{self, Width};
 
 /// Whether a `BINARY` and a semi-structured value are both among `args`.
 pub(super) fn with_binary(args: &[Expr], schema: &DFSchema) -> bool {
@@ -556,6 +557,19 @@ fn nulls_of_numbers(name: &str, args: &mut [Expr], schema: &DFSchema) {
         Some(As::Fixed) => true,
         _ => return,
     };
+    // The mode of `ROUND` is no number.
+    let numbers = args.len().min(if name == "round" { 2 } else { args.len() });
+    // Beside one that is NULL a `VARIANT` isn't read, but for what holds an aggregate.
+    if let ("round", [value, places, Expr::Literal(mode, _)]) = (name, &mut *args)
+        && mode.is_null()
+    {
+        for arg in [value, places] {
+            if semi(arg, schema) == Some(Kind::Variant) && !holds_aggregate(arg) {
+                *arg = unread_columns(std::slice::from_ref(arg), ScalarValue::Float64(None));
+            }
+        }
+    }
+    let args = &mut args[..numbers];
     let types: Vec<Option<DataType>> = args.iter().map(|a| a.type_of(schema).ok()).collect();
     let untyped = types.contains(&Some(DataType::Null));
     // The digits of a `FLOAT` aren't looked at beside a NULL with a type either.
@@ -1093,11 +1107,20 @@ impl ExprPlanner for Planner {
             }
             ("nullif", [value, other]) => {
                 if let Some(equal) = comparison(value, Operator::Eq, other, schema)? {
-                    return Ok(PlannerResult::Planned(Expr::Case(Case::new(
+                    let kept = Expr::Case(Case::new(
                         None,
                         vec![(Box::new(equal), Box::new(lit(ScalarValue::Null)))],
                         Some(Box::new(value.clone())),
-                    ))));
+                    ));
+                    // A text is as long as one can be, as the one that it is compared
+                    // with (recorded 2027-01-01, #1716).
+                    let is_text = is_text(&value.type_of(schema)?);
+                    let width = Width::Text(snowmock_sql::CAST_VARCHAR_LENGTH);
+                    return Ok(PlannerResult::Planned(if is_text {
+                        widths::tag(&Arc::new(widths::tag_function()), kept, Some(width))
+                    } else {
+                        kept
+                    }));
                 }
                 null_if_mixed(value, other, schema)?;
             }
