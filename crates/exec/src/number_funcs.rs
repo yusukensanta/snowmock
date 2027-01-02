@@ -41,20 +41,25 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-    lit,
+    Cast, ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility, lit,
 };
+use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, Parsed, operand, parse_number, string_literal};
 use crate::bitwise;
 use crate::cast::numeric_not_recognized;
 use crate::float_step;
+use crate::ltz;
+use crate::mixed_bytes;
 use crate::round_types::{Scale, result_type as round_type, scale_of};
 
 /// The engine name of unary plus.
@@ -407,6 +412,55 @@ fn typed(
 /// `-1`, `0` or `1` by the sign of `x`, NULL for NULL ([`crate::sign`]).
 fn signed(x: Expr) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(crate::sign::function(), vec![x]))
+}
+
+/// The engine's type coercion, whose refusal of a minus doesn't say the type,
+/// with that refusal in Snowflake's words. Only the words change: it fails what
+/// the engine's rule fails, when that rule does.
+#[derive(Debug)]
+pub(crate) struct Negations(pub(crate) Arc<dyn AnalyzerRule + Send + Sync>);
+
+impl AnalyzerRule for Negations {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        // Looked for first, as the engine's rule takes the plan.
+        let typed = untaken_minus(&plan);
+        self.0.analyze(plan, config).map_err(|error| match typed {
+            Some(typed) if error.to_string().contains("Negation only supports") => typed,
+            _ => error,
+        })
+    }
+}
+
+/// The error for the first minus in `plan` of a value Snowflake has none for.
+fn untaken_minus(plan: &LogicalPlan) -> Option<DataFusionError> {
+    let mut found = None;
+    // A type that can't be read here leaves the engine's own error.
+    let _ = plan.apply_with_subqueries(|node| {
+        let schema = ltz::input_schema(node)?;
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                if let Expr::Negative(arg) = e
+                    && matches!(
+                        arg.type_of(&schema)?,
+                        DataType::Boolean
+                            | DataType::Date32
+                            | DataType::Time64(_)
+                            | DataType::Binary
+                    )
+                {
+                    let types = mixed_bytes::type_name(arg, &schema)?;
+                    found = Some(mixed_bytes::invalid_arguments("NEGATE", &types));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    });
+    found
 }
 
 /// `-x`: a string is read as a `FLOAT` (recorded 2026-12-20, #268); anything

@@ -50,7 +50,7 @@ Temporary tables, and a server without a data directory, keep the same in memory
 
 ### Commits
 
-- Outside a transaction a change gets its version and time in the commit that changes the list.
+- Outside a transaction a change gets its version and time in the commit that changes the list. What one statement changes in one commit, as the tables of an `INSERT ALL`, gets one version.
 - In a transaction it has the mark and the time it was made. `COMMIT` gives all of them one version and one time. `ROLLBACK` removes those it undoes; for a table that it can't undo ([ADR 0013](0013-transactions-undo-without-isolation.md)) they get a version, because the rows stay. What doesn't belong to the transaction, such as `RENAME COLUMN`, gets a version at once.
 - **Times never go back.** A commit takes the later of the clock and the last version's time, under the lock of the store. So a time is one cut through the versions, also when the system clock is set back or two servers disagree.
 - Marks and the lock file of the servers are those of the stream log: only what a server that is gone left open is taken as committed at a start, not what a running one has.
@@ -81,7 +81,7 @@ A clone of a schema takes the tables that had a name in it at that version: the 
 ### Retention
 
 - **Reading checks.** The time has to be within the days that apply now (`snowmock_catalog::retention`), and not before the time from which the history is known: otherwise `000707`, or `000708` for the future. So the clock alone ends a period; there is no background task.
-- **Writing cleans.** When a table is written, and when the server starts, its changes are deleted that are older than the days that apply and older than one day. That least day is why going to 0 and back works. In the same commit the history becomes known from the last one deleted only, so a retention that is raised later can't reach behind it. Changes of open transactions stay.
+- **Writing cleans.** When a table is written, and when the server starts, its changes are deleted that are older than the days that apply and older than one day. That least day is why going to 0 and back works. In the same commit the history becomes known from the last one deleted only, so a retention that is raised later can't reach behind it. Changes of open transactions stay. It waits until the oldest change is a tenth of the period older, so that not every write goes through the log.
 - **`UNDROP`** of a table, schema or database that was dropped longer ago than its days, and than one day, is `090025`. It is refused, and nothing is deleted.
 - **Partition files are not deleted**, as today. A clone, a kept table, a stream's log, an open transaction and now a history can name a file, and a mistake there loses rows. That is a decision and an issue of its own. Until then Time Travel takes no more disk for files than snowmock takes already.
 
@@ -104,7 +104,7 @@ A clone of a schema takes the tables that had a name in it at that version: the 
 1. The clauses are read and checked: syntax, types and constants, a missing table. What needs a version stays `SNOWMOCK-0001`.
 2. The log is written, and the histories begin: first in the stores, then by the service (both done). `dropped_container_times` comes with what reads it, in step 4.
 3. Queries read it, with the errors of the retention period (done).
-4. Cleaning the log, `UNDROP` outside the period, `SHOW TABLES HISTORY`.
+4. Cleaning the log (done), `UNDROP` outside the period, `SHOW TABLES HISTORY`.
 5. `CLONE … AT` of a table, then of a schema.
 
 ## For the maintainer

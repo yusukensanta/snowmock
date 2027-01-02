@@ -216,6 +216,33 @@ pub struct TableHistory {
     pub changes: Vec<TableChange>,
 }
 
+/// When the log of a table is cleaned, whose own retention period, or that of what it is
+/// in, is some days.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cleaning {
+    /// What became a version before this goes. Nobody can ask for it any more.
+    pub until: Timestamp,
+    /// But only when the first change is older than this, a tenth of the period more.
+    /// Else each write would go through the whole log for the one change that got too
+    /// old meanwhile.
+    pub due: Timestamp,
+}
+
+impl Cleaning {
+    /// One day stays at the least, so that going to 0 days and back brings the versions
+    /// back, as recorded.
+    pub(crate) fn at(now: Timestamp, days: Option<u64>) -> Self {
+        const DAY: i64 = 86_400_000_000;
+        let days = days.unwrap_or(crate::retention::DEFAULT_DAYS).max(1);
+        let period = i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(DAY);
+        let before = |long: i64| Timestamp::from_micros(now.as_micros().saturating_sub(long));
+        Self {
+            until: before(period),
+            due: before(period.saturating_add(period / 10)),
+        }
+    }
+}
+
 impl TableHistory {
     /// The last column id in an older version, of a definition or a partition.
     #[must_use]
@@ -227,6 +254,22 @@ impl TableHistory {
             last.max(written.map(|stats| stats.id).max())
         };
         self.changes.iter().filter_map(of).max().unwrap_or(0)
+    }
+
+    /// Forgets the changes that are too old, if it is time for that. The history is known
+    /// from the last of them on, whatever the period is later. Those of an open
+    /// transaction stay.
+    pub(crate) fn clean(&mut self, cleaning: Cleaning) {
+        let first = self.changes.iter().find_map(|change| change.committed);
+        if first.is_none_or(|first| first.time >= cleaning.due) {
+            return;
+        }
+        let since = &mut self.since;
+        self.changes.retain(|change| {
+            let old = change.committed.filter(|m| m.time < cleaning.until);
+            *since = (*since).max(old.unwrap_or_default());
+            old.is_none()
+        });
     }
 
     /// `current`, the table's partitions now, as they were without the changes that

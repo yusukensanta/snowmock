@@ -62,10 +62,21 @@ fn branches(text: &str) -> Option<SfError> {
         | ("TIME", "DATE") => ("001038", "22023"),
         _ => return None,
     };
-    let message = format!(
-        "SQL compilation error:\nCan not convert parameter of type [{other}] into expected \
-         type [{one}]"
-    );
+    let sized = |kind: &'static str, ty: &str| match kind {
+        "TIME" => "TIME(9)".to_string(),
+        "TIMESTAMP" if ty.starts_with("TIMESTAMP_") => format!("{ty}(9)"),
+        "TIMESTAMP" => "TIMESTAMP_NTZ(9)".to_string(),
+        kind => kind.to_string(),
+    };
+    let (one, other) = (sized(one, first), sized(other, second));
+    let message = if code == "001010" {
+        format!("SQL compilation error:\nincompatible types: [{one}] and [{other}]")
+    } else {
+        format!(
+            "SQL compilation error:\nCan not convert parameter of type [{other}] into \
+             expected type [{one}]"
+        )
+    };
     Some(SfError::new(code, state, message))
 }
 

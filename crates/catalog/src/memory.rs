@@ -1,15 +1,15 @@
 //! In-memory metadata store, for tests and runs without a data directory.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use snowmock_core::{Clock, SfError, SfResult, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
 use crate::history::{
-    Author, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory, TablePast,
-    TransactionEnd, difference,
+    Author, Cleaning, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory,
+    TablePast, TransactionEnd, difference,
 };
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
@@ -330,7 +330,8 @@ fn offsets(dbs: &Databases, dropped: &DroppedDatabases, objects: &[ObjectEntry])
 /// A [`MetadataStore`] that keeps everything in memory.
 ///
 /// Lock order: `dbs` before `dropped_databases` before `objects` before
-/// `grants` before `log` before `moment`.
+/// `grants` before `log` before `joint` before `moment`. Nothing is
+/// taken while `open` is held.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     /// The databases that `UNDROP` can restore.
@@ -341,6 +342,34 @@ pub struct MemoryStore {
     log: Mutex<Log>,
     /// When the last change became a version.
     moment: Mutex<Moment>,
+    /// The open transactions that have a change in a history, each with the last version
+    /// before its first one: its end doesn't look at what is older. No change of one
+    /// comes between two that share a version, as whoever calls the store for a statement
+    /// lets nobody else write tables in between.
+    open: Mutex<BTreeMap<u32, u64>>,
+    joint: Mutex<Joint>,
+}
+
+/// What is going on inside of [`MetadataStore::atomically`].
+#[derive(Debug, Default)]
+struct Joint {
+    /// How many are running.
+    depth: usize,
+    /// The statement that made the last version in one, and that.
+    made: Option<(Option<String>, u64)>,
+}
+
+/// One that is running, until this is dropped.
+struct Joined<'a>(&'a Mutex<Joint>);
+
+impl Drop for Joined<'_> {
+    fn drop(&mut self) {
+        let mut joint = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        joint.depth -= 1;
+        if joint.depth == 0 {
+            joint.made = None;
+        }
+    }
 }
 
 /// The log's entry for a change, without when it was committed.
@@ -423,6 +452,24 @@ impl MemoryStore {
         Ok(*moment)
     }
 
+    /// The version of a change that is none of an open transaction. Inside
+    /// [`MetadataStore::atomically`] those of one statement have one together.
+    fn version_of(&self, change: &TableChange) -> SfResult<Moment> {
+        let poisoned = |_| SfError::internal("metadata store poisoned");
+        let mut joint = self.joint.lock().map_err(poisoned)?;
+        let last = self.last_moment()?;
+        if joint.depth == 0 || change.statement.is_none() {
+            return self.tick(change.made_on);
+        }
+        let made = (change.statement.clone(), last.version);
+        if joint.made.as_ref() == Some(&made) {
+            return Ok(last);
+        }
+        let moment = self.tick(change.made_on)?;
+        joint.made = Some((made.0, moment.version));
+        Ok(moment)
+    }
+
     /// An empty history that is known from now on.
     fn begun(&self, at: Timestamp) -> SfResult<TableHistory> {
         Ok(TableHistory {
@@ -437,8 +484,12 @@ impl MemoryStore {
         if change.before.is_some() || change.event.is_some() {
             change.transaction = None;
         }
-        if change.transaction.is_none() {
-            change.committed = Some(self.tick(change.made_on)?);
+        match change.transaction {
+            None => change.committed = Some(self.version_of(&change)?),
+            Some(mark) => {
+                let last = self.last_moment()?.version;
+                self.open()?.entry(mark).or_insert(last);
+            }
         }
         history.changes.push(change);
         Ok(())
@@ -517,6 +568,12 @@ impl MemoryStore {
     /// Logs what happened to a table as a whole.
     fn log_event(&self, history: &mut Option<TableHistory>, event: TableEvent) -> SfResult<()> {
         self.log(history, |change| change.event = Some(event))
+    }
+
+    fn open(&self) -> SfResult<std::sync::MutexGuard<'_, BTreeMap<u32, u64>>> {
+        self.open
+            .lock()
+            .map_err(|_| SfError::internal("metadata store poisoned"))
     }
 
     fn lock_dropped(&self) -> SfResult<std::sync::MutexGuard<'_, DroppedDatabases>> {
@@ -660,6 +717,30 @@ fn logged(schema: &mut SchemaEntry) -> impl Iterator<Item = &mut Definition> {
     changes.filter_map(|change| change.before.as_mut())
 }
 
+/// Forgets what is older than the retention period in the log of a table that was
+/// written.
+fn clean(dbs: &mut Databases, (database, schema, name): (&str, &str, &str)) {
+    let Some(author) = Author::current() else {
+        return;
+    };
+    let Some(database) = dbs.get_mut(database) else {
+        return;
+    };
+    let above = database.info.retention_days;
+    let Some(schema) = database.schemas.get_mut(schema) else {
+        return;
+    };
+    let above = schema
+        .info
+        .as_ref()
+        .and_then(|s| s.retention_days)
+        .or(above);
+    let own = (schema.tables.get(name)).and_then(|table| table.settings.retention_days);
+    if let Some(Some(history)) = schema.histories.get_mut(name) {
+        history.clean(Cleaning::at(author.clock.now(), own.or(above)));
+    }
+}
+
 /// The name of the table that is the source `id`.
 fn source_table(dbs: &Databases, id: u64) -> Option<[String; 3]> {
     let schemas = dbs.iter().flat_map(|(database, db)| {
@@ -720,6 +801,13 @@ fn decide(exists: bool, mode: CreateMode, name: &str) -> SfResult<Option<Created
 }
 
 impl MetadataStore for MemoryStore {
+    fn atomically(&self, work: &mut dyn FnMut() -> SfResult<()>) -> SfResult<()> {
+        let poisoned = |_| SfError::internal("metadata store poisoned");
+        self.joint.lock().map_err(poisoned)?.depth += 1;
+        let _joined = Joined(&self.joint);
+        work()
+    }
+
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
         let mut dbs = self.lock()?;
         let outcome = decide(dbs.contains_key(&db.name), mode, &db.name)?;
@@ -1248,11 +1336,21 @@ impl MetadataStore for MemoryStore {
             if let Some(source) = source {
                 s.sources.insert(table.name.clone(), source);
             }
-            if let Some(before) = before.filter(|before| before.differs(&table)) {
+            let before = before.filter(|before| before.differs(&table));
+            let changed = before.is_some();
+            if let Some(before) = before {
                 self.log(&mut history, |change| change.before = Some(before))?;
             }
             s.histories.insert(table.name.clone(), history);
+            let (database, schema, name) = (
+                table.database.clone(),
+                table.schema.clone(),
+                table.name.clone(),
+            );
             s.tables.insert(table.name.clone(), table);
+            if changed {
+                clean(&mut dbs, (&database, &schema, &name));
+            }
         }
         Ok(())
     }
@@ -1394,7 +1492,9 @@ impl MetadataStore for MemoryStore {
             .filter(|s| s.tables.contains_key(name))
             .ok_or_else(|| does_not_exist("Table", &format!("{db}.{sc}.{name}")))?;
         self.lock_log()?.add(schema, name, &parts, &added);
-        self.append(schema, name, parts)
+        self.append(schema, name, parts)?;
+        clean(&mut dbs, table);
+        Ok(())
     }
 
     fn replace_partitions(
@@ -1417,6 +1517,7 @@ impl MetadataStore for MemoryStore {
         }
         self.lock_log()?.add(schema, name, &parts, &added);
         self.swap(schema, name, parts)?;
+        clean(&mut dbs, table);
         Ok(true)
     }
 
@@ -1456,6 +1557,7 @@ impl MetadataStore for MemoryStore {
             History::Add(files) => loads.extend(files),
             History::Replace(files) => *loads = files,
         }
+        clean(&mut dbs, table);
         Ok(true)
     }
 
@@ -1707,10 +1809,20 @@ impl MetadataStore for MemoryStore {
     ) -> SfResult<Option<Moment>> {
         let mut dbs = self.lock()?;
         let mut dropped = self.lock_dropped()?;
+        let Some(before) = self.open()?.remove(&mark) else {
+            return Ok(None);
+        };
         let mut committed = None;
         let mut settle = |made: Timestamp, history: &mut TableHistory| {
             let own = |change: &TableChange| change.transaction == Some(mark);
-            if !history.changes.iter().any(own) {
+            // All before one that was there already when the transaction made its first.
+            let was_there = |change: &TableChange| {
+                let moment = change.committed;
+                moment.is_some_and(|moment| moment.version <= before)
+            };
+            let first = history.changes.iter().rposition(was_there);
+            let first = first.map_or(0, |last| last + 1);
+            if !history.changes[first..].iter().any(own) {
                 return Ok(());
             }
             if let TransactionEnd::RolledBack { kept } = end
@@ -1723,7 +1835,8 @@ impl MetadataStore for MemoryStore {
                 Some(moment) => moment,
                 None => *committed.insert(self.tick(clock.now())?),
             };
-            for change in history.changes.iter_mut().filter(|change| own(change)) {
+            let later = history.changes[first..].iter_mut();
+            for change in later.filter(|change| own(change)) {
                 change.transaction = None;
                 change.committed = Some(moment);
             }
