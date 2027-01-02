@@ -102,7 +102,7 @@ A clone of a schema takes the tables that had a name in it at that version: the 
 ## Order of work
 
 1. The clauses are read and checked: syntax, types and constants, a missing table. What needs a version stays `SNOWMOCK-0001`.
-2. The log is written, and the histories begin.
+2. The log is written, and the histories begin: first in the stores, then by the service. `dropped_container_times` comes with what reads it, in step 4.
 3. Queries read it, with the errors of the retention period.
 4. Cleaning the log, `UNDROP` outside the period, `SHOW TABLES HISTORY`.
 5. `CLONE … AT` of a table, then of a schema.

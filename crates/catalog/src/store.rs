@@ -15,6 +15,7 @@ use snowmock_core::Timestamp;
 
 use crate::constraint::Renamed;
 use crate::grant::{Grant, NewOwner, Revoke};
+use crate::history::{Moment, TablePast, TransactionEnd};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
@@ -353,6 +354,20 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// log: the partitions `undone` were never added, and the others are added
     /// now.
     fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()>;
+    /// Begins the history of each table that has none, or that an older version
+    /// has written to (ADR 0022): it is known from now on. Commits what a stopped
+    /// server left open in the log. For the start of a server.
+    fn begin_histories(&self, at: Timestamp) -> SfResult<()>;
+    /// A table with what is known of its past, from one read. `None` when there
+    /// is no such table.
+    fn past(&self, table: (&str, &str, &str)) -> SfResult<Option<TablePast>>;
+    /// Ends the transaction with the mark of [`Author::transaction`] in the log of
+    /// the changes.
+    ///
+    /// [`Author::transaction`]: crate::Author::transaction
+    fn settle_changes(&self, mark: u32, at: Timestamp, end: TransactionEnd<'_>) -> SfResult<()>;
+    /// When the last change became a version.
+    fn last_moment(&self) -> SfResult<Moment>;
 
     /// Adds staged files to a table's load history. Errors with 002003 if the
     /// table does not exist. Dropping, replacing or renaming the table drops
