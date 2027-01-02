@@ -1238,3 +1238,50 @@ fn any_is_ordered_by_another_column() {
         &[(&sql, "000904", "42000", "invalid identifier 'NOPE'")],
     );
 }
+
+/// A written `DISTINCT` is what `ARRAY_UNIQUE_AGG` does anyway (recorded 2027-01-01,
+/// #1716).
+#[test]
+fn array_unique_agg_takes_a_written_distinct() {
+    let s = session(&[
+        "create table p (v int)",
+        "insert into p values (2),(1),(null),(2)",
+    ]);
+    check(
+        &s,
+        "select array_size(array_unique_agg(distinct v)) as a from p",
+        "A",
+        &["2"],
+    );
+    check(
+        &s,
+        "select array_size(array_unique_agg(distinct v) over ()) as a from p limit 1",
+        "A",
+        &["2"],
+    );
+}
+
+/// Where Snowflake takes no written `DISTINCT`, the call stays as it was (recorded
+/// 2027-01-01, #1716).
+#[test]
+fn array_unique_agg_with_distinct_in_a_place_that_takes_none() {
+    let s = session(&[
+        "create table p (v int, g varchar)",
+        "insert into p values (1,'a'),(2,'a'),(2,'b')",
+    ]);
+    for sql in [
+        "select * from p pivot (array_unique_agg(distinct v) for g in ('a', 'b'))",
+        "select array_unique_agg(distinct v) over (order by v) from p",
+        "select array_unique_agg(distinct v) over (partition by g order by v) from p",
+        "select array_unique_agg(distinct v) within group (order by v desc) from p",
+    ] {
+        assert!(s.0.execute(&s.1, sql).is_err(), "{sql}");
+    }
+    check(
+        &s,
+        "select array_size(array_unique_agg(v)) + array_size(array_unique_agg(distinct v)) \
+         as a from p",
+        "A",
+        &["4"],
+    );
+}

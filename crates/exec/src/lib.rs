@@ -153,6 +153,7 @@ mod sign;
 mod sized;
 mod stamp_cast;
 mod stamp_guard;
+mod stat_args;
 mod stored;
 mod stored_paths;
 mod stream_columns;
@@ -1250,6 +1251,7 @@ fn configured<T: Send + Sync + 'static>(
 /// otherwise take that time from the system clock; [`plan`] carries it to
 /// each statement. `CURRENT_TIME` also takes `time.time_zone`
 /// ([`now::functions`]).
+#[allow(clippy::too_many_lines)] // a list of registrations
 fn context(
     storage: &PartitionStore,
     tables: &[TableInput],
@@ -1348,6 +1350,7 @@ fn context(
     ctx.deregister_udf("date_trunc");
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
+    float_args::wrap_all(&ctx);
     byte_funcs::register(&ctx);
     number_texts::register(&ctx);
     null_args::wrap_all(&ctx);
@@ -1502,7 +1505,7 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
     // After the planners that look at an argument as it was written.
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
-    ctx.register_expr_planner(Arc::new(float_args::Planner))
+    ctx.register_expr_planner(Arc::new(stat_args::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(whole_counts::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
