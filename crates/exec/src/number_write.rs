@@ -8,6 +8,7 @@
 //! `NUMBER` is also written in hexadecimal, with `X`s (2026-12-30).
 //! Forms that aren't recorded are refused.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, Decimal128Array, Float64Array, StringArray};
@@ -64,11 +65,17 @@ fn parse(text: &str, kind: &str) -> Result<Option<Written>> {
     if bare.matches("FM").count() > usize::from(filled) {
         return Err(unknown(text));
     }
+    // `EEEE` in small letters writes a small `e`; in both cases it isn't recorded.
+    let scientific = matches!(format.digits, Digits::Decimal { exponent: true, .. });
+    if scientific && !(bare.contains("EEEE") && text.contains("EEEE") != text.contains("eeee")) {
+        return Err(unknown(text));
+    }
     let upper = text.to_ascii_uppercase();
     let small_at = |at: usize| text[at..].starts_with(|c: char| c.is_ascii_lowercase());
-    let small = upper
-        .find("TM")
-        .map_or((false, false), |at| (small_at(at), small_at(at + 1)));
+    let small = upper.find("TM").map_or_else(
+        || (scientific && text.contains("eeee"), false),
+        |at| (small_at(at), small_at(at + 1)),
+    );
     let written = Written {
         format,
         filled,
@@ -121,9 +128,18 @@ impl Written {
         let Written { format, filled, .. } = self;
         let (before, after) = (&format.before, &format.after);
         match &format.digits {
-            Digits::Decimal { most, exponent, .. } => {
+            Digits::Decimal {
+                most,
+                exponent,
+                groups,
+                ..
+            } => {
                 let bare = before.is_empty() && after.is_empty();
-                *most > 0 && !exponent && (!format.blank || bare) && placed(before, after, *filled)
+                // With `EEEE` one digit before the point is recorded, and nothing else.
+                if *exponent {
+                    return *most == 1 && groups.is_empty() && bare && !format.blank;
+                }
+                *most > 0 && (!format.blank || bare) && placed(before, after, *filled)
             }
             Digits::Minimal { .. } => !format.blank && before.is_empty() && after.is_empty(),
             // Past 32 places only spaces are recorded, up to 36 places.
@@ -149,6 +165,9 @@ impl Written {
         if let Digits::Hex { least, lower, .. } = &self.format.digits {
             return self.write_hex(unscaled, scale, *least, lower);
         }
+        if let Digits::Decimal { exponent: true, .. } = self.format.digits {
+            return self.scientific_number(unscaled, scale, minus);
+        }
         let Digits::Decimal {
             most,
             least,
@@ -160,11 +179,8 @@ impl Written {
             let sign = if minus && unscaled == 0 { "-" } else { "" };
             return Some(format!("{sign}{}", plain(unscaled, scale)));
         };
-        let (most, mut least) = (*most, *least);
         // `B`: a whole part of zero doesn't show.
-        if self.format.blank {
-            least = 0;
-        }
+        let (most, least) = (*most, if self.format.blank { 0 } else { *least });
         let mut scale = scale;
         let mut unscaled = unscaled;
         if self.format.after.contains(&Item::Percent) {
@@ -269,6 +285,60 @@ impl Written {
         format!("{first}{point}{rest}{e}{exponent}")
     }
 
+    /// `unscaled` × 10^-`scale` as `9.99EEEE` writes it.
+    fn scientific_number(&self, unscaled: i128, scale: u32, minus: bool) -> Option<String> {
+        let digits = unscaled.unsigned_abs().to_string();
+        let exponent = if unscaled == 0 {
+            0
+        } else {
+            i64::try_from(digits.len()).ok()? - 1 - i64::from(scale)
+        };
+        self.scientific(minus || unscaled < 0, &digits, exponent)
+    }
+
+    /// `digits`, the first of which stands for 10^`exponent`, as `9.99EEEE` writes
+    /// them: rounded half away from zero to one digit and the format's decimals
+    /// (recorded 2027-01-01, #1716).
+    fn scientific(&self, negative: bool, digits: &str, exponent: i64) -> Option<String> {
+        let Digits::Decimal { fraction, .. } = &self.format.digits else {
+            return None;
+        };
+        let (places, least) = fraction.unwrap_or((0, 0));
+        let kept = places + 1;
+        let padded = format!("{digits:0<width$}", width = kept + 1);
+        let up = padded.as_bytes().get(kept).is_some_and(|d| *d >= b'5');
+        let mut number = padded.get(..kept)?.parse::<u128>().ok()? + u128::from(up);
+        let mut exponent = exponent;
+        if number.to_string().len() > kept {
+            number /= 10;
+            exponent += 1;
+        }
+        let text = format!("{number:0>kept$}");
+        let (whole, part) = text.split_at(1);
+        let shown = part.trim_end_matches('0').len().max(least);
+        let mut out = String::new();
+        out.push_str(match (negative, self.filled) {
+            (true, _) => "-",
+            (false, false) => " ",
+            (false, true) => "",
+        });
+        out.push_str(whole);
+        if fraction.is_some() {
+            out.push('.');
+            out.push_str(part.get(..shown)?);
+        }
+        if !self.filled {
+            out.push_str(&" ".repeat(places - shown));
+        }
+        out.push(if self.small.0 { 'e' } else { 'E' });
+        out.push(if exponent < 0 { '-' } else { '+' });
+        match exponent.unsigned_abs() {
+            power @ 0..100 => write!(out, "{power:02}").ok()?,
+            _ => out.push_str("##"),
+        }
+        Some(out)
+    }
+
     /// `unscaled` × 10^-`scale`, rounded half away from zero, in the places
     /// of an `X` format. Without `S` a negative number is its two's
     /// complement, of 32 digits at most.
@@ -352,6 +422,16 @@ impl Written {
             let digits = mantissa.replace('.', "");
             let written = self.with_exponent(&digits, exponent.parse().ok()?);
             return Some(format!("{sign}{written}"));
+        }
+        if let Digits::Decimal { exponent: true, .. } = self.format.digits {
+            // Nothing is recorded of `inf` and `NaN`.
+            if !x.is_finite() {
+                return None;
+            }
+            let text = format!("{:.15e}", x.abs());
+            let (mantissa, exponent) = text.split_once('e')?;
+            let digits = mantissa.replace('.', "");
+            return self.scientific(minus, &digits, exponent.parse().ok()?);
         }
         let layout = matches!(self.format.digits, Digits::Decimal { .. });
         let sign = |n: i128| if minus { -n } else { n };
