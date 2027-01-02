@@ -596,6 +596,24 @@ impl Parser<'_> {
     }
 
     /// The one value of the text; `Undefined` when there is none.
+    /// The error for a colon behind the document, at its place. Snowflake names it
+    /// where a value or a word follows and then more text, as in a time of day
+    /// (`13:45:06`); else the text behind the document is garbage (recorded
+    /// 2027-01-01, #1716).
+    fn stray_colon(&mut self) -> Option<Broken> {
+        let colon = self.at("misplaced colon", self.with_next());
+        self.pos += 1;
+        let first = self.next()?;
+        if is_word(first) {
+            self.pos = self.run(self.pos, is_word);
+        } else if matches!(first, '"' | '\'' | '[' | '{' | '+' | '-' | '.') {
+            self.value(first, 0).ok()?;
+        } else {
+            return None;
+        }
+        self.next().map(|_| colon)
+    }
+
     fn document(mut self) -> Result<Json, Broken> {
         let Some(first) = self.next() else {
             return Ok(Json::Undefined);
@@ -629,7 +647,7 @@ impl Parser<'_> {
             // Directly after a word it is a part of that.
             ']' | '}' if !word || self.pos > end => self.misplaced(c).unwrap_or(garbage),
             '[' | '{' if !word => more,
-            ':' => garbage,
+            ':' => self.stray_colon().unwrap_or(garbage),
             c if !word && self.pos == end => self.misplaced(c).unwrap_or(garbage),
             _ => garbage,
         })
