@@ -40,7 +40,45 @@ fn a_leading_g() {
         // Not understood yet.
         ("to_char(3, ',999')", "SNOWMOCK-0001"),
         ("to_char(3, 'GG999')", "SNOWMOCK-0001"),
+        (
+            "try_to_number('3', 'GFM,999', 10, 2)::varchar",
+            "SNOWMOCK-0001",
+        ),
+        (
+            "try_to_number('3', 'GD00', 10, 2)::varchar",
+            "SNOWMOCK-0001",
+        ),
     ] {
         assert_eq!(text(&format!("select {call}")), recorded, "{call}");
+    }
+}
+
+/// No `FLOAT` is written in hexadecimal (recorded 2027-01-01).
+#[test]
+fn a_float_in_hexadecimal_is_all_marks() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    for (call, recorded) in [
+        ("to_char(0::float, 'XXXX')", "####"),
+        ("to_char(255::float, '0XXX')", "####"),
+        ("to_char(0.5::float, 'FMXXXX')", "####"),
+        ("to_char(2::float, 'SXXXX')", "+####"),
+        ("to_char(-2::float, 'SXXXX')", "-####"),
+        ("to_char(2::float, 'XXS')", "##+"),
+        ("to_char('inf'::float, 'XXXX')", "####"),
+        ("to_char(1.5::float, 'XX')", "##"),
+        // A `NUMBER` is written as before.
+        ("to_char(255, 'XXXX')", "  FF"),
+    ] {
+        let out = svc.execute(&token, &format!("select {call}"));
+        let out = out.map_err(|e| e.error).unwrap();
+        assert_eq!(out.rows[0][0], Value::Text(recorded.into()), "{call}");
     }
 }

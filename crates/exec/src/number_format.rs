@@ -343,7 +343,9 @@ fn decimal(text: &str, digits: &str, exponent: bool) -> Result<Digits, Refused> 
     // one written `,` shows, which isn't understood.
     let upper = text.to_ascii_uppercase();
     let leading = upper.trim_start_matches("FM").trim_start_matches('$');
-    let first_is_g = leading.starts_with('G') && !leading[1..].starts_with(['G', ',']);
+    // A second separator beside it isn't recorded, and neither is a format with no
+    // digit before the point.
+    let first_is_g = leading.starts_with('G') && !whole.starts_with(",,") && number(whole) > 0;
     if (whole.starts_with(',') && !first_is_g)
         || fraction.is_some_and(|f| f.contains(',') && after > 0)
     {
