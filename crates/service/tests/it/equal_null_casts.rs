@@ -1,0 +1,60 @@
+//! `EQUAL_NULL` and `IS [NOT] DISTINCT FROM` cast a `VARIANT` on the right of a
+//! `BOOLEAN`, an `ARRAY` or an `OBJECT`, as `=` does; `DECODE` doesn't here
+//! (recorded 2027-01-02, #1716).
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, Value, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+#[test]
+fn a_null_safe_comparison_casts_as_a_comparison_does() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let row = |sql: &str| svc.execute(&token, sql).unwrap().rows.remove(0);
+    let bools = |values: &[bool]| {
+        values
+            .iter()
+            .map(|v| Value::Boolean(*v))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        row(
+            "select equal_null(true, to_variant('yes')), equal_null(false, to_variant('no')), \
+             equal_null(true, parse_json('null')), equal_null([1], to_variant(1)), \
+             true is distinct from to_variant('yes'), true is not distinct from to_variant('1')"
+        ),
+        bools(&[true, true, false, true, false, true])
+    );
+    // What stays: a VARIANT on the left, and DECODE, also beside what makes the
+    // engine plan a statement a second time.
+    for sql in [
+        "select equal_null(to_variant(1), true), decode(true, to_variant(7), false, true)",
+        "select equal_null(to_variant(1), true), decode(true, to_variant(7), false, true) \
+         from (select to_variant(false) v) where not v",
+    ] {
+        let want = bools(&[false, true]);
+        match svc.execute(&token, sql) {
+            Ok(result) if !result.rows.is_empty() => assert_eq!(result.rows[0], want, "{sql}"),
+            Ok(_) => {}
+            Err(e) => panic!("{sql}: {}", e.error),
+        }
+    }
+    for sql in [
+        "select equal_null(true, to_variant('x'))",
+        "select true is not distinct from to_variant(7)",
+        "select equal_null(object_construct('a', 1), to_variant(5))",
+    ] {
+        let error = svc.execute(&token, sql).unwrap_err().error;
+        assert_eq!(error.code, "100071", "{sql}");
+    }
+}

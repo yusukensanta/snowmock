@@ -72,6 +72,8 @@ pub(super) enum As {
     Boolean,
     /// The value's text, marked as a `VARIANT`'s, for [`crate::percentile`].
     Ordered,
+    /// As it is. It marks the side of a `DECODE`'s comparison that isn't cast.
+    Kept,
 }
 
 /// The key in the metadata of a field that holds the text of a `VARIANT`.
@@ -81,12 +83,13 @@ pub(crate) const VARIANT_TEXT: &str = "snowmock.variant_text";
 pub(super) const ORDERED: &str = "snowmock_variant_ordered";
 
 impl As {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Text,
         Self::Float,
         Self::Fixed,
         Self::Boolean,
         Self::Ordered,
+        Self::Kept,
     ];
 
     /// The function that marks an argument to be read so ([`Argument`]).
@@ -97,12 +100,14 @@ impl As {
             Self::Fixed => "snowmock_fixed_argument",
             Self::Boolean => "snowmock_boolean_argument",
             Self::Ordered => "snowmock_ordered_argument",
+            Self::Kept => "snowmock_kept_argument",
         }
     }
 
     fn data_type(self) -> DataType {
         match self {
-            Self::Text | Self::Fixed | Self::Ordered => DataType::Utf8,
+            // [`Self::Kept`] never changes the type.
+            Self::Text | Self::Fixed | Self::Ordered | Self::Kept => DataType::Utf8,
             Self::Float => DataType::Float64,
             Self::Boolean => DataType::Boolean,
         }
@@ -116,6 +121,7 @@ impl As {
             Self::Fixed => scalar_call(value, "FIXED"),
             Self::Boolean => cast(scalar_call(value, "BOOLEAN"), DataType::Boolean),
             Self::Ordered => ordered_function().call(vec![value]),
+            Self::Kept => value,
         }
     }
 }
@@ -479,10 +485,16 @@ pub(super) fn comparison(
     if !is_comparison(op) {
         return Ok(None);
     }
-    // `DECODE` has a rule of its own on Snowflake, and it is this operator here, as
-    // are `EQUAL_NULL` and `IS [NOT] DISTINCT FROM`: they compare as `VARIANT`s.
+    // This operator is `DECODE`'s, which has a rule of its own on Snowflake and
+    // compares as `VARIANT`s. The planner has `EQUAL_NULL` and the like ([`casting`]).
     let casts = op != Operator::IsNotDistinctFrom;
     Ok(compared(left, right, schema, casts)?
+        .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
+}
+
+/// [`comparison`], where a `VARIANT` on the right is cast also for `IS NOT DISTINCT FROM`.
+fn casting(left: &Expr, op: Operator, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    Ok(compared(left, right, schema, true)?
         .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
 }
 
@@ -967,8 +979,17 @@ impl ExprPlanner for Planner {
             }
             _ => return Ok(PlannerResult::Original(expr)),
         };
+        // `<=>` is `EQUAL_NULL` and `IS [NOT] DISTINCT FROM`, which cast as `=` does.
+        // `DECODE` comes here only on a second try, with its search marked.
+        let decodes = matches!(&expr.right, Expr::ScalarFunction(f)
+            if f.func.name() == As::Kept.marker());
+        let planned = if expr.op == B::Spaceship && !decodes {
+            casting(&expr.left, op, &expr.right, schema)
+        } else {
+            comparison(&expr.left, op, &expr.right, schema)
+        };
         // A type that can't be told yet is not a `VARIANT` column's.
-        Ok(match comparison(&expr.left, op, &expr.right, schema) {
+        Ok(match planned {
             Ok(Some(planned)) => PlannerResult::Planned(planned),
             // Snowflake's own error.
             Err(e @ DataFusionError::External(_)) => return Err(e),
@@ -1121,7 +1142,8 @@ pub(super) fn is_marker(name: &str) -> bool {
 
 /// `sql` for a second try, with the markers in it.
 pub(super) fn second_text(sql: &str) -> Option<String> {
-    snowmock_sql::mark_arguments(sql, As::Text.marker(), As::Boolean.marker())
+    let markers = [As::Text, As::Boolean, As::Kept].map(As::marker);
+    snowmock_sql::mark_arguments(sql, markers)
 }
 
 /// What `call`, a marker, stands for.
@@ -1152,7 +1174,8 @@ impl ScalarUDFImpl for Argument {
         let Some(field) = args.arg_fields.first() else {
             return datafusion::common::internal_err!("{} takes one value", self.name());
         };
-        Ok(if Kind::of(field.data_type()) == Some(Kind::Variant) {
+        let read = self.how != As::Kept && Kind::of(field.data_type()) == Some(Kind::Variant);
+        Ok(if read {
             let read = Field::new(self.name(), self.how.data_type(), true);
             Arc::new(if self.how == As::Ordered {
                 read.with_metadata(variant_text())
