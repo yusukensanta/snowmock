@@ -11,7 +11,7 @@
 //! Recorded on 2027-01-01, each file in one session, by a stored procedure that
 //! runs the statements one by one. So an error has no third line of a block, and
 //! `NO RESULT` is the error of reading the rows, which has only a code.
-//! Pauses between the statements are left out: the clock here moves a
+//! Other pauses between the statements are left out: the clock here moves a
 //! little after each, about as fast as they ran.
 
 #![allow(clippy::unwrap_used)]
@@ -112,6 +112,10 @@ fn replay(name: &str) {
         };
         ids.push(id);
         clock.advance_micros(STEP);
+        // The waits that are part of a script.
+        if step.sql == "select system$wait(3)" {
+            clock.advance_micros(3_000_000);
+        }
         let got = marked(&got, &ids);
         let expected = step.differs.as_ref().unwrap_or(&step.recorded);
         if !same(&got, expected) {
@@ -144,6 +148,7 @@ recorded! {
     clones
     dropped_and_retention
     empty_changes
+    merged_and_waited
     nameable
     offsets_and_swaps
     places

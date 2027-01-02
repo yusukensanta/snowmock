@@ -209,6 +209,16 @@ fn the_period_ends_with_the_days_that_apply_now() {
         s.run("alter table t set data_retention_time_in_days = 0");
         assert_eq!(s.at("at (offset => -1)"), "000707");
         assert_eq!(s.at("at (offset => 0)"), "1 2");
+        // A write forgets what is outside the period, and it doesn't come back.
+        s.run("alter table t set data_retention_time_in_days = 2");
+        assert_eq!(s.at(&format!("at (statement => '{first}')")), "1");
+        s.run("alter table t set data_retention_time_in_days = 1");
+        // A tenth of the period later than that, for not each write does it.
+        s.clock.advance_micros(3 * HOUR);
+        let third = s.run("insert into t values (3)");
+        s.run("alter table t set data_retention_time_in_days = 2");
+        assert_eq!(s.at(&format!("at (statement => '{first}')")), "000707");
+        assert_eq!(s.at(&format!("before (statement => '{third}')")), "1 2");
     }
 }
 

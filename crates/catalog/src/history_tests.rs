@@ -508,6 +508,112 @@ fn unclaimed(store: &dyn MetadataStore) {
     assert_eq!(statements(&past(store, T).1), ["undrop"]);
 }
 
+const DAY: i64 = 86_400_000_000;
+
+/// The period that applies when the table is written decides what stays, and a day at
+/// the least. It is done when the first change is a tenth of the period older.
+fn cleaned(store: &dyn MetadataStore) {
+    filled(store);
+    let (k, later) = (("D", "S", "K"), DAY / 10);
+    by("made", DAY, || {
+        let made = table("K", DAY);
+        store.create_table(made, CreateMode::Fail).unwrap();
+    });
+    let since = past(store, k).1.since;
+    let at = |statement: &str, at: i64| by(statement, at, || add(store, k, statement));
+    let left = || past(store, k).1;
+    for (statement, time) in [
+        ("a", 1),
+        ("b", later),
+        ("c", later + 2),
+        ("d", DAY + later + 1),
+    ] {
+        at(statement, DAY + time);
+    }
+    assert_eq!(statements(&left()), ["a", "b", "c", "d"]);
+    store.set_retention("D", Some("S"), Some(2)).unwrap();
+    at("e", 2 * DAY + later + 2);
+    assert_eq!(left().since, since);
+    // 0 days are one. `c` is a day old to the microsecond: it can still be read.
+    store.set_retention("D", Some("S"), Some(0)).unwrap();
+    by("f", 2 * DAY + later + 2, || replace(store, k, "f"));
+    let history = left();
+    assert_eq!(statements(&history), ["c", "d", "e", "f"]);
+    assert_eq!(history.since.time, time(DAY + later));
+    assert_eq!(history.since.version, since.version + 2);
+    assert_eq!(paths_at(store, k, history.since.version), "ab");
+    assert_eq!(paths_at(store, k, history.since.version + 3), "abcde");
+    // What an open transaction has changed stays, and holds up nothing.
+    within(77, 3 * DAY, || add(store, k, "g"));
+    at("h", 3 * DAY + 1);
+    at("i", 9 * DAY);
+    assert_eq!(statements(&left()), ["of 77", "i"]);
+    assert_eq!(left().since.time, time(3 * DAY + 1));
+    let end = TransactionEnd::Committed;
+    store.settle_changes(77, &*clock(9 * DAY), end).unwrap();
+    at("j", 9 * DAY + 1);
+    assert_eq!(statements(&left()), ["of 77", "i", "j"]);
+    at("l", 12 * DAY);
+    assert_eq!(statements(&left()), ["l"]);
+    // The table's own period comes first, and a change of the columns cleans too.
+    let mut own = store.table("D", "S", "K").unwrap().unwrap();
+    own.settings.retention_days = Some(5);
+    by("m", 12 * DAY, || {
+        store.update_table(k, own.clone()).unwrap();
+    });
+    at("n", 16 * DAY);
+    assert_eq!(statements(&left()), ["l", "n"]);
+    own.columns[0].nullable = !own.columns[0].nullable;
+    by("o", 20 * DAY, || store.update_table(k, own).unwrap());
+    assert_eq!(statements(&left()), ["n", "o"]);
+    store.set_retention("D", Some("S"), None).unwrap();
+}
+
+/// What a statement writes in one commit is one version.
+fn joined(store: &dyn MetadataStore) {
+    filled(store);
+    by("made", 15, || {
+        store
+            .create_table(table("K", 15), CreateMode::Fail)
+            .unwrap();
+    });
+    let k = ("D", "S", "K");
+    let before = store.last_moment().unwrap().version;
+    by("both", 20, || {
+        let mut work = || {
+            add(store, T, "a");
+            add(store, k, "b");
+            Ok(())
+        };
+        store.atomically(&mut work).unwrap();
+    });
+    let moment = store.last_moment().unwrap();
+    assert_eq!(moment.version, before + 1);
+    let named = store.named_change("both").unwrap().unwrap();
+    assert_eq!(named.committed, Some((moment.version, moment)));
+    assert_eq!(past(store, T).1.changes[0].committed, Some(moment));
+    // Two commits are two, and two statements in one are.
+    by("both", 21, || {
+        store
+            .atomically(&mut || {
+                add(store, T, "c");
+                Ok(())
+            })
+            .unwrap();
+    });
+    assert_eq!(store.last_moment().unwrap().version, before + 2);
+    let mut work = || {
+        by("one", 22, || add(store, T, "d"));
+        by("two", 22, || add(store, k, "e"));
+        by("one", 22, || add(store, T, "f"));
+        Ok(())
+    };
+    store.atomically(&mut work).unwrap();
+    assert_eq!(store.last_moment().unwrap().version, before + 5);
+    let named = store.named_change("one").unwrap().unwrap();
+    assert_eq!(named.committed.unwrap().0, before + 3);
+}
+
 /// Each on a store of its own, of both kinds.
 #[test]
 fn every_store_keeps_the_same_log() {
@@ -516,6 +622,8 @@ fn every_store_keeps_the_same_log() {
         definitions,
         transactions,
         dropped,
+        cleaned,
+        joined,
         unclaimed,
         waited,
     ] {
@@ -651,6 +759,24 @@ fn a_start_commits_what_a_stopped_server_left_open() {
     assert_eq!(now.partitions, parts("ab"));
     assert_eq!(history.since, since);
     assert_eq!(history.changes[1].committed, Some(last));
+}
+
+#[test]
+fn a_start_cleans_the_log() {
+    let file = File::new("cleaned");
+    let store = file.open();
+    filled(&store);
+    by("a", 20, || add(&store, T, "a"));
+    by("b", DAY, || add(&store, T, "b"));
+    assert_eq!(file.rows("changed_partitions"), 2);
+    drop(store);
+    let store = file.open();
+    store.begin_histories(time(DAY + 21)).unwrap();
+    assert_eq!(statements(&past(&store, T).1), ["a", "b"]);
+    store.begin_histories(time(DAY + DAY / 10 + 21)).unwrap();
+    assert_eq!(statements(&past(&store, T).1), ["b"]);
+    assert_eq!(past(&store, T).1.since.time, time(20));
+    assert_eq!(file.rows("changed_partitions"), 1);
 }
 
 #[test]

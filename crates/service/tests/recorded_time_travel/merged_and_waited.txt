@@ -1,0 +1,44 @@
+> create or replace table ~mg (id int, v varchar)
+ok
+
+> insert into ~mg values (1,'a'),(2,'b')
+[{"#rows inserted":2}]
+
+> merge into ~mg t using (select column1 id, column2 v from values (2,'B'),(3,'c')) s on t.id = s.id when matched then update set v = s.v when not matched then insert values (s.id, s.v)
+[{"#rows inserted":1,"#rows updated":1}]
+
+> select * from ~mg before (statement => '{q2}') order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
+
+> select * from ~mg at (statement => '{q2}') order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"B"},{"ID":3,"V":"c"}]
+
+> insert overwrite into ~mg values (9,'z')
+[{"#rows inserted":1}]
+
+> select * from ~mg before (statement => '{q5}') order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"B"},{"ID":3,"V":"c"}]
+
+> select * from ~mg at (statement => '{q5}') order by id
+[{"ID":9,"V":"z"}]
+
+> select * from ~mg at (timestamp => '{t2} +0000'::timestamp_tz) order by id
+[{"ID":1,"V":"a"},{"ID":2,"V":"B"},{"ID":3,"V":"c"}]
+
+> select system$wait(3)
+[{"SYSTEM$WAIT(3)":"waited 3 seconds"}]
+
+> delete from ~mg
+[{"#rows deleted":1}]
+
+> select * from ~mg at (offset => -2) order by id
+[{"ID":9,"V":"z"}]
+
+> select * from ~mg before (offset => -2) order by id
+[{"ID":9,"V":"z"}]
+
+> select * from ~mg at (offset => 0) order by id
+[]
+
+> drop table ~mg
+[{"status":"MG successfully dropped."}]

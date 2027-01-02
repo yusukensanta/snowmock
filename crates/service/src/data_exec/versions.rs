@@ -4,7 +4,7 @@
 //! table's changes gives (ADR 0022).
 
 use snowmock_catalog::{
-    ColumnDef, Definition, PartitionMeta, Table, TableChange, TablePast, retention,
+    ColumnDef, Definition, PartitionMeta, Table, TableChange, TableHistory, TablePast, retention,
 };
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
@@ -181,6 +181,14 @@ fn is_narrower(now: SfType, was: SfType) -> bool {
         | (SfType::Binary { length }, SfType::Binary { length: old }) => length < old,
         _ => false,
     }
+}
+
+/// Whether the change of the statement `id`, which ran `at` a time, can have been taken
+/// out of this log, while the one of another table is still there: nothing says then
+/// which version it was.
+fn is_gone(history: &TableHistory, id: &str, at: Timestamp) -> bool {
+    let is_it = |change: &TableChange| change.statement.as_deref() == Some(id);
+    at < history.since.time && !history.changes.iter().any(is_it)
 }
 
 fn unreadable(table: &Table, why: &str) -> SfError {
@@ -649,6 +657,14 @@ impl CatalogExec<'_> {
             let (_, ended) = ran?;
             ended[store].map(|moment| (moment.version, moment))
         });
+        if before && let Some((_, moment)) = made {
+            let past = self.store.past((d, s, t))?;
+            let history = past.and_then(|past| past.history);
+            let at = ran.map_or(moment.time, |(ran, _)| ran.at);
+            if history.is_some_and(|history| is_gone(&history, id, at)) {
+                return Err(not_available(table));
+            }
+        }
         Ok(match (made, ran) {
             (Some((first, moment)), ran) => Cut::Version {
                 last: if before { first - 1 } else { moment.version },
