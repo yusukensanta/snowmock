@@ -2435,7 +2435,7 @@ impl CatalogExec<'_> {
         &self,
         table: &Table,
         partitions: &[PartitionMeta],
-        logged: &[PartitionMeta],
+        used: u32,
         column: &mut ColumnDef,
     ) -> SfResult<()> {
         if table.columns.iter().any(|c| c.name == column.name) {
@@ -2486,23 +2486,30 @@ impl CatalogExec<'_> {
                 ),
             ));
         }
-        // A fresh id, also unused by any partition: a dropped
-        // column's data must not show through this one, nor in a stream that
-        // still has rows from before.
-        column.id = table
-            .columns
-            .iter()
-            .map(|c| c.id)
-            .chain(
-                partitions
-                    .iter()
-                    .chain(logged)
-                    .flat_map(|p| p.columns.iter().map(|c| c.id)),
-            )
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let own = table.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        column.id = own.max(used) + 1;
         Ok(())
+    }
+
+    /// The last column id that anything of a table has, whose `partitions` these are, if
+    /// one of `changes` adds a column: a dropped column's data must not show through a new
+    /// one. Streams and older versions still have rows from before.
+    fn used_column_id(
+        &self,
+        changes: &[TableChange],
+        partitions: &[PartitionMeta],
+        table: (&str, &str, &str),
+    ) -> SfResult<u32> {
+        let adds = |change: &TableChange| matches!(change, TableChange::AddColumn { .. });
+        if !changes.iter().any(adds) {
+            return Ok(0);
+        }
+        let logged = self.store.logged_partitions(table)?;
+        let all = partitions.iter().chain(&logged);
+        let ids = all.flat_map(|p| p.columns.iter().map(|c| c.id));
+        let past = self.store.past(table)?.and_then(|past| past.history);
+        let older = past.map_or(0, |history| history.last_column_id());
+        Ok(ids.max().unwrap_or(0).max(older))
     }
 
     /// Writes back the table that was `old` before an `ALTER TABLE`, and has
@@ -2575,7 +2582,7 @@ impl CatalogExec<'_> {
         };
         constraint::drop_dead(self.store, &mut table)?;
         let partitions = self.store.partitions((&d, &s, &t))?;
-        let logged = self.store.logged_partitions((&d, &s, &t))?;
+        let used = self.used_column_id(&changes, &partitions, (&d, &s, &t))?;
         // A constraint's old name and its new one.
         let mut renamed: Option<(String, String)> = None;
         // A column's old name and its new one.
@@ -2599,7 +2606,7 @@ impl CatalogExec<'_> {
                     if table.columns.iter().any(|c| c.name == column.name) && if_not_exists {
                         continue;
                     }
-                    self.check_added(&table, &partitions, &logged, &mut column)?;
+                    self.check_added(&table, &partitions, used, &mut column)?;
                     table.columns.push(column);
                     for key in keys {
                         self.add_constraint(&mut table, key)?;
