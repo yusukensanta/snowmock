@@ -2784,3 +2784,14 @@ fn date_and_time_read_other_values_than_to_date_and_to_time() {
         );
     }
 }
+
+/// `AS_BINARY` has the greatest length of bytes (recorded 2027-01-01, #1716).
+#[test]
+fn as_binary_has_the_greatest_length() {
+    let session = session();
+    let cases = [(
+        "system$typeof(as_binary(to_variant(1)))",
+        "'BINARY(67108864)[LOB]'",
+    )];
+    values(&session, "", &cases);
+}
