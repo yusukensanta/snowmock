@@ -24,6 +24,9 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
         let (left, op, right) = operands(rest, &["+", "-", "*", "/", "%"])?;
         return taken_nowhere(left, op, right).then(|| invalid(op, &[left, right]));
     }
+    if let Some(error) = branches(text) {
+        return Some(error);
+    }
     if text.contains("Negation only supports") {
         return Some(invalid("NEGATE", &[]));
     }
@@ -31,6 +34,58 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
         return Some(invalid("NOT", &[type_at(rest)?]));
     }
     None
+}
+
+/// `001038` or `001010` if `text` is the engine finding no type for the branches of a
+/// `CASE`, `IFF` or `COALESCE` (recorded 2027-01-01, #1716).
+fn branches(text: &str) -> Option<SfError> {
+    let after = |words: &str| text.split_once(words).map(|(_, rest)| rest);
+    let (first, second) = if let Some(rest) = after("Failed to coerce then (") {
+        let first = type_at(rest)?;
+        let rest = rest.get(first.len()..)?.strip_prefix(") and else (")?;
+        (first, type_at(rest)?)
+    } else {
+        // `Cannot automatically convert TIME to TIMESTAMP` stays as it is: a `DATE` that
+        // the engine has widened reads the same, and so does a set operation.
+        let rest = after("argument types 'coalesce(")
+            .or_else(|| after("call to 'coalesce' function: coercion from "))?;
+        let first = type_at(rest.trim_end_matches(','))?.trim_end_matches(',');
+        let rest = rest.get(first.len()..)?.strip_prefix(", ")?;
+        (first, type_at(rest)?)
+    };
+    let (one, other) = (family(first)?, family(second)?);
+    let (code, state) = match (one, other) {
+        ("TIME", "TIMESTAMP") | ("TIMESTAMP", "TIME") => ("001010", "42846"),
+        ("BINARY", "NUMBER" | "BOOLEAN" | "DATE" | "TIME" | "TIMESTAMP")
+        | ("NUMBER" | "BOOLEAN" | "DATE" | "TIME" | "TIMESTAMP", "BINARY")
+        | ("DATE", "TIME")
+        | ("TIME", "DATE") => ("001038", "22023"),
+        _ => return None,
+    };
+    let message = format!(
+        "SQL compilation error:\nCan not convert parameter of type [{other}] into expected \
+         type [{one}]"
+    );
+    Some(SfError::new(code, state, message))
+}
+
+/// The kind of value that a type of the engine holds.
+fn family(ty: &str) -> Option<&'static str> {
+    let kinds = [
+        ("Decimal128", "NUMBER"),
+        ("Int64", "NUMBER"),
+        ("Float64", "NUMBER"),
+        ("Boolean", "BOOLEAN"),
+        ("Date32", "DATE"),
+        ("Time64", "TIME"),
+        ("Timestamp", "TIMESTAMP"),
+        ("TIMESTAMP", "TIMESTAMP"),
+        ("Binary", "BINARY"),
+    ];
+    kinds
+        .iter()
+        .find(|(name, _)| ty.starts_with(name))
+        .map(|(_, kind)| *kind)
 }
 
 /// Whether Snowflake has no `left op right`: an `ARRAY`, an `OBJECT`, a `BOOLEAN` or a

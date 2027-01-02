@@ -2054,11 +2054,12 @@ fn engine_error(e: &DataFusionError) -> SfError {
     if text.contains("async functions should not be called directly") {
         return SfError::not_supported("SYSTEM$WAIT in this place");
     }
-    if let Some(error) = operand_errors::error(&text).or_else(|| aggregate_errors::error(&text)) {
+    // `operand_errors` reads the names of the types, `aggregate_errors` the engine's.
+    let named = instants::with_names(&text);
+    if let Some(error) = operand_errors::error(&named).or_else(|| aggregate_errors::error(&text)) {
         return error;
     }
-    let text = instants::with_names(&text);
-    SfError::not_supported(format!("this query in the engine ({text})"))
+    SfError::not_supported(format!("this query in the engine ({named})"))
 }
 
 /// Converts a result to snowmock values. A column that is a plain table
