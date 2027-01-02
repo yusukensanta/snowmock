@@ -3485,7 +3485,7 @@ mod tests {
     fn casts_that_can_fail_are_guarded() {
         let t = "t as (select column1 id, column2 k, column3 d, column4 n from (values \
             (1, 'd', date '2024-05-17', 1.25::decimal(4,2)), \
-            (2, 'x', cast(2000000000::int as date), 99.99::decimal(4,2)), \
+            (2, 'x', dateadd(day, 2000000000, date '1970-01-01'), 99.99::decimal(4,2)), \
             (3, 'd', date '2024-04-01', 2.50::decimal(4,2))))";
         for (guarded, want) in [
             ("d::timestamp >= '2024-05-01'", 1),
