@@ -856,7 +856,7 @@ fn an_array_or_object_first_decides_about_a_conditional() {
         ),
         (
             "greatest(v, 'a', o)",
-            "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [VARCHAR(16777216)]",
+            "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [VARCHAR(134217728)]",
         ),
     ] {
         let sql = format!("select {exprs} {FROM}");
