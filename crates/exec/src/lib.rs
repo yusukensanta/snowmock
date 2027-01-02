@@ -69,6 +69,7 @@ mod domains;
 mod encodings;
 mod events;
 mod exact_statistics;
+mod float_args;
 mod float_step;
 mod format_funcs;
 mod formats;
@@ -1249,6 +1250,7 @@ fn configured<T: Send + Sync + 'static>(
 /// otherwise take that time from the system clock; [`plan`] carries it to
 /// each statement. `CURRENT_TIME` also takes `time.time_zone`
 /// ([`now::functions`]).
+#[allow(clippy::too_many_lines)] // a list of registrations
 fn context(
     storage: &PartitionStore,
     tables: &[TableInput],
@@ -1347,6 +1349,7 @@ fn context(
     ctx.deregister_udf("date_trunc");
     ctx.register_udf(date_trunc::date_trunc_function());
     strict_nulls::wrap_all(&ctx);
+    float_args::wrap_all(&ctx);
     byte_funcs::register(&ctx);
     number_texts::register(&ctx);
     null_args::wrap_all(&ctx);
