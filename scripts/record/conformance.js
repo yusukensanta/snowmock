@@ -25,15 +25,15 @@ const NOT_IN_A_QUERY = ['CREATE', 'DROP', 'ALTER', 'UNDROP', 'UPDATE', 'DELETE',
   'EXECUTE', 'PROCEDURE', 'FUNCTION'];
 // The functions that TABLE(…) may hold.
 const TABLE_FUNCTIONS = ['FLATTEN', 'GENERATOR', 'SPLIT_TO_TABLE', 'STRTOK_SPLIT_TO_TABLE', 'RESULT_SCAN'];
-// Functions that tell about the account or the session.
-const TELLS = /^(SYSTEM\$(?!TYPEOF$).*|CURRENT_(?!(DATE|TIME|TIMESTAMP|VERSION)$).*|ALL_USER_NAMES|INVOKER_.*|IS_.*(ROLE|SESSION|GROUP).*|.*_HISTORY.*|GETVARIABLE|IDENTIFIER_.*)$/;
+// Functions that tell about the account or the session, or that cost credits of their own.
+const TELLS = /^(SYSTEM\$(?!TYPEOF$).*|CURRENT_(?!(DATE|TIME|TIMESTAMP|VERSION)$).*|ALL_USER_NAMES|INVOKER_.*|IS_.*(ROLE|SESSION|GROUP).*|.*_HISTORY.*|GETVARIABLE|IDENTIFIER_.*|SYS_CONTEXT|AI_.*)$/;
 
 // Strings, quoted names, words, numbers and single characters, without the comments.
 const tokens = (sql) => {
   const out = [];
-  const re = /\/\*[\s\S]*?\*\/|--[^\n]*|\/\/[^\n]*|'(?:[^'\\]|\\[\s\S]|'')*'|"(?:[^"]|"")*"|[A-Za-z_][\w$]*|\d[\w.]*|\s+|[\s\S]/g;
+  const re = /\/\*[\s\S]*?\*\/|--[^\n]*|\/\/[^\n]*|'(?:[^'\\]|\\[\s\S]|'')*'|"(?:[^"]|"")*"|[A-Za-z_][\w$]*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[ \t\r\n]+|[\s\S]/g;
   for (let m = re.exec(sql); m; m = re.exec(sql)) {
-    if (!/^(\s|\/\*|--|\/\/)/.test(m[0])) out.push(/^[A-Za-z_]/.test(m[0]) ? m[0].toUpperCase() : m[0]);
+    if (!/^([ \t\r\n]|\/\*|--|\/\/)/.test(m[0])) out.push(/^[A-Za-z_]/.test(m[0]) ? m[0].toUpperCase() : m[0]);
   }
   return out;
 };
@@ -55,7 +55,11 @@ const refusal = (sql) => {
     if (x === "'" || x === '"') return 'a string or a name without an end';
     if (x === '/' && after === '*') return 'a comment without an end';
     if (x === ';' || (x === '-' && after === '>' && t[i + 2] === '>')) return 'more than one statement';
-    if (x === '@') return 'a stage';
+    if (x === '@' || x.startsWith("'@")) return 'a stage';
+    if (/^[^\x00-\x7f]/.test(x)) return 'a character that isn\'t ASCII outside a string';
+    if (x === 'GRANTS') return 'GRANTS';
+    if (['FROM', 'JOIN'].includes(x) && after && after[0] === "'" && after.includes('\\')) return 'a source in a string with a backslash';
+    if (x === 'GET_DDL' && !(after === '(' && /^'(TABLE|VIEW|SEQUENCE)'$/i.test(t[i + 2]) && t[i + 3] === ',' && /^'~[A-Za-z_]\w*'$/.test(t[i + 4]))) return 'GET_DDL of something else than a name with ~';
     if (x === '.' && after === '.') return 'a name with two dots';
     if (word(x) && TELLS.test(x)) return `${x}, which tells about the account or the session`;
     if (x[0] === '"' && after === '(' && !['~', 'AS', 'WITH', 'RECURSIVE'].includes(t[i - 1])) return 'a function with a quoted name';
@@ -63,11 +67,15 @@ const refusal = (sql) => {
     if (x === 'TABLE' && after === '(' && !TABLE_FUNCTIONS.includes(t[i + 2]) && !/^'~[A-Za-z_]\w*'$/.test(t[i + 2])) return 'TABLE(…) of something that isn\'t known';
     if (['INTO', 'CLONE', 'REFERENCES'].includes(x) && !mine(i + 1)) return `${x} without a name that starts with ~`;
     // The database is empty, so PUBLIC and INFORMATION_SCHEMA are all that a name could reach in it.
-    if (x === 'INFORMATION_SCHEMA' && (t.slice(i - 2, i).join('') !== 'REC_DB.' || t[i - 3] === '.' || after !== '.' || !VIEWS.includes(t[i + 2]) || t[i + 3] === '(')) return 'INFORMATION_SCHEMA for something else than its usual views';
+    if (/^"?INFORMATION_SCHEMA"?$/.test(x) && (x[0] === '"' || t.slice(i - 2, i).join('') !== 'REC_DB.' || t[i - 3] === '.' || after !== '.' || !VIEWS.includes(t[i + 2]) || t[i + 3] === '(')) return 'INFORMATION_SCHEMA for something else than its usual views';
     if (/^"?PUBLIC"?$/.test(x) && after === '.') return 'the schema PUBLIC';
     if (x === 'REC_DB' && !(after === '.' && ['REC_SCHEMA', 'INFORMATION_SCHEMA'].includes(t[i + 2]))) return 'another schema of the database';
-    // Three parts are a name with its database, but for a path into a VARIANT (v:a.b.c).
-    if (name(x) && x !== 'REC_DB' && !['.', '~', ':'].includes(t[i - 1]) && after === '.' && name(t[i + 2]) && t[i + 3] === '.' && name(t[i + 4])) return `a name in another database (${t.slice(i, i + 5).join('')})`;
+    // Three parts are a name with its database, but for a path into a VARIANT (v:a.b.c). The
+    // value of a key in {'a': x.y.z} isn't such a path, and neither is a call or a NEXTVAL.
+    let end = i;
+    while (t[end + 1] === '.' && name(t[end + 2])) end += 2;
+    const into = t[i - 1] === ':' && name(t[i - 2]) && t[end + 1] !== '(' && t[end] !== 'NEXTVAL';
+    if (name(x) && x !== 'REC_DB' && !['.', '~'].includes(t[i - 1]) && !into && after === '.' && name(t[i + 2]) && t[i + 3] === '.' && name(t[i + 4])) return `a name in another database (${t.slice(i, i + 5).join('')})`;
   }
 
   const i = t[0] === '(' ? t.findIndex((x) => x !== '(') : 0;
@@ -173,6 +181,14 @@ const record = () => {
       throw new Error(`${c.id} is refused: it changes its session and looks for its last query`);
     }
   }
+
+  // The role has to be a small one, and the only one. Secondary roles would add all others that
+  // the user has. What isn't the answer for none counts as some.
+  const [[role, secondary]] = list('SELECT CURRENT_ROLE() R, CURRENT_SECONDARY_ROLES() S', 'R', 'S');
+  if (/^(ACCOUNTADMIN|ORGADMIN|GLOBALORGADMIN|SECURITYADMIN|SYSADMIN|USERADMIN)$/.test(role)) throw new Error(`The role ${role} can do too much for this`);
+  let none = false;
+  try { none = JSON.parse(secondary).roles === ''; } catch (e) { /* not the answer for none */ }
+  if (!none) throw new Error(`Secondary roles are on, or can't be read: ${secondary}`);
 
   // The database has to be empty, so that there is nothing in it to lose.
   const others = list(`SHOW SCHEMAS IN DATABASE ${IN_DATABASE}`, 'name').map(([n]) => n).filter((n) => !['PUBLIC', 'INFORMATION_SCHEMA'].includes(n));

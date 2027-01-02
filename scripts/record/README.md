@@ -309,7 +309,7 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
 
 > **Not run on an account yet.** The tests use a stand-in. Start with one small case, then one with a column of each type, and look at the account after each.
 
-1. Make a database for this alone, with a name that starts with `SNOWMOCK_`, and a role for it with these rights and no other, above all none on the account:
+1. Make a database for this alone, with a name that starts with `SNOWMOCK_`, and a role for it with these rights and no other, above all none on the account (like every role it also has what `PUBLIC` has):
 
    ```sql
    CREATE DATABASE SNOWMOCK_TRIAL;
@@ -319,7 +319,9 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
    GRANT ROLE SNOWMOCK_RECORDER TO USER <you>;
    ```
 
-   The role owns the schemas that it makes, so it needs nothing for them. It can't drop the database. Send the statement with this role and with secondary roles off (`USE SECONDARY ROLES NONE`): they would add your other rights.
+   The role owns the schemas that it makes, so it needs nothing for them. It can't drop the database.
+
+   Your other roles must not count beside it. A `USE SECONDARY ROLES NONE` in a request of its own doesn't last until the next one, so switch them off for the user while you record, and note the old value first (`DESCRIBE USER <you>`): `ALTER USER <you> SET DEFAULT_SECONDARY_ROLES = ()`. The recorder stops when it finds a secondary role, or an administrator's role as the one that calls.
 2. Write the cases without answers, under a line `@recorded <time> <CURRENT_VERSION()> REC_DB.REC_SCHEMA`.
 3. Print the statement for all cases of a file or for those named, send it, and save the one value that comes back as `answers.json`:
 
@@ -329,11 +331,11 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
    ```
 
 4. Run the runner, and read the file through before you commit it.
-5. Drop the database and the role. Look first at what is in the database.
+5. With the role `SNOWMOCK_RECORDER`, look whether a schema is left in the database (see below). Then drop the database and the role, and give your user its secondary roles back.
 
 What the statement does on the account (`conformance.js`):
 
-- **Starts** only when the name of the schema is one that `ask` made, no schema has it, and the database is empty: no schema but `PUBLIC` and `INFORMATION_SCHEMA`, and no table, view, sequence, stage, function or procedure, as far as the role can see.
+- **Starts** only when the role is no administrator's and no secondary role is on, the name of the schema is one that `ask` made and no schema has it, and the database is empty: no schema but `PUBLIC` and `INFORMATION_SCHEMA`, and no table, view, sequence, stage, function or procedure, as far as the role can see.
 - **Creates** for each case a schema `SNOWMOCK_RECORD_<8 random hex digits>` in the database, and in it the tables, views and sequences of the case.
 - **Drops** that schema after the case, also when something fails, and no other one. The first case that fails ends the run.
 - **Takes** only these statements, and refuses all others before it sends anything:
@@ -346,7 +348,7 @@ What the statement does on the account (`conformance.js`):
 
 It doesn't take code in a string, as reading can't tell what that does: `EXECUTE IMMEDIATE`, functions and procedures. So the cases of `scripting`, those with a function and a few about missing schemas and `USE` can't be recorded again with it. Name the others to `ask`.
 
-**When the connection drops, or the statement is cancelled or runs into a timeout,** the schema of the one case that ran can stay, with what the case made. Nothing else can. `SHOW SCHEMAS LIKE 'SNOWMOCK_RECORD%' IN DATABASE SNOWMOCK_TRIAL` shows it, and `DROP SCHEMA SNOWMOCK_TRIAL.SNOWMOCK_RECORD_…` removes it; until then the recorder doesn't start again. Time Travel and the query history keep what they keep of every schema and statement.
+**When the connection drops, or the statement is cancelled or runs into a timeout,** the schema of the one case that ran can stay, with what the case made. Nothing else can. `SHOW SCHEMAS LIKE 'SNOWMOCK_RECORD%' IN DATABASE SNOWMOCK_TRIAL` shows it, and `DROP SCHEMA SNOWMOCK_TRIAL.SNOWMOCK_RECORD_…` removes it. Do both with the role `SNOWMOCK_RECORDER`, which owns it: another one may not even see it. Until then the recorder doesn't start again. Time Travel and the query history keep what they keep of every schema and statement.
 
 The check of the statements reads their text. The empty database and the role are what protects the account.
 

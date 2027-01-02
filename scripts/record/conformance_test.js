@@ -11,7 +11,7 @@ const NAMES = {U: 'THE_USER', R: 'THE_ROLE', W: 'THE_WAREHOUSE', A: 'THE_ACCOUNT
 
 // A stand-in for the account. It keeps what it is sent and knows which schemas exist.
 // `results`: statement => {columns: [[name, type, nullable]], rows}. `fail`: statement => whether it fails.
-const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = {}, parameters = [], results = {}, fail = () => false, scanned = (rows) => rows} = {}) => {
+const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = {}, parameters = [], results = {}, fail = () => false, role = 'SMALL', secondary = '{"roles":"","value":""}', scanned = (rows) => rows} = {}) => {
   const a = {sent: [], schemas: [...schemas], variables: [], ids: []};
   const answer = (sql) => {
     a.sent.push(sql);
@@ -24,6 +24,7 @@ const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = {}, para
     if (sql === 'SHOW VARIABLES') return a.variables.map((name) => ({name}));
     if (sql.startsWith('SHOW PARAMETERS')) return parameters;
     if (sql.startsWith('SELECT CURRENT_USER()')) return [NAMES];
+    if (sql.startsWith('SELECT CURRENT_ROLE()')) return [{R: role, S: secondary}];
     if ((m = /^DESCRIBE RESULT '(\d+)'$/.exec(sql))) return results[a.ids[m[1]]].columns.map(([, type]) => ({type}));
     if ((m = /RESULT_SCAN\('(\d+)'\)\)$/.exec(sql))) return scanned(results[a.ids[m[1]]].rows).map((r) => [...r, ...r]);
     return results[sql] ? results[sql].rows : [];
@@ -69,6 +70,11 @@ const REFUSED = [
   "EXECUTE IMMEDIATE 'BEGIN USE OTHER; END'", "EXECUTE IMMEDIATE 'GRANT ROLE A TO USER B'", "EXECUTE IMMEDIATE $v", "EXECUTE IMMEDIATE 'SELECT * FROM D2.S.T'",
   "EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''DROP TABLE T''; END'", "CREATE PROCEDURE ~p() RETURNS INT LANGUAGE SQL AS 'BEGIN DROP TABLE OTHER.T; END'",
   "CREATE PROCEDURE ~p() RETURNS INT LANGUAGE JAVASCRIPT AS 'return 1;'", "CREATE FUNCTION ~f() RETURNS INT LANGUAGE PYTHON AS 'x'",
+  // Names that hide behind a colon, a quote or a number, AI functions and stages in strings.
+  "SELECT {'a':OTHER.S.X}", "SELECT {'a':OTHER.S.SEQ.NEXTVAL}", "SELECT {'a':OTHER.S.F()}", "SELECT {'a':SNOWFLAKE.CORTEX.COMPLETE('m','p')}", 'SELECT v:a.b.c() FROM ~t', 'SELECT v:a.b.NEXTVAL FROM ~t',
+  'SELECT * FROM "INFORMATION_SCHEMA".DATABASES', 'SELECT * FROM REC_DB."INFORMATION_SCHEMA".DATABASES', "SELECT SYS_CONTEXT('SNOWFLAKE$ENVIRONMENT','REGION')",
+  "SELECT GET_DDL('WAREHOUSE','X')", "SELECT GET_DDL('TABLE','OTHER.T')", "SELECT AI_COMPLETE('m','p')", "SELECT $1 FROM '@OTHER.S.STG/f'", "SELECT $1 FROM '@\\x7e/f'", "SELECT $1 FROM '\\x40~/f'",
+  'CREATE TABLE ~t (a INT DEFAULT 1REFERENCES a.b(c))', 'CREATE TABLE ~t COPY GRANTS LIKE a.b', 'ALTER TABLE ~t RENAME\u200bTO a.b', 'SELECT\u00a01',
   'SELECT 1; SELECT 2', 'SELECT * FROM OTHER..T', "WITH p AS PROCEDURE () RETURNS INT LANGUAGE SQL AS 'x' SELECT 1",
   'SELECT 1 ->> DROP DATABASE D2', 'COMMIT ->> USE ROLE R', 'CREATE TABLE ~t (a INT) ->> DROP TABLE PUBLIC.T', 'SELECT 1 - /* x */ > > SELECT 2',
   "WITH p AS PROCEDURE () RETURNS VARCHAR LANGUAGE JAVASCRIPT AS 'x' CALL p()", "WITH p AS PROCEDURE () RETURNS VARCHAR LANGUAGE SQL AS 'BEGIN SELECT 1; END' CALL p()",
@@ -100,6 +106,7 @@ const TAKEN = [
   'SELECT a.x, v:a.b.c FROM ~t a JOIN ~u b ON a.x = b.x', "SELECT TO_DATE('07.05.2024', 'DD.MM.YYYY'), 'it''s -- no comment'", 'SELECT 1 FROM ~t a WHERE a.x IS DISTINCT FROM a.y',
   'SELECT * FROM REC_DB.INFORMATION_SCHEMA.TABLES', 'SHOW TABLES IN SCHEMA REC_DB.REC_SCHEMA', 'SELECT ~s.NEXTVAL', "SELECT * FROM IDENTIFIER('~t')", "SELECT * FROM TABLE('~t')",
   'UPDATE ~t SET v = s.v FROM ~u s WHERE ~t.id = s.id', 'DROP TABLE REC_DB.REC_SCHEMA.T', 'ALTER TABLE ~t RENAME TO ~u', "COMMENT ON COLUMN ~t.a IS 'x'", 'CREATE OR REPLACE TEMPORARY TABLE ~t CLONE ~u',
+  "SELECT GET_DDL('VIEW', '~v'), EXTRACT(year FROM '2024-01-01'::DATE), {'k': 1, 'm': [1, 2]}, 1e-3, .5, 'é'",
   'BEGIN TRANSACTION', 'ROLLBACK', "ALTER SESSION SET TIMEZONE = 'Asia/Tokyo'", 'ALTER SESSION UNSET WEEK_START', 'WITH RECURSIVE r (n) AS (SELECT 1) SELECT n FROM r', 'SELECT 1 - 2 > 3, INSERT(\'abc\', 1, 1, \'x\')',
   "SELECT * FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'))) f", 'INSERT ALL WHEN x > 1 THEN INTO ~t ELSE INTO ~u SELECT 1 AS x', 'MERGE INTO ~t t USING ~u u ON t.a = u.a WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED THEN INSERT VALUES (1)',
   "SELECT comment FROM REC_DB.INFORMATION_SCHEMA.TABLES WHERE table_schema = 'REC_SCHEMA'", 'SELECT * FROM (VALUES (1)) AS "V" ("a b")',
@@ -120,7 +127,9 @@ const untouched = (a, why, ...args) => {
 untouched(account({schemas: ['PUBLIC', NAME]}), /exists already/);
 untouched(account({schemas: ['PUBLIC', 'OTHER']}), /isn't empty: it has other schemas/);
 for (const kind of ['OBJECTS', 'SEQUENCES', 'STAGES', 'USER FUNCTIONS', 'USER PROCEDURES']) {
-  untouched(account({objects: {[kind]: ['X']}}), new RegExp(`isn't empty: it has ${kind}`));
+  for (const role of ['ACCOUNTADMIN', 'SYSADMIN']) untouched(account({role}), /can do too much/, NAME);
+for (const secondary of ['{"roles":"A,B","value":"ALL"}', null, '', 'ALL', '{}']) untouched(account({secondary}), /Secondary roles are on, or can't be read/, NAME);
+untouched(account({objects: {[kind]: ['X']}}), new RegExp(`isn't empty: it has ${kind}`));
 }
 for (const name of ['PUBLIC', 'SNOWMOCK_RECORD_', `${NAME}; DROP SCHEMA X`]) untouched(account(), /is no name/, name);
 for (const db of ['MY_DB', 'SNOWMOCK_A$$B', 'snowmock_x', 'SNOWMOCK_X; DROP']) untouched(account(), /has to start with SNOWMOCK_/, NAME, db);
