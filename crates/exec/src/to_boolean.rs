@@ -198,7 +198,9 @@ fn convert(name: &str, try_: bool, value: Expr, schema: &DFSchema) -> Result<Exp
     // A value in a struct is a `VARIANT`, `OBJECT` or `ARRAY`.
     let semi = Kind::of(&ty).is_some();
     let takes = ty.is_string() || ty == DataType::Boolean || number || semi || ty == DataType::Null;
-    if !takes {
+    // `TRY_TO_BOOLEAN` refuses these with the same code (recorded 2027-01-02, #1716).
+    let collection = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
+    if !takes || (try_ && collection) {
         return Err(sf(SfError::new(
             "001007",
             "22023",

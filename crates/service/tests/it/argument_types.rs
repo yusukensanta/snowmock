@@ -709,3 +709,39 @@ fn a_wrong_number_of_arguments_comes_first() {
         assert_ne!(s.error(call).0, "001044", "{call}");
     }
 }
+
+#[test]
+fn other_functions_of_numbers_and_texts_refuse_the_same() {
+    let s = Session::new();
+    s.refuses("abs(?)", &NO_NUMBER);
+    s.refuses("chr(?)", &NO_NUMBER);
+    // Also where a NULL beside it leaves the value unread.
+    s.refuses("add_months(null, abs(?))", &["bo", "a"]);
+    s.refuses("dateadd(day, null, lower(?))", &["a"]);
+    s.refuses("ascii(?)", &NO_TEXT);
+    s.refuses("lower(?)", &NO_TEXT);
+    s.refuses("upper(?)", &NO_TEXT);
+    s.refuses("initcap(?)", &NO_TEXT);
+    s.refuses("length(?)", &NO_BYTES);
+    s.refuses("octet_length(?)", &NO_BYTES);
+    s.refuses("reverse(?)", &NO_BYTES);
+    let (code, message) = s.error("bit_length(a)");
+    assert_eq!(code, "001044", "{message}");
+    assert!(message.ends_with("'OCTET_LENGTH': (ARRAY)"), "{message}");
+    s.runs(&[
+        ("abs(s)", "12"),
+        ("abs(null)", "null"),
+        ("ascii(bo)", "116"),
+        ("length(bi)", "2"),
+        ("upper(bo)", "TRUE"),
+    ]);
+    for call in [
+        "try_to_date(a)",
+        "try_to_timestamp(o)",
+        "try_to_time(a)",
+        "try_to_boolean(o)",
+    ] {
+        let (code, message) = s.error(call);
+        assert_eq!(code, "001007", "{call}: {message}");
+    }
+}
