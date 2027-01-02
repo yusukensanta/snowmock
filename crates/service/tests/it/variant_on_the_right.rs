@@ -34,7 +34,7 @@ fn a_variant_on_the_right_is_cast_to_the_left_side() {
         ),
         bools(&[true, false, true, true, true])
     );
-    // What stays: on the left, the two are compared as VARIANTs.
+    // What stays: on the left, the two are compared as `VARIANT` values.
     assert_eq!(
         row("select to_variant(1) = true, to_variant(7) > true, \
              to_variant(3) = array_construct(3), to_variant(1) = 1"),
