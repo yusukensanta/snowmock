@@ -39,9 +39,11 @@ enum Kind {
     Text,
     /// What a [`Text`] takes, and `BINARY`.
     Bytes,
+    /// `VARIANT`, `OBJECT`, `ARRAY`, `NUMBER`, `FLOAT`, `BOOLEAN` and NULL.
+    Semi,
 }
 
-use Kind::{Bytes, Number, Text};
+use Kind::{Bytes, Number, Semi, Text};
 
 /// The parameters of the function with this name in the engine, and how many of
 /// them it needs.
@@ -57,6 +59,7 @@ fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
         "substr" => (2, &[Bytes, Number, Number]),
         "lpad" | "rpad" => (2, &[Bytes, Number, Bytes]),
         "position" => (2, &[Bytes, Bytes, Number]),
+        "xmlget" => (2, &[Semi, Text, Number]),
         "replace" | "regexp_like" => (2, &[Text, Text, Text]),
         "contains" | "startswith" | "endswith" => (2, &[Bytes, Bytes]),
         "jarowinkler_similarity" => (2, &[Text, Text]),
@@ -88,11 +91,15 @@ pub(crate) fn is_text(ty: &DataType) -> bool {
 
 impl Kind {
     fn takes(self, ty: &DataType) -> bool {
+        if self == Self::Semi {
+            let semi = variant::Kind::of(ty).is_some();
+            return semi || ty.is_numeric() || ty.is_null() || *ty == DataType::Boolean;
+        }
         if is_collection(ty) {
             return false;
         }
         match self {
-            Self::Bytes => true,
+            Self::Bytes | Self::Semi => true,
             Self::Text => !matches!(
                 ty,
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView

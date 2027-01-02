@@ -201,3 +201,4 @@ mod view_columns;
 mod view_create_checks;
 mod view_text;
 mod wildcard_repeats;
+mod xmlget;
