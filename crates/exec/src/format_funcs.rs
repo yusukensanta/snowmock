@@ -13,7 +13,7 @@
 //! 2026-12-25 (#355).
 
 use crate::argument_types::unread;
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
@@ -513,9 +513,15 @@ impl Planner {
         let takes_format = is_temporal(&ty)
             || ty.is_numeric()
             || ty.is_null()
+            || ty.is_bytes()
             || timestamp_tz::is_timestamp_tz(&ty);
         if got > 2 || !takes_format {
             return Err(arity_error(&name, if takes_format { 2 } else { 1 }, got));
+        }
+        if ty.is_bytes() {
+            // Here it is named as it is written.
+            let format = format_argument(&name, format, schema)?;
+            return crate::encodings::binary_text(value, format);
         }
         // Snowflake names `TO_CHAR` for both.
         let format = format_argument("TO_CHAR", format, schema)?;
