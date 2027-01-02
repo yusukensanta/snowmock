@@ -8,7 +8,7 @@
 //! Every implementation must pass the same conformance tests (`tests` module of
 //! this crate), so the two never drift apart.
 
-use snowmock_core::{SfError, SfResult};
+use snowmock_core::{Clock, SfError, SfResult};
 use std::collections::BTreeMap;
 
 use snowmock_core::Timestamp;
@@ -362,10 +362,21 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     /// is no such table.
     fn past(&self, table: (&str, &str, &str)) -> SfResult<Option<TablePast>>;
     /// Ends the transaction with the mark of [`Author::transaction`] in the log of
-    /// the changes.
+    /// the changes. `clock` is read when the store has its lock.
     ///
     /// [`Author::transaction`]: crate::Author::transaction
-    fn settle_changes(&self, mark: u32, at: Timestamp, end: TransactionEnd<'_>) -> SfResult<()>;
+    fn settle_changes(&self, mark: u32, clock: &dyn Clock, end: TransactionEnd<'_>)
+    -> SfResult<()>;
+    /// The same in the log of a session's temporary tables, which are in memory: for
+    /// when what the permanent store has of the transaction is settled and kept.
+    fn settle_temporary_changes(
+        &self,
+        _mark: u32,
+        _clock: &dyn Clock,
+        _end: TransactionEnd<'_>,
+    ) -> SfResult<()> {
+        Ok(())
+    }
     /// When the last change became a version.
     fn last_moment(&self) -> SfResult<Moment>;
 

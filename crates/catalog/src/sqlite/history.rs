@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
-use snowmock_core::{SfError, SfResult, Timestamp};
+use snowmock_core::{Clock, SfError, SfResult, Timestamp};
 
 use super::server::{Server, number_of};
 use super::{
@@ -214,7 +214,7 @@ pub(super) fn made(conn: &Connection, table: Name<'_>) -> SfResult<()> {
     let Some(author) = Author::current() else {
         return Ok(());
     };
-    let since = tick(conn, author.at)?;
+    let since = tick(conn, author.clock.now())?;
     begin(conn, table, since).map(drop)
 }
 
@@ -293,7 +293,7 @@ pub(super) fn log(
         Some(history) if !tx.counted.misses(history) => history,
         // Known from before this change: that is undone, and what was before isn't.
         _ => {
-            let since = tick(tx, author.at)?;
+            let since = tick(tx, author.clock.now())?;
             begin(tx, table, since)?
         }
     };
@@ -352,6 +352,7 @@ fn enter(
     entry: &Entry,
     author: &Author,
 ) -> SfResult<()> {
+    let now = author.clock.now();
     // DDL doesn't wait for the commit of the transaction.
     let of_rows = entry.before.is_none() && entry.event.is_none();
     let open = match author.transaction.filter(|_| of_rows) {
@@ -360,7 +361,7 @@ fn enter(
     };
     let committed = match open {
         Some(_) => None,
-        None => Some(tick(tx, author.at)?),
+        None => Some(tick(tx, now)?),
     };
     let before = entry.before.as_ref();
     let old = |at: usize| before.map(|b| b.name[at].as_str());
@@ -379,7 +380,7 @@ fn enter(
             history,
             committed.map(|m| stored(m.version)),
             committed.map(|m| m.time.as_micros()),
-            author.at.as_micros(),
+            now.as_micros(),
             author.statement,
             author.nameable,
             open,
@@ -559,7 +560,7 @@ pub(super) fn settle(
     conn: &Connection,
     server: &Server,
     mark: u32,
-    at: Timestamp,
+    clock: &dyn Clock,
     end: &TransactionEnd<'_>,
 ) -> SfResult<()> {
     let mark = server.mark_to_write(conn, mark)?;
@@ -588,7 +589,7 @@ pub(super) fn settle(
             }
         }
     }
-    commit(conn, mark, at)
+    commit(conn, mark, clock.now())
 }
 
 /// Gives the changes with this mark a version.

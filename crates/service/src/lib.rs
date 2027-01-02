@@ -20,6 +20,8 @@ mod as_text_tests;
 #[cfg(test)]
 mod cancel_tests;
 mod catalog_exec;
+#[cfg(test)]
+mod change_log_tests;
 mod clone_exec;
 mod constraints;
 mod consuming;
@@ -1095,6 +1097,15 @@ impl Service {
                 "can't remove the keys that an older version may have kept (ADR 0017)"
             );
         }
+        // Time Travel knows a table from here on, if nothing was known of it. Without
+        // that it fails for the table until the next change.
+        if let Err(error) = catalog.begin_histories(clock.now()) {
+            tracing::warn!(
+                code = %error.code,
+                message = %error.message,
+                "can't begin the histories of the tables (ADR 0022)"
+            );
+        }
         let temporary = Arc::new(temporary::Sessions::default());
         let sequences = sequences::CatalogSequences {
             catalog: Arc::clone(&catalog),
@@ -1426,7 +1437,7 @@ impl Service {
         // A transaction that is still open ends without its changes. The session is gone
         // either way: changes that can't be undone exactly stay, and there is nobody left
         // to tell.
-        let _ = session.txn.close(self.catalog.as_ref());
+        let _ = (session.txn).close(self.catalog.as_ref(), &self.clock);
         session.temporary.end(&self.stages)
     }
 
@@ -2101,7 +2112,8 @@ impl Service {
         turn: Option<Turn<'a>>,
     ) -> SfResult<StatementOutput> {
         let (session, now) = (s, self.clock.now());
-        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let by = txn::By::nobody(&self.clock);
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary, by);
         let exec = catalog_exec::CatalogExec {
             store: &store,
             temporary: &session.temporary.tables,
@@ -2148,7 +2160,8 @@ impl Service {
         {
             return Ok(());
         }
-        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let by = txn::By::nobody(&self.clock);
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary, by);
         let mut exec = catalog_exec::CatalogExec {
             store: &store,
             temporary: &session.temporary.tables,
@@ -2309,7 +2322,7 @@ impl Service {
                 .map_err(with_id)?,
             Compiled::UnsetVariables(names) => unset_variables(s, &names, mode),
             Compiled::AlterSession(c) => {
-                alter_session(s, self.catalog.as_ref(), c, mode).map_err(with_id)?
+                alter_session(s, (&self.catalog, &self.clock), c, mode).map_err(with_id)?
             }
             Compiled::ShowVariables(filter) => show_variables(s, &filter, mode),
             other => {
@@ -2362,7 +2375,12 @@ impl Service {
                 None => without_options(snowmock_sql::compile(sql)?),
             };
             let session = &mut *s;
-            let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+            let by = txn::By {
+                clock: &self.clock,
+                statement: Some(query_id),
+                nameable: names_a_version(&other),
+            };
+            let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary, by);
             let reads = streams::Reads::of(&other).when(mode);
             let mut exec = catalog_exec::CatalogExec {
                 store: &store,
@@ -2385,7 +2403,8 @@ impl Service {
                 table_options,
                 streams: consuming::Use::with(reads, std::mem::take(&mut again)),
             };
-            let around = (session.user.as_str(), &self.stages, &session.txn);
+            let txn = (&session.txn, &self.clock);
+            let around = (session.user.as_str(), &self.stages, txn);
             let ran = match other {
                 // Nothing runs, so no transaction begins or ends.
                 Compiled::Explain { format, statement } => exec
@@ -2446,6 +2465,29 @@ fn decide_transaction(sql: &str, compiled: &Compiled, mode: Mode) -> SfResult<()
         snowmock_core::cancel::commit()?;
     }
     Ok(())
+}
+
+/// Whether `AT (STATEMENT => …)` can name a statement that has changed a table. Of
+/// those that change only what a table is, and of a `CREATE TABLE … AS`, Snowflake
+/// takes none (recorded 2027-01-01).
+fn names_a_version(compiled: &Compiled) -> bool {
+    !matches!(
+        compiled,
+        Compiled::CreateDatabase { .. }
+            | Compiled::CreateSchema { .. }
+            | Compiled::CreateTable { .. }
+            | Compiled::CreateTableAs { .. }
+            | Compiled::CreateTableLike { .. }
+            | Compiled::CreateTableClone { .. }
+            | Compiled::CloneSchema(_)
+            | Compiled::CloneDatabase(_)
+            | Compiled::AlterTable { .. }
+            | Compiled::AlterObject { .. }
+            | Compiled::Drop { .. }
+            | Compiled::UndropTable(_)
+            | Compiled::UndropSchema(_)
+            | Compiled::UndropDatabase(_)
+    )
 }
 
 /// Whether a statement changes rows, which outside a transaction is one of
@@ -2640,7 +2682,7 @@ fn unset_variables(s: &mut Session, names: &[String], mode: Mode) -> StatementOu
 /// (recorded, #255).
 fn alter_session(
     s: &mut Session,
-    store: &dyn MetadataStore,
+    (catalog, clock): (&Arc<dyn MetadataStore>, &Arc<dyn Clock>),
     change: SessionChange,
     mode: Mode,
 ) -> SfResult<StatementOutput> {
@@ -2674,7 +2716,10 @@ fn alter_session(
         // Turning AUTOCOMMIT on commits the transaction that was opened
         // without it (ADR 0013).
         if name == "AUTOCOMMIT" && value.as_deref() != Some("false") {
-            s.txn.commit(store)?;
+            // The session's store, which has its temporary tables too.
+            let by = txn::By::nobody(clock);
+            let store = txn::Recording::new(catalog, &s.txn, &s.temporary, by);
+            s.txn.commit(&store, clock.as_ref())?;
         }
         // It stays, whatever the request set for this statement.
         s.overridden.remove(name);

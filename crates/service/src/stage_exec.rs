@@ -51,7 +51,7 @@ use self::parquet::{ParquetOptions, unread};
 pub(crate) use self::query::Staging;
 use crate::catalog_exec::{CatalogExec, Output};
 use crate::data_exec::CHANGE_ATTEMPTS;
-use crate::txn::{Transaction, Writes};
+use crate::txn::{Transacting, Writes};
 use crate::variables::Variables;
 use crate::{Bind, Column, Mode, Service};
 
@@ -3617,7 +3617,7 @@ fn refuse_bound_format(options: &Options) -> SfResult<()> {
 pub(crate) fn transaction(
     exec: &CatalogExec<'_>,
     compiled: &Compiled,
-    txn: &Transaction,
+    (txn, clock): Transacting<'_>,
 ) -> SfResult<Option<Output>> {
     let done = || Ok(Some(Output::status("Statement executed successfully.")));
     match compiled {
@@ -3626,11 +3626,11 @@ pub(crate) fn transaction(
             done()
         }
         Compiled::EndTransaction { commit: true } => {
-            txn.commit(exec.store)?;
+            txn.commit(exec.store, clock.as_ref())?;
             done()
         }
         Compiled::EndTransaction { commit: false } => {
-            txn.rollback(exec.store)?;
+            txn.rollback(exec.store, clock)?;
             done()
         }
         // Unlike other DDL these don't end a transaction (recorded
@@ -3691,7 +3691,7 @@ pub(crate) fn transaction(
                     snowmock_core::cancel::commit()?;
                 }
                 let (end, consumed) = (txn.log_end()?, txn.streams(exec.store)?);
-                txn.commit(exec.store)?;
+                txn.commit(exec.store, clock.as_ref())?;
                 exec.streams.after_commit_of(end, consumed);
             }
             Ok(None)
@@ -3769,7 +3769,7 @@ fn infer_statement(
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
-    (user, stages, txn): (&str, &StageStore, &Transaction),
+    (user, stages, txn): (&str, &StageStore, Transacting<'_>),
     mode: Mode,
 ) -> SfResult<(Output, Option<Transfer>)> {
     if mode == Mode::Execute

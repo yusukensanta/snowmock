@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use snowmock_core::{SfError, SfResult, Timestamp};
+use snowmock_core::{Clock, SfError, SfResult, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
@@ -346,7 +346,7 @@ pub struct MemoryStore {
 /// The log's entry for a change, without when it was committed.
 fn entry(author: Author) -> TableChange {
     TableChange {
-        made_on: author.at,
+        made_on: author.clock.now(),
         committed: None,
         transaction: author.transaction,
         statement: author.statement,
@@ -933,7 +933,7 @@ impl MetadataStore for MemoryStore {
         drop(grants);
         schema.partitions.remove(&table.name);
         schema.loads.remove(&table.name);
-        let history = Author::current().map(|author| self.begun(author.at));
+        let history = Author::current().map(|author| self.begun(author.clock.now()));
         let history = history.transpose()?;
         schema.histories.insert(table.name.clone(), history);
         schema.tables.insert(table.name.clone(), table);
@@ -1699,7 +1699,12 @@ impl MetadataStore for MemoryStore {
         }))
     }
 
-    fn settle_changes(&self, mark: u32, at: Timestamp, end: TransactionEnd<'_>) -> SfResult<()> {
+    fn settle_changes(
+        &self,
+        mark: u32,
+        clock: &dyn Clock,
+        end: TransactionEnd<'_>,
+    ) -> SfResult<()> {
         let mut dbs = self.lock()?;
         let mut dropped = self.lock_dropped()?;
         let mut committed = None;
@@ -1716,7 +1721,7 @@ impl MetadataStore for MemoryStore {
             }
             let moment = match committed {
                 Some(moment) => moment,
-                None => *committed.insert(self.tick(at)?),
+                None => *committed.insert(self.tick(clock.now())?),
             };
             for change in history.changes.iter_mut().filter(|change| own(change)) {
                 change.transaction = None;

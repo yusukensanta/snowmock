@@ -12,8 +12,9 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use snowmock_core::Timestamp;
+use snowmock_core::{Clock, Timestamp};
 
 use crate::constraint::Constraint;
 use crate::{ColumnDef, PartitionMeta, Table};
@@ -23,7 +24,7 @@ use crate::{ColumnDef, PartitionMeta, Table};
 /// tables through a dozen methods. A change without an author isn't logged, and
 /// ends the history of its table: what is known begins anew with the next one that
 /// has an author.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Author {
     /// The id of the statement, when it has one that `AT` can know.
     pub statement: Option<String>,
@@ -32,8 +33,10 @@ pub struct Author {
     /// The mark of the open transaction. Only changes of the rows belong to it:
     /// DDL has a version of its own at once.
     pub transaction: Option<u32>,
-    /// The time of the change.
-    pub at: Timestamp,
+    /// The time of a change is read from it when the store has its lock. An earlier
+    /// one would put the change into versions that others have read without it while
+    /// this waited.
+    pub clock: Arc<dyn Clock>,
 }
 
 thread_local! {
@@ -200,6 +203,12 @@ impl TableHistory {
     ) -> Option<Vec<PartitionMeta>> {
         let mut list = current;
         for change in self.changes.iter().rev().filter(|change| !stays(change)) {
+            // Nearly all are `INSERT`s that nothing came after: without a look at the rest
+            // of the list, of which each of thousands would take one.
+            if change.removed.is_empty() && ends_with(&list, &change.added) {
+                list.truncate(list.len() - change.added.len());
+                continue;
+            }
             let added: BTreeSet<&str> = change.added.iter().map(String::as_str).collect();
             let before = list.len();
             list.retain(|p| !added.contains(p.path.as_str()));
@@ -217,6 +226,11 @@ impl TableHistory {
         }
         Some(list)
     }
+}
+
+fn ends_with(list: &[PartitionMeta], added: &[String]) -> bool {
+    let end = list.iter().rev().map(|p| &p.path);
+    list.len() >= added.len() && added.iter().rev().eq(end.take(added.len()))
 }
 
 /// How a transaction ended.
@@ -355,18 +369,19 @@ mod tests {
             statement: Some(statement.into()),
             nameable: true,
             transaction: None,
-            at: Timestamp::from_micros(1),
+            clock: Arc::new(snowmock_core::SystemClock),
         };
-        assert_eq!(Author::current(), None);
+        let current = || Author::current().and_then(|author| author.statement);
+        assert_eq!(current(), None);
         let outer = author("a").enter();
         {
             let _inner = author("b").enter();
-            assert_eq!(Author::current(), Some(author("b")));
+            assert_eq!(current().as_deref(), Some("b"));
         }
-        assert_eq!(Author::current(), Some(author("a")));
-        let other = std::thread::spawn(Author::current);
-        assert_eq!(other.join().unwrap(), None);
+        assert_eq!(current().as_deref(), Some("a"));
+        let other = std::thread::spawn(|| Author::current().is_none());
+        assert!(other.join().unwrap());
         drop(outer);
-        assert_eq!(Author::current(), None);
+        assert_eq!(current(), None);
     }
 }

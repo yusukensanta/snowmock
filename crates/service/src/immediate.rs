@@ -116,7 +116,8 @@ impl Service {
         session: &mut Session,
         location: &StageLocation,
     ) -> SfResult<(String, Vec<u8>)> {
-        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let by = txn::By::nobody(&self.clock);
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary, by);
         let exec = CatalogExec {
             store: &store,
             temporary: &session.temporary.tables,

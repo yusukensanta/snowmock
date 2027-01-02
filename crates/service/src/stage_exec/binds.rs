@@ -36,7 +36,8 @@ impl Service {
         location: &str,
     ) -> SfResult<BTreeMap<usize, Bind>> {
         let location = stage::location(location)?;
-        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary);
+        let by = txn::By::nobody(&self.clock);
+        let store = txn::Recording::new(&self.catalog, &session.txn, &session.temporary, by);
         let exec = CatalogExec {
             store: &store,
             temporary: &session.temporary.tables,

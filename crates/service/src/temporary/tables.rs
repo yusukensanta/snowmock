@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering};
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::{
     CreateMode, Created, MemoryStore, MetadataStore, ObjectKey, PartitionMeta, Table, TableKind,
-    TableVersion, already_exists, does_not_exist,
+    TableVersion, TransactionEnd, already_exists, does_not_exist,
     grant::{self, Grant, Securable},
 };
-use snowmock_core::{SfError, SfResult, Timestamp};
+use snowmock_core::{Clock, SfError, SfResult, Timestamp};
 use snowmock_storage::stage::StageStore;
 
 /// A table's database, schema and name.
@@ -121,6 +121,21 @@ impl Tables {
         self.forget(inner)?;
         let found = self.store.table(database, schema, name)?;
         Ok(found.map(|_| self.store.as_ref() as &dyn MetadataStore))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn past(&self, name: Name<'_>) -> SfResult<Option<snowmock_catalog::TablePast>> {
+        self.store.past(name)
+    }
+
+    /// Ends a transaction in the log of the temporary tables' changes.
+    pub(crate) fn settle_changes(
+        &self,
+        mark: u32,
+        clock: &dyn Clock,
+        end: TransactionEnd<'_>,
+    ) -> SfResult<()> {
+        self.store.settle_changes(mark, clock, end)
     }
 
     /// The store of what `key` is, if that is a temporary table.
