@@ -86,3 +86,40 @@ fn a_decode_planned_twice_keeps_its_answers() {
     let message = error.unwrap_err().error.message;
     assert!(!message.contains("snowmock_"), "{message}");
 }
+
+/// With a column as their value, `DECODE` and `CASE x WHEN` answer as `=` does.
+#[test]
+fn a_decode_of_a_column_casts_as_a_comparison_does() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql);
+    run("create database d").unwrap();
+    run("create table t (b boolean, v variant)").unwrap();
+    run("insert into t select true, to_variant('yes')").unwrap();
+
+    let text = |t: &str| Value::Text(t.into());
+    let row = run(
+        "select decode(b, v, 'y', 'n'), case b when v then 'y' else 'n' end, \
+         decode(b, false, 'f', v, 'y', 'n'), \
+         decode(false, to_variant('no'), 'y', 'n'), decode(true, v, 'y', 'n'), \
+         case true when v then 'y' else 'n' end from t",
+    )
+    .unwrap()
+    .rows
+    .remove(0);
+    // The last two have a constant TRUE, whose rule is another one.
+    assert_eq!(row, ["y", "y", "y", "y", "n", "n"].map(text));
+    run("update t set v = to_variant('x')").unwrap();
+    for sql in [
+        "select decode(b, v, 'y', 'n') from t",
+        "select case b when v then 'y' end from t",
+    ] {
+        assert_eq!(run(sql).unwrap_err().error.code, "100071", "{sql}");
+    }
+}
