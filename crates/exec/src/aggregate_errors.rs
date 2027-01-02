@@ -37,14 +37,14 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
         }
     }
     let squared = |ty| Some(invalid("*", &[ty, ty]));
-    let squares = [
+    let by_name = [
         ("stddev", 1),
         ("stddev_pop", 1),
         ("var", 1),
         ("var_pop", 1),
         ("regr_r2", 2),
     ];
-    for (name, count) in squares {
+    for (name, count) in by_name {
         if let Some(rest) = after(&format!("call to '{name}' function: coercion from ")) {
             let types = listed(rest)?;
             if types.len() != count {
