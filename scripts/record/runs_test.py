@@ -116,7 +116,7 @@ RUNS = {
         Run("grants", "driver.py --connection trial --part grants"),
         Run("stages", "driver.py --connection trial --part stages"),
         Run("a system role", DRIVER, "", {"role": "ACCOUNTADMIN"}),
-        Run("a role that needs quotes", DRIVER, "", {"role": "Big Role"}),
+        Run("a role that needs quotes", "driver.py --connection trial --part grants", "", {"role": "Big Role"}),
         Run("a local snowmock", "driver.py --host 127.0.0.1 --part session --out out.jsonl"),
         Run("a file that exists", "driver.py --connection trial --part session --out out.jsonl", exists=True),
         Run("a larger warehouse", DRIVER, "", {"size": "Small"}),
@@ -127,6 +127,8 @@ RUNS = {
         Run("the connection is gone in the clean-up", DRIVER, "", {"gone": "USE ROLE"}),
         Run("the connection is gone in the clean-up, and no other to have", DRIVER, "", {"gone": "DROP DATABASE", "logins": 2}),
         *(Run(f"{s} in a statement", DRIVER, "", signals(f"{s} CREATE TABLE c")) for s in SIGNALS),
+        # `uv run` in a shell: each of them passes one on.
+        Run("a closed terminal that sends two", DRIVER, "", signals("CLOSED+SIGHUP CREATE TABLE c", "SIGHUP USE ROLE")),
         Run("two signals at once", DRIVER, "", signals("SIGINT+SIGTERM CREATE TABLE c")),
         *(Run(f"{s} when the database is made", DRIVER, "", signals(f"{s} CREATE DATABASE")) for s in SIGNALS),
         *(Run(f"{s} again in the clean-up", "driver.py --connection trial --part grants", "", signals("SIGINT CREATE TABLE", f"{s} DROP DATABASE")) for s in SIGNALS),
@@ -155,6 +157,7 @@ RUNS = {
         Run("the connection is gone", MILESTONES, LOST, {"gone": "boom"}),
         Run("the connection is gone, and no other to have", MILESTONES, LOST, {"gone": "boom", "logins": 1}),
         *(Run(f"{s} in a statement", MILESTONES, MILESTONE, signals(f"{s} 'boom'")) for s in SIGNALS),
+        Run("a closed terminal that sends two", MILESTONES, MILESTONE, signals("CLOSED+SIGHUP 'boom'", "SIGHUP ROLLBACK")),
         Run("two signals at once", MILESTONES, MILESTONE, signals("SIGINT+SIGTERM 'boom'")),
         *(Run(f"{s} when the warehouse is made", MILESTONES, MILESTONE, signals(f"{s} CREATE WAREHOUSE")) for s in SIGNALS),
         *(Run(f"{s} again in the clean-up", MILESTONES, MILESTONE, signals("SIGINT 'boom'", f"{s} ROLLBACK", f"{s} DROP WAREHOUSE")) for s in SIGNALS),
@@ -209,7 +212,8 @@ def play(scripts: Path, run: Run, own_cases: bool = False) -> str:
         for file in sorted(root.glob("**/*.jsonl")):
             lines = file.read_text(encoding="utf-8").splitlines()
             # The lines are the same as without the fault, up to the last ones.
-            lines = [f"{len(lines)} lines, the last:", *lines[-1:]] if run.goes_wrong else lines
+            if run.goes_wrong.keys() - {"role", "size", "other_size"}:
+                lines = [f"{len(lines)} lines, the last:", *lines[-1:]]
             files += "\n".join([f"--- {file.relative_to(root)}", *lines, ""])
         text = (
             f"=== {run.name}: {run.arguments}\n--- the account gets\n{statements}"

@@ -661,7 +661,7 @@ wrote <tmp>/recordings/<date>-m4.jsonl: {'statements': 3, 'errors': 0, 'runner_e
 2 closed
 --- left on the account
 --- exit status
-2
+0
 --- printed
 --- printed as errors
 Everything this run makes in the account is named SNOWMOCK_RECORD_00000001_... and dropped at the end.
@@ -676,12 +676,19 @@ Everything this run makes in the account is named SNOWMOCK_RECORD_00000001_... a
   small.sessions: 7 statements, 0 errors
 dropping what the run made; please wait, with a lost connection for some minutes
 wrote <tmp>/recordings/<date>-m4.jsonl: {'statements': 11, 'errors': 1, 'runner_errors': 0}
-
-!!! Names of the account are left in 2 lines. Do not commit the file before you looked at:
-    small.values#03
-    small.values#04
 --- recordings/<date>-m4.jsonl
-13 lines, the last:
+{"kind": "meta", "target": "snowflake", "format": 1, "round": "m4", "only": [], "started_at": "<time>", "current_version": "10.0.0", "database": "REC_DB"}
+{"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "session": "a", "sql": "CREATE TABLE t (id INT)", "seconds": 0.0, "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "session": "a", "sql": "SELECT 'TYPED'", "seconds": 0.0, "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
+{"kind": "statement", "id": "small.values#03", "case": "small.values", "file": "10_small.sql", "session": "a", "sql": "SELECT 'NAMES' FROM t", "seconds": 0.0, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["THE_USER, Jane, THE_USER, THE_USER, BIG_ROLE, OWNER_ROLE, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>", "<hidden>", "7", "<id 1>"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "session": "a", "sql": "SELECT * FROM no_such_table", "seconds": 0.0, "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of OWNER_ROLE on '<ACCOUNT>' (<id 1>)", "class": "Error"}}
+{"kind": "statement", "id": "small.sessions#01", "case": "small.sessions", "file": "10_small.sql", "session": "a", "sql": "BEGIN", "seconds": 0.0, "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.sessions#02", "case": "small.sessions", "file": "10_small.sql", "session": "b", "sql": "SELECT 'boom' FROM t", "seconds": 0.0, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "<hidden>", "7", "<id 1>"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.sessions#03", "case": "small.sessions", "file": "10_small.sql", "session": "b", "sql": "ALTER SESSION SET LOCK_TIMEOUT = 5", "seconds": 0.0, "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.sessions#04", "case": "small.sessions", "file": "10_small.sql", "session": "a", "sql": "SELECT 'NO_ROWS' FROM t", "seconds": 8.0, "gave_up": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [], "rowcount": 0}}
+{"kind": "statement", "id": "small.sessions#05", "case": "small.sessions", "file": "10_small.sql", "session": "a", "sql": "CREATE WAREHOUSE REC_WH_TWO", "seconds": 0.0, "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.sessions#06", "case": "small.sessions", "file": "10_small.sql", "session": "a", "sql": "USE ROLE REC_ROLE_A", "seconds": 0.0, "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.sessions#07", "case": "small.sessions", "file": "10_small.sql", "session": "a", "sql": "GRANT SELECT ON TABLE t TO ROLE OWNER_ROLE", "seconds": 0.0, "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
 {"kind": "summary", "statements": 11, "errors": 1, "runner_errors": 0, "complete": true, "dropped": true}
 
 === no role: milestones.py m4 --connection trial
@@ -2182,6 +2189,106 @@ wrote <tmp>/recordings/<date>-m4.jsonl (incomplete): {'statements': 5, 'errors':
 2 ok     SELECT 'boom' FROM t
 - CLOSED+SIGHUP
 1 ok     ROLLBACK
+2 ok     ROLLBACK
+3 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "query_timeout": 180}
+3 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120, LOCK_TIMEOUT = 60
+3 ok     USE ROLE BIG_ROLE
+3 ok     SHOW WAREHOUSES LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW DATABASES LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW ROLES LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW USERS LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW RESOURCE MONITORS LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW INTEGRATIONS LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     DROP WAREHOUSE IF EXISTS SNOWMOCK_RECORD_00000001_WH
+3 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001_DB
+3 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_ROLE_A
+3 ok     DROP RESOURCE MONITOR IF EXISTS SNOWMOCK_RECORD_00000001_RM
+3 ok     SHOW WAREHOUSES LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW DATABASES LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW ROLES LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW USERS LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW RESOURCE MONITORS LIKE 'SNOWMOCK_RECORD_00000001%'
+3 ok     SHOW INTEGRATIONS LIKE 'SNOWMOCK_RECORD_00000001%'
+3 closed
+1 closed
+2 closed
+--- left on the account
+--- exit status
+120
+--- printed
+--- printed as errors
+Everything this run makes in the account is named SNOWMOCK_RECORD_00000001_... and dropped at the end.
+    If this process is killed, run these at once. Until then a task or an alert can keep the warehouse running:
+    DROP WAREHOUSE IF EXISTS SNOWMOCK_RECORD_00000001_WH;
+    DROP WAREHOUSE IF EXISTS SNOWMOCK_RECORD_00000001_WH_TWO;
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001_DB;
+    DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_ROLE_A;
+    DROP RESOURCE MONITOR IF EXISTS SNOWMOCK_RECORD_00000001_RM;
+10_small.sql: 2 cases
+  small.values: 4 statements, 1 errors
+--- recordings/<date>-m4.jsonl
+7 lines, the last:
+{"kind": "summary", "statements": 5, "errors": 1, "runner_errors": 0, "complete": false, "dropped": true}
+
+=== a closed terminal that sends two: milestones.py m4 --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "query_timeout": 180}
+1 ok     SELECT CURRENT_ROLE()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_ROLE()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     DESCRIBE USER JANE_DOE
+1 ok     SHOW ROLES
+1 ok     SHOW DATABASES
+1 ok     SHOW WAREHOUSES
+1 ok     SELECT CURRENT_VERSION()
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     USE SECONDARY ROLES NONE
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "query_timeout": 180}
+2 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+2 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+2 ok     USE SECONDARY ROLES NONE
+1 ok     CREATE WAREHOUSE SNOWMOCK_RECORD_00000001_WH WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE
+1 ok     CREATE RESOURCE MONITOR SNOWMOCK_RECORD_00000001_RM WITH CREDIT_QUOTA = 2 FREQUENCY = NEVER START_TIMESTAMP = IMMEDIATELY TRIGGERS ON 100 PERCENT DO SUSPEND_IMMEDIATE
+1 ok     ALTER WAREHOUSE SNOWMOCK_RECORD_00000001_WH SET RESOURCE_MONITOR = SNOWMOCK_RECORD_00000001_RM
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001_DB
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_ROLE_A
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_ROLE_A TO ROLE BIG_ROLE
+1 ok     GRANT USAGE ON WAREHOUSE SNOWMOCK_RECORD_00000001_WH TO ROLE SNOWMOCK_RECORD_00000001_ROLE_A
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001_DB.S_SMALL
+1 ok     USE ROLE BIG_ROLE
+1 ok     USE WAREHOUSE SNOWMOCK_RECORD_00000001_WH
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001_DB.S_SMALL
+2 ok     USE ROLE BIG_ROLE
+2 ok     USE WAREHOUSE SNOWMOCK_RECORD_00000001_WH
+2 ok     USE SCHEMA SNOWMOCK_RECORD_00000001_DB.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES' FROM t
+1 failed SELECT * FROM no_such_table
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     USE SECONDARY ROLES NONE
+2 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+2 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+2 ok     USE SECONDARY ROLES NONE
+1 ok     USE ROLE BIG_ROLE
+1 ok     USE WAREHOUSE SNOWMOCK_RECORD_00000001_WH
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001_DB.S_SMALL
+2 ok     USE ROLE BIG_ROLE
+2 ok     USE WAREHOUSE SNOWMOCK_RECORD_00000001_WH
+2 ok     USE SCHEMA SNOWMOCK_RECORD_00000001_DB.S_SMALL
+1 ok     BEGIN
+2 ok     SELECT 'boom' FROM t
+- CLOSED+SIGHUP
+1 ok     ROLLBACK
+- SIGHUP
 2 ok     ROLLBACK
 3 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "query_timeout": 180}
 3 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120, LOCK_TIMEOUT = 60

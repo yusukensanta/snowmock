@@ -375,8 +375,9 @@ python3 scripts/record/runs_test.py --write                    # after a change 
 python3 scripts/record/runs_test.py --against <scripts/record of another checkout>   # over all real cases too
 ```
 
-It doesn't run the parts `arrow`, `slow` and `rest` of `driver.py`, which read what only the
-connector has: run those against a local snowmock.
+Of `driver.py`, CI runs the parts `session`, `stages` and `grants`, and `--against` the three
+with binds too. The parts `arrow`, `slow` and `rest` read what only the connector has: run
+those against a local snowmock.
 
 ## Running the same cases against snowmock
 

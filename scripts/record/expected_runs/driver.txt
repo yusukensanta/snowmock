@@ -364,10 +364,17 @@ recording session ...
 wrote <tmp>/recordings/<date>-driver.jsonl
 --- printed as errors
 --- recordings/<date>-driver.jsonl
-9 lines, the last:
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 128>", "TIMEZONE": "UTC"}}
+{"part": "session", "sql": "CREATE TABLE c (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = FALSE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = FALSE", "parameters": {"AUTOCOMMIT": false}}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = TRUE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = TRUE", "parameters": {"AUTOCOMMIT": true}}
+{"part": "session", "with_block": ["BEGIN", "INSERT INTO c VALUES (1)"]}
 {"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
 
-=== a role that needs quotes: driver.py --connection trial --part session
+=== a role that needs quotes: driver.py --connection trial --part grants
 --- the account gets
 1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
 1 ok     SELECT CURRENT_WAREHOUSE()
@@ -382,16 +389,84 @@ wrote <tmp>/recordings/<date>-driver.jsonl
 1 ok     SELECT CURRENT_VERSION()
 1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
 1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
-1 ok     CREATE TABLE c (id INT)
-1 ok     ALTER SESSION SET AUTOCOMMIT = FALSE
-1 ok     ALTER SESSION SET AUTOCOMMIT = TRUE
-2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
-2 ok     BEGIN
-2 ok     INSERT INTO SNOWMOCK_RECORD_00000001.PUBLIC.c VALUES (1)
-2 closed
-1 ok     SELECT COUNT(*) FROM c
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     CREATE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_A TO ROLE "Big Role"
+1 ok     GRANT ROLE SNOWMOCK_RECORD_00000001_B TO ROLE "Big Role"
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT USAGE ON DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT USAGE ON SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE SECONDARY ROLES NONE
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g (id INT)
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g TO ROLE SNOWMOCK_RECORD_00000001_A WITH GRANT OPTION
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE ROLE "Big Role"
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g
+1 ok     REVOKE SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     REVOKE SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A RESTRICT
+1 ok     REVOKE GRANT OPTION FOR SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g
+1 ok     REVOKE SELECT ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g FROM ROLE SNOWMOCK_RECORD_00000001_A CASCADE
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.g
+1 ok     GRANT SELECT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT SELECT, INSERT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B WITH GRANT OPTION
+1 ok     GRANT ALL ON FUTURE TABLES IN DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     GRANT USAGE ON FUTURE SCHEMAS IN DATABASE SNOWMOCK_RECORD_00000001 TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SHOW FUTURE GRANTS IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     SHOW FUTURE GRANTS IN DATABASE SNOWMOCK_RECORD_00000001
+1 ok     SHOW FUTURE GRANTS TO ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.PUBLIC.f (id INT)
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.PUBLIC.f
+1 ok     REVOKE OWNERSHIP ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     REVOKE SELECT, INSERT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     REVOKE SELECT ON FUTURE TABLES IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SHOW FUTURE GRANTS IN SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     USE SECONDARY ROLES ALL
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES NONE
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_A
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_A, SNOWMOCK_RECORD_00000001_B
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES ALL, SNOWMOCK_RECORD_00000001_A
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_MISSING
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES ALL
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE ROLE "Big Role"
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_A, SNOWMOCK_RECORD_00000001_B
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE ROLE "Big Role"
+1 ok     SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()
+1 ok     USE SECONDARY ROLES NONE
+1 ok     REVOKE ALL ON FUTURE TABLES IN DATABASE SNOWMOCK_RECORD_00000001 FROM ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.LATER
+1 ok     SHOW GRANTS ON SCHEMA SNOWMOCK_RECORD_00000001.LATER
+1 ok     CREATE TABLE SNOWMOCK_RECORD_00000001.LATER.r (id INT)
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.LATER.r TO ROLE SNOWMOCK_RECORD_00000001_A WITH GRANT OPTION
+1 ok     USE ROLE SNOWMOCK_RECORD_00000001_A
+1 ok     GRANT SELECT ON TABLE SNOWMOCK_RECORD_00000001.LATER.r TO ROLE SNOWMOCK_RECORD_00000001_B
+1 ok     USE ROLE "Big Role"
+1 ok     ALTER ROLE SNOWMOCK_RECORD_00000001_A RENAME TO SNOWMOCK_RECORD_00000001_C
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.LATER.r
+1 ok     GRANT OWNERSHIP ON TABLE SNOWMOCK_RECORD_00000001.LATER.r TO ROLE SNOWMOCK_RECORD_00000001_C COPY CURRENT GRANTS
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.LATER.r
+1 ok     DROP ROLE SNOWMOCK_RECORD_00000001_C
+1 ok     SHOW GRANTS ON TABLE SNOWMOCK_RECORD_00000001.LATER.r
 1 ok     USE ROLE "Big Role"
 1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B
+1 ok     DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C
 1 closed
 --- left on the account
 --- exit status
@@ -400,12 +475,87 @@ wrote <tmp>/recordings/<date>-driver.jsonl
 If this is cut off, these statements clean up:
   USE ROLE "Big Role";
   DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
-recording session ...
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_A;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_B;
+  DROP ROLE IF EXISTS SNOWMOCK_RECORD_00000001_C;
+recording grants ...
 wrote <tmp>/recordings/<date>-driver.jsonl
 --- printed as errors
 --- recordings/<date>-driver.jsonl
-9 lines, the last:
-{"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+{"part": "grants", "sql": "CREATE ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT ROLE ROLE_A TO ROLE \"ROLE_FIRST\"", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT ROLE ROLE_B TO ROLE \"ROLE_FIRST\"", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON DATABASE REC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON SCHEMA REC.PUBLIC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON DATABASE REC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON SCHEMA REC.PUBLIC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE TABLE REC.PUBLIC.g (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.PUBLIC.g TO ROLE ROLE_A WITH GRANT OPTION", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.PUBLIC.g TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE \"ROLE_FIRST\"", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.g", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A RESTRICT", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE GRANT OPTION FOR SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.g", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON TABLE REC.PUBLIC.g FROM ROLE ROLE_A CASCADE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.g", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT, INSERT ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_B WITH GRANT OPTION", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT ALL ON FUTURE TABLES IN DATABASE REC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT USAGE ON FUTURE SCHEMAS IN DATABASE REC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT OWNERSHIP ON FUTURE TABLES IN SCHEMA REC.PUBLIC TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS IN SCHEMA REC.PUBLIC", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS IN DATABASE REC", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS TO ROLE ROLE_A", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE TABLE REC.PUBLIC.f (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.PUBLIC.f", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE OWNERSHIP ON FUTURE TABLES IN SCHEMA REC.PUBLIC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT, INSERT ON FUTURE TABLES IN SCHEMA REC.PUBLIC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE SELECT ON FUTURE TABLES IN SCHEMA REC.PUBLIC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW FUTURE GRANTS IN SCHEMA REC.PUBLIC", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ALL", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ROLE_A, ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ALL, ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES SNOWMOCK_RECORD_00000001_MISSING", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ALL", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE \"ROLE_FIRST\"", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES ROLE_A, ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE \"ROLE_FIRST\"", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SELECT CURRENT_ROLE(), CURRENT_SECONDARY_ROLES()", "describe": false, "columns": [["ROLES", 2]], "rows": [["{\"roles\": \"PUBLIC,<ROLE>,<ROLE>\", \"value\": \"ALL\"}"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE SECONDARY ROLES NONE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "REVOKE ALL ON FUTURE TABLES IN DATABASE REC FROM ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE SCHEMA REC.LATER", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON SCHEMA REC.LATER", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "CREATE TABLE REC.LATER.r (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.LATER.r TO ROLE ROLE_A WITH GRANT OPTION", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE ROLE_A", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT SELECT ON TABLE REC.LATER.r TO ROLE ROLE_B", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "USE ROLE \"ROLE_FIRST\"", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "ALTER ROLE ROLE_A RENAME TO ROLE_C", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.LATER.r", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "GRANT OWNERSHIP ON TABLE REC.LATER.r TO ROLE ROLE_C COPY CURRENT GRANTS", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.LATER.r", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "DROP ROLE ROLE_C", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "grants", "sql": "SHOW GRANTS ON TABLE REC.LATER.r", "describe": false, "columns": [["grantee_name", 2], ["granted_by", 2]], "rows": [["PUBLIC", "<USER>, Jane, <USER>, jane.doe@example.com, BIG_ROLE, ROLE_FIRST, <WAREHOUSE>, <ACCOUNT>, <ACCOUNT>, <ORGANIZATION>, <ACCOUNT> and <ACCOUNT>"]], "rowcount": 1, "statement_type_id": 4096}
 
 === a local snowmock: driver.py --host 127.0.0.1 --part session --out out.jsonl
 --- the account gets
@@ -511,7 +661,14 @@ recording session ...
 wrote <tmp>/recordings/<date>-driver.jsonl
 --- printed as errors
 --- recordings/<date>-driver.jsonl
-9 lines, the last:
+{"part": "about", "version": "10.0.0", "connector": "0.0.0"}
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 128>", "TIMEZONE": "UTC"}}
+{"part": "session", "sql": "CREATE TABLE c (id INT)", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = FALSE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = FALSE", "parameters": {"AUTOCOMMIT": false}}
+{"part": "session", "sql": "ALTER SESSION SET AUTOCOMMIT = TRUE", "describe": false, "columns": [["status", 2]], "rows": [["Statement executed successfully."]], "rowcount": 1, "statement_type_id": 4096}
+{"part": "session", "parameters_after": "ALTER SESSION SET AUTOCOMMIT = TRUE", "parameters": {"AUTOCOMMIT": true}}
+{"part": "session", "with_block": ["BEGIN", "INSERT INTO c VALUES (1)"]}
 {"part": "session", "sql": "SELECT COUNT(*) FROM c", "describe": false, "columns": [["A", 2], ["CLIENT_IP", 2], ["N", 0], ["QUERY_ID", 2]], "rows": [["a", "10.1.2.3", 7, "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "statement_type_id": 4096}
 
 === a name that can't be read: driver.py --connection trial --part session
@@ -849,6 +1006,39 @@ stopped: SIGHUP
 1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
 1 closed
 --- left on the account
+--- exit status
+120
+--- printed
+If this is cut off, these statements clean up:
+  USE ROLE BIG_ROLE;
+  DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+recording session ...
+--- printed as errors
+--- recordings/<date>-driver.jsonl
+2 lines, the last:
+{"part": "session", "login": ["parameters", "token", "url"], "parameters": {"AUTOCOMMIT": true, "OF_THE_ACCOUNT": "<text of 128>", "TIMEZONE": "UTC"}}
+
+=== a closed terminal that sends two: driver.py --connection trial --part session
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "network_timeout": 120}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     SELECT CURRENT_ACCOUNT()
+1 ok     SELECT CURRENT_ACCOUNT_NAME()
+1 ok     SELECT CURRENT_ORGANIZATION_NAME()
+1 ok     SELECT CURRENT_USER()
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.PUBLIC
+1 ok     CREATE TABLE c (id INT)
+- CLOSED+SIGHUP
+1 ok     USE ROLE BIG_ROLE
+- SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
 --- exit status
 120
 --- printed

@@ -83,7 +83,7 @@ class Account:
             raise Error("the connection is gone", 250002, "08001")
         if any(plain.startswith(r) for r in SETTINGS.get("refused", [])) or "no_such" in plain:
             self.trace(f"{connection} failed {plain}")
-            raise Error(f"SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' ({QUERY_ID})", 3001, "42501")
+            raise Error(f"SQL access control error:\nInsufficient privileges of {SETTINGS['role']} on 'MYACCT' ({QUERY_ID})", 3001, "42501")
         self.trace(f"{connection} ok     {plain}")
         if m := MADE.match(plain):
             one = (m[2].upper(), m[3].upper())
@@ -126,7 +126,7 @@ class Account:
             return [Column("property"), Column("value")], [list(row) for row in rows.items()]
         if m := re.match(r"SHOW ([A-Z ]+?)S(?: LIKE '([^']*)')?$", sql):
             kind, like = m[1], (m[2] or "%").removesuffix("%")
-            there = {"WAREHOUSE": ["HOUSE_WH"], "DATABASE": ["HOUSE_DB"], "ROLE": ["BIG_ROLE", "OTHER_ROLE"]}.get(kind, [])
+            there = {"WAREHOUSE": ["HOUSE_WH"], "DATABASE": ["HOUSE_DB"], "ROLE": [SETTINGS["role"] or "BIG_ROLE", "OTHER_ROLE"]}.get(kind, [])
             there = there + [name for of, name in self.objects if of == kind]
             # Another object of the account whose name only looks like one of the run.
             there += [like.replace("_", "X", 1) + "_X"] if like.startswith("SNOWMOCK_RECORD_") else []
@@ -135,7 +135,8 @@ class Account:
                 return [Column("created_on"), Column("name")], [["2027-01-01", name] for name in found]
             rows = [[name, SETTINGS["size"]] for name in found]
             # `_` in a pattern is any character.
-            rows += [["HOUSEXWH", SETTINGS["other_size"]]] if sql.endswith("LIKE 'HOUSE_WH'") else []
+            other = [["HOUSEXWH", SETTINGS["other_size"]]] if sql.endswith("LIKE 'HOUSE_WH'") else []
+            rows = other[:1] + rows + other[:1]
             return [Column("name"), Column("size")], rows
         if "TYPED" in sql:
             columns = [Column("N", 0, None, None, 5, 2), Column("F", 1), Column("D", 3), Column("TS", 8), Column("B", 11), Column("BO", 13), Column("X")]
