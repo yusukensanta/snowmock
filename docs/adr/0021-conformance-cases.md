@@ -49,7 +49,7 @@ error ["904","42000","SQL compilation error: error line 1 at position 7\ninvalid
 
 `~` stands for `<database>.<schema>.` of the header, in statements and in answers. It has no escape: a case with a real `~` can't be written. The schema isn't the current one, so a case qualifies its names. A database or schema name alone, as `SHOW` gives it, goes under `@any`. A session parameter that a case needs is set in its setup; all others have Snowflake's default, except `TIMEZONE`, which is `UTC`.
 
-A case makes what it needs, and no case depends on another one. The recorder drops what a case made before the next one runs, and each recording session has a schema of its own.
+A case makes what it needs, and no case depends on another one. The recorder drops what a case made and sets the session back before the next one runs, and each recording session has a schema of its own.
 
 **A value is text** in one fixed form, which session parameters don't change except inside JSON (below):
 

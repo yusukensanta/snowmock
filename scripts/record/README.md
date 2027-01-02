@@ -318,7 +318,7 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
 4. Put the answers into the file: `python3 scripts/record/conformance.py clients/conformance/cases/core/<area>.txt answers.json`.
 5. Run the runner, and look through the file for names of the account, its users and roles. The procedure only replaces the schema and cuts the sentence of an error that names a role.
 
-The procedure drops the tables, views and sequences that a case makes; a case drops anything else itself. An error of the procedure itself isn't an answer: it stops, and names a value it can't read or a type without a form. A `$$` can't stand in a case.
+Before each case the procedure sets the session back: open transaction, variables and parameters. After a case that makes something it drops **every** table, view, sequence, function and procedure of the schema but itself, so the schema must hold nothing else; a case drops an object of another kind itself. An error of the procedure isn't an answer: it stops, for example at a value it can't read, a type without a form, or a parameter that the account sets to another value than Snowflake's default. A `$$` can't stand in a case.
 
 ## Running the same cases against snowmock
 

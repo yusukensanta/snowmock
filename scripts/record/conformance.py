@@ -39,11 +39,16 @@ def fill(text: str, answers: dict[str, list]) -> str:
         if pending is not None:
             if not left:
                 sys.exit(f"{case}: more statements than answers")
-            out.extend(answer_lines(case, *pending, left.pop(0)))
+            sql, answer = left.pop(0)
+            if sql != pending[1]:
+                sys.exit(f"{case}: the answer is one to another statement:\n{sql}\n{pending[1]}")
+            out.extend(answer_lines(case, *pending, answer))
             pending = None
 
-    for text_line in text.splitlines():
+    # Not splitlines(): that also splits at characters a string may hold.
+    for text_line in text.removesuffix("\n").split("\n"):
         if pending is not None and text_line.startswith("  "):
+            pending = (pending[0], f"{pending[1]}\n{text_line[2:]}")
             out.append(text_line)
             continue
         flush()
@@ -67,7 +72,10 @@ def main() -> None:
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     path = Path(sys.argv[1])
-    answers = dict(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")))
+    recorded = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    answers = dict(recorded)
+    if len(answers) != len(recorded):
+        sys.exit("two cases have the same id")
     path.write_text(fill(path.read_text(encoding="utf-8"), answers), encoding="utf-8")
 
 

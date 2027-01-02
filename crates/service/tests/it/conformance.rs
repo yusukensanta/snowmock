@@ -41,7 +41,7 @@ struct Case {
 }
 
 /// A statement of a case.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Step {
     sql: String,
     /// `None` for a statement of the setup.
@@ -122,17 +122,74 @@ fn columns(json: &str) -> Result<Vec<Column>, String> {
         .collect())
 }
 
+/// Takes one more line of an answer: `columns`, `row` or `error`.
+fn read_answer(answer: &mut Answer, word: &str, rest: &str) -> Result<(), String> {
+    match (word, &mut *answer) {
+        ("row", Answer::Rows { columns, rows }) if !columns.is_empty() => {
+            let row = strings(rest)?;
+            if row.len() != columns.len() {
+                return Err("not one value for each column".into());
+            }
+            rows.push(row);
+        }
+        ("columns", Answer::Rows { columns: c, .. }) if c.is_empty() => *c = columns(rest)?,
+        ("error", Answer::Rows { columns, .. }) if columns.is_empty() => {
+            let parts: Option<Vec<String>> = strings(rest)?.into_iter().collect();
+            let Some(Ok([code, sqlstate, message])) = parts.map(<[String; 3]>::try_from) else {
+                return Err("an error is [code, SQLSTATE, message]".into());
+            };
+            *answer = Answer::Error {
+                code,
+                sqlstate,
+                message,
+            };
+        }
+        _ => return Err("an answer out of place".into()),
+    }
+    Ok(())
+}
+
+/// Whether every statement to compare has its answer.
+fn complete(cases: &[Case]) -> Result<(), String> {
+    for case in cases {
+        for step in &case.steps {
+            let names: Vec<&String> = match &step.expected {
+                Some(Answer::Rows { columns, .. }) => columns.iter().map(|c| &c.name).collect(),
+                _ => Vec::new(),
+            };
+            if let Some(name) = step.any.iter().find(|n| !names.contains(n)) {
+                return Err(format!("{}: @any names no column {name}", case.id));
+            }
+            if matches!(&step.expected, Some(Answer::Rows { columns, .. }) if columns.is_empty()) {
+                return Err(format!("{}: no answer to {}", case.id, step.sql));
+            }
+        }
+        if case.steps.iter().all(|s| s.expected.is_none()) {
+            return Err(format!("{}: nothing to compare", case.id));
+        }
+    }
+    Ok(())
+}
+
 /// Reads a file whose cases start with `<area>.`.
 fn parse(area: &str, text: &str) -> Result<Script, String> {
     let mut header = None;
     let mut cases: Vec<Case> = Vec::new();
     let mut next = Step::default();
-    let mut in_sql = false;
+    let (mut in_sql, mut in_case) = (false, false);
     for (number, line) in text.lines().enumerate() {
         let fail = |what: &str| format!("{area}, line {}: {what}: {line}", number + 1);
         // A statement goes on only directly under its first line.
         let goes_on = std::mem::take(&mut in_sql);
-        if line.is_empty() || line == "#" || line.starts_with("# ") {
+        if line.is_empty() {
+            in_case = false;
+            continue;
+        }
+        if line == "#" || line.starts_with("# ") {
+            // Inside a case it could hide a line of an answer.
+            if in_case {
+                return Err(fail("a comment inside a case"));
+            }
             continue;
         }
         if let Some(more) = line.strip_prefix("  ") {
@@ -146,6 +203,12 @@ fn parse(area: &str, text: &str) -> Result<Script, String> {
             continue;
         }
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        // A marker belongs to the statement that follows it, and to no other one.
+        if next != Step::default()
+            && !matches!(word, "@unordered" | "@session" | "@any" | "+" | ">")
+        {
+            return Err(fail("a marker before no statement"));
+        }
         if word == "@recorded" {
             let parts: Vec<&str> = rest.split(' ').collect();
             let [time, _version, schema] = parts[..] else {
@@ -167,15 +230,19 @@ fn parse(area: &str, text: &str) -> Result<Script, String> {
                 id: rest.to_owned(),
                 steps: Vec::new(),
             });
+            in_case = true;
             continue;
         }
         let case = cases.last_mut().ok_or_else(|| fail("no case yet"))?;
         match word {
-            "@unordered" => next.unordered = true,
-            "@session" => rest.clone_into(&mut next.session),
+            "@unordered" if line == word => next.unordered = true,
+            "@session" if !rest.is_empty() => rest.clone_into(&mut next.session),
             "@any" => {
-                let names = strings(rest).map_err(|e| fail(&e))?;
-                next.any = names.into_iter().flatten().collect();
+                let names: Option<Vec<String>> =
+                    strings(rest).map_err(|e| fail(&e))?.into_iter().collect();
+                next.any = names
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| fail("no names"))?;
             }
             "+" | ">" => {
                 let mut step = std::mem::take(&mut next);
@@ -193,47 +260,15 @@ fn parse(area: &str, text: &str) -> Result<Script, String> {
             "columns" | "row" | "error" => {
                 let expected = case.steps.last_mut().and_then(|s| s.expected.as_mut());
                 let expected = expected.ok_or_else(|| fail("an answer to no statement"))?;
-                match (word, &mut *expected) {
-                    ("row", Answer::Rows { columns, rows }) if !columns.is_empty() => {
-                        let row = strings(rest).map_err(|e| fail(&e))?;
-                        if row.len() != columns.len() {
-                            return Err(fail("not one value for each column"));
-                        }
-                        rows.push(row);
-                    }
-                    ("columns", Answer::Rows { columns: c, .. }) if c.is_empty() => {
-                        *c = columns(rest).map_err(|e| fail(&e))?;
-                    }
-                    ("error", Answer::Rows { columns, .. }) if columns.is_empty() => {
-                        let parts = strings(rest).map_err(|e| fail(&e))?;
-                        let parts: Option<Vec<String>> = parts.into_iter().collect();
-                        let Some(Ok([code, sqlstate, message])) =
-                            parts.map(<[String; 3]>::try_from)
-                        else {
-                            return Err(fail("an error is [code, SQLSTATE, message]"));
-                        };
-                        *expected = Answer::Error {
-                            code,
-                            sqlstate,
-                            message,
-                        };
-                    }
-                    _ => return Err(fail("an answer out of place")),
-                }
+                read_answer(expected, word, rest).map_err(|e| fail(&e))?;
             }
             _ => return Err(fail("unknown line")),
         }
     }
-    for case in &cases {
-        for step in &case.steps {
-            if matches!(&step.expected, Some(Answer::Rows { columns, .. }) if columns.is_empty()) {
-                return Err(format!("{}: no answer to {}", case.id, step.sql));
-            }
-        }
-        if case.steps.iter().all(|s| s.expected.is_none()) {
-            return Err(format!("{}: nothing to compare", case.id));
-        }
+    if next != Step::default() {
+        return Err(format!("{area}: a marker before no statement at the end"));
     }
+    complete(&cases)?;
     let (at, database, schema) = header.ok_or_else(|| format!("{area}: no @recorded line"))?;
     Ok(Script {
         at,
@@ -355,12 +390,13 @@ fn same(got: &Answer, step: &Step) -> bool {
             }),
         ) => {
             let same_row = |got: &Vec<Option<String>>, expected: &Vec<Option<String>>| {
-                c.iter()
-                    .zip(got.iter().zip(expected))
-                    .all(|(c, (got, expected))| {
-                        step.any.contains(&c.name)
-                            || same_value(got.as_ref(), expected.as_ref(), &c.ty)
-                    })
+                got.len() == expected.len()
+                    && c.iter()
+                        .zip(got.iter().zip(expected))
+                        .all(|(c, (got, expected))| {
+                            step.any.contains(&c.name)
+                                || same_value(got.as_ref(), expected.as_ref(), &c.ty)
+                        })
             };
             let same_columns = columns.len() == c.len()
                 && columns
@@ -528,10 +564,11 @@ fn cases_answer_as_snowflake_does_or_are_listed() {
             if !seen.insert(case.id.clone()) {
                 writeln!(problems, "{}: two cases have this id", case.id).unwrap();
             }
-            let result = std::panic::catch_unwind(|| run(&script, case)).unwrap_or_else(|_| Run {
-                wrong: "snowmock panicked\n".into(),
-                nullable: 0,
-            });
+            let Ok(result) = std::panic::catch_unwind(|| run(&script, case)) else {
+                // Listed or not: a crash isn't a known difference.
+                writeln!(problems, "{} panics", case.id).unwrap();
+                continue;
+            };
             nullable += result.nullable;
             let fails = !result.wrong.is_empty();
             passed += usize::from(!fails);
@@ -604,6 +641,26 @@ mod form {
             ("== a.b\n> SELECT 1\nrow [\"1\"]\n", "out of place"),
             ("== a.b\n> SELECT 1\n\n  + 2\n", "no statement"),
             ("== a.b\n> SELECT 1\nwhat\n", "unknown line"),
+            (
+                "== a.b\n@unordered\n\n== a.c\n> SELECT 1\n",
+                "before no statement",
+            ),
+            (
+                "== a.b\n> SELECT 1\n@any [\"A\"]\ncolumns []\n",
+                "before no statement",
+            ),
+            ("== a.b\n@unordered x\n> SELECT 1\n", "unknown line"),
+            ("== a.b\n@session\n> SELECT 1\n", "unknown line"),
+            ("== a.b\n@any [null]\n> SELECT 1\n", "no names"),
+            ("== a.b\n> SELECT 1\n# row [\"1\"]\n", "a comment inside"),
+            (
+                "== a.b\n@any [\"B\"]\n> SELECT 1\ncolumns [[\"A\",\"DATE\",true]]\n",
+                "no column B",
+            ),
+            (
+                "== a.b\n> SELECT 1\ncolumns [[\"A\",\"DATE\",true]]\n@unordered\n",
+                "at the end",
+            ),
             (
                 "== a.b\n> SELECT 1\ncolumns [[\"A\",\"DATE\",true]]\nrow []\n",
                 "one value for each",
