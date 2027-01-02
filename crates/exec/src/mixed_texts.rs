@@ -205,7 +205,7 @@ pub(crate) fn nullif_text(
     let kept = when(equal, lit(ScalarValue::Utf8(None))).otherwise(text.clone())?;
     Ok(Some(sized::varchar_cast().call(vec![
         kept,
-        lit(TEXT_LENGTH),
+        lit(i64::from(TEXT_LENGTH)),
         lit(false),
     ])))
 }
@@ -247,8 +247,9 @@ pub(crate) fn nullif_boolean(
 /// What a text counts as beside fixed-point numbers.
 const TEXT_NUMBER: Fixed = (18, 5);
 
-/// The length of the text that `NULLIF` keeps.
-const TEXT_LENGTH: i64 = 16_777_216;
+/// The length of the text that `NULLIF` keeps, that of a cast to text (recorded
+/// 2027-01-01, #1716).
+const TEXT_LENGTH: u32 = snowmock_sql::CAST_VARCHAR_LENGTH;
 
 /// Whether `COALESCE` over `args` has to be read two at a time from the right, as
 /// `NVL(a, NVL(b, c))`: with a text and a boolean, what each pair is decides.
