@@ -1702,6 +1702,9 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
             _ => Class::Number,
         },
         "snowmock_null_if_zero"
+        | "booland"
+        | "boolor"
+        | "boolxor"
         | "snowmock_zero_if_null"
         | "snowmock_square"
         | "snowmock_try_to_boolean"

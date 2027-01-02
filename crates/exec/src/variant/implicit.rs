@@ -563,6 +563,25 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
     }
 }
 
+/// The second argument of `NULLIF` read as the type of the first, where one of them is a
+/// boolean and the other a string, and `001038` for an array or object beside another
+/// type (recorded 2027-01-01, #1716).
+fn null_if_mixed(value: &Expr, other: &mut Expr, schema: &DFSchema) -> Result<()> {
+    let (first, second) = (value.type_of(schema)?, other.type_of(schema)?);
+    if first.is_null() || second.is_null() {
+        return Ok(());
+    }
+    if Kind::of(&first) != Kind::of(&second) {
+        return Err(mixed_bytes::unlike(value, other, schema)?);
+    }
+    let boolean = |ty: &DataType| *ty == DataType::Boolean;
+    if boolean(&first) && is_text(&second) || is_text(&first) && boolean(&second) {
+        let inner = std::mem::replace(other, lit(ScalarValue::Null));
+        *other = cast(inner, first);
+    }
+    Ok(())
+}
+
 /// The place and type of the first of `results` that isn't an untyped NULL.
 fn first_typed(results: &[&mut Expr], schema: &DFSchema) -> Result<Option<(usize, DataType)>> {
     for (i, result) in results.iter().enumerate() {
@@ -588,6 +607,35 @@ fn cast_variants(results: &mut [&mut Expr], kind: Kind, schema: &DFSchema) {
     }
 }
 
+/// Reads a `VARIANT` and what stands beside it as booleans where a boolean is the first
+/// of `results` and the others are numbers or booleans. They are joined from the last to
+/// the first, so a number before a `VARIANT` is one by then, and 1 fails as in one, but
+/// not where a boolean stands between them (recorded 2027-01-02, #1716). Whether it did.
+fn booleans(results: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
+    let types = results.iter().map(|e| e.type_of(schema));
+    let types = types.collect::<Result<Vec<_>>>()?;
+    let is_variant = |ty: &DataType| Kind::of(ty) == Some(Kind::Variant);
+    let mut known = types.iter().filter(|ty| !ty.is_null());
+    let first = known.next() == Some(&DataType::Boolean);
+    let taken = |ty: &DataType| *ty == DataType::Boolean || ty.is_numeric() || is_variant(ty);
+    if !first || !known.all(taken) || !types.iter().any(is_variant) {
+        return Ok(false);
+    }
+    let mut before_variant = false;
+    for (result, ty) in results.iter_mut().zip(&types).rev() {
+        if ty.is_numeric() && before_variant {
+            let inner = std::mem::replace(&mut **result, lit(ScalarValue::Null));
+            **result = As::Boolean.read(to_variant_call(inner));
+        } else if is_variant(ty) {
+            read_variant(result, As::Boolean, schema);
+            before_variant = true;
+        } else if *ty == DataType::Boolean {
+            before_variant = false;
+        }
+    }
+    Ok(true)
+}
+
 /// [`one_type`] for the results of a conditional. Snowflake joins them from the
 /// last to the first, as `IFNULL(a, IFNULL(b, c))`, and the first of two
 /// decides where one is an `ARRAY` or an `OBJECT` (recorded 2026-12-26).
@@ -596,6 +644,9 @@ pub(super) fn conditional(results: &mut [&mut Expr], schema: &DFSchema) -> Resul
         .iter()
         .any(|e| matches!(semi(e, schema), Some(Kind::Array | Kind::Object)));
     if !containers {
+        if booleans(results, schema)? {
+            return Ok(());
+        }
         return one_type(results, schema);
     }
     let Some((at, first)) = first_typed(results, schema)? else {
@@ -640,6 +691,29 @@ fn extremes(args: &mut [Expr], schema: &DFSchema) -> Result<()> {
                 return Err(mixed_bytes::unlike(&*results[at], next, schema)?);
             }
         }
+    }
+    // Behind a boolean a `VARIANT` is one (recorded 2027-01-01, #1716).
+    let types = results.iter().map(|e| e.type_of(schema));
+    let types = types.collect::<Result<Vec<_>>>()?;
+    let is_variant = |ty: &DataType| Kind::of(ty) == Some(Kind::Variant);
+    let before = types.iter().take_while(|ty| !is_variant(ty));
+    let (mut boolean, mut other) = (false, false);
+    for ty in before {
+        boolean |= *ty == DataType::Boolean;
+        other |= *ty != DataType::Boolean && !ty.is_numeric() && !ty.is_null();
+    }
+    if boolean && !other {
+        // Beside a NULL without a type none is read.
+        let null = types.contains(&DataType::Null);
+        for (result, ty) in results.iter_mut().zip(&types) {
+            if null && is_variant(ty) {
+                let args = std::slice::from_ref(&**result);
+                **result = unread_columns(args, ScalarValue::Boolean(None));
+            } else {
+                read_variant(result, As::Boolean, schema);
+            }
+        }
+        return Ok(());
     }
     // What stands before the string that makes all of it text is a `VARIANT`
     // by then, if one of them is.
@@ -949,6 +1023,7 @@ impl ExprPlanner for Planner {
                         Some(Box::new(value.clone())),
                     ))));
                 }
+                null_if_mixed(value, other, schema)?;
             }
             // `NULLIF(value, 0)`; the engine crate's `zero_funcs` has the other types.
             ("nullifzero", [value]) => {
