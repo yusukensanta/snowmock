@@ -1,85 +1,168 @@
-// Tests what the recorder refuses: node scripts/record/conformance_test.js
+// Tests the recorder of the conformance cases: node scripts/record/conformance_test.js
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const body = fs.readFileSync(path.join(__dirname, 'conformance.js'), 'utf8');
-const load = (snowflake, args) => new Function('snowflake', 'IN_DATABASE', 'NAME', 'CASES', body)(snowflake, ...args);
 const NAME = 'SNOWMOCK_RECORD_0123ABCD';
+const DB = 'SNOWMOCK_TRIAL';
+const SCHEMA = `${DB}.${NAME}`;
+const NAMES = {U: 'THE_USER', R: 'THE_ROLE', W: 'THE_WAREHOUSE', A: 'THE_ACCOUNT', N: 'THE_ACCOUNT_NAME', O: 'THE_ORGANIZATION'};
 
-// A stand-in for the account: it keeps what it is sent, and knows which schemas exist.
-const account = (schemas = [], fail = () => false) => {
-  const sent = [];
-  const statement = ({sqlText}) => ({
-    execute: () => {
-      sent.push(sqlText);
-      if (fail(sqlText)) throw Object.assign(new Error('no'), {code: 1, state: '42000'});
-      const made = /^CREATE SCHEMA \w+\.(\w+)$/.exec(sqlText);
-      const gone = /^DROP SCHEMA \w+\.(\w+)$/.exec(sqlText);
-      if (made) schemas.push(made[1]);
-      if (gone) schemas.splice(schemas.indexOf(gone[1]), 1);
-      const names = ['THE_USER', 'THE_ROLE', 'THE_WAREHOUSE', 'THE_ACCOUNT', 'THE_ACCOUNT_NAME', 'THE_ORGANIZATION'];
-      const rows = sqlText.startsWith('SHOW SCHEMAS') ? schemas.map((n) => ({name: n}))
-        : sqlText.startsWith('SELECT CURRENT_USER()') ? [Object.fromEntries('URWANO'.split('').map((k, i) => [k, names[i]]))]
-        : [];
+// A stand-in for the account. It keeps what it is sent and knows which schemas exist.
+// `results`: statement => {columns: [[name, type, nullable]], rows}. `fail`: statement => whether it fails.
+const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = [], parameters = [], results = {}, fail = () => false, scanned = (rows) => rows} = {}) => {
+  const a = {sent: [], schemas: [...schemas], variables: [], ids: []};
+  const answer = (sql) => {
+    a.sent.push(sql);
+    if (fail(sql, a)) throw Object.assign(new Error(`no: ${sql}`), {code: 1003, state: '42000'});
+    let m;
+    if ((m = /^CREATE SCHEMA \w+\.(\w+)$/.exec(sql))) { a.schemas.push(m[1]); return []; }
+    if ((m = /^DROP SCHEMA \w+\.(\w+)$/.exec(sql))) { a.schemas.splice(a.schemas.indexOf(m[1]), 1); return []; }
+    if (sql.startsWith('SHOW SCHEMAS')) return a.schemas.map((name) => ({name}));
+    if (sql.startsWith('SHOW OBJECTS IN DATABASE')) return objects.map((name) => ({name}));
+    if (sql === 'SHOW VARIABLES') return a.variables.map((name) => ({name}));
+    if (sql.startsWith('SHOW PARAMETERS')) return parameters;
+    if (sql.startsWith('SELECT CURRENT_USER()')) return [NAMES];
+    if ((m = /^DESCRIBE RESULT '(\d+)'$/.exec(sql))) return results[a.ids[m[1]]].columns.map(([, type]) => ({type}));
+    if ((m = /RESULT_SCAN\('(\d+)'\)\)$/.exec(sql))) return scanned(results[a.ids[m[1]]].rows).map((r) => [...r, ...r]);
+    return results[sql] ? results[sql].rows : [];
+  };
+  a.snowflake = {createStatement: ({sqlText}) => ({
+    execute() {
+      const rows = answer(sqlText);
+      this.id = a.ids.push(sqlText) - 1;
       let at = -1;
-      return {next: () => ++at < rows.length, getColumnValue: (n) => rows[at][n], getColumnValueAsString: (n) => rows[at][n]};
+      const get = (n) => (typeof n === 'number' ? rows[at][n - 1] : rows[at][n]);
+      return {next: () => ++at < rows.length, getColumnValue: get, getColumnValueAsString: get};
     },
-    getQueryId: () => 'id',
-  });
-  return {sent, schemas, snowflake: {createStatement: statement}};
+    getQueryId() { return String(this.id); },
+    getColumnName: (i) => results[sqlText].columns[i - 1][0],
+    isColumnNullable: (i) => results[sqlText].columns[i - 1][2],
+  })};
+  a.record = (cases, name = NAME, db = DB) => JSON.parse(new Function('snowflake', 'IN_DATABASE', 'NAME', 'CASES', body)(a.snowflake, db, name, cases));
+  a.changes = () => a.sent.filter((s) => !/^(SHOW|SELECT|DESCRIBE)/.test(s));
+  return a;
 };
+const setup = (sql) => `== a.b\n+ ${sql.replace(/\n/g, '\n  ')}`;
 
-const refused = (sql, why) => {
-  const a = account();
-  assert.throws(() => load(a.snowflake, ['D', NAME, `== a.b\n+ SELECT 1\n> ${sql.replace(/\n/g, '\n  ')}`]), why, sql);
-  assert.deepStrictEqual(a.sent, [], 'nothing was sent before the refusal');
-};
-
-for (const sql of ['GRANT SELECT ON TABLE ~t TO ROLE R', 'revoke all on ~t from role r', "EXECUTE IMMEDIATE 'GRANT ROLE A TO USER B'"]) refused(sql, /for a grant/);
-for (const sql of ['USE ROLE R', 'use other', 'USE SECONDARY ROLES ALL', "EXECUTE IMMEDIATE 'USE SCHEMA S'"]) refused(sql, /for USE/);
-for (const sql of [
-  'CREATE ROLE R', 'create or replace user u', 'ALTER ACCOUNT SET X = 1', 'DROP WAREHOUSE W', 'CREATE TRANSIENT DATABASE D2',
-  'DROP SCHEMA REC_DB.REC_SCHEMA', 'UNDROP SCHEMA S', 'CREATE SECURITY INTEGRATION I', 'CREATE RESOURCE MONITOR M',
-  'CREATE /* x */ ROLE R', 'CREATE -- x\nROLE R', 'DROP DATABASE IF EXISTS D2', "EXECUTE IMMEDIATE 'DROP DATABASE D2'",
-]) refused(sql, /for an object outside a schema/);
-for (const sql of [
-  'DROP TABLE OTHER_DB.S.T', 'DROP TABLE OTHER_SCHEMA.T', 'SELECT * FROM REC_DB.OTHER_SCHEMA.T', 'INSERT INTO "Other"."T" VALUES (1)',
-  'ALTER TABLE ~t RENAME TO OTHER_SCHEMA.T', 'TRUNCATE TABLE IF EXISTS S.T', "SELECT * FROM IDENTIFIER('D2.S.T')",
-  'CREATE TABLE ~t CLONE S.T', 'CREATE TABLE ~t AS SELECT * FROM D2.S.T',
-]) refused(sql, /for a name in another schema/);
-
-const passes = [
-  'SELECT a.x, v:a.b.c FROM ~t a JOIN ~u b ON a.x = b.x', "SELECT TO_DATE('07.05.2024', 'DD.MM.YYYY')",
-  'SELECT * FROM REC_DB.INFORMATION_SCHEMA.TABLES', 'SHOW TABLES IN SCHEMA REC_DB.REC_SCHEMA', 'SELECT ~s.NEXTVAL',
-  'SELECT 1 FROM ~t a WHERE a.x IS DISTINCT FROM a.y', 'UPDATE ~t SET v = s.v FROM ~u s WHERE ~t.id = s.id',
+// What a case may not say. Nothing is sent before the refusal.
+const REFUSED = [
+  'GRANT SELECT ON TABLE ~t TO ROLE R', 'revoke all on table ~t from role r', 'USE ROLE R', 'use other', 'USE SECONDARY ROLES ALL',
+  'CREATE ROLE R', 'create or replace user u', 'ALTER ACCOUNT SET X = 1', 'DROP WAREHOUSE W', 'CREATE TRANSIENT DATABASE D2', 'DROP SCHEMA REC_DB.REC_SCHEMA',
+  'UNDROP SCHEMA S', 'CREATE SECURITY INTEGRATION I', 'CREATE RESOURCE MONITOR M', 'CREATE /* x */ ROLE R', 'CREATE -- x\nROLE R', 'DROP DATABASE IF EXISTS D2',
+  // Other kinds of objects, which a schema can hold.
+  ...['MASKING POLICY', 'ROW ACCESS POLICY', 'TAG', 'SECRET', 'ALERT', 'STREAMLIT', 'NOTEBOOK', 'MODEL', 'SERVICE', 'GIT REPOSITORY', 'NETWORK RULE', 'STAGE', 'TASK', 'STREAM', 'PIPE', 'DYNAMIC TABLE', 'EXTERNAL TABLE']
+    .flatMap((kind) => [`DROP ${kind} OTHER.X`, `CREATE OR REPLACE ${kind} ~x`]),
+  // Names of another schema, or of none.
+  'DROP TABLE OTHER_DB.S.T', 'DROP TABLE OTHER.T', 'DROP TABLE T', 'DROP TABLE OTHER_DB..T', 'DROP TABLE OTHER . T', 'DROP TABLE "Other"."T"', 'DROP TABLE IF EXISTS OTHER.T',
+  'TRUNCATE OTHER.T', 'TRUNCATE TABLE T', 'TRUNCATE TABLE IF EXISTS S.T', 'DELETE FROM OTHER_DB..T', 'DELETE FROM T', 'UPDATE OTHER.T SET A = 1', 'update t set a = 1',
+  'INSERT INTO "Other"."T" VALUES (1)', 'INSERT INTO T VALUES (1)', 'INSERT ALL INTO ~t INTO OTHER.T SELECT 1', 'MERGE INTO OTHER.T USING ~s ON 1 = 1 WHEN MATCHED THEN DELETE',
+  'ALTER TABLE ~t RENAME TO OTHER.T', 'ALTER TABLE ~t SWAP WITH OTHER.T', 'CREATE TABLE ~t CLONE S.T', 'CREATE TABLE ~t LIKE S.T', 'CREATE TABLE ~t AS SELECT * FROM D2.S.T',
+  'CREATE TABLE ~t.x (a INT)', 'DROP TABLE REC_DB.OTHER.T', 'SELECT * FROM REC_DB.OTHER_SCHEMA.T', 'CALL OTHER.P()', 'CALL P()', 'CREATE TABLE ~t (a INT REFERENCES OTHER.T (a))',
+  'DROP TABLE IDENTIFIER(\'OTHER.T\')', "SELECT * FROM IDENTIFIER('D2.S.T')", "SELECT * FROM TABLE('OTHER.T')", 'SELECT * FROM IDENTIFIER($v)',
+  'COMMENT ON DATABASE REC_DB IS \'x\'', "COMMENT ON SCHEMA PUBLIC IS 'x'", "COMMENT ON ROLE R IS 'x'", "COMMENT ON TABLE T IS 'x'",
+  'REMOVE @OTHER.STG/a', 'COPY INTO @OTHER.STG/a FROM ~t OVERWRITE=TRUE', 'PUT file:///x @~s', 'SELECT $1 FROM @~s',
+  // More than one statement, and comments and strings that could hide one.
+  'SELECT 1; DROP TABLE OTHER.T', "SELECT 'http://x'; DROP TABLE OTHER.T", "SELECT 'a--b'; DROP SCHEMA PUBLIC", "SELECT 'a\\'; DROP TABLE OTHER.T", "SELECT 'open",
+  'BEGIN DROP TABLE OTHER.T; END', "EXECUTE IMMEDIATE 'DROP DATABASE D2'", "EXECUTE IMMEDIATE 'BEGIN SELECT ''http://x''; DROP TABLE OTHER.T; END'",
+  "EXECUTE IMMEDIATE 'BEGIN USE OTHER; END'", "EXECUTE IMMEDIATE 'GRANT ROLE A TO USER B'", "EXECUTE IMMEDIATE $v", "EXECUTE IMMEDIATE 'SELECT * FROM D2.S.T'",
+  "EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE ''DROP TABLE T''; END'", "CREATE PROCEDURE ~p() RETURNS INT LANGUAGE SQL AS 'BEGIN DROP TABLE OTHER.T; END'",
+  "CREATE PROCEDURE ~p() RETURNS INT LANGUAGE JAVASCRIPT AS 'return 1;'", "CREATE FUNCTION ~f() RETURNS INT LANGUAGE PYTHON AS 'x'",
+  // What tells about the account.
+  'SHOW USERS', 'SHOW DATABASES', 'SHOW TABLES', 'SHOW TABLES IN ACCOUNT', 'SHOW TABLES IN SCHEMA OTHER.S', 'DESC USER X', 'SELECT CURRENT_USER()', 'SELECT CURRENT_SCHEMA()',
+  'SELECT * FROM TABLE(REC_DB.INFORMATION_SCHEMA.QUERY_HISTORY())', 'SELECT * FROM REC_DB.INFORMATION_SCHEMA.APPLICABLE_ROLES', 'SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.USERS',
+  'SELECT SYSTEM$CANCEL_ALL_QUERIES(1)', 'ALTER SESSION SET AUTOCOMMIT = FALSE', 'ALTER USER U SET X = 1',
 ];
-for (const sql of passes) {
-  // Setup statements alone, so that the stand-in needs no results.
+for (const sql of REFUSED) {
   const a = account();
-  load(a.snowflake, ['D', NAME, `== a.b\n+ ${sql}`]);
-  assert.deepStrictEqual(a.schemas, [], 'the schema is gone');
-  assert(!a.sent.some((s) => s.includes('REC_')), 'the placeholders are replaced');
-  assert(a.sent.filter((s) => /^(CREATE|DROP)/.test(s)).every((s) => /^(CREATE|DROP) SCHEMA D\.SNOWMOCK_RECORD_0123ABCD$/.test(s)));
+  assert.throws(() => a.record(`== a.z\n+ SELECT 1\n\n${setup(sql)}`), /^Error: a\.b is refused, for/, sql);
+  assert.deepStrictEqual(a.sent, [], sql);
 }
 
-// A schema that exists is neither used nor dropped.
-let a = account([NAME]);
-assert.throws(() => load(a.snowflake, ['D', NAME, '== a.b\n+ SELECT 1']), /exists already/);
-assert(!a.sent.some((s) => /^(CREATE|DROP|SELECT 1)/.test(s)));
-assert.deepStrictEqual(a.schemas, [NAME]);
-// Also when it is made between the look and the CREATE.
-a = account([], (sql) => sql.startsWith('CREATE SCHEMA'));
-assert.throws(() => load(a.snowflake, ['D', NAME, '== a.b\n+ SELECT 1']));
-assert(!a.sent.some((s) => s.startsWith('DROP')));
-// An error of the recorder drops the schema.
-a = account([], (sql) => sql.startsWith('DESCRIBE RESULT'));
-assert.throws(() => load(a.snowflake, ['D', NAME, '== a.b\n> SELECT 1']));
-assert.deepStrictEqual(a.schemas, []);
-// Only a generated name will do.
-for (const name of ['PUBLIC', 'SNOWMOCK_RECORD_', 'SNOWMOCK_RECORD_0123ABCD; DROP SCHEMA X']) {
-  a = account();
-  assert.throws(() => load(a.snowflake, ['D', name, '== a.b\n+ SELECT 1']), /is no name/);
-  assert.deepStrictEqual(a.sent, []);
+// What it may say. All it changes outside the schema is the session.
+const TAKEN = [
+  'SELECT a.x, v:a.b.c FROM ~t a JOIN ~u b ON a.x = b.x', "SELECT TO_DATE('07.05.2024', 'DD.MM.YYYY'), 'it''s -- no comment'", 'SELECT 1 FROM ~t a WHERE a.x IS DISTINCT FROM a.y',
+  'SELECT * FROM REC_DB.INFORMATION_SCHEMA.TABLES', 'SHOW TABLES IN SCHEMA REC_DB.REC_SCHEMA', 'SELECT ~s.NEXTVAL', "SELECT * FROM IDENTIFIER('~t')", "SELECT * FROM TABLE('~t')",
+  'UPDATE ~t SET v = s.v FROM ~u s WHERE ~t.id = s.id', 'DROP TABLE REC_DB.REC_SCHEMA.T', 'ALTER TABLE ~t RENAME TO ~u', "COMMENT ON COLUMN ~t.a IS 'x'", 'CREATE OR REPLACE TEMPORARY TABLE ~t CLONE ~u',
+  "EXECUTE IMMEDIATE 'DECLARE x INT; BEGIN SELECT MAX(a) INTO :x FROM t; RETURN x; END'", "CREATE PROCEDURE ~p(a INT) RETURNS INT LANGUAGE SQL AS 'BEGIN RETURN a; END'", 'CALL ~p(1)', 'BEGIN TRANSACTION', 'ROLLBACK',
+];
+for (const sql of TAKEN) {
+  const a = account();
+  a.record(setup(sql));
+  assert.deepStrictEqual(a.schemas, ['PUBLIC', 'INFORMATION_SCHEMA'], 'the schema is gone');
+  assert(!a.sent.some((s) => s.includes('REC_DB') || s.includes('REC_SCHEMA') || s.includes('~')), sql);
+  assert.deepStrictEqual(a.changes().filter((s) => /^(CREATE|DROP) SCHEMA/.test(s)), [`CREATE SCHEMA ${SCHEMA}`, `DROP SCHEMA ${SCHEMA}`]);
 }
-console.log('ok');
+
+// It starts only in an empty database, with a name made for it.
+const untouched = (a, why, ...args) => {
+  assert.throws(() => a.record(setup('SELECT 1'), ...args), why);
+  assert.deepStrictEqual(a.changes().filter((s) => !/^(ROLLBACK|ALTER SESSION|UNSET)/.test(s)), [], String(why));
+};
+untouched(account({schemas: ['PUBLIC', NAME]}), /exists already/);
+untouched(account({schemas: ['PUBLIC', 'OTHER']}), /isn't empty: it has other schemas/);
+untouched(account({objects: ['T']}), /isn't empty: it has tables/);
+for (const name of ['PUBLIC', 'SNOWMOCK_RECORD_', `${NAME}; DROP SCHEMA X`]) untouched(account(), /is no name/, name);
+for (const db of ['MY_DB', 'SNOWMOCK_A$$B', 'snowmock_x', 'SNOWMOCK_X; DROP']) untouched(account(), /has to start with SNOWMOCK_/, NAME, db);
+untouched(account({parameters: [{key: 'WEEK_START', value: '7', default: '0', level: 'ACCOUNT'}]}), /WEEK_START isn't Snowflake's default/);
+untouched(account({parameters: [{key: 'ROWS_PER_RESULTSET', value: '7', default: '0', level: 'USER'}]}), /ROWS_PER_RESULTSET/);
+
+// A schema that this run didn't make is never dropped, and one that it made always.
+let a = account({fail: (sql) => sql.startsWith('CREATE SCHEMA')});
+assert.throws(() => a.record(setup('SELECT 1')), /no: CREATE SCHEMA/);
+assert(!a.sent.some((s) => s.startsWith('DROP')));
+const ONE = {columns: [['A', 'NUMBER(1,0)', false]], rows: [['1']]};
+for (const [broken, why] of [['DESCRIBE RESULT', /no: DESCRIBE RESULT/], ['ROLLBACK', /no: ROLLBACK/]]) {
+  a = account({results: {'SELECT 1': ONE}, fail: (sql) => sql.startsWith(broken)});
+  assert.throws(() => a.record('== a.b\n> SELECT 1'), why);
+  assert.deepStrictEqual(a.schemas, ['PUBLIC', 'INFORMATION_SCHEMA'], broken);
+}
+// The first error is the one that is told, also when the clean-up fails as well.
+a = account({results: {'SELECT 1': ONE}, fail: (sql) => /^(DESCRIBE RESULT|ROLLBACK)/.test(sql)});
+assert.throws(() => a.record('== a.b\n> SELECT 1'), /no: DESCRIBE RESULT/);
+assert(!a.schemas.includes(NAME));
+a = account({results: {'SELECT 1': ONE}, fail: (sql) => sql.startsWith('DROP SCHEMA')});
+assert.throws(() => a.record('== a.b\n> SELECT 1'), new RegExp(`The schema ${SCHEMA} is left, drop it`));
+
+// Answers: names, types, values, errors; the placeholders stand for the names.
+const results = {
+  [`SELECT * FROM ${SCHEMA}.t`]: {columns: [['A', 'NUMBER(1,0)', false], ['A', 'DATE', true]], rows: [['1', `in ${SCHEMA}.T of ${DB}`], ['2', null]]},
+};
+a = account({results, fail: (sql) => sql === 'SELECT nope'});
+assert.deepStrictEqual(a.record('== a.b\n+ SET x = 1\n> SELECT * FROM ~t\n> SELECT nope\n'), [['a.b', [
+  ['SET x = 1', null],
+  ['SELECT * FROM ~t', {columns: [['A', 'NUMBER(1,0)', false], ['A', 'DATE', true]], rows: [['1', 'in ~T of REC_DB'], ['2', null]]}],
+  ['SELECT nope', {error: ['1003', '42000', 'no: SELECT nope']}],
+]]]);
+// An answer with a name of the account, in another order or of an unknown type is none.
+for (const [name, why] of [['the_user', /user/], ['THE_ROLE', /role/], ['x the_organization y', /organization/]]) {
+  a = account({results: {'SELECT 1': {...ONE, rows: [[name]]}}});
+  assert.throws(() => a.record('== a.b\n> SELECT 1'), why);
+  assert(!a.schemas.includes(NAME));
+}
+a = account({results: {'SELECT 1': {...ONE, rows: [['1'], ['2']]}}, scanned: (rows) => [...rows].reverse()});
+assert.throws(() => a.record('== a.b\n> SELECT 1'), /another order/);
+a = account({results: {'SELECT 1': {...ONE, rows: [['1'], ['2']]}}, scanned: (rows) => rows.slice(1)});
+assert.throws(() => a.record('== a.b\n> SELECT 1'), /another order|missing/);
+a = account({results: {'SELECT 1': {...ONE, columns: [['A', 'GEOGRAPHY', true]]}}});
+assert.throws(() => a.record('== a.b\n> SELECT 1'), /no form for a type/);
+
+// A case that changes its session is read before the next statement, another one at its end.
+const order = (cases) => {
+  const b = account({results: {'SELECT 1': ONE, 'SELECT 2': ONE}});
+  b.record(cases);
+  return b.sent.filter((s) => /^(SELECT \d|DESCRIBE RESULT|ALTER SESSION SET WEEK)/.test(s)).map((s) => s.split(' ')[0] + (s.match(/^SELECT (\d)$/) || ['', ''])[1]);
+};
+assert.deepStrictEqual(order('== a.b\n> SELECT 1\n> SELECT 2').slice(0, 3), ['SELECT1', 'SELECT2', 'DESCRIBE']);
+assert.deepStrictEqual(order('== a.b\n> SELECT 1\n+ ALTER SESSION SET WEEK_START = 1').slice(0, 2), ['SELECT1', 'DESCRIBE']);
+assert.throws(() => account().record('== a.b\n+ ALTER SESSION SET WEEK_START = 1\n> SELECT LAST_QUERY_ID()'), /looks for its last query/);
+
+// What the session has is unset before each case, but for AUTOCOMMIT.
+a = account({parameters: ['WEEK_START', 'AUTOCOMMIT'].map((key) => ({key, value: '1', default: '1', level: 'SESSION'}))});
+a.variables.push('OLD');
+a.record(setup('SELECT 1'));
+assert(a.sent.indexOf('UNSET "OLD"') < a.sent.indexOf('SELECT 1') && a.sent.includes('ALTER SESSION UNSET WEEK_START'));
+assert(!a.sent.some((s) => s.includes('AUTOCOMMIT')));
+assert.throws(() => account().record('== a.b\n@session two\n+ SELECT 1'), /one session/);
+console.log(`ok: ${REFUSED.length} statements refused, ${TAKEN.length} taken`);

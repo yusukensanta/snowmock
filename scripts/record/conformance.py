@@ -40,8 +40,8 @@ def ask(text: str, database: str, only: list[str]) -> str:
     cases, body = "\n".join(out), BODY.read_text(encoding="utf-8")
     if "$$" in cases or "$$" in body:
         sys.exit("$$ can't stand in a case")
-    if not re.fullmatch(r"[A-Z_][A-Z0-9_$]*", database):
-        sys.exit("the database needs a name in upper case without quotes")
+    if not re.fullmatch(r"SNOWMOCK_[A-Z0-9_]{3,}", database):
+        sys.exit("the name of the database has to start with SNOWMOCK_, in upper case")
     schema = f"SNOWMOCK_RECORD_{secrets.token_hex(4).upper()}"
     return (
         "WITH RECORD_CASES AS PROCEDURE (IN_DATABASE VARCHAR, NAME VARCHAR, CASES VARCHAR)\n"

@@ -305,29 +305,34 @@ run never stops at a failing statement.
 
 ## Conformance cases
 
-The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-conformance-cases.md)) are recorded with one statement that holds a procedure of its own, so nothing of it stays on the account. Any client of the **SQL API** can send it. Don't use a driver: `SELECT 0.1::FLOAT::VARCHAR` is `0.10000000000000001` in a session of the SQL API and `0.1` in a driver's, and a file made with a driver would lose those digits.
+The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-conformance-cases.md)) are recorded with one statement that holds a procedure of its own. Any client of the **SQL API** can send it. Don't use a driver: `SELECT 0.1::FLOAT::VARCHAR` is `0.10000000000000001` in a session of the SQL API and `0.1` in a driver's, and a file made with a driver would lose those digits.
 
-1. Write the cases without answers, under a line `@recorded <time> <CURRENT_VERSION()> REC_DB.REC_SCHEMA`.
-2. Print the statement, for all cases of a file or for those named, send it, and save the one value that comes back as `answers.json`:
+> **Not run on an account yet.** The tests use a stand-in. Start with one small case, then one with a column of each type, and look at the account after each.
+
+1. Make a database for this alone, with a name that starts with `SNOWMOCK_`, and a role that owns it, may use a warehouse, and has no other right. The recorder starts only when the database is empty.
+2. Write the cases without answers, under a line `@recorded <time> <CURRENT_VERSION()> REC_DB.REC_SCHEMA`.
+3. With that role, print the statement for all cases of a file or for those named, send it, and save the one value that comes back as `answers.json`:
 
    ```sh
-   python3 scripts/record/conformance.py ask clients/conformance/cases/core/joins.txt MY_DB joins.left
+   python3 scripts/record/conformance.py ask clients/conformance/cases/core/joins.txt SNOWMOCK_TRIAL joins.left
    python3 scripts/record/conformance.py fill clients/conformance/cases/core/joins.txt answers.json
    ```
 
-3. Run the runner, and read the file through before you commit it.
+4. Run the runner, and read the file through before you commit it.
+5. Drop the database and the role.
 
 What the statement does on the account (`conformance.js`):
 
-- **Role:** it runs with the rights of its caller, and needs `USAGE` on the warehouse and the database and `CREATE SCHEMA` on the database. Don't send it as `ACCOUNTADMIN`: the role is what really keeps a case inside.
-- **Creates:** for each case a schema `SNOWMOCK_RECORD_<8 random hex digits>` in the database, and in it what the case makes.
-- **Drops:** that schema after the case, also after an error. It stops when a schema of the name exists, and drops none that it didn't make itself. If the connection is lost, look for a schema with that name and drop it.
-- **Refuses,** before it sends anything: `GRANT` and `REVOKE`; `USE`; `CREATE`, `ALTER`, `DROP` and `UNDROP` of a schema or of an object outside one (account, database, role, user, warehouse, integration, …); a name in another schema. It reads the text, strings included, so a statement put together while it runs gets past it.
+- **Creates** for each case a schema `SNOWMOCK_RECORD_<8 random hex digits>` in the database, and in it what the case makes.
+- **Drops** that schema after the case, also when something fails, and no other one. When the statement is cancelled, runs into a timeout or loses its connection, the schema can stay: drop it. Time Travel and the query history keep what they keep of every schema and statement.
+- **Takes** only statements that it knows to stay in the schema: queries, DML, `CREATE`, `ALTER` and `DROP` of tables, views, sequences and routines in SQL, blocks that change nothing, `ALTER SESSION`. The target has to be written as `~name`. Everything else is refused before anything is sent, with the reason. A case about a missing schema (`ddl.drop_missing`) or about `USE` can't be recorded this way, nor can one with a string that has no end.
 - **Session:** before each case and at the end it unsets the variables and parameters of its session.
 
-It gives no answer that holds the name of the user, the role, the warehouse, the account or the organization, and says `REC_DB` and `REC_SCHEMA` for the database and the schema. An error of the procedure isn't an answer either: it stops, for example at a value it can't read, a type without a form, or a parameter that the account sets to another value than Snowflake's default.
+The check of the statements reads their text. The empty database and the role are what protects the account.
 
-`node scripts/record/conformance_test.js` tests the refusals, and that only its own schema is dropped, against a stand-in for the account.
+It stops, and gives no answers at all, at an answer with the name of the user, the role, the warehouse, the account or the organization, at a value it can't read, at a type without a form, and at a parameter that the account or the user sets to another value than Snowflake's default. The files say `REC_DB` and `REC_SCHEMA` for the database and the schema. While it records, the schema is the current one, which it isn't in the runner: write every name with `~`.
+
+The tests: `node scripts/record/conformance_test.js` and `python3 scripts/record/conformance_test.py`.
 
 A `$$` can't stand in a case. A case must not turn a `FLOAT` or a `TIMESTAMP_TZ` into text itself (`f::VARCHAR`, `'a' || f`): snowmock writes the text that a driver's session gets ([casts](../../docs/internals/casts.md)).
 

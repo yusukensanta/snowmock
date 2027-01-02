@@ -180,8 +180,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with: { cache-save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo xtask registry check
-      - name: Test what the recorder of the conformance cases refuses
-        run: node scripts/record/conformance_test.js
+      - name: Test the recorder of the conformance cases
+        run: |
+          node scripts/record/conformance_test.js
+          python3 scripts/record/conformance_test.py
       # The cases themselves run in the job `test`. The rate follows from the
       # list of those that fail, which that job checks (ADR 0021).
       - name: Show the pass rate of the conformance cases
