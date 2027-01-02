@@ -1089,6 +1089,8 @@ impl ScalarUDFImpl for Function {
         let field = Field::new(spec.name, spec.gives.data_type(), true);
         Ok(Arc::new(match spec.gives {
             GivesText => sized::longest(field),
+            // Recorded 2027-01-01 (#1716).
+            Own("BINARY") => sized::longest_binary(field),
             _ => field,
         }))
     }
