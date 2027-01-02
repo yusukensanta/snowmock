@@ -207,7 +207,7 @@ Each option can be a flag or an environment variable.
 | --- | --- | --- | --- |
 | `--host` | `SNOWMOCK_HOST` | `127.0.0.1` (`0.0.0.0` in the container images) | Address to listen on |
 | `--port` | `SNOWMOCK_PORT` | `8080` | Port to listen on |
-| `--data-dir` | `SNOWMOCK_DATA_DIR` | none | Where to keep data; without it, everything is in memory and lost on exit |
+| `--data-dir` | `SNOWMOCK_DATA_DIR` | none | Where to keep data; without it, everything is in memory and lost on exit. Open a directory with one server at a time: two that write to it at once can lose an `ALTER TABLE` or give the same identity value twice ([#1799](https://github.com/yusukensanta/snowmock/issues/1799)) |
 | `--log` | `SNOWMOCK_LOG` | `info` | Log filter, such as `info,snowmock_sql=debug`. `sqlparser` and `datafusion`, whose debug lines repeat statements with their secrets, stay at `warn` or below unless named |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` or `pretty` |
 | `--answer-within` | `SNOWMOCK_ANSWER_WITHIN` | `45` | Seconds after which a statement that still runs is answered as in progress, as Snowflake does; the driver then asks for its result |
