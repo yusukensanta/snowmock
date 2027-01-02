@@ -22,11 +22,15 @@ Statements with Snowflake's recorded answers, replayed against snowmock ([ADR 00
 | --- | --- | --- | --- | --- |
 | core | aggregates | 27 | 30 | 90% <!-- c7e5ae33 --> |
 | core | casts | 22 | 22 | 100% <!-- 3cbd6158 --> |
+| core | conditionals | 9 | 9 | 100% <!-- 43e65acb --> |
 | core | ctes | 7 | 8 | 87% <!-- 16ad892b --> |
+| core | dates | 23 | 23 | 100% <!-- dfe7874c --> |
 | core | joins | 19 | 21 | 90% <!-- 9e089202 --> |
 | core | numbers | 19 | 19 | 100% <!-- 0508c2c6 --> |
-| core | select | 41 | 42 | 97% <!-- c1043862 --> |
+| core | select | 40 | 42 | 95% <!-- 086fa8df --> |
+| core | semi_structured | 21 | 24 | 87% <!-- 55d8e883 --> |
 | core | sets | 8 | 9 | 88% <!-- ed5cadbc --> |
+| core | strings | 22 | 25 | 88% <!-- 8d697607 --> |
 | core | subqueries | 9 | 10 | 90% <!-- a49c77ec --> |
 | core | windows | 16 | 17 | 94% <!-- d8dcb111 --> |
 

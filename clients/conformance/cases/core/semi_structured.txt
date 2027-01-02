@@ -1,0 +1,153 @@
+# VARIANT, OBJECT and ARRAY: paths, FLATTEN and functions.
+@recorded 2027-01-01T17:37:36Z 10.44.109 REC_DB.REC_SCHEMA
+
+== semi_structured.parse_json
+> SELECT PARSE_JSON('{"b":1,"a":"x","c":[true,null,1.50]}') AS a, PARSE_JSON('12') AS b, PARSE_JSON('"s"') AS c, PARSE_JSON('') AS d, TRY_PARSE_JSON('{bad') AS e
+columns [["A","VARIANT",true],["B","VARIANT",true],["C","VARIANT",true],["D","VARIANT",true],["E","VARIANT",true]]
+row ["{\"a\":\"x\",\"b\":1,\"c\":[true,null,1.5]}","12","\"s\"",null,null]
+> SELECT PARSE_JSON('{bad')
+error ["100069","22P02","Error parsing JSON: incomplete object value, pos 5"]
+
+== semi_structured.paths
+> SELECT v:a AS a, v:b.c AS b, v:arr[1] AS c, v['a'] AS d, v:missing AS e, v:"Quoted Key" AS f FROM (SELECT PARSE_JSON('{"a":1,"b":{"c":"x"},"arr":[10,20],"Quoted Key":true}') AS v)
+columns [["A","VARIANT",true],["B","VARIANT",true],["C","VARIANT",true],["D","VARIANT",true],["E","VARIANT",true],["F","VARIANT",true]]
+row ["1","\"x\"","20","1",null,"true"]
+
+== semi_structured.path_casts
+> SELECT v:n::INT AS a, v:s::VARCHAR AS b, v:s AS c, v:d::DATE AS d, v:n::VARCHAR AS e, v:z::VARCHAR AS f, v:f::FLOAT AS g FROM (SELECT PARSE_JSON('{"n":5,"s":"txt","d":"2024-01-02","z":null,"f":1.5}') AS v)
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(134217728)",true],["C","VARIANT",true],["D","DATE",true],["E","VARCHAR(134217728)",true],["F","VARCHAR(134217728)",true],["G","FLOAT",true]]
+row ["5","txt","\"txt\"","2024-01-02","5",null,"1.5"]
+> SELECT PARSE_JSON('{"a":"x"}'):a::INT
+error ["100071","22000","Failed to cast variant value \"x\" to FIXED"]
+
+== semi_structured.path_case_sensitive
+> SELECT v:a AS a, v:A AS b FROM (SELECT PARSE_JSON('{"a":1}') AS v)
+columns [["A","VARIANT",true],["B","VARIANT",true]]
+row ["1",null]
+
+== semi_structured.typeof
+> SELECT TYPEOF(PARSE_JSON('1')) AS a, TYPEOF(PARSE_JSON('1.5')) AS b, TYPEOF(PARSE_JSON('"s"')) AS c, TYPEOF(PARSE_JSON('[1]')) AS d, TYPEOF(PARSE_JSON('{}')) AS e, TYPEOF(PARSE_JSON('null')) AS f, TYPEOF(PARSE_JSON('true')) AS g, TYPEOF(NULL::VARIANT) AS h, TYPEOF('2024-01-01'::DATE::VARIANT) AS i
+columns [["A","VARCHAR(134217728)",true],["B","VARCHAR(134217728)",true],["C","VARCHAR(134217728)",true],["D","VARCHAR(134217728)",true],["E","VARCHAR(134217728)",true],["F","VARCHAR(134217728)",true],["G","VARCHAR(134217728)",true],["H","VARCHAR(134217728)",true],["I","VARCHAR(134217728)",false]]
+row ["INTEGER","DECIMAL","VARCHAR","ARRAY","OBJECT","NULL_VALUE","BOOLEAN",null,"DATE"]
+
+== semi_structured.constructors
+> SELECT OBJECT_CONSTRUCT('a', 1, 'b', NULL, 'c', 'x') AS a, OBJECT_CONSTRUCT_KEEP_NULL('a', NULL) AS b, ARRAY_CONSTRUCT(1, 'a', NULL) AS c, ARRAY_CONSTRUCT() AS d, ARRAY_CONSTRUCT_COMPACT(1, NULL, 2) AS e, {'k': 1, 'm': [1, 2]} AS f, [1, 2] AS g
+columns [["A","OBJECT",true],["B","OBJECT",true],["C","ARRAY",true],["D","ARRAY",true],["E","ARRAY",true],["F","OBJECT",true],["G","ARRAY",true]]
+row ["{\"a\":1,\"c\":\"x\"}","{\"a\":null}","[1,\"a\",undefined]","[]","[1,2]","{\"k\":1,\"m\":[1,2]}","[1,2]"]
+
+== semi_structured.flatten
+> SELECT f.index, f.value FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[10,20]'))) f ORDER BY f.index
+columns [["INDEX","NUMBER(38,0)",true],["VALUE","VARIANT",true]]
+row ["0","10"]
+row ["1","20"]
+
+== semi_structured.flatten_key_and_path
+> SELECT f.key, f.path, f.value FROM TABLE(FLATTEN(PARSE_JSON('{"a":1,"b":[2]}'))) f ORDER BY f.key
+columns [["KEY","VARCHAR(134217728)",true],["PATH","VARCHAR(134217728)",true],["VALUE","VARIANT",true]]
+row ["a","a","1"]
+row ["b","b","[2]"]
+
+== semi_structured.lateral_flatten
+> SELECT t.id, f.value::INT AS x FROM (SELECT 1 AS id, PARSE_JSON('[3,4]') AS v UNION ALL SELECT 2, PARSE_JSON('[]')) t, LATERAL FLATTEN(INPUT => t.v) f ORDER BY t.id, x
+columns [["ID","NUMBER(1,0)",false],["X","NUMBER(38,0)",true]]
+row ["1","3"]
+row ["1","4"]
+> SELECT t.id, f.value::INT AS x FROM (SELECT 1 AS id, PARSE_JSON('[3,4]') AS v UNION ALL SELECT 2, PARSE_JSON('[]')) t, LATERAL FLATTEN(INPUT => t.v, OUTER => TRUE) f ORDER BY t.id, x
+columns [["ID","NUMBER(1,0)",false],["X","NUMBER(38,0)",true]]
+row ["1","3"]
+row ["1","4"]
+row ["2",null]
+
+== semi_structured.flatten_path_argument
+> SELECT f.value:n::VARCHAR AS n FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{"items":[{"n":"p"},{"n":"q"}]}'), PATH => 'items')) f ORDER BY n
+columns [["N","VARCHAR(134217728)",true]]
+row ["p"]
+row ["q"]
+
+== semi_structured.flatten_recursive
+> SELECT f.path, TYPEOF(f.value) AS t FROM TABLE(FLATTEN(INPUT => PARSE_JSON('{"a":{"b":[1]}}'), RECURSIVE => TRUE)) f ORDER BY f.path
+columns [["PATH","VARCHAR(134217728)",true],["T","VARCHAR(134217728)",true]]
+row ["a","OBJECT"]
+row ["a.b","ARRAY"]
+row ["a.b[0]","INTEGER"]
+
+== semi_structured.array_functions
+> SELECT ARRAY_SIZE([1,2,3]) AS a, ARRAY_CONTAINS(2::VARIANT, [1,2]) AS b, ARRAY_APPEND([1], 2) AS c, ARRAY_CAT([1], [2]) AS d, ARRAY_SLICE([1,2,3], 0, 2) AS e, ARRAY_TO_STRING([1,'a'], '-') AS f, ARRAY_POSITION(2, [1,2]) AS g, ARRAY_DISTINCT([1,1,2]) AS h
+columns [["A","NUMBER(9,0)",true],["B","BOOLEAN",true],["C","ARRAY",true],["D","ARRAY",true],["E","ARRAY",true],["F","VARCHAR(134217728)",true],["G","NUMBER(9,0)",true],["H","ARRAY",true]]
+row ["3","true","[1,2]","[1,2]","[1,2]","1-a","1","[1,2]"]
+
+== semi_structured.array_set_functions
+> SELECT ARRAY_INTERSECTION([1,2,3], [2,3,4]) AS a, ARRAYS_OVERLAP([1], [2]) AS b, ARRAY_SORT([3,1,2]) AS c, ARRAY_PREPEND([1], 0) AS d, ARRAY_INSERT([1,3], 1, 2) AS e, ARRAY_MAX([1,5,2]) AS f, ARRAY_EXCEPT([1,2], [2]) AS g, ARRAY_GENERATE_RANGE(1, 4) AS h
+columns [["A","ARRAY",true],["B","BOOLEAN",true],["C","ARRAY",true],["D","ARRAY",true],["E","ARRAY",true],["F","VARIANT",true],["G","ARRAY",true],["H","ARRAY",false]]
+row ["[2,3]","false","[1,2,3]","[0,1]","[1,2,3]","5","[1]","[1,2,3]"]
+
+== semi_structured.object_functions
+> SELECT OBJECT_KEYS({'b': 1, 'a': 2}) AS a, OBJECT_INSERT({'a': 1}, 'b', 2) AS b, OBJECT_DELETE({'a': 1, 'b': 2}, 'a') AS c, OBJECT_PICK({'a': 1, 'b': 2}, 'b') AS d
+columns [["A","ARRAY",true],["B","OBJECT",true],["C","OBJECT",true],["D","OBJECT",true]]
+row ["[\"a\",\"b\"]","{\"a\":1,\"b\":2}","{\"b\":2}","{\"b\":2}"]
+
+== semi_structured.get
+> SELECT GET([5,6], 1) AS a, GET({'a': 1}, 'a') AS b, GET_PATH(PARSE_JSON('{"a":[{"b":7}]}'), 'a[0].b') AS c, GET_IGNORE_CASE({'Ab': 1}, 'aB') AS d, GET([5], 9) AS e
+columns [["A","VARIANT",true],["B","VARIANT",true],["C","VARIANT",true],["D","VARIANT",true],["E","VARIANT",true]]
+row ["6","1","7","1",null]
+
+== semi_structured.to_json
+> SELECT TO_JSON(PARSE_JSON('{"b": 1, "a": [1, 2]}')) AS a, PARSE_JSON('{"b": 1}')::VARCHAR AS b, TO_JSON('x'::VARIANT) AS c, 'x'::VARIANT::VARCHAR AS d
+columns [["A","VARCHAR(134217728)",true],["B","VARCHAR(134217728)",true],["C","VARCHAR(134217728)",false],["D","VARCHAR(134217728)",true]]
+row ["{\"a\":[1,2],\"b\":1}","{\"b\":1}","\"x\"","x"]
+
+== semi_structured.is_functions
+> SELECT IS_INTEGER(PARSE_JSON('1')) AS a, IS_ARRAY(PARSE_JSON('[]')) AS b, IS_OBJECT(PARSE_JSON('[]')) AS c, IS_NULL_VALUE(PARSE_JSON('null')) AS d, IS_VARCHAR(PARSE_JSON('"a"')) AS e, IS_BOOLEAN(PARSE_JSON('1')) AS f
+columns [["A","BOOLEAN",true],["B","BOOLEAN",true],["C","BOOLEAN",true],["D","BOOLEAN",true],["E","BOOLEAN",true],["F","BOOLEAN",true]]
+row ["true","true","false","true","true","false"]
+
+== semi_structured.null_kinds
+> SELECT PARSE_JSON('null') IS NULL AS a, PARSE_JSON('{"a":null}'):a IS NULL AS b, PARSE_JSON('{"a":null}'):b IS NULL AS c, PARSE_JSON('null')::VARCHAR IS NULL AS d, STRIP_NULL_VALUE(PARSE_JSON('null')) IS NULL AS e
+columns [["A","BOOLEAN",true],["B","BOOLEAN",true],["C","BOOLEAN",true],["D","BOOLEAN",true],["E","BOOLEAN",true]]
+row ["false","false","true","true","true"]
+
+== semi_structured.compare_and_arithmetic
+> SELECT PARSE_JSON('1') = 1 AS a, PARSE_JSON('"1"') = 1 AS b, PARSE_JSON('2') + 1 AS c, PARSE_JSON('"a"') = 'a' AS d, PARSE_JSON('[1,2]') = PARSE_JSON('[1,2]') AS e
+columns [["A","BOOLEAN",true],["B","BOOLEAN",true],["C","FLOAT",true],["D","BOOLEAN",true],["E","BOOLEAN",true]]
+row ["true","false","3","true","true"]
+
+== semi_structured.variant_table
++ CREATE OR REPLACE TABLE ~v (id INT, v VARIANT, o OBJECT, a ARRAY)
+> INSERT INTO ~v SELECT 1, PARSE_JSON('{"x":1}'), OBJECT_CONSTRUCT('k', 'v'), ARRAY_CONSTRUCT(1, 2)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> INSERT INTO ~v VALUES (1, PARSE_JSON('1'), NULL, NULL)
+error ["2014","22000","SQL compilation error:\nInvalid expression [PARSE_JSON('1')] in VALUES clause"]
+> SELECT * FROM ~v
+columns [["ID","NUMBER(38,0)",true],["V","VARIANT",true],["O","OBJECT",true],["A","ARRAY",true]]
+row ["1","{\"x\":1}","{\"k\":\"v\"}","[1,2]"]
+> SELECT v:x::INT + 1 AS a, o:k::VARCHAR AS b, a[0] AS c FROM ~v
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(134217728)",true],["C","VARIANT",true]]
+row ["2","v","1"]
+> UPDATE ~v SET v = OBJECT_INSERT(v, 'y', 2) WHERE id = 1
+columns [["number of rows updated","NUMBER(19,0)",false],["number of multi-joined rows updated","NUMBER(19,0)",false]]
+row ["1","0"]
+> SELECT v FROM ~v
+columns [["V","VARIANT",true]]
+row ["{\"x\":1,\"y\":2}"]
+
+== semi_structured.group_by_path
+> SELECT v:k::VARCHAR AS k, SUM(v:n) AS s FROM (SELECT PARSE_JSON(column1) AS v FROM VALUES ('{"k":"a","n":1}'), ('{"k":"a","n":2}'), ('{"k":"b","n":5}')) GROUP BY k ORDER BY k
+columns [["K","VARCHAR(134217728)",true],["S","FLOAT",true]]
+row ["a","3"]
+row ["b","5"]
+
+== semi_structured.transform_filter
+> SELECT TRANSFORM([1,2,3], x INT -> x * 2) AS a, FILTER([1,2,3], x -> x > 1) AS b, REDUCE([1,2,3], 0, (acc, x) -> acc + x) AS c
+columns [["A","ARRAY",true],["B","ARRAY",true],["C","FLOAT",true]]
+row ["[2,4,6]","[2,3]","6"]
+
+== semi_structured.parse_xml
+> SELECT XMLGET(PARSE_XML('<a><b>1</b></a>'), 'b'):"$"::INT AS a
+columns [["A","NUMBER(38,0)",true]]
+row ["1"]
+
+== semi_structured.parse_numbers
+> SELECT PARSE_JSON('1e2') AS a, PARSE_JSON('12345678901234567890123') AS b, PARSE_JSON('0.10') AS c, PARSE_JSON('-0') AS d
+columns [["A","VARIANT",true],["B","VARIANT",true],["C","VARIANT",true],["D","VARIANT",true]]
+row ["1.000000000000000e+02","12345678901234567890123","0.1","0"]
