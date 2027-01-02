@@ -458,7 +458,7 @@ impl Format {
             // A format of hexadecimal digits alone takes no sign (recorded
             // 2027-01-01, #1716).
             let hex = matches!(self.digits, Digits::Hex { .. });
-            if hex && self.before.is_empty() && self.after.is_empty() {
+            if hex && !self.blank && self.before.is_empty() && self.after.is_empty() {
                 return Ok(None);
             }
             // Where it goes beside a literal or a space isn't recorded, nor a
