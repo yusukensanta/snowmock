@@ -876,8 +876,12 @@ impl ScalarUDFImpl for Function {
         );
         let nullable = !keeps || args.arg_fields.iter().any(|f| f.is_nullable());
         let field = Field::new(self.name(), ty, nullable);
+        // The text of a `VARIANT` is as long as one can be (recorded 2027-01-02, #1716).
+        let to_text =
+            || constant_text(args.scalar_arguments.get(1).copied().flatten()) == Some("VARCHAR");
         Ok(Arc::new(match self.which {
             Which::ToJson => sized::longest(field),
+            Which::Scalar if to_text() => sized::longest(field),
             _ => field,
         }))
     }

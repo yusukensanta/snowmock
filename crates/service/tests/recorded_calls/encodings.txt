@@ -308,7 +308,6 @@ INSERT(d, 1, 1, 'X') => ["X024-05-17","-","X970-01-01"] VARCHAR(134217728)[LOB]
 INSERT(ARRAY_CONSTRUCT(1), 1, 1, 'X') => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(2,0))
 snowmock: ERR 1044 42P13 SQL compilation error: error line\nInvalid argument types for function 'SUBSTR': (ARRAY, NUMBER(1,0), NUMBER(1,0))
 INSERT(v, 1, 1, 'X') => ["X\"a\":1}","-","Xb"] VARCHAR(134217728)[LOB]
-snowmock: ["X\"a\":1}","-","Xb"] VARCHAR(33554433)
 SOUNDEX(ARRAY_CONSTRUCT(1)) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SOUNDEX': (ARRAY)
 SOUNDEX(OBJECT_CONSTRUCT()) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'SOUNDEX': (OBJECT)
 SOUNDEX(d) => ["2000","-","1000"] VARCHAR(7)[LOB]
@@ -319,4 +318,3 @@ TO_BINARY(TO_VARIANT(u), 'hex') => ERR 939 22023 SQL compilation error: error li
 HEX_DECODE_STRING(d) => ERR 100115 22000 The following string is not a legal hex-encoded value: '2024-05-17'
 HEX_ENCODE(ARRAY_CONSTRUCT(1)) => ERR 1044 42P13 SQL compilation error: error line 1 at position 135\nInvalid argument types for function 'HEX_ENCODE': (ARRAY)
 BASE64_ENCODE(v) => ["eyJhIjoxfQ==","-","YWI="] VARCHAR[LOB]
-snowmock: ["eyJhIjoxfQ==","-","YWI="] VARCHAR(89478488)

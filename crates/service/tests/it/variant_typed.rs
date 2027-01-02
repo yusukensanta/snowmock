@@ -812,7 +812,7 @@ fn an_array_or_object_first_decides_about_a_conditional() {
         ),
         (
             "coalesce(a, v, 'x')",
-            "001038 SQL compilation error:\nCan not convert parameter 'CAST(V AS VARCHAR)' of type [VARCHAR(16777216)] into expected type [ARRAY]",
+            "001038 SQL compilation error:\nCan not convert parameter 'CAST(V AS VARCHAR)' of type [VARCHAR(134217728)] into expected type [ARRAY]",
         ),
         (
             "iff(true, a, 1)",
@@ -856,7 +856,7 @@ fn an_array_or_object_first_decides_about_a_conditional() {
         ),
         (
             "greatest(v, 'a', o)",
-            "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [VARCHAR(16777216)]",
+            "001038 SQL compilation error:\nCan not convert parameter 'O' of type [OBJECT] into expected type [VARCHAR(134217728)]",
         ),
     ] {
         let sql = format!("select {exprs} {FROM}");
@@ -1189,5 +1189,28 @@ fn a_string_of_an_object_is_an_object() {
         let sql = format!("select to_variant('{string}')::object");
         let got = answer(&svc, &token, &sql);
         assert!(got.starts_with("100071 "), "{string}: {got}");
+    }
+}
+
+/// Asked on Snowflake on 2027-01-02 (#1716).
+#[test]
+fn the_text_of_a_variant_has_the_longest_length() {
+    let calls = [
+        "substr(d, 2, 3)",
+        "insert(d, 1, 2, 'zz')",
+        "regexp_substr(d, 'a')",
+        "nvl2(1, d, 'x')",
+        "concat_ws('-', d, 'x')",
+        "trim(d)",
+        "d || 'x'",
+        "iff(true, d, 'x')",
+        "coalesce('a', d)",
+        "case when true then 'x' else d end",
+        "split_part(d, '.', 1)",
+        "right(d, 1)",
+    ];
+    for call in calls {
+        let typed = format!("select system$typeof({call}) from td");
+        check(&[(&typed, "VARCHAR(134217728)[LOB]")]);
     }
 }
