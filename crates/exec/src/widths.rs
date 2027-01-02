@@ -66,7 +66,8 @@ pub(crate) enum Rule {
     /// `NULL`s give `VARCHAR(0)`.
     Conditional,
     /// `UNION`, `INTERSECT`, `EXCEPT`, `LAG` and `LEAD`: a `NULL` branch
-    /// doesn't count.
+    /// doesn't count. A `NULL` that `LAG` or `LEAD` has as a written default
+    /// counts as in a conditional.
     Union,
 }
 

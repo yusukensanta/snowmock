@@ -12,7 +12,8 @@
 //! - Numbers by value, whether exact or double, NaN last. A double counts as
 //!   the shortest decimal number that reads back as it.
 //! - Strings by code point.
-//! - Arrays element by element, the shorter first where one starts the other.
+//! - Arrays element by element, the shorter first where one starts the other. An
+//!   `undefined` element is below every value.
 //! - Objects attribute by attribute in the order they are printed in, the
 //!   shorter first. Of two attributes with different names, the one whose name
 //!   is *later* comes first; with the same name, the values decide.
@@ -94,7 +95,7 @@ fn double_key(out: &mut Vec<u8>, v: f64) {
 
 fn write(out: &mut Vec<u8>, value: &Json) {
     match value {
-        Json::Bool(b) => out.extend([1, u8::from(*b)]),
+        Json::Bool(b) => out.extend([1, 1 + u8::from(*b)]),
         Json::Number(n) => {
             out.push(2);
             match n {
@@ -149,7 +150,12 @@ fn write(out: &mut Vec<u8>, value: &Json) {
         Json::Array(items) => {
             out.push(11);
             for item in items {
-                write(out, item);
+                match item {
+                    // Below every value in an array, and above its end (recorded
+                    // 2027-01-02, #1808).
+                    Json::Undefined => out.extend([1, 0]),
+                    item => write(out, item),
+                }
             }
             out.push(END);
         }
@@ -295,8 +301,20 @@ mod tests {
                 "null",
             ][..],
             &[
-                "[]", "[true]", "[1]", "[1,0]", "[1,1]", "[1,null]", "[2]", "[\"a\"]", "[{}]",
-                "[[1]]", "[null]",
+                "[]",
+                "[undefined]",
+                "[undefined,1]",
+                "[false]",
+                "[true]",
+                "[1]",
+                "[1,0]",
+                "[1,1]",
+                "[1,null]",
+                "[2]",
+                "[\"a\"]",
+                "[{}]",
+                "[[1]]",
+                "[null]",
             ],
             &[
                 "{}",
