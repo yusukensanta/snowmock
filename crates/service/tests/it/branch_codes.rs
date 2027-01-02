@@ -113,4 +113,8 @@ fn a_minus_that_is_never_evaluated_fails_nothing() {
         .unwrap_err()
         .error;
     assert_eq!(error.code, "000904", "{}", error.message);
+    // A statement that fails for something else keeps that error.
+    let sql = "select -x from (select true x union all select 2)";
+    let error = svc.execute(&token, sql).unwrap_err().error;
+    assert_eq!(error.code, "SNOWMOCK-0001", "{}", error.message);
 }
