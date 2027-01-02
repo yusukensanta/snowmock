@@ -211,8 +211,16 @@ struct Normalize<'a> {
     calls: bool,
     /// Whether the next call is that of a table function.
     is_table: bool,
-    /// Whether casts to `DECFLOAT` are written as the function that refuses them.
-    decfloat: bool,
+    decfloat: Decfloat,
+}
+
+/// What becomes of the casts to `DECFLOAT`.
+#[derive(Clone, Copy, PartialEq)]
+enum Decfloat {
+    /// Written as the function that refuses them by the type of their argument.
+    Refused,
+    /// Left as casts, which the engine refuses for their type's name.
+    Kept,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -315,7 +323,7 @@ impl VisitorMut for Normalize<'_> {
         crate::session_functions::call_current_user(expr);
         path_access(expr);
         semi_structured_constant(expr);
-        if self.decfloat {
+        if self.decfloat == Decfloat::Refused {
             decfloat_cast(expr);
         }
         sized_cast(expr);
@@ -3714,7 +3722,7 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
             staged: false,
             calls: false,
             is_table: false,
-            decfloat: true,
+            decfloat: Decfloat::Refused,
         },
     );
     Ok(expr)
@@ -4004,7 +4012,11 @@ impl SqlQuery {
         let places = crate::staged::has_places(&query);
         let quoted_places = crate::staged::has_quoted_places(&query);
         let staged = places || crate::staged::reads(&query);
-        let decfloat = !sorts_by_decfloat(&query);
+        let decfloat = if sorts_by_decfloat(&query) {
+            Decfloat::Kept
+        } else {
+            Decfloat::Refused
+        };
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
@@ -4690,7 +4702,7 @@ pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
             staged: true,
             calls: false,
             is_table: false,
-            decfloat: true,
+            decfloat: Decfloat::Refused,
         },
     );
     Ok(expr)
@@ -4706,7 +4718,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
             staged: false,
             calls: false,
             is_table: false,
-            decfloat: true,
+            decfloat: Decfloat::Refused,
         },
     );
     EngineExpr(expr)
