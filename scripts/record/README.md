@@ -303,23 +303,6 @@ message can quote one.
 An error is a recorded answer like any other; many cases exist to get one. The
 run never stops at a failing statement.
 
-## Conformance cases
-
-The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-conformance-cases.md)) are recorded with a stored procedure, so any client that can send one statement will do.
-
-1. Make a schema for the recording alone, and create the procedure of `conformance.sql` in it.
-2. Write the cases without answers, under a `@recorded` line with the time, `CURRENT_VERSION()` and the schema.
-3. Send the text of the file, or some of its cases, and save the one value that comes back as `answers.json`:
-
-   ```sql
-   CALL <database>.<schema>.RECORD_CASES('<database>.<schema>', $$<the cases>$$);
-   ```
-
-4. Put the answers into the file: `python3 scripts/record/conformance.py clients/conformance/cases/core/<area>.txt answers.json`.
-5. Run the runner, and look through the file for names of the account, its users and roles. The procedure only replaces the schema and cuts the sentence of an error that names a role.
-
-Before each case the procedure sets the session back: open transaction, variables and parameters. After a case that makes something it drops **every** table, view, sequence, function and procedure of the schema but itself, so the schema must hold nothing else; a case drops an object of another kind itself. An error of the procedure isn't an answer: it stops, for example at a value it can't read, a type without a form, or a parameter that the account sets to another value than Snowflake's default. A `$$` can't stand in a case.
-
 ## Running the same cases against snowmock
 
 Start snowmock (`cargo run -p snowmock-server`, or the Docker image), then:

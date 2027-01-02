@@ -17,7 +17,7 @@ The repository has recorded answers already, mainly in two forms:
 
 ```
 # What the file is about.
-@recorded 2027-01-01T18:00:00Z 10.44.109 SNOWMOCK_CLAUDE_DB.VERIFY_CONF
+@recorded 2027-01-01T18:00:00Z 10.44.109 REC_DB.REC_SCHEMA
 
 == joins.left_outer
 + CREATE OR REPLACE TABLE ~l (id INT, v VARCHAR(10))
@@ -47,7 +47,7 @@ error ["904","42000","SQL compilation error: error line 1 at position 7\ninvalid
 | `@any <JSON>` | before a statement: the values of the columns with these names aren't compared, such as `["created_on","schema_name"]` |
 | `@session <name>` | before a statement, setup included: it runs in this session of the case. Without it, statements run in the first one |
 
-`~` stands for `<database>.<schema>.` of the header, in statements and in answers. It has no escape: a case with a real `~` can't be written. The schema isn't the current one, so a case qualifies its names. A database or schema name alone, as `SHOW` gives it, goes under `@any`. A session parameter that a case needs is set in its setup; all others have Snowflake's default, except `TIMEZONE`, which is `UTC`.
+`~` stands for `<database>.<schema>.` of the header, in statements and in answers. The header has the placeholders `REC_DB.REC_SCHEMA` and not the real names, which a position in the text of an error still counts. `~` has no escape: a case with a real one can't be written. The schema isn't the current one, so a case qualifies its names. A database or schema name alone, as `SHOW` gives it, goes under `@any`. A session parameter that a case needs is set in its setup; all others have Snowflake's default, except `TIMEZONE`, which is `UTC`.
 
 A case makes what it needs, and no case depends on another one. The recorder drops what a case made and sets the session back before the next one runs, and each recording session has a schema of its own.
 
