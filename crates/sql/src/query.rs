@@ -33,14 +33,14 @@ use snowmock_core::SfType;
 use snowmock_core::types::MAX_NUMBER_PRECISION;
 
 use sqlparser::ast::{
-    CaseWhen, CastKind, Cte, DataType, DateTimeField, ExactNumberInfo, ExcludeSelectItem, Expr,
-    Fetch, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
-    GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, LambdaFunction, LimitClause,
-    ObjectName, ObjectNamePart, Offset, OffsetRows, OneOrManyWithParens, OrderByExpr, OrderByKind,
-    Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
-    TimezoneInfo, Top, TopQuantity, Values, Visitor, VisitorMut, WildcardAdditionalOptions,
-    WindowFrameBound, WindowSpec, WindowType,
+    CaseWhen, CastKind, Cte, DataType, DateTimeField, DuplicateTreatment, ExactNumberInfo,
+    ExcludeSelectItem, Expr, Fetch, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, LambdaFunction,
+    LimitClause, ObjectName, ObjectNamePart, Offset, OffsetRows, OneOrManyWithParens, OrderByExpr,
+    OrderByKind, Query, RenameSelectItem, Select, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, SetOperator, SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor,
+    TableWithJoins, TimezoneInfo, Top, TopQuantity, Values, Visitor, VisitorMut,
+    WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
 };
 
 use crate::names::ObjName;
@@ -1439,18 +1439,32 @@ fn semi_structured_constant(expr: &mut Expr) {
 /// by now. A `PIVOT` takes the one and not the other.
 pub(crate) const UNIQUE_AGG: &str = "ARRAY_AGG";
 
-/// `ARRAY_UNIQUE_AGG(x)` is `ARRAY_AGG(DISTINCT x)`.
+/// `ARRAY_UNIQUE_AGG(x)` is `ARRAY_AGG(DISTINCT x)`. With a `DISTINCT` written it is
+/// that under the name of the statement's own `array_agg`, which a `PIVOT` takes not, as
+/// Snowflake takes no such `PIVOT`. It is left as it was before an order, a frame or a
+/// `WITHIN GROUP`, which Snowflake refuses (recorded 2027-01-01, #1716).
 fn array_unique_agg(expr: &mut Expr) {
     let Expr::Function(f) = expr else {
         return;
     };
+    let ordered = !f.within_group.is_empty()
+        || match &f.over {
+            None => false,
+            Some(WindowType::WindowSpec(spec)) => {
+                !spec.order_by.is_empty() || spec.window_frame.is_some()
+            }
+            Some(WindowType::NamedWindow(_)) => true,
+        };
     if let [ObjectNamePart::Identifier(name)] = f.name.0.as_mut_slice()
         && name.value == "array_unique_agg"
         && let FunctionArguments::List(list) = &mut f.args
-        && list.duplicate_treatment.is_none()
     {
-        name.value = UNIQUE_AGG.into();
-        list.duplicate_treatment = Some(sqlparser::ast::DuplicateTreatment::Distinct);
+        match list.duplicate_treatment {
+            None => name.value = UNIQUE_AGG.into(),
+            Some(DuplicateTreatment::Distinct) if !ordered => name.value = "array_agg".into(),
+            _ => return,
+        }
+        list.duplicate_treatment = Some(DuplicateTreatment::Distinct);
     }
 }
 
