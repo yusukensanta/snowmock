@@ -32,6 +32,7 @@ fn a_property_fails_with_snowflakes_code() {
         "create or replace table c (a int) comment = 'c', change_tracking = false,",
         "create or replace table c (a int) enable_data_compaction = true",
         "create or replace table c comment = 'c', change_tracking = true as select 1 as a",
+        "select 1 ->> create or replace table identifier('c') (a int)",
         "create or replace sequence q with start = 1 increment = 1 comment = 'c'",
         "create or replace tag g comment = 'c'",
         "create or replace stream s on table base data_retention_time_in_days = 1",

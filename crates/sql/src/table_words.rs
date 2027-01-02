@@ -280,6 +280,10 @@ fn second_column_list<'a>(tokens: &[&'a TokenWithSpan], mut at: usize) -> Option
     if is(at, "IF") && is(at + 1, "NOT") && is(at + 2, "EXISTS") {
         at += 3;
     }
+    // `IDENTIFIER(…)` is a name, not a name and its columns.
+    if is(at, "IDENTIFIER") && tokens.get(at + 1).map(|t| &t.token) == Some(&Token::LParen) {
+        at = value_end(tokens, at + 1)?;
+    }
     while tokens.get(at + 1).map(|t| &t.token) == Some(&Token::Period) {
         at += 2;
     }
