@@ -6,9 +6,16 @@
 //! numbers only, no booleans: each argument is the cast to `NUMBER(18,0)`, so
 //! `0.3` is false, and the result is that of `AND`, `OR`, `!=` or `NOT` of
 //! whether they are zero (recorded on Snowflake 2026-12-26,
-//! `recorded_calls/booleans.txt`). Each is planned as that expression.
+//! `recorded_calls/booleans.txt`). `BOOLNOT` is planned as that expression. The
+//! others read both arguments, also where the first one decides: `BOOLOR(1, 'abc')`
+//! is `100038` (recorded 2027-01-01, #1716).
 
 use crate::typing::TypeOf as _;
+use std::sync::Arc;
+
+use arrow::array::{BooleanArray, Decimal128Array, Scalar};
+use arrow::compute::kernels::cmp::neq;
+use arrow::compute::{and_kleene, or_kleene};
 use arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue, internal_err};
 use datafusion::error::{DataFusionError, Result};
@@ -33,22 +40,25 @@ const NAMES: [(&str, usize); 5] = [
 
 /// The names, for [`Planner`] to replace.
 pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
-    NAMES.into_iter().map(|(name, _)| {
-        ScalarUDF::from(Named {
-            name,
-            // The planner checks the arguments, so they fail with Snowflake's codes.
-            signature: Signature::one_of(
-                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
-                Volatility::Immutable,
-            ),
-        })
-    })
+    let names = NAMES.into_iter().map(|(name, _)| name);
+    names.map(|name| ScalarUDF::from(Named::new(name)))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Named {
     name: &'static str,
     signature: Signature,
+}
+
+impl Named {
+    fn new(name: &'static str) -> Self {
+        // The planner checks the arguments, so they fail with Snowflake's codes.
+        let signature = Signature::one_of(
+            vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+            Volatility::Immutable,
+        );
+        Self { name, signature }
+    }
 }
 
 impl ScalarUDFImpl for Named {
@@ -64,8 +74,24 @@ impl ScalarUDFImpl for Named {
         Ok(DataType::Boolean)
     }
 
-    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        internal_err!("{} is planned as an expression", self.name)
+    fn invoke_with_args(&self, call: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [first, second] = call.args.as_slice() else {
+            return internal_err!("{} is gone once it is planned", self.name);
+        };
+        args::result(&call.args, call.number_rows, |rows| {
+            let truth = |value: &ColumnarValue| -> Result<BooleanArray> {
+                let numbers = value.to_array(rows)?;
+                let zero = Decimal128Array::new_scalar(0).into_inner();
+                let zero = zero.with_precision_and_scale(18, 0)?;
+                Ok(neq(&numbers, &Scalar::new(zero))?)
+            };
+            let (first, second) = (truth(first)?, truth(second)?);
+            Ok(Arc::new(match self.name {
+                "booland" => and_kleene(&first, &second)?,
+                "boolor" => or_kleene(&first, &second)?,
+                _ => neq(&first, &second)?,
+            }))
+        })
     }
 }
 
@@ -98,17 +124,13 @@ impl ExprPlanner for Planner {
         check_numbers(&called, std::iter::once(&first).chain(&second), schema)?;
         let zero = Expr::Literal(ScalarValue::Decimal128(Some(0), 18, 0), None);
         let number = |value: Expr| Expr::Cast(Cast::new(Box::new(value), NUMBER));
-        let truth = |value: Expr| binary_expr(number(value), Operator::NotEq, zero.clone());
         let Some(second) = second else {
-            let not = binary_expr(number(first), Operator::Eq, zero.clone());
+            let not = binary_expr(number(first), Operator::Eq, zero);
             return Ok(PlannerResult::Planned(not));
         };
-        let (first, second) = (truth(first), truth(second));
-        Ok(PlannerResult::Planned(match name {
-            "booland" => first.and(second),
-            "boolor" => first.or(second),
-            _ => binary_expr(first, Operator::NotEq, second),
-        }))
+        let both = ScalarUDF::from(Named::new(name));
+        let call = both.call(vec![number(first), number(second)]);
+        Ok(PlannerResult::Planned(call))
     }
 }
 
