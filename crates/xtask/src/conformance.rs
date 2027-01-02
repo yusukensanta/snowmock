@@ -4,6 +4,7 @@
 //! The runner (`crates/service/tests/it/conformance.rs`) checks that the cases
 //! in the list exist and fail.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Context;
@@ -31,6 +32,7 @@ fn compare(failing: &str, explained: &str) -> Vec<String> {
         .collect();
     // The groups and how many cases each has.
     let mut groups: Vec<(&str, usize)> = Vec::new();
+    let mut listed = BTreeSet::new();
     for line in failing.lines() {
         if let Some(name) = line.strip_prefix("== ") {
             if groups.iter().any(|(n, _)| *n == name) {
@@ -38,6 +40,9 @@ fn compare(failing: &str, explained: &str) -> Vec<String> {
             }
             groups.push((name, 0));
         } else if !line.is_empty() && !line.starts_with('#') {
+            if !listed.insert(line) {
+                out.push(format!("{FAILING}: {line} is listed twice"));
+            }
             match groups.last_mut() {
                 Some((_, cases)) => *cases += 1,
                 None => out.push(format!("{FAILING}: {line} is in no group")),
@@ -81,6 +86,7 @@ mod tests {
             ),
             ("== a\n== b\nj.one\n", "a has no cases"),
             ("== a\nj.one\n", "b explains no group"),
+            ("== a\nj.one\n== b\nj.one\n", "j.one is listed twice"),
             (
                 "== a\nj.one\n== b\nj.two\n== c\nj.three\n",
                 "doesn't explain c",

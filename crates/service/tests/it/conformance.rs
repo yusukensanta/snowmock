@@ -122,6 +122,22 @@ fn columns(json: &str) -> Result<Vec<Column>, String> {
         .collect())
 }
 
+/// Takes a marker of the statement that follows, each at most once.
+fn read_marker(next: &mut Step, word: &str, rest: &str) -> Result<(), String> {
+    match word {
+        "@unordered" if rest.is_empty() && !next.unordered => next.unordered = true,
+        "@session" if !rest.is_empty() && next.session.is_empty() => {
+            rest.clone_into(&mut next.session);
+        }
+        "@any" if next.any.is_empty() => {
+            let names: Option<Vec<String>> = strings(rest)?.into_iter().collect();
+            next.any = names.filter(|n| !n.is_empty()).ok_or("no names")?;
+        }
+        _ => return Err("a marker without sense".into()),
+    }
+    Ok(())
+}
+
 /// Takes one more line of an answer: `columns`, `row` or `error`.
 fn read_answer(answer: &mut Answer, word: &str, rest: &str) -> Result<(), String> {
     match (word, &mut *answer) {
@@ -176,21 +192,27 @@ fn parse(area: &str, text: &str) -> Result<Script, String> {
     let mut header = None;
     let mut cases: Vec<Case> = Vec::new();
     let mut next = Step::default();
-    let (mut in_sql, mut in_case) = (false, false);
+    let (mut in_sql, mut empty, mut commented) = (false, false, false);
     for (number, line) in text.lines().enumerate() {
         let fail = |what: &str| format!("{area}, line {}: {what}: {line}", number + 1);
         // A statement goes on only directly under its first line.
         let goes_on = std::mem::take(&mut in_sql);
         if line.is_empty() {
-            in_case = false;
+            empty = true;
             continue;
         }
+        let after_empty = std::mem::replace(&mut empty, false);
         if line == "#" || line.starts_with("# ") {
             // Inside a case it could hide a line of an answer.
-            if in_case {
+            if !cases.is_empty() && !after_empty && !commented {
                 return Err(fail("a comment inside a case"));
             }
+            commented = true;
             continue;
+        }
+        if std::mem::replace(&mut commented, false) && !cases.is_empty() && !line.starts_with("== ")
+        {
+            return Err(fail("a comment inside a case, before"));
         }
         if let Some(more) = line.strip_prefix("  ") {
             let step = cases.last_mut().and_then(|c| c.steps.last_mut());
@@ -230,19 +252,12 @@ fn parse(area: &str, text: &str) -> Result<Script, String> {
                 id: rest.to_owned(),
                 steps: Vec::new(),
             });
-            in_case = true;
             continue;
         }
         let case = cases.last_mut().ok_or_else(|| fail("no case yet"))?;
         match word {
-            "@unordered" if line == word => next.unordered = true,
-            "@session" if !rest.is_empty() => rest.clone_into(&mut next.session),
-            "@any" => {
-                let names: Option<Vec<String>> =
-                    strings(rest).map_err(|e| fail(&e))?.into_iter().collect();
-                next.any = names
-                    .filter(|n| !n.is_empty())
-                    .ok_or_else(|| fail("no names"))?;
+            "@unordered" | "@session" | "@any" => {
+                read_marker(&mut next, word, rest).map_err(|e| fail(&e))?;
             }
             "+" | ">" => {
                 let mut step = std::mem::take(&mut next);
@@ -624,7 +639,9 @@ mod form {
             panic!("no rows")
         };
         assert_eq!((columns[0].ty.as_str(), rows.len()), ("NUMBER(2,0)", 2));
-        let script = parse("a", HEADER).unwrap();
+        let two = "== a.b\n> SELECT 1\nerror [\"1\",\"2\",\"3\"]\n\n# about the next\n# one\n\n== a.c\n> SELECT 1\nerror [\"1\",\"2\",\"3\"]\n";
+        let script = parse("a", &format!("{HEADER}{two}")).unwrap();
+        assert_eq!(script.cases.len(), 2);
         assert_eq!(script.at, Timestamp::from_micros(1_798_826_400_000_000));
     }
 
@@ -649,10 +666,22 @@ mod form {
                 "== a.b\n> SELECT 1\n@any [\"A\"]\ncolumns []\n",
                 "before no statement",
             ),
-            ("== a.b\n@unordered x\n> SELECT 1\n", "unknown line"),
-            ("== a.b\n@session\n> SELECT 1\n", "unknown line"),
+            ("== a.b\n@unordered x\n> SELECT 1\n", "without sense"),
+            ("== a.b\n@session\n> SELECT 1\n", "without sense"),
             ("== a.b\n@any [null]\n> SELECT 1\n", "no names"),
             ("== a.b\n> SELECT 1\n# row [\"1\"]\n", "a comment inside"),
+            (
+                "== a.b\n+ SELECT 1\n\n> SELECT 1\ncolumns [[\"A\",\"DATE\",true]]\n# row [\"1\"]\n",
+                "a comment inside",
+            ),
+            (
+                "== a.b\n> SELECT 1\ncolumns [[\"A\",\"DATE\",true]]\n\n# row [\"1\"]\n\n> SELECT 2\n",
+                "a comment inside",
+            ),
+            (
+                "== a.b\n@session x\n@session y\n> SELECT 1\n",
+                "without sense",
+            ),
             (
                 "== a.b\n@any [\"B\"]\n> SELECT 1\ncolumns [[\"A\",\"DATE\",true]]\n",
                 "no column B",

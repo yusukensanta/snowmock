@@ -244,7 +244,7 @@ A list of changes of columns (`ALTER` or `MODIFY`, in brackets or not) is made a
 - An option of `CREATE DATABASE`, `CREATE SCHEMA`, `CREATE TABLE` or `ALTER TABLE` that snowmock reads and doesn't keep is `SNOWMOCK-0001`, such as `WITH TAG`, a row access policy, `WITH MANAGED ACCESS` or `RESTRICT` in an `ALTER TABLE … DROP` (#986). Of the values that say what is so anyway, these are taken: `CASCADE` of an `ALTER TABLE`; other defaults written out are refused too. `unkept.rs` names every field of the parsed statement, so a new one can't go unnoticed. Up to v0.14.13 these options were dropped without a word. Generic objects, such as warehouses and `DYNAMIC` tables, still take any property ([generic objects](generic-objects.md)).
 - Which of the fixed values above Snowflake leaves NULL and which it fills hasn't been recorded for every column, so they are snowmock's choice.
 - `statementTypeId` values for variants that have not been recorded follow the rule above and are not checked against Snowflake: `CREATE` of types other than database, schema, warehouse, table, role and view; `ALTER` other than the recorded ones; and `SHOW`, `DESCRIBE`, `DROP`, `UNDROP` and `USE` of unrecorded types.
-- No conformance cases exist yet, so these features are L2 rather than L3.
+- No conformance cases cover them yet, so these features are L2 rather than L3.
 
 ## Recorded on Snowflake: temporary tables
 
