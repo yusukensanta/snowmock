@@ -672,7 +672,11 @@ fn resolve(mut expr: Expr, schema: &DFSchema, zone: &str) -> Result<Transformed<
         Expr::SetComparison(e) => set_comparison(e, schema)?,
         Expr::Like(like) | Expr::SimilarTo(like) => {
             let both = [like.expr.as_ref().clone(), like.pattern.as_ref().clone()];
-            if with_binary(&both, schema) {
+            let mut collection = false;
+            for side in &both {
+                collection |= matches!(kind(side, schema)?, Some(Kind::Array | Kind::Object));
+            }
+            if collection || with_binary(&both, schema) {
                 return Err(mixed_bytes::no_such_arguments("LIKE", &both, schema)?);
             }
             let mut changed = read_variant(&mut like.expr, As::Text, schema);
@@ -1188,6 +1192,7 @@ fn unlike_containers(expr: &Expr, schema: &DFSchema) -> Result<Option<DataFusion
             let error = SfError::new("001044", "42P13", message);
             return Ok(Some(DataFusionError::External(Box::new(error))));
         }
+        Expr::Between(b) => vec![&b.expr, &b.low, &b.high],
         Expr::InList(list) => std::iter::once(list.expr.as_ref())
             .chain(&list.list)
             .collect(),

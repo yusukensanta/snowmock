@@ -184,9 +184,9 @@ pub use old_routine::{UpgradedRoutine, upgraded_routine};
 pub use one_key::written_names;
 pub use placeholder::Placeholder;
 pub use query::{
-    BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, ColumnsOf, Constant, LIST_CELL, OWN_CELL,
-    SqlQuery, VariableRef, column_name, engine_expr, is_long_number, is_untyped_null,
-    number_in_text, string_constant,
+    BindLiteral, CAST_BINARY_LENGTH, CAST_VARCHAR_LENGTH, COLLATE_FUNCTION, ColumnsOf, Constant,
+    LIST_CELL, OWN_CELL, SqlQuery, VariableRef, column_name, engine_expr, is_long_number,
+    is_untyped_null, number_in_text, string_constant,
 };
 pub use recursion_types::{cte_columns, retype_recursion, widen_wildcard_anchor, wildcard_anchor};
 pub use redact::{

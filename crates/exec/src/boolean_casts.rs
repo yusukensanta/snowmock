@@ -39,7 +39,9 @@ pub(crate) fn rewrite(plan: LogicalPlan) -> Result<LogicalPlan> {
                     let mut read = false;
                     for side in [&mut like.expr, &mut like.pattern] {
                         let ty = side.type_of(&schema)?;
-                        if ty == DataType::Boolean || ty.is_numeric() {
+                        // A date or a time as its usual text (recorded 2027-01-02, #1716).
+                        let read_as_text = matches!(ty, DataType::Date32 | DataType::Time64(_));
+                        if ty == DataType::Boolean || ty.is_numeric() || read_as_text {
                             let text = Cast::new(side.clone(), DataType::Utf8);
                             **side = Expr::Cast(text);
                             read = true;

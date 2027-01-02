@@ -45,6 +45,9 @@ use sqlparser::ast::{
 
 use crate::names::ObjName;
 
+/// What `COLLATE` is planned as.
+pub const COLLATE_FUNCTION: &str = "snowmock_collate";
+
 /// `MAX_NUMBER_PRECISION` as a digit count.
 const MAX_PRECISION: usize = MAX_NUMBER_PRECISION as usize;
 
@@ -401,6 +404,7 @@ impl VisitorMut for Normalize<'_> {
         interval_marker(expr);
         between_intervals(expr);
         number_literal(expr);
+        collation(expr);
         unary_plus(expr);
         unary_minus(expr);
         ceil_floor(expr);
@@ -429,6 +433,14 @@ impl VisitorMut for Normalize<'_> {
             functions::digits_of_default(function);
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// `x COLLATE 'c'`, which the engine has no form of, as a call that says what
+/// `x` may be: the planner knows its type.
+fn collation(expr: &mut Expr) {
+    if let Expr::Collate { expr: value, .. } = expr {
+        *expr = call(COLLATE_FUNCTION, vec![value.as_ref().clone()]);
     }
 }
 
