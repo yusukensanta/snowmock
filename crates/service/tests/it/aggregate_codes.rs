@@ -125,3 +125,39 @@ fn a_statistic_of_two_over_a_type_it_doesnt_read_is_001007() {
         );
     }
 }
+
+/// `MEDIAN` and `PERCENTILE_CONT` order numbers (recorded 2027-01-02, #1716).
+#[test]
+fn a_median_of_a_type_it_doesnt_order_is_001010() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let login = svc.login(
+        &Credentials {
+            account: Some("acme".into()),
+            user: Some("tester".into()),
+        },
+        &RequestedContext::default(),
+    );
+    let token = login.unwrap().session_token;
+    let from = "from (select current_date d, '1:00'::time t, '2024-01-01'::timestamp_ntz n, \
+                '2024-01-01'::timestamp_ltz l, '2024-01-01 +01:00'::timestamp_tz z, \
+                to_binary('00') y, object_construct() o, array_construct() a, 1 i)";
+    let mut wrong = Vec::new();
+    for column in ["d", "t", "n", "l", "z", "y", "o", "a"] {
+        for call in [
+            "median({c})",
+            "median({c}) over ()",
+            "percentile_cont(0.5) within group (order by {c})",
+            "percentile_cont(0.5) within group (order by {c}) over ()",
+        ] {
+            let call = call.replace("{c}", column);
+            match svc.execute(&token, &format!("select {call} {from}")) {
+                Err(e) if e.error.code == "001010" && e.error.sqlstate == "42846" => {}
+                Err(e) => wrong.push(format!("{}: {call}", e.error.code)),
+                Ok(_) => wrong.push(format!("answered: {call}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
