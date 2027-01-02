@@ -1,5 +1,6 @@
 //! SQLite-backed metadata store, used when the server has a data directory.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Condvar, Mutex};
 use std::thread::{self, ThreadId};
@@ -10,6 +11,7 @@ use snowmock_core::{SfError, SfResult, SfType, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, Grantee, NewOwner, Revoke, Securable};
+use crate::history::{Definition, Moment, TablePast, TransactionEnd};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
     Changed, ColumnDef, CreateMode, Created, Database, Schema, Table, TableSettings,
@@ -20,6 +22,7 @@ use crate::partition::{ColumnStats, PartitionMeta};
 use crate::store::{DroppedVersion, MetadataStore, TableVersion, TextChange};
 use crate::stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
 
+mod history;
 mod server;
 mod streams;
 
@@ -411,20 +414,35 @@ struct Transaction<'c> {
     /// Whether it is a transaction of its own, so that `RELEASE` commits.
     outermost: bool,
     open: bool,
+    /// What the counters of the histories were.
+    counted: history::Counted,
 }
 
 impl<'c> Transaction<'c> {
-    fn begin(conn: &'c Connection) -> rusqlite::Result<Self> {
+    /// For changes.
+    fn begin(conn: &'c Connection) -> SfResult<Self> {
+        let mut this = Self::reading(conn)?;
+        // First of all, or it fails at once where this waits for another server.
+        server::take_write_lock(conn)?;
+        this.counted = history::Counted::of(conn).map_err(|e| sql_err(&e))?;
+        Ok(this)
+    }
+
+    /// For several reads that belong together.
+    fn reading(conn: &'c Connection) -> SfResult<Self> {
         let outermost = conn.is_autocommit();
-        conn.execute_batch("SAVEPOINT step")?;
+        conn.execute_batch("SAVEPOINT step")
+            .map_err(|e| sql_err(&e))?;
         Ok(Self {
             conn,
             outermost,
             open: true,
+            counted: history::Counted::default(),
         })
     }
 
     fn commit(mut self) -> rusqlite::Result<()> {
+        self.counted.put_back(self.conn)?;
         self.conn.execute_batch("RELEASE step")?;
         self.open = false;
         Ok(())
@@ -547,6 +565,8 @@ impl SqliteStore {
         conn.execute_batch(DROPPED_SQL).map_err(|e| sql_err(&e))?;
         conn.execute_batch(streams::STREAMS_SQL)
             .map_err(|e| sql_err(&e))?;
+        conn.execute_batch(history::HISTORY_SQL)
+            .map_err(|e| sql_err(&e))?;
         conn.execute_batch(streams::MOVED_SQL)
             .map_err(|e| sql_err(&e))?;
         create_twin_tables(&conn)?;
@@ -641,7 +661,7 @@ impl SqliteStore {
                 run()?;
             }
         }
-        Transaction::begin(conn).map_err(|e| sql_err(&e))
+        Transaction::begin(conn)
     }
 
     /// The connection, once no other thread is inside `atomically`.
@@ -761,30 +781,31 @@ fn row_table(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTable> {
     ))
 }
 
+/// The columns of the table `name` from their JSON.
+fn stored_columns(json: &str, name: &str) -> SfResult<Vec<ColumnDef>> {
+    let stored: Vec<StoredColumn> = serde_json::from_str(json)
+        .map_err(|e| SfError::internal(format!("bad column JSON for {name}: {e}")))?;
+    let column = |c: StoredColumn| ColumnDef {
+        id: c.id,
+        ty: SfType::stored(&c.ty),
+        name: c.name,
+        nullable: c.nullable,
+        default: c.default,
+        primary_key: c.primary_key,
+        unique: c.unique,
+        comment: c.comment,
+        identity: c.identity,
+        declared: c.declared,
+        added_to_rows: c.added_to_rows,
+    };
+    Ok(stored.into_iter().map(column).collect())
+}
+
 fn table_from_raw(raw: RawTable) -> SfResult<Table> {
     let (database, schema, name, kind, created_on, owner, comment, columns, changes, settings) =
         raw;
     let (altered_on, ddl_on, ddl_by, constraints) = changes;
-    let stored: Vec<StoredColumn> = serde_json::from_str(&columns)
-        .map_err(|e| SfError::internal(format!("bad column JSON for {name}: {e}")))?;
-    let columns = stored
-        .into_iter()
-        .map(|c| {
-            Ok(ColumnDef {
-                id: c.id,
-                ty: SfType::stored(&c.ty),
-                name: c.name,
-                nullable: c.nullable,
-                default: c.default,
-                primary_key: c.primary_key,
-                unique: c.unique,
-                comment: c.comment,
-                identity: c.identity,
-                declared: c.declared,
-                added_to_rows: c.added_to_rows,
-            })
-        })
-        .collect::<SfResult<Vec<_>>>()?;
+    let columns = stored_columns(&columns, &name)?;
     let mut table = Table {
         kind: parse_kind(&kind)?,
         database,
@@ -820,8 +841,11 @@ fn table_from_raw(raw: RawTable) -> SfResult<Table> {
 }
 
 fn columns_json(table: &Table) -> SfResult<String> {
-    let stored: Vec<StoredColumn> = table
-        .columns
+    columns_json_of(&table.columns)
+}
+
+fn columns_json_of(columns: &[ColumnDef]) -> SfResult<String> {
+    let stored: Vec<StoredColumn> = columns
         .iter()
         .map(|c| StoredColumn {
             id: c.id,
@@ -1269,7 +1293,12 @@ fn drop_live(tx: &Transaction<'_>, key: &ObjectKey, at: Timestamp) -> SfResult<b
 
 /// Takes a table out and keeps it for `UNDROP`, unless its retention time is
 /// 0; false if there is none. The grants on it go with it.
-fn set_aside_table(tx: &Transaction<'_>, name: [&str; 3], at: Timestamp) -> SfResult<bool> {
+fn set_aside_table(
+    tx: &Transaction<'_>,
+    server: &server::Server,
+    name: [&str; 3],
+    at: Timestamp,
+) -> SfResult<bool> {
     let [database, schema, table] = name;
     let place = "database = ?1 AND schema = ?2 AND name = ?3";
     let found: Option<Option<String>> = tx
@@ -1298,7 +1327,9 @@ fn set_aside_table(tx: &Transaction<'_>, name: [&str; 3], at: Timestamp) -> SfRe
             |r| r.get(0),
         )
         .map_err(|e| sql_err(&e))?;
-    if settings.retention_days.or(inherited.map(u64::from)) != Some(0) {
+    if settings.retention_days.or(inherited.map(u64::from)) == Some(0) {
+        history::set_aside(tx, server, (database, schema, table), None)?;
+    } else {
         tx.execute(
             &format!(
                 "INSERT INTO dropped_tables (dropped_on, {TABLE_COLUMNS}) \
@@ -1323,6 +1354,7 @@ fn set_aside_table(tx: &Transaction<'_>, name: [&str; 3], at: Timestamp) -> SfRe
         }
         write_grants(tx, &kept, Some(Kept::Table(id)))?;
         streams::set_aside(tx, (database, schema, table), id)?;
+        history::set_aside(tx, server, (database, schema, table), Some(id))?;
     }
     tx.execute(&format!("DELETE FROM tables WHERE {place}"), name)
         .map_err(|e| sql_err(&e))?;
@@ -1350,25 +1382,28 @@ fn read_partitions(
     let mut stmt = conn
         .prepare(&format!("SELECT {PARTITION_COLUMNS} {from} ORDER BY id"))
         .map_err(|e| sql_err(&e))?;
-    let raws: Vec<(String, i64, i64, i64, String)> = stmt
+    let raws: Vec<RawPartition> = stmt
         .query_map(args, |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .and_then(Iterator::collect)
         .map_err(|e| sql_err(&e))?;
-    raws.into_iter()
-        .map(|(path, rows, bytes, created, columns)| {
-            let columns: Vec<ColumnStats> = serde_json::from_str(&columns)
-                .map_err(|e| SfError::internal(format!("bad partition stats JSON: {e}")))?;
-            Ok(PartitionMeta {
-                path,
-                row_count: u64::try_from(rows).unwrap_or_default(),
-                bytes: u64::try_from(bytes).unwrap_or_default(),
-                created_on: Timestamp::from_micros(created),
-                columns,
-            })
-        })
-        .collect()
+    raws.into_iter().map(partition).collect()
+}
+
+/// The [`PARTITION_COLUMNS`] of a row.
+type RawPartition = (String, i64, i64, i64, String);
+
+fn partition((path, rows, bytes, created, columns): RawPartition) -> SfResult<PartitionMeta> {
+    let columns: Vec<ColumnStats> = serde_json::from_str(&columns)
+        .map_err(|e| SfError::internal(format!("bad partition stats JSON: {e}")))?;
+    Ok(PartitionMeta {
+        path,
+        row_count: u64::try_from(rows).unwrap_or_default(),
+        bytes: u64::try_from(bytes).unwrap_or_default(),
+        created_on: Timestamp::from_micros(created),
+        columns,
+    })
 }
 
 /// The load history that `from` selects, in the order it was recorded.
@@ -1514,9 +1549,21 @@ fn rename_schema(tx: &Transaction<'_>, database: &str, from: &str, to: &str) -> 
     Ok(())
 }
 
+/// What the log has of a change from one list of partitions to another, unless they
+/// are the same.
+fn entry_of(before: &[PartitionMeta], after: &[PartitionMeta]) -> Option<history::Entry> {
+    let (added, removed) = crate::history::difference(before, after);
+    (!added.is_empty() || !removed.is_empty()).then(|| history::Entry {
+        added,
+        removed,
+        ..history::Entry::default()
+    })
+}
+
 /// Amends the kept version `id` of a table.
 fn amend_kept(
     tx: &Transaction<'_>,
+    server: &server::Server,
     id: i64,
     amend: &mut dyn FnMut(&mut DroppedVersion),
 ) -> SfResult<bool> {
@@ -1532,7 +1579,11 @@ fn amend_kept(
         partitions: read_partitions(tx, "FROM dropped_partitions WHERE dropped = ?1", [id])?,
         loads: read_loads(tx, "FROM dropped_loads WHERE dropped = ?1", [id])?,
     };
+    let before = version.partitions.clone();
     amend(&mut version);
+    if let Some(entry) = entry_of(&before, &version.partitions) {
+        history::log_kept(tx, server, id, &entry)?;
+    }
     // Only what a statement's writes change: the sequences of identity
     // columns, the partitions and the load history.
     tx.execute(
@@ -1586,6 +1637,7 @@ fn amend_kept(
 /// `created_on`, if there is one.
 fn amend_hidden(
     tx: &Transaction<'_>,
+    server: &server::Server,
     name: &str,
     created_on: Timestamp,
     amend: &mut dyn FnMut(&mut DroppedVersion),
@@ -1618,6 +1670,7 @@ fn amend_hidden(
         partitions: read_partitions(tx, &format!("FROM partitions WHERE {of}"), at)?,
         loads: read_loads(tx, &format!("FROM loads WHERE {of}"), at)?,
     };
+    let before = version.partitions.clone();
     amend(&mut version);
     let count = streams::Count::of(tx, (&database, &schema, &name))?;
     tx.execute(
@@ -1631,6 +1684,9 @@ fn amend_hidden(
             .map_err(|e| sql_err(&e))?;
     }
     insert_partitions(tx, (&database, &schema, &name), &version.partitions)?;
+    if let Some(entry) = entry_of(&before, &version.partitions) {
+        history::log_hidden(tx, server, (&database, &schema, &name), &entry)?;
+    }
     insert_loads(tx, (&database, &schema, &name), version.loads)?;
     Ok(true)
 }
@@ -1995,13 +2051,14 @@ impl MetadataStore for SqliteStore {
         let rest = streams::flush_made(&tx, &self.server, table.created_on, &held)?;
         if outcome == Some(Created::Replaced) {
             let name = [&*table.database, &*table.schema, &*table.name];
-            set_aside_table(&tx, name, table.created_on)?;
+            set_aside_table(&tx, &self.server, name, table.created_on)?;
         }
         let key = grant::table_key(&table.database, &table.schema, &table.name);
         if let Some(owner) = grant::future_owner(&load_grants(&tx, None)?, &key) {
             table.owner = owner;
         }
         insert_table(&tx, &table)?;
+        history::made(&tx, (&table.database, &table.schema, &table.name))?;
         change_grants(&tx, |g| grant::created(g, &key, table.created_on))?;
         tx.commit().map_err(|e| sql_err(&e))?;
         if let Some(rest) = rest {
@@ -2019,7 +2076,7 @@ impl MetadataStore for SqliteStore {
     ) -> SfResult<bool> {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
-        let existed = set_aside_table(&tx, [database, schema, name], at)?;
+        let existed = set_aside_table(&tx, &self.server, [database, schema, name], at)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(existed)
     }
@@ -2049,8 +2106,8 @@ impl MetadataStore for SqliteStore {
             .optional()
             .map_err(|e| sql_err(&e))?;
         let found = match kept {
-            Some(id) => amend_kept(&tx, id, amend)?,
-            None => amend_hidden(&tx, name, created_on, amend)?,
+            Some(id) => amend_kept(&tx, &self.server, id, amend)?,
+            None => amend_hidden(&tx, &self.server, name, created_on, amend)?,
         };
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(found)
@@ -2095,6 +2152,7 @@ impl MetadataStore for SqliteStore {
             grant::restored(g, &grant::table_key(database, schema, name), kept);
         })?;
         streams::restore(&tx, (database, schema, name), id)?;
+        history::restore(&tx, &self.server, (database, schema, name), id)?;
         tx.execute("DELETE FROM dropped_tables WHERE id = ?1", [id])
             .map_err(|e| sql_err(&e))?;
         tx.commit().map_err(|e| sql_err(&e))
@@ -2225,6 +2283,7 @@ impl MetadataStore for SqliteStore {
                 }
             }
         }
+        history::replace_defaults(&tx, old, new)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -2251,6 +2310,7 @@ impl MetadataStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?;
             }
         }
+        history::follow_renamed(&tx, renamed)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 
@@ -2271,13 +2331,19 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
         let (db, sc, name) = old;
-        if !exists(
-            &tx,
-            "SELECT 1 FROM tables WHERE database = ?1 AND schema = ?2 AND name = ?3",
-            &[&db, &sc, &name],
-        )? {
-            return Err(does_not_exist("Table", name));
-        }
+        let before = tx
+            .query_row(
+                &format!(
+                    "SELECT {TABLE_COLUMNS} FROM tables \
+                     WHERE database = ?1 AND schema = ?2 AND name = ?3"
+                ),
+                [db, sc, name],
+                row_table,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .ok_or_else(|| does_not_exist("Table", name))?;
+        let before = Definition::of(&table_from_raw(before)?);
         let renamed = (
             table.database.as_str(),
             table.schema.as_str(),
@@ -2330,6 +2396,14 @@ impl MetadataStore for SqliteStore {
         )
         .map_err(|e| sql_err(&e))?;
         count.put_back(&tx)?;
+        if before.differs(&table) {
+            let entry = history::Entry {
+                before: Some(before),
+                ..history::Entry::default()
+            };
+            let now = (&*table.database, &*table.schema, &*table.name);
+            history::log(&tx, &self.server, now, &entry)?;
+        }
         if renamed {
             change_grants(&tx, |g| {
                 let new = grant::table_key(&table.database, &table.schema, &table.name);
@@ -2467,7 +2541,7 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
-        insert_partitions(&tx, table, &parts)?;
+        append_partitions(&tx, &self.server, table, &parts)?;
         let held = streams::log(&tx, table, &parts, &added, &self.server)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         self.hold(held)
@@ -2483,7 +2557,7 @@ impl MetadataStore for SqliteStore {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
         require_table(&tx, table)?;
-        if !swap_partitions(&tx, table, expected, &parts)? {
+        if !swap_partitions(&tx, &self.server, table, expected, &parts)? {
             return Ok(false);
         }
         let held = streams::log(&tx, table, &parts, &added, &self.server)?;
@@ -2504,7 +2578,7 @@ impl MetadataStore for SqliteStore {
         require_table(&tx, table)?;
         let held = match partitions {
             Partitions::Append { parts, added } => {
-                insert_partitions(&tx, table, &parts)?;
+                append_partitions(&tx, &self.server, table, &parts)?;
                 streams::log(&tx, table, &parts, &added, &self.server)?
             }
             Partitions::Replace {
@@ -2512,7 +2586,7 @@ impl MetadataStore for SqliteStore {
                 parts,
                 added,
             } => {
-                if !swap_partitions(&tx, table, expected, &parts)? {
+                if !swap_partitions(&tx, &self.server, table, expected, &parts)? {
                     return Ok(false);
                 }
                 streams::log(&tx, table, &parts, &added, &self.server)?
@@ -2620,6 +2694,55 @@ impl MetadataStore for SqliteStore {
         Ok(())
     }
 
+    fn begin_histories(&self, at: Timestamp) -> SfResult<()> {
+        let conn = self.conn()?;
+        if !history::to_begin(&conn)? {
+            return Ok(());
+        }
+        let tx = self.begin(&conn)?;
+        history::begin_all(&tx, &self.server, at)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn past(&self, table: (&str, &str, &str)) -> SfResult<Option<TablePast>> {
+        let conn = self.conn()?;
+        // One read: a commit in between would mix two versions.
+        let tx = Transaction::reading(&conn)?;
+        let (database, schema, name) = table;
+        let raw = tx
+            .query_row(
+                &format!(
+                    "SELECT {TABLE_COLUMNS} FROM tables \
+                     WHERE database = ?1 AND schema = ?2 AND name = ?3"
+                ),
+                [database, schema, name],
+                row_table,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?;
+        let Some(raw) = raw else { return Ok(None) };
+        let of = "FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3";
+        Ok(Some(TablePast {
+            table: table_from_raw(raw)?,
+            partitions: read_partitions(&tx, of, [database, schema, name])?,
+            history: history::read(&tx, &self.server, table)?,
+        }))
+    }
+
+    fn settle_changes(&self, mark: u32, at: Timestamp, end: TransactionEnd<'_>) -> SfResult<()> {
+        let conn = self.conn()?;
+        if !history::has_open(&conn, &self.server, mark)? {
+            return Ok(());
+        }
+        let tx = self.begin(&conn)?;
+        history::settle(&tx, &self.server, mark, at, &end)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    fn last_moment(&self) -> SfResult<Moment> {
+        history::last(&*self.conn()?)
+    }
+
     fn record_loads(&self, table: (&str, &str, &str), files: Vec<LoadedFile>) -> SfResult<()> {
         let (db, sc, name) = table;
         let conn = self.conn()?;
@@ -2723,29 +2846,65 @@ fn require_table(tx: &Transaction<'_>, table: (&str, &str, &str)) -> SfResult<()
     }
 }
 
+/// Appends `parts` to `table`'s partitions, in the log too.
+fn append_partitions(
+    tx: &Transaction<'_>,
+    server: &server::Server,
+    table: (&str, &str, &str),
+    parts: &[PartitionMeta],
+) -> SfResult<()> {
+    insert_partitions(tx, table, parts)?;
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let entry = history::Entry {
+        added: parts.iter().map(|p| p.path.clone()).collect(),
+        ..history::Entry::default()
+    };
+    history::log(tx, server, table, &entry)
+}
+
 /// Puts `parts` in the place of `table`'s partitions; false, with nothing
 /// done, when `expected` isn't what it has.
 fn swap_partitions(
     tx: &Transaction<'_>,
+    server: &server::Server,
     table: (&str, &str, &str),
     expected: Option<&[String]>,
     parts: &[PartitionMeta],
 ) -> SfResult<bool> {
     let (db, sc, name) = table;
-    if let Some(expected) = expected {
-        let current: Vec<String> = tx
-            .prepare(
-                "SELECT path FROM partitions \
-                 WHERE database = ?1 AND schema = ?2 AND tbl = ?3 ORDER BY id",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(params![db, sc, name], |r| r.get(0))
-                    .and_then(Iterator::collect)
-            })
-            .map_err(|e| sql_err(&e))?;
-        if current != expected {
-            return Ok(false);
-        }
+    let current: Vec<(i64, String)> = tx
+        .prepare(
+            "SELECT id, path FROM partitions \
+             WHERE database = ?1 AND schema = ?2 AND tbl = ?3 ORDER BY id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(params![db, sc, name], |r| Ok((r.get(0)?, r.get(1)?)))
+                .and_then(Iterator::collect)
+        })
+        .map_err(|e| sql_err(&e))?;
+    if let Some(expected) = expected
+        && !current.iter().map(|(_, path)| path).eq(expected)
+    {
+        return Ok(false);
+    }
+    let after: BTreeSet<&str> = parts.iter().map(|p| p.path.as_str()).collect();
+    let before: BTreeSet<&str> = current.iter().map(|(_, path)| path.as_str()).collect();
+    let going = current.iter().enumerate();
+    let going = going.filter(|(_, (_, path))| !after.contains(path.as_str()));
+    let new = parts.iter().map(|p| &p.path);
+    let entry = history::Entry {
+        added: new
+            .filter(|p| !before.contains(p.as_str()))
+            .cloned()
+            .collect(),
+        going: going.map(|(place, (id, _))| (place, *id)).collect(),
+        ..history::Entry::default()
+    };
+    // While those that go are there: the log copies them.
+    if !entry.added.is_empty() || !entry.going.is_empty() {
+        history::log(tx, server, table, &entry)?;
     }
     tx.execute(
         "DELETE FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3",
