@@ -39,6 +39,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::cast::numeric_not_recognized;
+use crate::int_args::is_text;
 use crate::{arith_chains, domains, iff, int_args, ltz, timestamp_tz};
 use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal128Builder};
 use arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, i256};
@@ -147,6 +148,16 @@ pub(crate) const MAX_PRECISION: u8 = snowmock_core::types::MAX_NUMBER_PRECISION;
 
 /// The result type of `l op r`, each operand `None` for `NULL`.
 fn result_type(op: Op, l: Option<Fixed>, r: Option<Fixed>) -> Fixed {
+    // Beside `NULL`, a sum keeps the other side's places and doesn't count its
+    // digits before the point (recorded 2027-01-01, #1716).
+    if let (Op::Add | Op::Subtract, Some((precision, scale)), None)
+    | (Op::Add | Op::Subtract, None, Some((precision, scale))) = (op, l, r)
+    {
+        return ((precision.max(NULL_TYPE.0) + 1).min(MAX_PRECISION), scale);
+    }
+    if op == Op::Modulo && l.is_none() && r.is_none() {
+        return (2, 0);
+    }
     let (l, r) = if op == Op::Modulo {
         (l.or(r), r.or(l))
     } else {
@@ -271,11 +282,14 @@ impl Planner {
 
     fn plan(&self, op: Op, left: Expr, right: Expr, schema: &DFSchema) -> Result<Planned> {
         check_dates(op, &left, &right, schema)?;
+        if let Some((left, right)) = beside_null(&left, &right, schema) {
+            return Ok(Planned::Engine(left, right));
+        }
         let (left, right) = read_string_columns(left, right, schema);
         let (left, right, tweak) = match convert_strings(op, left, right, schema)? {
             Converted::Planned(planned) => {
                 return Ok(Planned::Done(match planned {
-                    Expr::BinaryExpr(b) if can_divide_by_zero(op, &b.left, &b.right, schema) => {
+                    Expr::BinaryExpr(b) if needs_float_function(op, &b.left, &b.right, schema) => {
                         domains::float_division(op, *b.left, *b.right)
                     }
                     planned => planned,
@@ -283,7 +297,7 @@ impl Planner {
             }
             Converted::Operands(l, r, tweak) => (l, r, tweak),
         };
-        if can_divide_by_zero(op, &left, &right, schema) {
+        if needs_float_function(op, &left, &right, schema) {
             return Ok(Planned::Done(domains::float_division(op, left, right)));
         }
         if let Some(planned) = date_and_days(op, &left, &right, schema)? {
@@ -334,9 +348,10 @@ impl ExprPlanner for Planner {
     }
 }
 
-/// Whether `left op right` is a division with a `FLOAT` whose divisor can be zero, for which the
-/// engine gives infinity or `NaN`: any but a constant that isn't.
-fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> bool {
+/// Whether `left op right` with a `FLOAT` needs the function of `domains.rs` in place of the
+/// engine's operator. A `/` does where its divisor can be zero, for which the engine gives
+/// infinity or `NaN`. A `%` always does, as the engine's remainder isn't Snowflake's.
+fn needs_float_function(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> bool {
     let ty = |e: &Expr| e.type_of(schema).ok();
     let is_float = |e: &Expr| ty(e).is_some_and(|t| t.is_floating());
     let is_number = |e: &Expr| ty(e).is_some_and(|t| t.is_numeric() || t.is_null());
@@ -348,7 +363,8 @@ fn can_divide_by_zero(op: Op, left: &Expr, right: &Expr, schema: &DFSchema) -> b
         && (is_float(left) || is_float(right))
         && is_number(left)
         && is_number(right)
-        && !is_safe
+        // The engine's `%` gives another remainder than Snowflake's.
+        && (op == Op::Modulo || !is_safe)
 }
 
 fn is_finite(value: &ScalarValue) -> bool {
@@ -649,6 +665,24 @@ fn type_name(operand: Operand) -> String {
     match operand {
         Operand::Null => "NUMBER(18,0)".into(),
         Operand::Number((p, s)) => format!("NUMBER({p},{s})"),
+    }
+}
+
+/// Both sides as `FLOAT`s, if one is `NULL` and the other a string: Snowflake reads no
+/// number from the string then (recorded 2027-01-01, #1716). The string stays in a cast
+/// that can't fail, so that `s + NULL` and `u + NULL` remain two expressions.
+fn beside_null(left: &Expr, right: &Expr, schema: &DFSchema) -> Option<(Expr, Expr)> {
+    let ty = |e: &Expr| e.type_of(schema).ok();
+    let is_null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.data_type().is_null());
+    let is_string = |e: &Expr| ty(e).is_some_and(|t| is_text(&t));
+    let null = || lit(ScalarValue::Float64(None));
+    let read = |e: &Expr| Expr::TryCast(TryCast::new(Box::new(e.clone()), DataType::Float64));
+    if is_null(left) && is_string(right) {
+        Some((null(), read(right)))
+    } else if is_string(left) && is_null(right) {
+        Some((read(left), null()))
+    } else {
+        None
     }
 }
 

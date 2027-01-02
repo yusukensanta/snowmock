@@ -14,12 +14,13 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, Decimal128Array, PrimitiveArray};
 use arrow::compute::{try_binary, try_unary};
-use arrow::datatypes::{ArrowPrimitiveType, DataType, Float64Type, Int64Type};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Float64Type, Int64Type};
 use datafusion::common::{DFSchema, plan_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    Cast, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use snowmock_core::SfError;
 
@@ -78,6 +79,13 @@ pub(crate) fn float_division(op: arith::Op, left: Expr, right: Expr) -> Expr {
     };
     let read = |e: Expr| Expr::Cast(Cast::new(Box::new(e), DataType::Float64));
     ScalarUDF::from(Checked::new(op, false)).call(vec![read(left), read(right)])
+}
+
+/// Whether `name` is the function of a `FLOAT`'s `%`.
+pub(crate) fn is_modulo(name: &str) -> bool {
+    NAMES
+        .iter()
+        .any(|(op, n, _)| *op == Op::Modulo && *n == name)
 }
 
 /// The functions, to register in place of the engine's.
@@ -221,12 +229,12 @@ fn divided(divisor: f64, value: f64) -> Result<f64> {
 }
 
 fn modulo(left: f64, right: f64) -> Result<f64> {
-    // Without a remainder on Snowflake, where Rust gives `left`.
-    let value = if right.is_infinite() {
-        f64::NAN
-    } else {
-        left % right
-    };
+    // Snowflake takes the whole quotient, as a `FLOAT` has it, from `left`. Rust's
+    // `%` is exact instead: `1.0 % 0.1` is 0 there and 0.09999999999999995 here.
+    // An infinite `right` gives `NaN` either way (recorded 2027-01-01).
+    let value = left - (left / right).trunc() * right;
+    // `inf - inf` has the sign bit set, and every `NaN` is one here (`nan.rs`).
+    let value = if value.is_nan() { f64::NAN } else { value };
     divided(right, value)
 }
 
@@ -284,6 +292,19 @@ impl ScalarUDFImpl for Checked {
         } else {
             DataType::Float64
         })
+    }
+
+    /// A remainder is `NOT NULL` when its operands are, as `%` is. The others may be `NULL`.
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let strict = self.op == Op::Modulo && !self.tries;
+        let nullable = !strict || args.arg_fields.iter().any(|f| f.is_nullable());
+        let types: Vec<DataType> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        let ty = self.return_type(&types)?;
+        Ok(Arc::new(Field::new(self.name(), ty, nullable)))
     }
 
     fn is_strict(&self) -> bool {

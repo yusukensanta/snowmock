@@ -35,9 +35,15 @@ struct ObjectAgg {
 /// scalar subquery has (`alone`).
 pub(super) fn function(alone: bool) -> AggregateUDF {
     AggregateUDF::from(ObjectAgg {
-        signature: Signature::any(2, Volatility::Immutable),
+        signature: Signature::user_defined(Volatility::Immutable),
         alone,
     })
+}
+
+/// Whether a value of this type is taken. It is a `VARIANT`, which Snowflake doesn't make
+/// of a text (recorded 2027-01-01, #1300).
+fn is_value(t: &DataType) -> bool {
+    json_type(t) && !is_text(t) || crate::uuid_type::is_uuid(t)
 }
 
 fn sf(e: SfError) -> DataFusionError {
@@ -53,11 +59,31 @@ impl AggregateUDFImpl for ObjectAgg {
         &self.signature
     }
 
+    /// A key is its text, as `::VARCHAR` writes it: a number with the zeros of its
+    /// scale, and a date or a time in the session's format (recorded 2027-01-01,
+    /// #1716). The engine adds the cast for that, which it can't for a timestamp:
+    /// those are refused still.
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [key, value] = arg_types else {
+            return datafusion::common::plan_err!(
+                "{OBJECT_AGG} takes 2 arguments but received {}",
+                arg_types.len()
+            );
+        };
+        // With a value that isn't taken, the error names the key as the statement has it.
+        let key = match key {
+            DataType::Decimal128(_, 1..) | DataType::Date32 | DataType::Time64(_)
+                if is_value(value) =>
+            {
+                DataType::Utf8
+            }
+            other => other.clone(),
+        };
+        Ok(vec![key, value.clone()])
+    }
+
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        // The value is a `VARIANT`, which Snowflake doesn't make of a text
-        // (recorded 2027-01-01, #1300).
-        let value = |t: &DataType| json_type(t) && !is_text(t) || crate::uuid_type::is_uuid(t);
-        if arg_types.iter().take(1).all(json_type) && arg_types.iter().skip(1).all(value) {
+        if arg_types.iter().take(1).all(json_type) && arg_types.iter().skip(1).all(is_value) {
             return Ok(Kind::Object.data_type());
         }
         // Snowflake takes its text for the key.

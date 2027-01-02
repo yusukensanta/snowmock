@@ -12,6 +12,7 @@
 //! What each form takes and how it fails was recorded on Snowflake 10.44 on
 //! 2026-12-25 (#355).
 
+use crate::argument_types::unread;
 use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
@@ -522,7 +523,7 @@ impl Planner {
             return crate::number_write::call(value, &ty, format);
         }
         if ty.is_null() {
-            return Ok(null(DataType::Utf8));
+            return Ok(null(&value, DataType::Utf8));
         }
         if let Some(format) = crate::arith::string_literal(&format) {
             writable(format)?;
@@ -586,7 +587,7 @@ impl Planner {
         };
         let format = format_argument(target.function(), format, schema)?;
         let value = if ty.is_null() {
-            null(DataType::Utf8)
+            null(&value, DataType::Utf8)
         } else {
             value
         };
@@ -615,8 +616,10 @@ impl ExprPlanner for Planner {
     }
 }
 
-fn null(ty: DataType) -> Expr {
-    Expr::Cast(Cast::new(Box::new(lit(ScalarValue::Null)), ty))
+/// `value`, which has no type and so is NULL, as `ty`.
+fn null(value: &Expr, ty: DataType) -> Expr {
+    let null = unread(std::slice::from_ref(value), ScalarValue::Null);
+    Expr::Cast(Cast::new(Box::new(null), ty))
 }
 
 /// The format argument of `function`, which must be a string.
