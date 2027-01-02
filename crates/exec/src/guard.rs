@@ -1412,7 +1412,7 @@ const PLAIN: [&str; 54] = [
 
 /// Text functions that have a result for all arguments. Snowflake evaluates
 /// them, and `LIKE`, after a conversion to a date in the same filter.
-const TEXT: [&str; 32] = [
+const TEXT: [&str; 31] = [
     "snowmock_zulu",
     "ascii",
     "bit_length",
@@ -1443,7 +1443,6 @@ const TEXT: [&str; 32] = [
     "left",
     "right",
     "replace",
-    "translate",
     "to_hex",
 ];
 
@@ -1687,6 +1686,9 @@ fn call_class(call: &ScalarFunctionExpr, schema: &Schema) -> Class {
             }
         }
         _ if regexp::is_tried(name) => Class::Text,
+        // The third argument may have more characters than the second.
+        "translate" if literal(1).is_some() && literal(2).is_some() => Class::Text,
+        "translate" => Class::Date,
         _ if FUNCTIONS.iter().any(|f| f.0 == name) => Class::Edge,
         "snowmock_div0" => Class::Edge,
         // Of a string, which may be no number.

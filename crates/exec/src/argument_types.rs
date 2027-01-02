@@ -22,12 +22,13 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{Expr, lit};
+use snowmock_core::SfError;
 
 use crate::args::arity;
 use crate::instants::Stamp;
-use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
-use crate::typing::TypeOf as _;
-use crate::{date_trunc, uuid_type, variant};
+use crate::mixed_bytes::{invalid_arguments, type_name, type_names, written};
+use crate::typing::{IsBytes as _, TypeOf as _};
+use crate::{date_trunc, int_args, uuid_type, variant};
 
 /// What a parameter takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +60,7 @@ fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
         "replace" | "regexp_like" => (2, &[Text, Text, Text]),
         "contains" | "startswith" | "endswith" => (2, &[Bytes, Bytes]),
         "jarowinkler_similarity" => (2, &[Text, Text]),
-        "editdistance" => (2, &[Text, Text, Number]),
+        "editdistance" | "parse_ip" => (2, &[Text, Text, Number]),
         "hex_encode" | "sha2" | "sha2_binary" => (1, &[Bytes, Number]),
         "base64_encode" => (1, &[Bytes, Number, Text]),
         "btrim" | "ltrim" | "rtrim" => (1, &[Text, Text]),
@@ -143,6 +144,10 @@ fn check(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
     if matches!(name, "btrim" | "ltrim" | "rtrim") && args.len() > parameters.len() {
         let written = name.trim_start_matches('b').to_ascii_uppercase();
         let error = arity(&written, parameters.len(), args.len());
+        return Err(DataFusionError::External(Box::new(error)));
+    }
+    if name == "translate" && args.len() != least {
+        let error = arity("TRANSLATE", least, args.len());
         return Err(DataFusionError::External(Box::new(error)));
     }
     // A wrong number of arguments is the function's own error, and comes first.
@@ -301,13 +306,48 @@ fn trunc(args: &[Expr], schema: &DFSchema) -> Result<()> {
     Ok(())
 }
 
+/// Fails `POSITION` of a binary value and one of another type, but NULL (recorded
+/// 2027-01-02, #1716).
+fn of_one_kind(args: &[Expr], schema: &DFSchema) -> Result<()> {
+    let [part, text, ..] = args else {
+        return Ok(());
+    };
+    let (part, text) = (part.type_of(schema)?, text.type_of(schema)?);
+    if part.is_bytes() == text.is_bytes() || part.is_null() || text.is_null() {
+        return Ok(());
+    }
+    Err(invalid_arguments("POSITION", &type_names(args, schema)?))
+}
+
+/// The third argument of `PARSE_IP` as a whole number, which has to be a constant
+/// (recorded 2027-01-02, #1716).
+fn constant_flag(args: &mut [Expr]) -> Result<()> {
+    let [_, _, flag] = args else {
+        return Ok(());
+    };
+    if matches!(flag, Expr::Literal(value, _) if value.is_null()) {
+        return Ok(());
+    }
+    let Some(constant) = int_args::constant_integer(flag)? else {
+        let message = format!(
+            "SQL compilation error:\nargument 3 to function PARSE_IP needs to be constant, \
+             found '{}'",
+            written(flag)
+        );
+        let error = SfError::new("001015", "22023", message);
+        return Err(DataFusionError::External(Box::new(error)));
+    };
+    *flag = lit(constant);
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct Planner;
 
 impl ExprPlanner for Planner {
     fn plan_scalar(
         &self,
-        expr: RawScalarExpr,
+        mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
         match expr.func.name() {
@@ -319,6 +359,11 @@ impl ExprPlanner for Planner {
                 }
             }
             name => check(name, &expr.args, schema)?,
+        }
+        match expr.func.name() {
+            "position" => of_one_kind(&expr.args, schema)?,
+            "parse_ip" => constant_flag(&mut expr.args)?,
+            _ => {}
         }
         Ok(PlannerResult::Original(expr))
     }

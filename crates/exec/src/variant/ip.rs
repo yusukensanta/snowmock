@@ -243,20 +243,12 @@ fn sf(error: SfError) -> DataFusionError {
     DataFusionError::External(Box::new(error))
 }
 
-/// Whether the third argument asks for an object in place of an error; `None`
-/// for NULL.
+/// Whether the third argument, which was planned as a whole number, asks for an object in
+/// place of an error; `None` for NULL.
 fn permissive(value: &ScalarValue) -> Result<Option<bool>> {
-    if value.is_null() {
-        return Ok(None);
-    }
-    // 0, 1 and 2 are recorded.
-    match value.cast_to(&DataType::Int64) {
-        Ok(ScalarValue::Int64(Some(number))) if value.data_type().is_integer() && number >= 0 => {
-            Ok(Some(number != 0))
-        }
-        _ => Err(sf(SfError::not_supported(
-            "this third argument of PARSE_IP",
-        ))),
+    match value.cast_to(&DataType::Int64)? {
+        ScalarValue::Int64(number) => Ok(number.map(|number| number != 0)),
+        other => internal_err!("{other} is no whole number"),
     }
 }
 
@@ -278,8 +270,8 @@ impl ScalarUDFImpl for ParseIp {
         if !(2..=3).contains(&got) {
             return Err(sf(crate::args::arity("PARSE_IP", got.clamp(2, 3), got)));
         }
-        // What Snowflake does with other types isn't recorded.
-        let text = |t: &DataType| t.is_string() || t.is_null() || t.is_integer();
+        // The others are refused before, or are texts.
+        let text = |t: &DataType| t.is_string() || t.is_null() || t.is_numeric();
         let types = args.arg_fields.iter().take(2).map(|f| f.data_type());
         if !types.into_iter().all(text) {
             return Err(sf(SfError::not_supported("PARSE_IP of this type")));

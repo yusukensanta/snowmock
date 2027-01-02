@@ -1418,6 +1418,7 @@ fn register_aliased(ctx: &SessionContext) -> SfResult<()> {
     ctx.register_udaf(copied);
     ctx.register_udaf(sum.as_ref().clone());
     ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
+    ctx.register_udf(null_args::wrap(Arc::new(text_search::translate())));
     let length = ctx.udf("character_length").map_err(|e| engine_error(&e))?;
     ctx.register_udf(length.as_ref().clone().with_aliases(["len"]));
     // Also under the names just given.
