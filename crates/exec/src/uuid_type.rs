@@ -767,7 +767,7 @@ fn resolve(mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             *c.expr = text;
             true
         }
-        // `SUBSTR` and `TRIM` are built without a call of `plan_scalar`.
+        // `SUBSTR` can be built without a call of `plan_scalar`.
         Expr::ScalarFunction(f) if ["substr", "btrim"].contains(&f.func.name()) => {
             match text_arguments(f.func.name()) {
                 Some(at) => as_texts(&mut f.args, at, schema),
