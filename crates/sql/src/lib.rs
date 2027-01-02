@@ -229,6 +229,7 @@ pub use stored::{
     tag_clauses, tag_columns, task_clauses,
 };
 pub use task::TaskAlter;
+pub use time_travel::{VersionClause, VersionKey};
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;
@@ -1284,6 +1285,7 @@ fn compile_read(sql: &str, schema_options: bool) -> SfResult<Compiled> {
     // The parser reads most of these, so the tokens are looked at once it has.
     dml_errors::Tokens::check_null_treatment(written)?;
     // Before the clauses that nothing reads are refused.
+    time_travel::settle(&mut stmt)?;
     connect_by::rewrite(&mut stmt, written)?;
     ignored::check(&stmt)?;
     truth_tests::check(&stmt, written)?;

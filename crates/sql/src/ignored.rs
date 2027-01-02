@@ -119,9 +119,17 @@ fn global_join(joins: &[Join]) -> ControlFlow<SfError> {
     ControlFlow::Continue(())
 }
 
-/// Fails for a `SAMPLE` of the table that a statement changes, which would
-/// change all rows. Snowflake's grammar has none there.
+/// Fails for a `SAMPLE`, an `AT` or a `BEFORE` of the table that a statement
+/// changes, which would change all rows. Snowflake's grammar has none there.
 fn sampled_target(target: &TableFactor) -> ControlFlow<SfError> {
+    if let TableFactor::Table {
+        version: Some(version),
+        ..
+    } = target
+        && time_travel::is_settled(version)
+    {
+        return ControlFlow::Break(time_travel::unexpected("("));
+    }
     if crate::sample::is_in(target) {
         return ControlFlow::Break(SfError::new(
             "001003",
@@ -353,15 +361,12 @@ impl Visitor for Ignored {
                 index_directives,
                 inheritance,
             } => {
-                if let Some(version) = version {
+                // One that was read is checked where the table is.
+                if let Some(version) = version.as_ref().filter(|v| !time_travel::is_settled(v)) {
                     if let TableVersion::Function(clause) = version
                         && let Some(word) = time_travel::malformed(clause)
                     {
-                        return ControlFlow::Break(SfError::new(
-                            "001003",
-                            "42000",
-                            format!("SQL compilation error:\nsyntax error: unexpected '{word}'"),
-                        ));
+                        return ControlFlow::Break(time_travel::unexpected(&word));
                     }
                     return refuse(match version {
                         TableVersion::Changes { .. } => "the CHANGES clause",
@@ -464,19 +469,10 @@ mod tests {
     #[test]
     fn clauses_that_the_engine_would_drop_are_refused() {
         for (sql, clause) in [
-            ("select count(*) from t at(offset => -3600)", "Time Travel"),
             ("select count(t.*) from t", "COUNT(<name>.*)"),
             (
                 "select Count(distinct x.*) from (select * from t) x",
                 "COUNT(<name>.*)",
-            ),
-            (
-                "select count(*) from t at(timestamp => '2001-01-01'::timestamp)",
-                "Time Travel",
-            ),
-            (
-                "select count(*) from t before(statement => '01b1c1c1-0000-0000-0000-000000000000')",
-                "Time Travel",
             ),
             (
                 "select count(*) from t changes(information => default) at(offset => -1)",
@@ -496,8 +492,8 @@ mod tests {
             ("select id from t for json auto", "FOR JSON"),
             // In the source of an INSERT and below other statements too.
             (
-                "insert into u select id from t at(offset => -1)",
-                "Time Travel",
+                "insert into u select id from t changes(information => default) at(offset => -1)",
+                "CHANGES",
             ),
         ] {
             let (code, state, message) = error(sql);

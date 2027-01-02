@@ -266,6 +266,7 @@ fn compile(
     let (Some(mut statement), true) = (statements.pop(), statements.is_empty()) else {
         return Err(one_query());
     };
+    crate::time_travel::settle(&mut statement)?;
     crate::connect_by::rewrite(&mut statement, text)?;
     prepare(&mut statement)?;
     let Statement::Query(query) = statement else {
@@ -699,7 +700,6 @@ impl VisitorMut for Expand<'_, '_> {
         };
         let plain = args.is_none()
             && with_hints.is_empty()
-            && version.is_none()
             && !*with_ordinality
             && partitions.is_empty()
             && json_path.is_none()
@@ -707,7 +707,7 @@ impl VisitorMut for Expand<'_, '_> {
             && inheritance.is_none();
         if !plain {
             self.failure = Some(SfError::not_supported(format!(
-                "view '{name}' with AT, BEFORE or arguments"
+                "view '{name}' with arguments"
             )));
             return ControlFlow::Break(());
         }
@@ -739,6 +739,9 @@ impl VisitorMut for Expand<'_, '_> {
         self.places |= view.query.places;
         self.quoted_places |= view.query.quoted_places;
         let mut subquery = view.query.query.clone();
+        if let Some(version) = version.take() {
+            crate::time_travel::push(&version, &mut subquery, &view.query.ctes);
+        }
         if !view.query.ctes.is_empty() {
             let names: BTreeMap<String, String> = view
                 .query
@@ -861,7 +864,7 @@ impl SqlQuery {
     /// definition has a `WITH`.
     ///
     /// # Errors
-    /// `SNOWMOCK-0001` for a reference with `SAMPLE`, `AT` or `BEFORE`, for a
+    /// `SNOWMOCK-0001` for a reference with arguments, for a
     /// qualifier that a view and another relation of one `FROM` have, and when the query gets too deep or too large.
     pub fn with_views<'a>(
         &'a self,
@@ -991,7 +994,10 @@ mod tests {
             ("with tag (t = 'x') as select 1 a", "SNOWMOCK-0001"),
             ("as select $1 a from @s/f", "SNOWMOCK-0001"),
             // Clauses that the engine would drop (#354).
-            ("as select a from t at(offset => -60)", "SNOWMOCK-0001"),
+            (
+                "as select a from t changes(information => default) at(offset => -60)",
+                "SNOWMOCK-0001",
+            ),
             ("as select a from t for update", "000002"),
         ] {
             let err = view_definition(definition).unwrap_err();

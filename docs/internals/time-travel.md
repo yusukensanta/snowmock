@@ -1,4 +1,4 @@
-# Time Travel and retention (recorded, not built yet)
+# Time Travel and retention (being built)
 
 ## How Snowflake does it
 
@@ -10,7 +10,16 @@ References: [Time Travel](https://docs.snowflake.com/en/user-guide/data-time-tra
 
 ## How snowmock does it
 
-Not yet: every statement with one of these clauses is `SNOWMOCK-0001` (`ignored.rs` in `snowmock-sql`), except `CREATE STREAM` and `CREATE VIEW`, which keep the clause: the stream or view can't be read. The plan is in #1702. `time_travel.rs` in `snowmock-sql` tells a clause from an alias: `at` and `before` are names where no bracket follows, and behind a table in a query a bracket after them has to hold one key, `=>` and a value (`001003`). Up to v0.26.0 a table with the alias `at` or `before` without `AS` was a syntax error.
+So far a clause is read and checked, and only the version of now can be read: `OFFSET => 0`, and a `TIMESTAMP` that is the statement's own time. Every other version is `SNOWMOCK-0001`. The plan is [ADR 0022](../adr/0022-time-travel-from-a-log-of-changes.md) (#1702).
+
+- `time_travel.rs` in `snowmock-sql` takes each clause of a query out of the parser's form, in which it is a call of a function `AT`, and keeps it as a word, a key and a value, so that variables and binds are put into the value like everywhere. Before the query goes to the engine, which would drop a clause, they are taken out (`without_versions`); a query that still has one can't be rendered.
+- `data_exec/versions.rs` in `snowmock-service` first has the engine plan the query without its clauses, so a missing table or an unknown column comes first, then computes the values in their order.
+- A clause behind a view goes to every table that the view's query reads (`push`), and one behind a name of a `WITH` is only checked for its columns. What a function in the view reads is as it is now, as on Snowflake.
+- What needs no version is answered as on Snowflake: a time before the table was made (`000707`) or in the future (`000708`), values of a wrong type, and what is no query id or no stream.
+- `CREATE VIEW` and a description of a view ignore the values, and a request that only describes a statement does so when a bind is missing: the columns are those of now in every version.
+- `CLONE` with a clause is `SNOWMOCK-0001`. `CREATE STREAM` keeps the clause, and the stream can't be read.
+
+`time_travel.rs` also tells a clause from an alias: `at` and `before` are names where no bracket follows, and behind a table in a query a bracket after them has to hold one key, `=>` and a value (`001003`). Up to v0.26.0 a table with the alias `at` or `before` without `AS` was a syntax error.
 
 ## Recorded on Snowflake
 
@@ -35,7 +44,7 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 **Where it can stand**
 
 - Behind a table or a view, before the alias and before `SAMPLE`. Each side of a join has its own; so have subqueries, the source of an `INSERT`, `UPDATE`, `DELETE` or `MERGE`, `CREATE TABLE … AS`, `IDENTIFIER(…)` and the query of a view.
-- Behind a view it goes to every table the view reads, in views below it too, and wins over a clause in the view's text. Behind the name of a CTE it is taken and does nothing.
+- Behind a view it goes to every table the view reads, in views below it too, and wins over a clause in the view's text. Behind the name of a CTE it is taken and does nothing. It doesn't reach the tables that a function in the view reads: `SELECT * FROM v AT (OFFSET => 5)` gives a row when `v` is `SELECT f()` (recorded 2027-01-02).
 - Not behind an alias, a subquery in brackets or a table function, nor behind the target of a DML statement (`001003`). A stream is `001857`.
 - In `CLONE` it stands directly behind the source, before `COPY GRANTS` and `COMMENT`. `CREATE TABLE … LIKE` doesn't take it.
 - `AT` and `BEFORE` are aliases too, where no bracket follows.
@@ -45,7 +54,10 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 - `TIMESTAMP`: a time without a zone is in UTC, whatever the session's time zone is; text and a `DATE` are cast. `NULL` is `000707`.
 - `OFFSET`: a whole number of seconds, 0 or less, also computed, from a variable or a subquery. `-1.0` is one, `-1::FLOAT`, `'-1'`, `NULL`, `TRUE` and any positive number are not (`002038`).
 - `STATEMENT`: any constant text. `STREAM`: the stream's name in text, in any case, which is looked for in the current schema when it isn't full.
-- A value that isn't constant is `001015`, a column `000904`.
+- `STREAM`: a value that is no text is `000716`. Its text names `AT` also behind a `BEFORE`.
+- A value that isn't constant is `001015`, a column `000904`, an aggregate `002083`. What fails when it is computed, as `1/0`, isn't constant, nor is a call that gives an `ARRAY` or a `VARIANT`. A subquery is constant when Snowflake knows its value without reading the table: `(SELECT MAX(id) FROM t)` is, `(SELECT id FROM t)` isn't.
+- The query is compiled first: an unknown column or a missing table of the statement comes before a wrong value. Of two wrong values the first one counts.
+- Nothing looks at the value behind a view that reads no table. Behind a name of a `WITH` only a column is an error.
 
 **Errors**
 
@@ -55,14 +67,15 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 | `000708` | `02000` | the time is in the future |
 | `000709` | `02000` | the statement is not known |
 | `000713` | `22023` | the statement is one that can't be named: `CREATE TABLE`, also with `AS` or `CLONE`, `CREATE VIEW`, `ALTER TABLE`, `SHOW`, `SET` and `ALTER SESSION`. `TRUNCATE` can be |
-| `001007` | `22023` | the value of `TIMESTAMP` can't be cast, as `TRUE` |
+| `000716` | `42804` | the value of `STREAM` is no text |
+| `001007` | `22023` | the value of `TIMESTAMP` can't be cast, as `TRUE`, a `TIME`, a `FLOAT`, bytes, an `ARRAY` or an `OBJECT` |
 | `002038` | `22000` | the value of `OFFSET` has the wrong type or is positive; the same for `VERSION => 1` |
 | `100072` | `22000` | an old row has no value for a column that is `NOT NULL` now, and the query reads it |
 | `091111` | `02000` | the stream is not known |
 | `091930` | `2F003` | a stream or `CHANGES` from before change tracking was on |
 
 - A missing table is `002003` before the value is looked at, a syntax error comes before both.
-- `CREATE VIEW` takes a clause that fails when the view is read.
+- `CREATE VIEW` takes a clause that fails when the view is read, but no unknown column in it or in the query (`000904`) and no missing table (`002003`).
 
 **Retention**
 
@@ -91,6 +104,8 @@ On 2027-01-01, in `crates/service/tests/recorded_time_travel/`. `recorded_time_t
 
 ## Differences
 
-- None of it works yet; see above.
-- The syntax error of a malformed clause names `at` or `before`, without the place. Behind the target of an `UPDATE` or `DELETE` and behind other clauses of a `CREATE TABLE` the clause is `SNOWMOCK-0001`, where Snowflake has a syntax error, and so is a malformed one behind `CLONE`. `CREATE VIEW` and `CREATE STREAM` take a malformed one.
+- An old version can't be read: `SNOWMOCK-0001`, also for a statement that Snowflake doesn't know or can't name (`000709`, `000713`), when the text has the form of a query id.
+- A value with a subquery that reads a table or a query of a `WITH` is `SNOWMOCK-0001`, one with two columns too (`002096` on Snowflake), and a subquery without rows is a `NULL` (`001015`).
+- The text of `001015` and `001007` has the value as it was written, in capitals where Snowflake has them: not what Snowflake makes of a subquery or a cast. `001857` doesn't say where the stream stands.
+- The syntax error of a malformed clause names `at` or `before`, without the place. Behind other clauses of a `CREATE TABLE` the clause is `SNOWMOCK-0001`, where Snowflake has a syntax error, and so is a malformed one behind `CLONE`. `CREATE VIEW` and `CREATE STREAM` take a malformed one, and `CREATE VIEW` a value with an unknown function (`002139`): the view can't be read.
 - `CREATE STREAM … AT | BEFORE` is taken with a value that Snowflake refuses (`000707`, `000709`, `091930`).
