@@ -165,6 +165,7 @@ mod table;
 mod text_funcs;
 mod text_lengths;
 mod text_match;
+mod text_reads;
 mod text_search;
 mod time_scale;
 mod timestamp_scale;
@@ -1235,6 +1236,7 @@ fn configured<T: Send + Sync + 'static>(
         copies: Arc::clone(&copies.0),
     };
     planners.insert(0, Arc::new(planner));
+    planners.insert(0, Arc::new(text_reads::Planner));
     planners.insert(0, Arc::new(literal_columns::Planner));
     planners.insert(0, Arc::new(argument_types::Planner));
     parser_config()
