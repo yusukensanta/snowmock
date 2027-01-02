@@ -245,6 +245,22 @@ fn pairs<'a>(c: &mut Cursor<'a>) -> SfResult<Vec<(String, Written<'a>)>> {
     Ok(pairs)
 }
 
+/// The properties that a table is given once only (recorded 2027-01-01).
+const ONCE: [&str; 2] = ["COMMENT", "DATA_RETENTION_TIME_IN_DAYS"];
+
+fn written_twice(key: &str) -> SfError {
+    SfError::new(
+        "001424",
+        "22023",
+        format!("SQL compilation error:\nduplicate property '{key}';"),
+    )
+}
+
+fn unexpected(token: Option<&Token>) -> SfError {
+    let found = token.map(ToString::to_string).unwrap_or_default();
+    syntax(&format!("unexpected '{found}'"))
+}
+
 /// A piece of text to replace, as byte offsets; with nothing, blanks.
 type Edit = (usize, usize, String);
 
@@ -348,7 +364,14 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
     let mut source = false;
     let mut depth = 0_usize;
     let mut at = table + 1;
+    let mut seen = std::collections::BTreeSet::new();
     while at < tokens.len() {
+        let closes_empty = depth == 1
+            && token(at) == Some(&Token::RParen)
+            && token(at - 1) == Some(&Token::LParen);
+        if closes_empty {
+            return Err(unexpected(token(at)));
+        }
         match token(at) {
             Some(Token::LParen) => depth += 1,
             Some(Token::RParen) => depth = depth.saturating_sub(1),
@@ -359,6 +382,15 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
             break;
         }
         source |= depth == 0 && (is(at, "LIKE") || is(at, "CLONE"));
+        // Refused as on Snowflake, where the parser takes them (recorded
+        // 2027-01-01): a comment without `=`, and a pair of empty brackets.
+        if depth == 0
+            && is(at, "COMMENT")
+            && matches!(token(at + 1), Some(Token::SingleQuotedString(_)))
+        {
+            return Err(unexpected(token(at + 1)));
+        }
+
         if depth != 0 {
             at += 1;
             continue;
@@ -375,6 +407,11 @@ pub(crate) fn create_table(sql: &str) -> SfResult<Option<String>> {
         if token(at + 1) != Some(&Token::Eq) || token(at + 2) == Some(&Token::SemiColon) {
             at += 1;
             continue;
+        }
+        if let Some(key) = ONCE.iter().find(|key| is(at, key))
+            && !seen.insert(*key)
+        {
+            return Err(written_twice(key));
         }
         let Some(last) = value_end(&tokens, at + 2) else {
             break;

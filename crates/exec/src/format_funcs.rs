@@ -523,7 +523,7 @@ impl Planner {
             return crate::number_write::call(value, &ty, format);
         }
         if ty.is_null() {
-            return Ok(null(&value, DataType::Utf8));
+            return Ok(null(&[value, format], DataType::Utf8));
         }
         if let Some(format) = crate::arith::string_literal(&format) {
             writable(format)?;
@@ -587,7 +587,7 @@ impl Planner {
         };
         let format = format_argument(target.function(), format, schema)?;
         let value = if ty.is_null() {
-            null(&value, DataType::Utf8)
+            null(std::slice::from_ref(&value), DataType::Utf8)
         } else {
             value
         };
@@ -616,9 +616,9 @@ impl ExprPlanner for Planner {
     }
 }
 
-/// `value`, which has no type and so is NULL, as `ty`.
-fn null(value: &Expr, ty: DataType) -> Expr {
-    let null = unread(std::slice::from_ref(value), ScalarValue::Null);
+/// NULL as `ty`, in place of a call of `args`.
+fn null(args: &[Expr], ty: DataType) -> Expr {
+    let null = unread(args, ScalarValue::Null);
     Expr::Cast(Cast::new(Box::new(null), ty))
 }
 
