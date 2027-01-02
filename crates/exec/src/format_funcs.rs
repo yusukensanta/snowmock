@@ -39,13 +39,17 @@ use crate::cast::not_recognized;
 use crate::date_trunc::local;
 use crate::formats::{Format, Written};
 use crate::instants::{self, Stamp, at_offset, is_ntz_or_ltz, is_temporal, ltz_type, ntz_type};
+use crate::mixed_bytes::{invalid_arguments, type_names};
 use crate::now;
 use crate::session_formats::{OWN_TEXT, SessionFormats};
 use crate::stamp_cast;
+use crate::typing::IsBytes as _;
 use crate::variant::typed::Typed;
 use crate::week::{arity_error, sf};
 use crate::widths::{self, Width};
-use crate::{StatementTime, detect, ltz, outer_refs, sized, timestamp_scale, timestamp_tz};
+use crate::{
+    StatementTime, detect, ltz, outer_refs, sized, timestamp_scale, timestamp_tz, variant,
+};
 
 const DAY: i128 = 86_400_000_000_000;
 const MINUTE: i128 = 60_000_000_000;
@@ -547,6 +551,12 @@ impl Planner {
             return Err(arity_error(&name, 1, 0));
         };
         let ty = value.type_of(schema)?;
+        if got == 1
+            && matches!(name.as_str(), "DATE" | "TIME")
+            && let Some(other) = short_form(target, &value, &ty, schema)?
+        {
+            return Ok(convert(target, false, other, &self.time_zone));
+        }
         let timestamps = matches!(target, Target::Ntz | Target::Ltz | Target::Tz);
         let whole = ty.is_integer() || matches!(ty, DataType::Decimal128(..));
         let second = args.next();
@@ -614,6 +624,47 @@ impl ExprPlanner for Planner {
         };
         Ok(PlannerResult::Planned(planned))
     }
+}
+
+/// What `DATE(value)` and `TIME(value)` read, where that isn't the value itself,
+/// as it is for `TO_DATE` and `TO_TIME` (recorded 2027-01-01, #1716). `DATE` reads
+/// the text of a number or a boolean, so that digits are seconds since 1970.
+/// Snowflake reads a number in a `VARIANT` so too; that stays the cast, as the
+/// text of a date in one follows the session's output format. `TIME` casts a number, an object or an array as a `VARIANT`, which
+/// fails, reads the text of a boolean and takes midnight for a date.
+fn short_form(
+    target: Target,
+    value: &Expr,
+    ty: &DataType,
+    schema: &DFSchema,
+) -> Result<Option<Expr>> {
+    let (kind, value_of) = (variant::Kind::of(ty), Box::new(value.clone()));
+    let as_text = || Expr::Cast(Cast::new(value_of.clone(), DataType::Utf8));
+    let function = if target == Target::Date {
+        "DATE"
+    } else {
+        "TIME"
+    };
+    if matches!(ty, DataType::Time64(_)) {
+        let message =
+            "SQL compilation error:\nincompatible types: [TIME(9)] and [TIMESTAMP_LTZ(9)]";
+        return Err(sf(SfError::new("001010", "42846", message)));
+    }
+    let collection = matches!(kind, Some(variant::Kind::Object | variant::Kind::Array));
+    if ty.is_bytes() || (collection && target == Target::Date) {
+        let types = type_names([value], schema)?;
+        return Err(invalid_arguments(function, &types));
+    }
+    let number = ty.is_integer() || ty.is_floating() || matches!(ty, DataType::Decimal128(..));
+    Ok(match target {
+        Target::Date if number || *ty == DataType::Boolean => Some(as_text()),
+        Target::Time if number || collection => Some(variant::to_variant_call(value.clone())),
+        Target::Time if *ty == DataType::Boolean => Some(as_text()),
+        Target::Time if *ty == DataType::Date32 => {
+            Some(Expr::Cast(Cast::new(value_of, ntz_type())))
+        }
+        _ => None,
+    })
 }
 
 /// NULL as `ty`, in place of a call of `args`.
