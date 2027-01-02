@@ -100,6 +100,7 @@ fn what_fails() {
         ("to_char(12, '99.9EEEE')", "SNOWMOCK-0001"),
         ("to_char(12, 'S9.99EEEE')", "SNOWMOCK-0001"),
         ("to_char(12, '9.99Eeee')", "SNOWMOCK-0001"),
+        ("to_char(12, '0.00EEEE')", "SNOWMOCK-0001"),
         ("to_char(12, '99-99')", "SNOWMOCK-0001"),
         ("to_char(12, '.99')", "SNOWMOCK-0001"),
         ("to_char(12, '999.,')", "SNOWMOCK-0001"),

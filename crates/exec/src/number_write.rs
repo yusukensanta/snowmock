@@ -67,7 +67,10 @@ fn parse(text: &str, kind: &str) -> Result<Option<Written>> {
     }
     // `EEEE` in small letters writes a small `e`; in both cases it isn't recorded.
     let scientific = matches!(format.digits, Digits::Decimal { exponent: true, .. });
-    if scientific && !(bare.contains("EEEE") && text.contains("EEEE") != text.contains("eeee")) {
+    // The digit before the point is recorded as a `9` alone.
+    let zero = bare.trim_start_matches("FM").starts_with('0');
+    let one_case = text.contains("EEEE") != text.contains("eeee");
+    if scientific && (zero || !bare.contains("EEEE") || !one_case) {
         return Err(unknown(text));
     }
     let upper = text.to_ascii_uppercase();
