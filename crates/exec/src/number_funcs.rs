@@ -462,7 +462,8 @@ fn untaken_minus(plan: &LogicalPlan) -> Option<DataFusionError> {
     });
     found
 }
-// `-x`: a string is read as a `FLOAT` (recorded 2026-12-20, #268); anything
+
+/// `-x`: a string is read as a `FLOAT` (recorded 2026-12-20, #268); anything
 /// else is the engine's own negation.
 fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawScalarExpr>> {
     let [arg] = expr.args.as_slice() else {
