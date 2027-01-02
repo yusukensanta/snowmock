@@ -1166,9 +1166,15 @@ fn parser_config() -> SessionConfig {
 
 /// The engine's analyzer rules and, after them, snowmock's.
 fn analyzer_rules(builder: SessionStateBuilder, time: &StatementTime) -> SessionStateBuilder {
-    // The engine's own rules, after the ones that must see a plan first.
-    let mut engine = datafusion::optimizer::Analyzer::new().rules;
-    engine.insert(0, Arc::new(number_funcs::Negations));
+    // The engine's own rules, its type coercion with snowmock's words for a minus.
+    let engine = datafusion::optimizer::Analyzer::new()
+        .rules
+        .into_iter()
+        .map(|rule| match rule.name() {
+            "type_coercion" => Arc::new(number_funcs::Negations(rule)),
+            _ => rule,
+        })
+        .collect();
     builder
         .with_analyzer_rules(engine)
         .with_analyzer_rule(Arc::new(hash::Stars))
