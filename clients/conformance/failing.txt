@@ -6,6 +6,7 @@
 select.dual
 
 == refused-with-another-code
+aggregates.in_where_refused
 aggregates.nested_refused
 select.order_by_position_out_of_range
 sets.column_count

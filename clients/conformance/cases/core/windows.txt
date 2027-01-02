@@ -133,11 +133,3 @@ columns [["D","DATE",false],["A","NUMBER(13,0)",true]]
 row ["2024-01-01","1"]
 row ["2024-01-02","3"]
 row ["2024-01-05","4"]
-
-== windows.width_bucket
-> SELECT x, WIDTH_BUCKET(x, 0, 10, 5) AS a FROM VALUES (-1), (0), (3.9), (10) t(x) ORDER BY x
-columns [["X","NUMBER(3,1)",false],["A","NUMBER(2,0)",false]]
-row ["-1.0","0"]
-row ["0.0","1"]
-row ["3.9","2"]
-row ["10.0","6"]

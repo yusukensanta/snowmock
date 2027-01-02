@@ -203,6 +203,8 @@ row ["2"]
 == aggregates.nested_refused
 > SELECT SUM(COUNT(*)) FROM VALUES (1) t(x)
 error ["2082","42601","SQL compilation error: \nAggregate functions cannot be nested: [COUNT(*)] nested in [SUM(COUNT(*))]"]
+
+== aggregates.in_where_refused
 > SELECT x FROM VALUES (1) t(x) WHERE SUM(x) > 0
 error ["2035","42601","SQL compilation error:\nInvalid aggregate function in where clause [SUM(T.X)]"]
 
