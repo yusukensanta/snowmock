@@ -67,6 +67,7 @@ mod create_view_words;
 mod ctas_mixed;
 mod date_compare;
 mod ddl_transaction;
+mod decfloat_casts;
 mod decode_arguments;
 mod default_keyword;
 mod default_types;

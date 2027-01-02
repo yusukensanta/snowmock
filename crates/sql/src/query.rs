@@ -211,6 +211,16 @@ struct Normalize<'a> {
     calls: bool,
     /// Whether the next call is that of a table function.
     is_table: bool,
+    decfloat: Decfloat,
+}
+
+/// What becomes of the casts to `DECFLOAT`.
+#[derive(Clone, Copy, PartialEq)]
+enum Decfloat {
+    /// Written as the function that refuses them by the type of their argument.
+    Refused,
+    /// Left as casts, which the engine refuses for their type's name.
+    Kept,
 }
 
 impl VisitorMut for Normalize<'_> {
@@ -313,6 +323,9 @@ impl VisitorMut for Normalize<'_> {
         crate::session_functions::call_current_user(expr);
         path_access(expr);
         semi_structured_constant(expr);
+        if self.decfloat == Decfloat::Refused {
+            decfloat_cast(expr);
+        }
         sized_cast(expr);
         if self.staged {
             crate::staged::field(expr);
@@ -1190,6 +1203,56 @@ pub const CAST_VARCHAR_LENGTH: u32 = 134_217_728;
 /// The length of a cast to `BINARY` written without one. A table column
 /// declared that way is `BINARY(8388608)`.
 pub const CAST_BINARY_LENGTH: u32 = 67_108_864;
+
+/// Whether `data_type` is `DECFLOAT`, with no precision or the only one it has.
+fn is_decfloat(data_type: &DataType) -> bool {
+    let name = data_type.to_string().to_ascii_uppercase().replace(' ', "");
+    name == "DECFLOAT" || name == "DECFLOAT(38)"
+}
+
+/// Whether some query of `query` sorts by a cast to `DECFLOAT`. The engine drops the
+/// `ORDER BY` of a subquery without asking for its types, so a function there would let
+/// run what fails: such a statement keeps its casts, which the engine refuses.
+fn sorts_by_decfloat(query: &Query) -> bool {
+    struct Sorts;
+    impl Visitor for Sorts {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            let Some(order_by) = &query.order_by else {
+                return ControlFlow::Continue(());
+            };
+            crate::walk::visit_expressions(order_by, |expr| match expr {
+                Expr::Cast { data_type, .. } if is_decfloat(data_type) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+        }
+    }
+    Visit::visit(query, &mut Sorts).is_break()
+}
+
+/// A cast to `DECFLOAT`, which the engine has no type for, as the function that refuses it
+/// by the type of its argument (#1819).
+fn decfloat_cast(expr: &mut Expr) {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return;
+    };
+    if !is_decfloat(data_type) {
+        return;
+    }
+    let function = match kind {
+        CastKind::TryCast | CastKind::SafeCast => "snowmock_try_cast_decfloat",
+        CastKind::Cast | CastKind::DoubleColon => "snowmock_cast_decfloat",
+    };
+    let source = std::mem::replace(&mut **inner, Expr::value(sqlparser::ast::Value::Null));
+    *expr = call(function, vec![source]);
+}
 
 /// A cast to a string or binary type, as the engine function that keeps its
 /// length (`snowmock_cast_varchar(x, n, try)`, `snowmock_cast_binary(…)`): the
@@ -3659,6 +3722,7 @@ fn cast_expr(value: Option<sqlparser::ast::Value>, ty: &str) -> snowmock_core::S
             staged: false,
             calls: false,
             is_table: false,
+            decfloat: Decfloat::Refused,
         },
     );
     Ok(expr)
@@ -3948,6 +4012,11 @@ impl SqlQuery {
         let places = crate::staged::has_places(&query);
         let quoted_places = crate::staged::has_quoted_places(&query);
         let staged = places || crate::staged::reads(&query);
+        let decfloat = if sorts_by_decfloat(&query) {
+            Decfloat::Kept
+        } else {
+            Decfloat::Refused
+        };
         let _ = VisitMut::visit(
             &mut query,
             &mut Normalize {
@@ -3956,6 +4025,7 @@ impl SqlQuery {
                 staged,
                 calls: true,
                 is_table: false,
+                decfloat,
             },
         );
         crate::cte_names::drop_lists(&mut query);
@@ -4632,6 +4702,7 @@ pub(crate) fn engine_tree(text: &str) -> snowmock_core::SfResult<Expr> {
             staged: true,
             calls: false,
             is_table: false,
+            decfloat: Decfloat::Refused,
         },
     );
     Ok(expr)
@@ -4647,6 +4718,7 @@ pub(crate) fn engine_expr_of(mut expr: Expr) -> EngineExpr {
             staged: false,
             calls: false,
             is_table: false,
+            decfloat: Decfloat::Refused,
         },
     );
     EngineExpr(expr)

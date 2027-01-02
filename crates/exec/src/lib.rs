@@ -63,6 +63,7 @@ mod date_add;
 mod date_compare;
 mod date_part;
 mod date_trunc;
+mod decfloat;
 mod decimal_step;
 mod decode;
 mod detect;
@@ -1541,6 +1542,9 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
         .chain(variance::deviations())
     {
         SessionContext::register_udaf(ctx, function);
+    }
+    for function in decfloat::functions() {
+        SessionContext::register_udf(ctx, function);
     }
     for function in events::functions().into_iter().chain(shift::functions()) {
         SessionContext::register_udwf(ctx, function);

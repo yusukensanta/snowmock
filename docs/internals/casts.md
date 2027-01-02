@@ -264,6 +264,7 @@ Recorded on a trial account (#109, 2026-12-14 and 2026-12-15):
 
 ## Differences
 
+- **There is no `DECFLOAT` type** (#1819). A cast to it fails. Where the argument's type alone decides, the code is Snowflake's: `001007` for a date, time, timestamp, binary value, `OBJECT` or `ARRAY`, and `001065` for `TRY_CAST` of a number, boolean or `VARIANT` (recorded 2027-01-02, #1716; up to v0.26.0 `SNOWMOCK-0001`). The text names no expression, where Snowflake quotes it. Every other cast to it is `SNOWMOCK-0001`: these codes are no support of the type.
 - `DATE` of a number in a `VARIANT` fails with `100071`; Snowflake reads it as seconds since 1970 (#1716).
 - **A precision or scale that no `NUMBER` has** in a written type is refused as on Snowflake: `001811` for a precision over 38, `001812` for a negative scale or one over 38 and `000922` for a scale over the precision (recorded 2026-12-29, #1303). `NUMBER(p, -1)` in a cast is still a syntax error (`001003`) here. snowmock takes a scale of 38, which Snowflake refuses (`001812`), since the engine works such a scale out itself. `DECIMAL(0,0)`, which Snowflake takes until a value doesn't fit, is refused. Up to v0.20.0 a cast to `DECIMAL(38,-1)` ran with wrong values.
 - A string literal in a subquery or `VALUES` is compared with a number as a column is (`1 IN (SELECT '1.000001')` is true); Snowflake reads it by its digits.
