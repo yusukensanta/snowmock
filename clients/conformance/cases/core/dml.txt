@@ -1,0 +1,313 @@
+# INSERT, UPDATE, DELETE, MERGE, TRUNCATE and transactions.
+@recorded 2027-01-01T17:39:06Z 10.44.109 REC_DB.REC_SCHEMA
+
+== dml.insert_values
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR(10), c DATE)
+> INSERT INTO ~t VALUES (1, 'x', '2024-01-01'), (2, NULL, NULL)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["2"]
+> INSERT INTO ~t (b, a) VALUES ('y', 3)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~t ORDER BY a
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(10)",true],["C","DATE",true]]
+row ["1","x","2024-01-01"]
+row ["2",null,null]
+row ["3","y",null]
+
+== dml.insert_select
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR(10))
+> INSERT INTO ~t SELECT column1, column2 FROM VALUES (1, 'p'), (2, 'q')
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["2"]
+> INSERT INTO ~t (a) SELECT a + 10 FROM ~t
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["2"]
+> SELECT * FROM ~t ORDER BY a
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(10)",true]]
+row ["1","p"]
+row ["2","q"]
+row ["11",null]
+row ["12",null]
+
+== dml.insert_expressions
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR(10))
+> INSERT INTO ~t VALUES (1 + 1, UPPER('q')), (ABS(-4), 'a' || 'b')
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["2"]
+> SELECT * FROM ~t ORDER BY a
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(10)",true]]
+row ["2","Q"]
+row ["4","ab"]
+
+== dml.insert_column_count
++ CREATE OR REPLACE TABLE ~t (a INT, b INT)
+> INSERT INTO ~t VALUES (1)
+error ["2020","21S01","SQL compilation error:\nInsert value list does not match column list expecting 2 but got 1"]
+> INSERT INTO ~t (a) VALUES (1, 2)
+error ["2020","21S01","SQL compilation error:\nInsert value list does not match column list expecting 1 but got 2"]
+
+== dml.insert_unknown_column
++ CREATE OR REPLACE TABLE ~t (a INT, b INT)
+> INSERT INTO ~t (a, z) VALUES (1, 2)
+error ["904","42000","SQL compilation error: error line 1 at position 49\ninvalid identifier 'Z'"]
+
+== dml.insert_casts
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR(5), c NUMBER(4,1), d BOOLEAN)
+> INSERT INTO ~t VALUES ('12', 34, 5.55, 'true')
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> INSERT INTO ~t VALUES ('x', 'a', 1, TRUE)
+error ["100038","22018","DML operation to table ~T failed on column A with error: Numeric value 'x' is not recognized"]
+> INSERT INTO ~t (c) VALUES (12345)
+error ["100046","22003","DML operation to table ~T failed on column C with error: Number out of representable range: type FIXED[SB4](4,1){nullable}, value 12345"]
+> SELECT * FROM ~t
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(5)",true],["C","NUMBER(4,1)",true],["D","BOOLEAN",true]]
+row ["12","34","5.6","true"]
+
+== dml.insert_not_null
++ CREATE OR REPLACE TABLE ~t (a INT NOT NULL, b INT)
+> INSERT INTO ~t (b) VALUES (1)
+error ["100072","22000","DML operation to table ~T failed on column A with error: NULL result in a non-nullable column"]
+> INSERT INTO ~t VALUES (NULL, 1)
+error ["100072","22000","DML operation to table ~T failed on column A with error: NULL result in a non-nullable column"]
+> SELECT COUNT(*) AS n FROM ~t
+columns [["N","NUMBER(18,0)",false]]
+row ["0"]
+
+== dml.insert_defaults
++ CREATE OR REPLACE TABLE ~t (a INT DEFAULT 7, b VARCHAR(10) DEFAULT 'none', c INT)
+> INSERT INTO ~t (c) VALUES (1)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> INSERT INTO ~t VALUES (DEFAULT, DEFAULT, 2)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~t ORDER BY c
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(10)",true],["C","NUMBER(38,0)",true]]
+row ["7","none","1"]
+row ["7","none","2"]
+
+== dml.insert_overwrite
++ CREATE OR REPLACE TABLE ~t (a INT)
++ INSERT INTO ~t VALUES (1), (2)
+> INSERT OVERWRITE INTO ~t VALUES (9)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~t
+columns [["A","NUMBER(38,0)",true]]
+row ["9"]
+
+== dml.insert_autoincrement
++ CREATE OR REPLACE TABLE ~t (id INT AUTOINCREMENT, v VARCHAR(5))
+> INSERT INTO ~t (v) VALUES ('a'), ('b')
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["2"]
+@unordered
+@any ["ID"]
+> SELECT * FROM ~t ORDER BY id
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(5)",true]]
+row ["1","a"]
+row ["2","b"]
+
+== dml.insert_sequence
++ CREATE OR REPLACE SEQUENCE ~sq START = 5 INCREMENT = 5
++ CREATE OR REPLACE TABLE ~t (id INT, v VARCHAR(5))
+> INSERT INTO ~t SELECT ~sq.NEXTVAL, 'a'
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+@any ["ID"]
+> SELECT * FROM ~t
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(5)",true]]
+row ["5","a"]
+
+== dml.insert_all
++ CREATE OR REPLACE TABLE ~t1 (a INT)
++ CREATE OR REPLACE TABLE ~t2 (a INT)
+> INSERT ALL WHEN x > 1 THEN INTO ~t1 ELSE INTO ~t2 SELECT column1 AS x FROM VALUES (1), (2), (3)
+columns [["number of rows inserted into T1","NUMBER(19,0)",false],["number of rows inserted into T2","NUMBER(19,0)",false]]
+row ["2","1"]
+> SELECT 't1' AS t, a FROM ~t1 UNION ALL SELECT 't2', a FROM ~t2 ORDER BY 1, 2
+columns [["T","VARCHAR(2)",false],["A","NUMBER(38,0)",true]]
+row ["t1","2"]
+row ["t1","3"]
+row ["t2","1"]
+
+== dml.update
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR(10))
++ INSERT INTO ~t VALUES (1, 'x'), (2, 'y'), (3, NULL)
+> UPDATE ~t SET b = 'z' WHERE a >= 2
+columns [["number of rows updated","NUMBER(19,0)",false],["number of multi-joined rows updated","NUMBER(19,0)",false]]
+row ["2","0"]
+> UPDATE ~t SET a = a * 10, b = b || a WHERE b = 'z'
+columns [["number of rows updated","NUMBER(19,0)",false],["number of multi-joined rows updated","NUMBER(19,0)",false]]
+row ["2","0"]
+> UPDATE ~t SET b = NULL WHERE a = 99
+columns [["number of rows updated","NUMBER(19,0)",false],["number of multi-joined rows updated","NUMBER(19,0)",false]]
+row ["0","0"]
+> SELECT * FROM ~t ORDER BY a
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(10)",true]]
+row ["1","x"]
+row ["20","z2"]
+row ["30","z3"]
+
+== dml.update_errors
++ CREATE OR REPLACE TABLE ~t (a INT NOT NULL, b VARCHAR(3))
++ INSERT INTO ~t VALUES (1, 'x')
+> UPDATE ~t SET a = NULL
+error ["100072","22000","DML operation to table ~T failed on column A with error: NULL result in a non-nullable column"]
+> UPDATE ~t SET b = 'toolong'
+error ["100078","22000","DML operation to table ~T failed on column B with error: String 'toolong' is too long and would be truncated"]
+> UPDATE ~t SET c = 1
+error ["904","42000","SQL compilation error: error line 1 at position 44\ninvalid identifier 'C'"]
+> UPDATE ~t SET a = 1, a = 2
+error ["2025","42S21","SQL compilation error:\nduplicate column name 'A'"]
+
+== dml.update_subquery
++ CREATE OR REPLACE TABLE ~t (a INT, b INT)
++ INSERT INTO ~t VALUES (1, 0), (2, 0)
+> UPDATE ~t SET b = (SELECT MAX(x) FROM VALUES (5), (6) v(x)) WHERE a IN (SELECT 2)
+columns [["number of rows updated","NUMBER(19,0)",false],["number of multi-joined rows updated","NUMBER(19,0)",false]]
+row ["1","0"]
+> SELECT * FROM ~t ORDER BY a
+columns [["A","NUMBER(38,0)",true],["B","NUMBER(38,0)",true]]
+row ["1","0"]
+row ["2","6"]
+
+== dml.delete
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR(10))
++ INSERT INTO ~t VALUES (1, 'x'), (2, 'y'), (3, NULL)
+> DELETE FROM ~t WHERE b = 'x'
+columns [["number of rows deleted","NUMBER(19,0)",false]]
+row ["1"]
+> DELETE FROM ~t WHERE b <> 'y'
+columns [["number of rows deleted","NUMBER(19,0)",false]]
+row ["0"]
+> SELECT * FROM ~t ORDER BY a
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(10)",true]]
+row ["2","y"]
+row ["3",null]
+> DELETE FROM ~t
+columns [["number of rows deleted","NUMBER(19,0)",false]]
+row ["2"]
+
+== dml.delete_using
++ CREATE OR REPLACE TABLE ~t (a INT)
++ CREATE OR REPLACE TABLE ~k (a INT)
++ INSERT INTO ~t VALUES (1), (2), (3)
++ INSERT INTO ~k VALUES (2), (2), (9)
+> DELETE FROM ~t USING ~k WHERE ~t.a = ~k.a
+columns [["number of rows deleted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~t ORDER BY a
+columns [["A","NUMBER(38,0)",true]]
+row ["1"]
+row ["3"]
+
+== dml.truncate
++ CREATE OR REPLACE TABLE ~t (a INT)
++ INSERT INTO ~t VALUES (1)
+> TRUNCATE TABLE ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT COUNT(*) AS n FROM ~t
+columns [["N","NUMBER(18,0)",false]]
+row ["0"]
+> TRUNCATE TABLE IF EXISTS ~nothing
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> TRUNCATE TABLE ~nothing
+error ["2003","42S02","SQL compilation error:\nTable '~NOTHING' does not exist or not authorized."]
+
+== dml.merge_upsert
++ CREATE OR REPLACE TABLE ~t (id INT, v VARCHAR(10))
++ INSERT INTO ~t VALUES (1, 'old'), (2, 'keep')
+> MERGE INTO ~t t USING (SELECT * FROM VALUES (1, 'new'), (3, 'add') s(id, v)) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+columns [["number of rows inserted","NUMBER(19,0)",false],["number of rows updated","NUMBER(19,0)",false]]
+row ["1","1"]
+> SELECT * FROM ~t ORDER BY id
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(10)",true]]
+row ["1","new"]
+row ["2","keep"]
+row ["3","add"]
+
+== dml.merge_delete
++ CREATE OR REPLACE TABLE ~t (id INT, v INT)
++ INSERT INTO ~t VALUES (1, 1), (2, 2), (3, 3)
+> MERGE INTO ~t t USING (SELECT * FROM VALUES (1, 0), (2, 9) s(id, v)) s ON t.id = s.id WHEN MATCHED AND s.v = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = s.v
+columns [["number of rows updated","NUMBER(19,0)",false],["number of rows deleted","NUMBER(19,0)",false]]
+row ["1","1"]
+> SELECT * FROM ~t ORDER BY id
+columns [["ID","NUMBER(38,0)",true],["V","NUMBER(38,0)",true]]
+row ["2","9"]
+row ["3","3"]
+
+== dml.merge_duplicate_source
++ CREATE OR REPLACE TABLE ~t (id INT, v INT)
++ INSERT INTO ~t VALUES (1, 1)
+> MERGE INTO ~t t USING (SELECT * FROM VALUES (1, 5), (1, 6) s(id, v)) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v
+error ["100090","42P18","Duplicate row detected during DML action\nRow Values: [1, 1]"]
+
+== dml.merge_insert_only
++ CREATE OR REPLACE TABLE ~t (id INT, v INT)
+> MERGE INTO ~t USING (SELECT 1 AS id, 2 AS v) s ON ~t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~t
+columns [["ID","NUMBER(38,0)",true],["V","NUMBER(38,0)",true]]
+row ["1","2"]
+
+== dml.transaction_commit
++ CREATE OR REPLACE TABLE ~t (a INT)
+> BEGIN TRANSACTION
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> INSERT INTO ~t VALUES (1)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> COMMIT
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT * FROM ~t
+columns [["A","NUMBER(38,0)",true]]
+row ["1"]
+
+== dml.transaction_rollback
++ CREATE OR REPLACE TABLE ~t (a INT)
++ INSERT INTO ~t VALUES (1)
+> BEGIN
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> UPDATE ~t SET a = 2
+columns [["number of rows updated","NUMBER(19,0)",false],["number of multi-joined rows updated","NUMBER(19,0)",false]]
+row ["1","0"]
+> SELECT * FROM ~t
+columns [["A","NUMBER(38,0)",true]]
+row ["2"]
+> ROLLBACK
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT * FROM ~t
+columns [["A","NUMBER(38,0)",true]]
+row ["1"]
+
+== dml.missing_table
+> INSERT INTO ~nothing VALUES (1)
+error ["2003","42S02","SQL compilation error:\nTable '~NOTHING' does not exist or not authorized."]
+> UPDATE ~nothing SET a = 1
+error ["2003","42S02","SQL compilation error:\nObject '~NOTHING' does not exist or not authorized."]
+> DELETE FROM ~nothing
+error ["2003","42S02","SQL compilation error:\nObject '~NOTHING' does not exist or not authorized."]
+
+== dml.clone_is_independent
++ CREATE OR REPLACE TABLE ~t (a INT)
++ INSERT INTO ~t VALUES (1), (2)
+> CREATE OR REPLACE TABLE ~c CLONE ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table C successfully created."]
+> DELETE FROM ~c WHERE a = 1
+columns [["number of rows deleted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT (SELECT COUNT(*) FROM ~t) AS t, (SELECT COUNT(*) FROM ~c) AS c
+columns [["T","NUMBER(18,0)",false],["C","NUMBER(18,0)",false]]
+row ["2","1"]

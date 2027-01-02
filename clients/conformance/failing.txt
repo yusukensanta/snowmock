@@ -6,6 +6,8 @@
 select.dual
 
 == functions-and-clauses-missing
+ddl.swap
+sampling.behind_values_without_parentheses
 semi_structured.parse_xml
 strings.collate
 
@@ -13,6 +15,11 @@ strings.collate
 semi_structured.flatten_key_and_path
 semi_structured.flatten_recursive
 strings.split_to_table
+
+== missing-objects
+ddl.drop_missing_table_or_view
+ddl.drop_table_twice
+session.use_missing
 
 == refused-with-another-code
 aggregates.in_where_refused
@@ -23,11 +30,23 @@ strings.wrong_argument_count
 subqueries.two_columns
 windows.in_where_refused
 
+== reserved-column-names
+ddl.reserved_column_name
+
 == skew-and-kurtosis
 aggregates.skew_kurtosis
 
+== status-of-create-procedure
+scripting.create_procedure_status
+
+== system-typeof
+functions.system_typeof
+
 == types-in-a-recursive-query
 ctes.recursive_tree
+
+== types-of-session-variables
+session.variable_beside_expression
 
 == using-over-a-list-of-values
 joins.natural_over_values
