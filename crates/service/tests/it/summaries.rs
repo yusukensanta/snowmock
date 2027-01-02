@@ -402,3 +402,25 @@ fn percentile_states() {
         ),
     ]);
 }
+
+/// `MEDIAN` and `VARIANCE` take no `DISTINCT`; the other names of the variance do
+/// (recorded 2027-01-01, #1716).
+#[test]
+fn median_and_variance_take_no_distinct() {
+    check(&[
+        ("select median(distinct i) from a", "ERR 001014"),
+        ("select median(distinct i) over () from a", "ERR 001014"),
+        ("select median(distinct i) from a where false", "ERR 001014"),
+        ("select variance(distinct i) from a", "ERR 000002"),
+        ("select variance(distinct i) over () from a", "ERR 000002"),
+        (
+            "create table w as select variance(distinct i) x from a",
+            "ERR 000002",
+        ),
+        (
+            "select var_samp(distinct i), var_pop(distinct i), variance_samp(distinct i), \
+             variance_pop(distinct i) from a where i in (1, 6)",
+            "12500000e-6, 6250000e-6, 12500000e-6, 6250000e-6",
+        ),
+    ]);
+}
