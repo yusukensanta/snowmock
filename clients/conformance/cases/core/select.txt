@@ -262,10 +262,12 @@ row ["3","big",null]
 columns [["A","BOOLEAN",true],["B","BOOLEAN",true],["C","BOOLEAN",true],["D","BOOLEAN",true],["E","BOOLEAN",true]]
 row [null,"false","true",null,null]
 
-== select.dual_and_no_from
+== select.dual
 > SELECT 1 AS a FROM DUAL
 columns [["A","NUMBER(1,0)",false]]
 row ["1"]
+
+== select.count_without_from
 > SELECT COUNT(*)
 columns [["COUNT(*)","NUMBER(18,0)",false]]
 row ["1"]

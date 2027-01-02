@@ -57,7 +57,7 @@ columns [["X","NUMBER(1,0)",false],["Y","VARCHAR(1)",false]]
 row ["2","p"]
 row ["2","q"]
 
-== joins.using
+== joins.using_over_values
 > SELECT * FROM VALUES (1, 'a'), (2, 'b') l(id, v) JOIN VALUES (2, 'x'), (3, 'y') r(id, w) USING (id)
 error ["2004","42601","SQL compilation error:\nInvalid identifier ID"]
 > SELECT id, v, w FROM VALUES (1, 'a'), (2, 'b') l(id, v) LEFT JOIN VALUES (2, 'x'), (3, 'y') r(id, w) USING (id) ORDER BY id
@@ -65,7 +65,7 @@ error ["2004","42601","SQL compilation error:\nInvalid identifier ID"]
 > SELECT id, v, w FROM VALUES (1, 'a'), (2, 'b') l(id, v) FULL JOIN VALUES (2, 'x'), (3, 'y') r(id, w) USING (id) ORDER BY id
 error ["2004","42601","SQL compilation error:\nInvalid identifier ID"]
 
-== joins.natural
+== joins.natural_over_values
 > SELECT * FROM VALUES (1, 'a'), (2, 'b') l(id, v) NATURAL JOIN VALUES (2, 'x'), (3, 'y') r(id, w)
 error ["1080","42601","SQL compilation error: error line 1 at position 0\nSELECT with no columns"]
 
@@ -128,6 +128,8 @@ row ["a","3","9"]
 == joins.ambiguous
 > SELECT id FROM VALUES (1) l(id) JOIN VALUES (1) r(id) ON l.id = r.id
 error ["2028","42601","SQL compilation error:\nambiguous column name 'ID'"]
+
+== joins.duplicate_alias
 > SELECT 1 FROM VALUES (1) l(id) JOIN VALUES (1) l(id) ON l.id = l.id
 error ["2027","42601","SQL compilation error:\nduplicate alias 'L'"]
 
@@ -149,7 +151,7 @@ row ["1",null]
 row ["5","2"]
 row ["5","3"]
 
-== joins.using_tables
+== joins.using
 + CREATE OR REPLACE TABLE ~l (id INT, v VARCHAR(5))
 + CREATE OR REPLACE TABLE ~r (id INT, w VARCHAR(5))
 + INSERT INTO ~l VALUES (1, 'a'), (2, 'b')
@@ -167,7 +169,7 @@ row ["1","a",null]
 row ["2","b","x"]
 row ["3",null,"y"]
 
-== joins.natural_tables
+== joins.natural
 + CREATE OR REPLACE TABLE ~l (id INT, v VARCHAR(5))
 + CREATE OR REPLACE TABLE ~r (id INT, w VARCHAR(5))
 + INSERT INTO ~l VALUES (1, 'a'), (2, 'b')

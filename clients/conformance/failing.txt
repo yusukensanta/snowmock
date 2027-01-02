@@ -3,7 +3,7 @@
 # to leave this list.
 
 == dual-without-a-database
-select.dual_and_no_from
+select.dual
 
 == refused-with-another-code
 select.order_by_position_out_of_range
@@ -14,5 +14,5 @@ subqueries.two_columns
 ctes.recursive_tree
 
 == using-over-a-list-of-values
-joins.natural
-joins.using
+joins.natural_over_values
+joins.using_over_values
