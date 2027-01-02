@@ -105,7 +105,7 @@ printed say how to drop it, and the exit code is 2 (1 when `record.py` or
 `driver.py` ended in an error of its own; the traceback then follows those lines).
 
 - When the terminal is closed, only `milestones.py` is sure to clean up. `record.py`
-  doesn't, and `driver.py` may stop halfway
+  doesn't, and `driver.py` may drop nothing either
   ([#1812](https://github.com/yusukensanta/snowmock/issues/1812)).
 - When the process is killed or the computer goes off, nothing is dropped. Run the
   printed statements; `record.py` has printed none before its clean-up. Without them,
