@@ -1,3 +1,4 @@
+import { GITHUB_API } from './addresses.ts';
 import { USER_AGENT } from './fetch.ts';
 
 export interface NewIssue {
@@ -34,8 +35,6 @@ interface ApiIssue {
   pull_request?: unknown;
 }
 
-const API = 'https://api.github.com';
-
 export class GitHubTracker implements IssueTracker {
   readonly #repo: string;
   readonly #token: string | undefined;
@@ -54,7 +53,7 @@ export class GitHubTracker implements IssueTracker {
    */
   async list(): Promise<ExistingIssue[]> {
     const found: ExistingIssue[] = [];
-    let url: string | undefined = `${API}/repos/${this.#repo}/issues?state=all&per_page=100`;
+    let url: string | undefined = `${GITHUB_API}/repos/${this.#repo}/issues?state=all&per_page=100`;
     while (url !== undefined) {
       const response: Response = await this.#request(url);
       for (const issue of (await response.json()) as ApiIssue[]) {
@@ -62,14 +61,14 @@ export class GitHubTracker implements IssueTracker {
         if (issue.pull_request === undefined && ours) found.push({ body: issue.body ?? '', open: issue.state === 'open' });
       }
       url = /<([^>]+)>;\s*rel="next"/.exec(response.headers.get('link') ?? '')?.[1];
-      if (url !== undefined && !url.startsWith(`${API}/`)) throw new Error('unexpected next-page link');
+      if (url !== undefined && !url.startsWith(`${GITHUB_API}/`)) throw new Error('unexpected next-page link');
     }
     return found;
   }
 
   /** Not retried: a POST that failed halfway could file the issue twice. */
   async create(issue: NewIssue): Promise<void> {
-    await this.#request(`${API}/repos/${this.#repo}/issues`, { method: 'POST', body: JSON.stringify(issue) });
+    await this.#request(`${GITHUB_API}/repos/${this.#repo}/issues`, { method: 'POST', body: JSON.stringify(issue) });
   }
 
   async #request(url: string, init: RequestInit = {}): Promise<Response> {
