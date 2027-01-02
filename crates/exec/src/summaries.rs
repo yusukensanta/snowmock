@@ -208,8 +208,15 @@ impl AggregateUDFImpl for Function {
             Summary::Skew | Summary::Kurtosis => {
                 if first.is_integer() {
                     *first = DataType::Decimal128(38, 0);
-                } else if first.is_string() || *first == DataType::Null {
+                } else if first.is_string() {
                     *first = DataType::Float64;
+                } else if *first == DataType::Null {
+                    // `KURTOSIS` of a `NULL` has the type of one of whole numbers.
+                    *first = if self.summary == Summary::Kurtosis {
+                        DataType::Decimal128(9, 0)
+                    } else {
+                        DataType::Float64
+                    };
                 }
             }
             _ => {}

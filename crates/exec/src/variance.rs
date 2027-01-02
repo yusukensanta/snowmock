@@ -350,7 +350,9 @@ impl AggregateUDFImpl for Variance {
         Ok(vec![match ty {
             DataType::Decimal128(..) => ty.clone(),
             ty if ty.is_integer() => DataType::Decimal128(PRECISION, 0),
-            ty if ty.is_floating() || ty.is_string() || *ty == DataType::Null => DataType::Float64,
+            // A `NULL` is a whole number, and its variance has that type.
+            DataType::Null => DataType::Decimal128(9, 0),
+            ty if ty.is_floating() || ty.is_string() => DataType::Float64,
             // Snowflake refuses a boolean.
             ty => return datafusion::common::plan_err!("a variance of {ty}"),
         }])

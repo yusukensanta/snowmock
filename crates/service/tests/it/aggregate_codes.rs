@@ -161,3 +161,44 @@ fn a_median_of_a_type_it_doesnt_order_is_001010() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A `NULL` is read as a whole number where the result has a type of its own (recorded
+/// 2027-01-02, #1716).
+#[test]
+fn a_null_has_the_types_of_a_whole_number() {
+    let svc = Service::new(Arc::new(VirtualClock::starting_at(Timestamp::from_micros(
+        0,
+    ))));
+    let login = svc.login(
+        &Credentials {
+            account: Some("acme".into()),
+            user: Some("tester".into()),
+        },
+        &RequestedContext::default(),
+    );
+    let token = login.unwrap().session_token;
+    let median = "percentile_cont(0.5) within group (order by null)";
+    let mut wrong = Vec::new();
+    for (call, want) in [
+        ("variance(null)", "NUMBER(38,6)"),
+        ("var_samp(null)", "NUMBER(38,6)"),
+        ("var_pop(null)", "NUMBER(38,6)"),
+        ("var_pop(distinct null)", "NUMBER(38,6)"),
+        ("variance(null) over ()", "NUMBER(38,6)"),
+        ("median(null)", "NUMBER(12,3)"),
+        ("median(null) over ()", "NUMBER(12,3)"),
+        (median, "NUMBER(12,3)"),
+        ("kurtosis(null)", "NUMBER(38,12)"),
+        ("kurtosis(null) over ()", "NUMBER(38,12)"),
+    ] {
+        let sql = format!("select system$typeof({call}), {call} is null");
+        let got = match svc.execute(&token, &sql) {
+            Ok(result) => format!("{:?}", result.rows[0]),
+            Err(e) => e.error.code,
+        };
+        if !got.contains(want) || !got.contains("true") {
+            wrong.push(format!("{call}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
