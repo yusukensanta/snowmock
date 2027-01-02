@@ -812,7 +812,7 @@ fn an_array_or_object_first_decides_about_a_conditional() {
         ),
         (
             "coalesce(a, v, 'x')",
-            "001038 SQL compilation error:\nCan not convert parameter 'CAST(V AS VARCHAR)' of type [VARCHAR(16777216)] into expected type [ARRAY]",
+            "001038 SQL compilation error:\nCan not convert parameter 'CAST(V AS VARCHAR)' of type [VARCHAR(134217728)] into expected type [ARRAY]",
         ),
         (
             "iff(true, a, 1)",
