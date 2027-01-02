@@ -410,17 +410,22 @@ def key_file_of(name: str, home: Path | None = None) -> str | None:
     import tomllib
 
     home = home or Path(os.environ.get("SNOWFLAKE_HOME") or "~/.snowflake").expanduser()
+    # connections.toml, when there is one, is all the connector reads connections from.
     for file, inside in (("connections.toml", False), ("config.toml", True)):
         try:
             with open(home / file, "rb") as f:
                 found = tomllib.load(f)
-        except (OSError, tomllib.TOMLDecodeError):
+        except FileNotFoundError:
             continue
+        except (OSError, ValueError):
+            return None
         if inside:
-            found = found.get("connections", {})
-        path = found.get(name, {}).get("private_key_file") if isinstance(found, dict) else None
-        if isinstance(path, str):
-            return str(Path(path).expanduser()) if path.startswith("~") else None
+            found = found.get("connections")
+        entry = found.get(name) if isinstance(found, dict) else None
+        path = entry.get("private_key_file") if isinstance(entry, dict) else None
+        if isinstance(path, str) and path.startswith("~"):
+            return os.path.expanduser(path)
+        return None
     return None
 
 

@@ -53,7 +53,7 @@ token = "..."              # a programmatic access token made in Snowsight
 ```
 
 The file is outside the repo (set `SNOWFLAKE_HOME` to keep it somewhere else).
-A `private_key_file` that begins with `~` is read from the home directory; the
+A `private_key_file` of a named connection that begins with `~` is read from the home directory; the
 scripts put it in, since connector 5 doesn't.
 A connection with `private_key_file` whose key is encrypted needs its
 passphrase, which the connector does not ask for ("Password was not given but
