@@ -123,7 +123,7 @@ fn hexadecimal(text: &str) -> Option<f64> {
     Some(value * 2.0_f64.powi(exponent))
 }
 
-fn read(text: &str, is_float: bool) -> Option<Cow<'_, str>> {
+pub(crate) fn read(text: &str, is_float: bool) -> Option<Cow<'_, str>> {
     if is_float {
         float(text, true)
     } else {
