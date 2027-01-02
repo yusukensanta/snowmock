@@ -185,6 +185,7 @@ mod variant_leftovers;
 mod variant_medians;
 mod variant_recorded;
 mod variant_scales;
+mod variant_text_length;
 mod variant_typed;
 mod view_columns;
 mod view_create_checks;
