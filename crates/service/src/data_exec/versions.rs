@@ -3,7 +3,9 @@
 //! which version it asks for, and the partitions of that one, which the log of the
 //! table's changes gives (ADR 0022).
 
-use snowmock_catalog::{ColumnDef, PartitionMeta, Table, TableChange, TablePast, retention};
+use snowmock_catalog::{
+    ColumnDef, Definition, PartitionMeta, Table, TableChange, TablePast, retention,
+};
 use snowmock_core::stack::on_stack;
 use snowmock_core::{SfError, SfResult, SfType, Timestamp, Value};
 use snowmock_exec::{TableInput, stack_for};
@@ -83,7 +85,8 @@ fn nanos_of(time: Timestamp) -> i128 {
 ///
 /// # Errors
 /// `SNOWMOCK-0001` for a version that the log can't give, and for one with a row
-/// that has no value for a column of today.
+/// that has no value for a column of today, and `000707` for one with rows
+/// that have a column of today by the id of another one.
 fn partitions(past: TablePast, cut: Cut, own: Option<u32>) -> SfResult<Vec<PartitionMeta>> {
     let TablePast {
         table,
@@ -112,6 +115,22 @@ fn partitions(past: TablePast, cut: Cut, own: Option<u32>) -> SfResult<Vec<Parti
             &table,
             "its columns have changed since, and it has partitions without column ids",
         ));
+    }
+    // The rows are older than the column and have its id: another column had it. No
+    // version gives an id again, but one of 2027-01-02 that was never released did.
+    let given_again = |column: &ColumnDef| {
+        let has = |part: &PartitionMeta| part.columns.iter().any(|stats| stats.id == column.id);
+        let was_there = |was: &Definition| was.columns.iter().any(|was| was.id == column.id);
+        !before().all(was_there) && partitions.iter().any(has)
+    };
+    if table.columns.iter().any(given_again) {
+        let Table {
+            database,
+            schema,
+            name,
+            ..
+        } = table;
+        return Err(not_available(&[database, schema, name]));
     }
     for column in &table.columns {
         let was = || {

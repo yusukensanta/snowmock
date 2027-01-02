@@ -299,6 +299,173 @@ fn old_rows_have_the_columns_of_today() {
     }
 }
 
+/// Not that of the last column, which is gone from every partition of today.
+#[test]
+fn a_new_column_does_not_read_a_dropped_one() {
+    for s in Server::each() {
+        for again in ["update t set id = id", "truncate table t"] {
+            s.run("create or replace table t (id int, w int)");
+            let empty = s.run("select 1");
+            let first = s.run("insert into t values (1, 77)");
+            s.run("alter table t drop column w");
+            s.run(again);
+            s.run("alter table t add column v int");
+            let old = |id: &str| s.get(&format!("select * from t at (statement => '{id}')"));
+            assert_eq!(old(&first), "1|-", "{again}");
+            assert_eq!(old(&empty), "", "{again}");
+            // A column that no row ever had.
+            s.run("alter table t add column x int default 5");
+            let second = s.run("select 1");
+            s.run("alter table t drop column x");
+            s.run("alter table t add column y int");
+            let rows = if again.starts_with("update") {
+                "1|-|-"
+            } else {
+                ""
+            };
+            assert_eq!(old(&second), rows, "{again}");
+        }
+    }
+}
+
+/// Each way in which a column can go and another one come.
+#[test]
+fn no_way_to_add_a_column_reads_a_dropped_one() {
+    for s in Server::each() {
+        for (steps, old) in [
+            // Under the old name.
+            (
+                vec![
+                    "alter table t drop column w",
+                    "delete from t",
+                    "alter table t add column w int",
+                ],
+                "1|-",
+            ),
+            (
+                vec![
+                    "alter table t rename column w to v",
+                    "alter table t drop column v",
+                    "delete from t",
+                    "alter table t add column w int default 5",
+                ],
+                "1|5",
+            ),
+            (
+                vec![
+                    "alter table t drop column w",
+                    "insert overwrite into t select 2",
+                    "alter table t add column v int",
+                    "alter table t rename column v to w",
+                ],
+                "1|-",
+            ),
+            (
+                vec![
+                    "alter table t drop column w",
+                    "truncate table t",
+                    "drop table t",
+                    "undrop table t",
+                    "alter table t add column w int",
+                ],
+                "1|-",
+            ),
+            (
+                vec![
+                    "alter table t drop column w",
+                    "delete from t",
+                    "alter table t rename to t2",
+                    "alter table t2 add column a int, b int",
+                    "alter table t2 rename to t",
+                ],
+                "1|-|-",
+            ),
+            // These have no older versions.
+            (
+                vec![
+                    "create or replace table t (id int)",
+                    "alter table t add column w int",
+                ],
+                "000707",
+            ),
+            (
+                vec![
+                    "alter table t drop column w",
+                    "delete from t",
+                    "create table c clone t",
+                    "alter table c add column w int",
+                    "drop table t",
+                    "alter table c rename to t",
+                ],
+                "000707",
+            ),
+        ] {
+            for kind in ["", "temporary"] {
+                s.run(&format!("create or replace {kind} table t (id int, w int)"));
+                s.run("drop table if exists c");
+                let first = s.run("insert into t values (1, 77)");
+                for step in &steps {
+                    if kind.is_empty() {
+                        s.run(step);
+                    } else {
+                        s.run(
+                            &step
+                                .replace(
+                                    "create or replace table",
+                                    "create or replace temporary table",
+                                )
+                                .replace("create table c", "create temporary table c"),
+                        );
+                    }
+                }
+                let got = s.get(&format!("select * from t at (statement => '{first}')"));
+                assert_eq!(got, old, "{kind} {steps:?}");
+                s.run("drop table t");
+            }
+        }
+    }
+}
+
+/// As a directory has it that a main of 2027-01-02 wrote.
+#[test]
+fn an_id_that_was_given_again_ends_what_can_be_read() {
+    for s in Server::each() {
+        s.run("create table t (id int, w int)");
+        let empty = s.run("select 1");
+        let first = s.run("insert into t values (1, 77)");
+        s.run("alter table t drop column w");
+        let dropped = s.run("select 1");
+        s.run("update t set id = id");
+        let without = s.run("select 1");
+        s.run("alter table t add column v int");
+        let name = ("D", "PUBLIC", "T");
+        let writing = snowmock_catalog::Author {
+            statement: None,
+            nameable: false,
+            transaction: None,
+            clock: Arc::new(s.clock.clone()),
+        };
+        {
+            let _writing = writing.enter();
+            let mut table = s.svc.catalog.table("D", "PUBLIC", "T").unwrap().unwrap();
+            let last = table.columns.pop().unwrap();
+            s.svc.catalog.update_table(name, table.clone()).unwrap();
+            table
+                .columns
+                .push(snowmock_catalog::ColumnDef { id: 2, ..last });
+            s.svc.catalog.update_table(name, table).unwrap();
+        }
+        let old = |id: &str| s.get(&format!("select * from t at (statement => '{id}')"));
+        assert_eq!(old(&first), "000707");
+        assert_eq!(old(&dropped), "000707");
+        // No row has another column's value.
+        assert_eq!(old(&empty), "");
+        assert_eq!(old(&without), "1|-");
+        s.run("insert into t values (2, 3)");
+        assert_eq!(s.at("at (offset => 0)"), "1 2");
+    }
+}
+
 #[test]
 fn a_statement_can_be_named_whatever_it_did() {
     for s in Server::each() {

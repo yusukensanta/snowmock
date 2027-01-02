@@ -10,7 +10,7 @@ Recorded on Snowflake: rows written before an `ADD COLUMN` read the column's DEF
 
 ## Decision
 
-- Each catalog column has an id (`ColumnDef::id`), unique within its table and never reused while any partition still holds it. CREATE TABLE numbers its columns `1..=n`, and `ADD COLUMN` takes one more than the largest id in the table or any of its partitions.
+- Each catalog column has an id (`ColumnDef::id`), unique within its table and never reused while any partition still holds it. CREATE TABLE numbers its columns `1..=n`, and `ADD COLUMN` takes one more than the largest id in the table or any of its partitions, also those in the log of the streams (ADR 0020) and in that of its changes (ADR 0022).
 - An INSERT writes each column's id as its Parquet field id (`PARQUET:field_id`), and the partition's statistics record the same ids.
 - A scan matches the table's columns to a file's by field id. A column the file doesn't have reads the column's DEFAULT, which `ADD COLUMN` only accepts as a literal of a fitting type, as on Snowflake (`002263`, `002023`), or NULL. A query computes that value only for the columns it reads, so a default the engine can't evaluate fails only those queries. Pruning looks up statistics the same way, so a partition without the column keeps unknown statistics and is never pruned on it.
 - The ids stay off the schema the engine plans with: the field ids exist only in the files and statistics, so they never meet in a join or a union.

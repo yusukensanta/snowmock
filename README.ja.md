@@ -207,7 +207,7 @@ cargo run --release -- --log-format pretty
 | --- | --- | --- | --- |
 | `--host` | `SNOWMOCK_HOST` | `127.0.0.1`（コンテナイメージでは `0.0.0.0`） | 待ち受けるアドレス |
 | `--port` | `SNOWMOCK_PORT` | `8080` | 待ち受けるポート |
-| `--data-dir` | `SNOWMOCK_DATA_DIR` | なし | データを保存する場所。指定しないと、すべてメモリ上にあり、終了時に失われます |
+| `--data-dir` | `SNOWMOCK_DATA_DIR` | なし | データを保存する場所。指定しないと、すべてメモリ上にあり、終了時に失われます。1つのディレクトリは、同時に1台のサーバーだけで開いてください。2台が同時に書き込むと、`ALTER TABLE` が失われたり、同じ連番が2回払い出されたりすることがあります（[#1799](https://github.com/yusukensanta/snowmock/issues/1799)） |
 | `--log` | `SNOWMOCK_LOG` | `info` | ログのフィルター。たとえば `info,snowmock_sql=debug`。`sqlparser` と `datafusion` は、デバッグの行に、文を秘密ごと出すので、名指ししないかぎり、`warn` 以下にとどまります |
 | `--log-format` | `SNOWMOCK_LOG_FORMAT` | `json` | `json` か `pretty` |
 | `--answer-within` | `SNOWMOCK_ANSWER_WITHIN` | `45` | まだ実行中のステートメントに、この秒数を過ぎると Snowflake と同じく「実行中」と応答します。ドライバーはその後、結果を問い合わせます |
