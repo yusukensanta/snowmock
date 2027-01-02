@@ -2609,3 +2609,40 @@ fn typeof_takes_no_string_date_time_or_binary_value() {
         )],
     );
 }
+
+/// A number or a boolean is a value to these functions as it is; `TRY_PARSE_JSON`
+/// reads any other value as its text (recorded 2027-01-01, #1716).
+#[test]
+fn numbers_and_booleans_are_read_without_a_cast() {
+    let session = session();
+    let cases = [
+        ("typeof(try_parse_json(3))", "'INTEGER'"),
+        ("typeof(try_parse_json(0.5::float))", "'DECIMAL'"),
+        ("typeof(try_parse_json(true))", "'BOOLEAN'"),
+        ("try_parse_json('2024-02-29'::date)", "NULL"),
+        ("typeof(try_parse_json(to_variant('[1]')))", "'ARRAY'"),
+        ("array_size(3)", "NULL"),
+        ("array_size(true)", "NULL"),
+        ("array_size(1.5::float)", "NULL"),
+        ("typeof(strip_null_value(3))", "'INTEGER'"),
+        ("typeof(strip_null_value(1.5))", "'DECIMAL'"),
+        ("typeof(strip_null_value(false))", "'BOOLEAN'"),
+    ];
+    values(&session, "", &cases);
+    for (expr, function) in [
+        ("try_parse_json(x'ab')", "TRY_PARSE_JSON"),
+        ("try_parse_json(object_construct())", "TRY_PARSE_JSON"),
+        ("try_parse_json(array_construct())", "TRY_PARSE_JSON"),
+        ("array_size('[1]')", "ARRAY_SIZE"),
+        ("array_size('2024-02-29'::date)", "ARRAY_SIZE"),
+        ("strip_null_value('a')", "STRIP_NULL_VALUE"),
+        ("strip_null_value('2024-02-29'::date)", "STRIP_NULL_VALUE"),
+    ] {
+        let got = column(&session, &format!("select {expr}"));
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.code == "001044" && e.message.contains(function)),
+            "{expr}: {got:?}"
+        );
+    }
+}
