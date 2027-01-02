@@ -12,18 +12,15 @@ the two answers differ.
 
 ## What it needs
 
-- [uv](https://docs.astral.sh/uv/). `record.py` names its one dependency,
-  `snowflake-connector-python`, in its header, pinned to the version
-  `clients/python` tests with, and `uv run` installs it into a cache. Nothing
-  is installed into the repo. Without uv: `pip install
-  snowflake-connector-python==5.4.0` and run the script with `python`.
-- A Snowflake user who may create a database, and an existing **X-Small**
-  warehouse that the user may use. The script never creates, resizes or resumes
-  a warehouse by hand; it refuses to start when the connection has no warehouse,
-  when the warehouse is larger than X-Small or its size can't be read
-  (`--any-warehouse-size` overrides both), or when the warehouse can't run one
-  small query. That query is sent before anything is created, and a suspended
-  warehouse with `AUTO_RESUME` resumes for it.
+- [uv](https://docs.astral.sh/uv/). Each script names its one dependency,
+  `snowflake-connector-python`, in its header, pinned: `record.py` and
+  `milestones.py` to 5.4.0, the version `clients/python` tests with, `driver.py`
+  to 4.x ([why](#put-get-typed-binds-parameters-and-grants-between-roles)).
+  `uv run` installs it into a cache; nothing is installed into the repo. Without
+  uv: `pip install snowflake-connector-python==5.4.0` (`"snowflake-connector-python>=4,<5"`
+  for `driver.py`) and run the script with `python`.
+- A Snowflake user with the role, and for `record.py` and `driver.py` the
+  warehouse, that [every run on the account](#every-run-on-the-account) needs.
 
 ## Pointing it at the account
 
@@ -76,6 +73,63 @@ it reaching the history:
 read -rs SNOWFLAKE_TOKEN && export SNOWFLAKE_TOKEN
 ```
 
+## Every run on the account
+
+This holds for `record.py`, `driver.py` and `milestones.py`. The conformance cases
+are recorded in [another way](#conformance-cases).
+
+| | `record.py` | `driver.py` | `milestones.py` |
+| --- | --- | --- | --- |
+| **Records** | statements and their answers | what SQL alone can't reach | several sessions, roles, waits |
+| **Role** | may create a database | may create databases, and roles for the part `grants` (`ACCOUNTADMIN`) | may create databases, warehouses and roles (`ACCOUNTADMIN`) |
+| **Warehouse** | the connection's | the connection's | one of its own, X-Small, never the connection's |
+| **Makes** | one database | one database; two roles in the part `grants`; two more databases in the part `rest` | databases, warehouses, roles and a resource monitor |
+| **Signs in again** | to clean up, if the connection is lost | for the part `session`; to clean up, if something failed | for each further session and to clean up |
+| **Prints the `DROP` statements** | before it drops, and again if that fails | before it makes anything, and again if they fail | before it makes anything, and again if something is left |
+| **File** | `recordings/<UTC date>-round<N>.jsonl` | `recordings/<UTC date>-driver.jsonl` | `recordings/<UTC date>-<milestone>.jsonl` |
+
+**Names.** Everything a run makes outside its database is named
+`SNOWMOCK_RECORD_<8 random hex digits>` or that and an ending. A run changes nothing
+it didn't make, no setting of the account, and session parameters only in its own sessions.
+
+**Warehouse.** For `record.py` and `driver.py` the connection names one that exists,
+is **X-Small** and may be used by the user. They never create, resize or resume a
+warehouse by hand. They refuse to start when the connection has none, when it is
+larger than X-Small or its size can't be read (`--any-warehouse-size` overrides
+both), or when it can't run one small query. That query is sent before anything is
+created, and a suspended warehouse with `AUTO_RESUME` resumes for it.
+
+**Clean-up.** What a run made is dropped at the end, also after Ctrl-C, SIGTERM, a
+lost connection or an error of the script. If something is left, the last lines
+printed say how to drop it, and the exit code is 2 (1 when `record.py` ended in an
+error of its own).
+
+- When the terminal is closed, `driver.py` and `milestones.py` clean up too.
+  `record.py` doesn't ([#1812](https://github.com/yusukensanta/snowmock/issues/1812)).
+- When the process is killed or the computer goes off, nothing is dropped. Run the
+  printed statements. Without them, look for the names:
+  `SHOW DATABASES LIKE 'SNOWMOCK_RECORD_%'`, and the same for `WAREHOUSES`, `ROLES`
+  and `RESOURCE MONITORS`. After `milestones.py` do it at once: its
+  warehouse [can keep running](#milestones-several-sessions-roles-waits).
+- A login in the browser is asked for each time a script signs in again.
+
+**The file.** Each line is written as soon as its answer is there, so an
+interrupted run still leaves what it got. A file that exists is not
+overwritten: name another one with `--out`, or, for `record.py`, pass `--force`.
+
+**Before you commit the file,** look through it for names of the account, of
+people and of other objects. Then commit it as it is and don't edit it; only
+`milestones.py` can ask for a change. (`fixtures/` is for recorded driver traffic
+and is not touched.)
+
+- `record.py` replaces no names. Its cases are made so that few come up
+  ([what is in the output](#what-is-in-the-output)).
+- `driver.py` replaces the names it knows, and writes of credentials only the length.
+  The payloads of the part `arrow` can't be read by eye and need
+  [a search of their own](#arrow-results).
+- `milestones.py` replaces the names it knows and lists the lines where one is
+  left. [That list must be empty](#milestones-several-sessions-roles-waits).
+
 ## Recording
 
 From the repo root:
@@ -84,10 +138,6 @@ From the repo root:
 uv run scripts/record/record.py --dry-run             # lists the cases, connects nowhere
 uv run scripts/record/record.py --connection trial    # round 1
 ```
-
-That writes `recordings/<UTC date>-round1.jsonl`. Commit that file as it is;
-don't edit it. (`fixtures/` is for recorded driver traffic and is not touched.)
-A second run on the same day needs `--force` or `--out`.
 
 Round 2 is a smaller starter list for VARIANT/OBJECT/ARRAY, `FLATTEN`,
 `PARSE_JSON`, transactions, Time Travel after a change, grants
@@ -99,25 +149,13 @@ identity columns. It is not part of the default run:
 uv run scripts/record/record.py --connection trial --round 2
 ```
 
-What a run does to the account:
-
-- creates one database, `SNOWMOCK_RECORD_<8 random hex digits>`, and inside it
-  one schema per case file and the tables and views of the cases;
-- changes session parameters of its own session only;
-- drops the database at the end, also after Ctrl-C, a lost connection (it
-  reconnects to drop) or a crash of the script. The `DROP DATABASE` statement
-  is printed before the drop starts, so it is on the screen even if the drop is
-  interrupted too. If the drop fails, the last lines printed give it again, and
-  the exit code is 2.
-
-Nothing else is created, and no account-level setting is changed.
+In its database a run has one schema per case file, with the tables and views of the cases.
 
 Round 1 is about 2,300 statements, one round trip each, and has not been timed
 against a real account yet: expect ten to twenty minutes. Most statements are
 constant expressions or touch a handful of rows, so an X-Small warehouse is
 idle most of the time; the whole run should cost a fraction of one credit.
-Progress is printed per case. Each line is written to the file as soon as the
-statement returns, so an interrupted run still leaves what it got.
+Progress is printed per case.
 
 `--only GLOB` (repeatable) runs the cases whose id or file stem matches, e.g.
 `--only 12_merge` or `--only 'dateadd.*'`. Later cases in a file sometimes read
@@ -136,16 +174,8 @@ their own.
 uv run scripts/record/driver.py --connection trial
 ```
 
-It takes a few hundred statements and writes
-`recordings/<UTC date>-driver.jsonl`. It creates one database and two roles
-with a random `SNOWMOCK_RECORD_…` name and drops them at the end, also after
-Ctrl-C, SIGTERM or a lost connection. The statements that do so are printed
-first, and again if they fail. The role of the connection must be allowed to
-create roles and databases (`ACCOUNTADMIN`), and the warehouse is checked as
-`record.py` does. `--part arrow`, `--part slow`, `--part stages`, `--part session`,
-`--part binds`, `--part typed-binds`, `--part staged-binds`, `--part grants` and `--part rest` record one part alone; only `grants` creates
-roles. The part `session` connects a second time, so a login in the browser is
-asked for twice.
+It takes a few hundred statements. `--part arrow`, `--part slow`, `--part stages`, `--part session`,
+`--part binds`, `--part typed-binds`, `--part staged-binds`, `--part grants` and `--part rest` record one part alone.
 
 The answer to a `PUT` holds temporary credentials and an encryption key. Of
 that answer, the script writes only strings it knows to be harmless and the
@@ -153,7 +183,7 @@ length of all others. The same goes for session parameters, except formats and
 the time zones that say nothing about the account; of an error of the driver
 itself, only its kind. In rows and Snowflake's own messages it replaces the
 names of the account, the organization, the user, the warehouse and the user's
-roles. Look through the file before you commit it all the same.
+roles.
 
 It uses the Python connector 4.x: from 5.0 on, a native core reads the answers
 and a script can't see them. That version can't upload to snowmock, so with
@@ -161,25 +191,23 @@ and a script can't see them. That version can't upload to snowmock, so with
 
 ### Slow statements and resent requests
 
-The `slow` part (`--part slow` runs it alone, in about four minutes, with no
-role) records every HTTP answer to a statement that runs for longer than
-Snowflake holds a request, run at once and asynchronously, and to a request
+The `slow` part takes about four minutes. It records every HTTP answer to a
+statement that runs for longer than Snowflake holds a request, run at once and
+asynchronously, and to a request
 that is sent again with the same `requestId`, while it runs and after (#1257).
 Of an answer only the fields in `KEPT` of `slow_requests.py` are written, with
 query ids replaced, and of a URL only its path and the names of its parameters.
 
 ### The REST API
 
-The `rest` part (`--part rest` runs it alone, with no role to create) sends
-requests about databases, schemas, tables, views, stages, tasks and warehouses (a warehouse only read) to `/api/v2` with the session token and writes, of each
-answer, the status, the headers that page a list and the fields in `KEPT` of
-`rest_requests.py`, with ids and the host taken out (#1214). It creates two more
-databases named after the first and drops them.
+The `rest` part sends requests about databases, schemas, tables, views, stages,
+tasks and warehouses (a warehouse only read) to `/api/v2` with the session token
+and writes, of each answer, the status, the headers that page a list and the
+fields in `KEPT` of `rest_requests.py`, with ids and the host taken out (#1214).
 
 ### Arrow results
 
-The `arrow` part (`--part arrow` runs it alone) writes each answer with its
-`queryResultFormat`, the Arrow stream of `rowsetBase64` and the chunks as they
+The `arrow` part writes each answer with its `queryResultFormat`, the Arrow stream of `rowsetBase64` and the chunks as they
 were downloaded, in base64: a column of each type, an empty and a large result,
 and one statement of each kind (#880). It takes the Python connector's login
 only. A JDBC or Go login can't be recorded by these scripts.
@@ -233,28 +261,22 @@ uv run scripts/record/milestones.py m4 --connection trial    # writes recordings
 | `m6`: tasks, warehouse states, dynamic tables, alerts | 280 | 30 minutes, 50 at most | 0.6, 1 at most |
 | `m7`: table functions, query history, columns of `ACCOUNT_USAGE` | 130 | 4 minutes | 0.1 |
 
-**If the process is killed or the computer goes off**, nothing is dropped, and a
-task of `m6` that runs every ten seconds keeps the warehouse up at about one credit
-an hour. The run prints the `DROP` statements with its real names before it makes
-anything: keep them, and run them at once. A resource monitor of the run
-(`REC_RM`) suspends `REC_WH` at 2 credits; only `ACCOUNTADMIN` can make
-one, and a run without it says so and goes on. `SHOW WAREHOUSES` names it in the
-row of `REC_WH`, which an account without a monitor doesn't.
-
 The times are estimates from the same statements run one by one, not from a run
 of the script. The higher numbers for `m6` are for a run in which no task, alert or
 refresh comes before its wait is over.
 
-The role of the connection must be allowed to create databases, warehouses and
-roles (`ACCOUNTADMIN`). The run uses an X-Small warehouse of its own, never the
-one of the connection, and changes nothing that it did not make. Everything it
-makes is named `SNOWMOCK_RECORD_<8 random hex digits>_…`; at the end, also after
-Ctrl-C, SIGTERM or an error, it looks for that name among the databases,
-warehouses, roles, users, resource monitors and integrations, drops what it finds, and says so if something is
-left. Each further session, and the clean-up, signs in again, which a login in the
-browser asks for each time. Close other worksheets first: `SHOW LOCKS`
-and `SHOW TRANSACTIONS` list those of all sessions of the user, with the names of
-their databases.
+**If the process is killed or the computer goes off**, a task of `m6` that runs
+every ten seconds keeps the warehouse up at about one credit an hour. So keep the
+`DROP` statements that the run prints first, with its real names, and run them at
+once. A resource monitor of the run (`REC_RM`) suspends `REC_WH` at 2 credits; only `ACCOUNTADMIN` can make
+one, and a run without it says so and goes on. `SHOW WAREHOUSES` names it in the
+row of `REC_WH`, which an account without a monitor doesn't.
+
+The clean-up looks for the name of the run among the databases, warehouses, roles,
+users, resource monitors and integrations, and drops what it finds.
+
+Close other worksheets first: `SHOW LOCKS` and `SHOW TRANSACTIONS` list those of
+all sessions of the user, with the names of their databases.
 
 A case writes `REC_DB`, `REC_WH` and `REC_ROLE_A` for the names of the run,
 `OWNER_ROLE` for the role of the connection and `THE_USER` for its user, and the
