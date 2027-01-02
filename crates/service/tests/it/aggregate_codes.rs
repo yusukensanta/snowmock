@@ -106,4 +106,22 @@ fn a_statistic_of_two_over_a_type_it_doesnt_read_is_001007() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // With another number of arguments, the count is what is wrong.
+    for call in [
+        "corr(d)",
+        "corr(d, i, i)",
+        "regr_slope(d)",
+        "stddev(d, i)",
+        "regr_r2(d)",
+    ] {
+        let error = svc
+            .execute(&token, &format!("select {call} {from}"))
+            .unwrap_err()
+            .error;
+        assert!(
+            !["001007", "001044"].contains(&error.code.as_str()),
+            "{call}: {}",
+            error.code
+        );
+    }
 }
