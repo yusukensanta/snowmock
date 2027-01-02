@@ -10,7 +10,7 @@ References: [Time Travel](https://docs.snowflake.com/en/user-guide/data-time-tra
 
 ## How snowmock does it
 
-A query reads an old version by `OFFSET`, `TIMESTAMP` and `STATEMENT`. `CLONE … AT` and everything about streams are still `SNOWMOCK-0001`. The plan is [ADR 0022](../adr/0022-time-travel-from-a-log-of-changes.md) (#1702).
+A query reads an old version by `OFFSET`, `TIMESTAMP` and `STATEMENT`. `CREATE TABLE … CLONE` takes the same. A clone of a schema or a database at a version, and everything about streams, are still `SNOWMOCK-0001`. The plan is [ADR 0022](../adr/0022-time-travel-from-a-log-of-changes.md) (#1702).
 
 - `time_travel.rs` in `snowmock-sql` takes each clause of a query out of the parser's form, in which it is a call of a function `AT`, and keeps it as a word, a key and a value, so that variables and binds are put into the value like everywhere. Before the query goes to the engine, which would drop a clause, each table with one is replaced by another (`with_version_tables`), which has the partitions of the old version and the table's name as its alias; a query that still has a clause can't be rendered.
 - `data_exec/versions.rs` in `snowmock-service` computes the values in their order, and from each the changes that the version has (`Cut`). The first error is kept until the engine has planned the query, so a missing table or an unknown column comes first.
@@ -20,7 +20,7 @@ A query reads an old version by `OFFSET`, `TIMESTAMP` and `STATEMENT`. `CLONE �
 - **The period** is checked with the days that apply now, for a statement by the time when it ran. So is that the history reaches back that far, and that the table was there (`000707`).
 - A clause behind a view goes to every table that the view's query reads (`push`), and one behind a name of a `WITH` is only checked for its columns. What a function in the view reads is as it is now, as on Snowflake.
 - `CREATE VIEW` and a description of a view ignore the values, and a request that only describes a statement does so when a bind is missing: the columns are those of now in every version.
-- `CLONE` with a clause is `SNOWMOCK-0001`. `CREATE STREAM` keeps the clause, and the stream can't be read.
+- **`CREATE TABLE … CLONE … AT`** (`as_of` in `data_exec/versions.rs`) takes the columns, their names, their order and the keys from the log, where a change since has noted them, and all else from the table of today: the type, the default, the comment and `NOT NULL` of a column that is still there. Of one that is gone it has what it was last. An identity column goes on where the source's stands. The value is computed before the statement takes its locks, and an error of it comes after all others. `CREATE STREAM` keeps the clause, and the stream can't be read.
 
 ### The log of a table's changes
 
@@ -51,7 +51,7 @@ On 2027-01-01 and 2027-01-02, in `crates/service/tests/recorded_time_travel/`. `
 - A name in full, `db.s.t.id`, still means the table that has a clause (recorded 2027-01-02).
 - A statement that failed can be named, also one with a syntax error. So can one of another session (seen while recording; each file is one session).
 - An `UPDATE` that changes no row makes a version all the same. It shows in what stands below about a `ROLLBACK`, and in a transaction: after the `COMMIT` it stands for the whole of it like the others.
-- **A transaction is one version.** After the `COMMIT`, each of its statements that changed something stands for the whole of it: `AT` gives what it left, `BEFORE` what was there before its first change. So do its `BEGIN` and its `COMMIT`. A `SELECT` before its first change gives what was there before it.
+- **A transaction is one version.** After the `COMMIT`, each of its statements that changed something stands for the whole of it: `AT` gives what it left, `BEFORE` what was there before its first change. So do its `BEGIN` and its `COMMIT`. A `CREATE TABLE … CLONE` or `… AS` that commits the open transaction itself has its changes too, when it names one of its DML statements, also one without rows; when it names the `BEGIN`, it has what was there before (recorded 2027-01-02). A `SELECT` before its first change gives what was there before it.
 - While it is open, its own session reads its changes with `OFFSET => 0` or a time, and not with `AT (STATEMENT => …)`.
 - `BEFORE` the first change, or the `BEGIN`, of a transaction that is open or was rolled back gives the version *before* the last committed one (for the `BEGIN` only recorded after a `ROLLBACK`). So after an `UPDATE` without rows it gives the right rows. That looks like an error of Snowflake's. `BEFORE` the second change of an open one gives the last committed version.
 - **A block and a `CALL`** that inserted rows give the version from before them with `AT`, and with `BEFORE` the one before that (recorded 2027-01-02).
@@ -61,7 +61,7 @@ On 2027-01-01 and 2027-01-02, in `crates/service/tests/recorded_time_travel/`. `
 **What is read from it**
 
 - **A query reads the old rows with the columns of today**: a column added since has its default, a dropped one is an unknown name (`000904`), a renamed one has its new name. An identity column added since is `NULL`. A value that doesn't fit a type that is narrower now is an error (`100071`) (both recorded 2027-01-02).
-- **A clone has the columns of that time**, by their names then, and the keys of that time. A change of a type, a default, a comment or `NOT NULL` is not undone: only a column that was dropped since has its old ones. The columns that are still there are as today but for the name, and the table has today's comment, clustering key and retention.
+- **A clone has the columns of that time**, by their names then, and the keys of that time. A change of a type, a default, a comment or `NOT NULL` is not undone, and a column that was dropped since has those that it had last (recorded 2027-01-02). The columns that are still there are as today but for the name, and the table has today's comment, clustering key and retention. The key's text stays also when it names a column that the clone doesn't have, or that another one of its columns is called now (recorded 2027-01-02).
 - A clone has no history of its own from before it was made (`000707`), and so has a table that replaced another one. `UNDROP`, a rename and `SWAP WITH` take the history along.
 
 **Where it can stand**
@@ -131,7 +131,7 @@ On 2027-01-01 and 2027-01-02, in `crates/service/tests/recorded_time_travel/`. `
 
 ## Differences
 
-- `AT (STREAM => …)`, `CLONE … AT` and the body of a function with a clause, or with a view that has one, are `SNOWMOCK-0001`.
+- `AT (STREAM => …)`, `CREATE SCHEMA` and `DATABASE … CLONE … AT` and the body of a function with a clause, or with a view that has one, are `SNOWMOCK-0001`.
 - **After a restart** a statement that changed no table is unknown (`000709`), as is one before the last 100,000. Nothing from before the first start of this version on a data directory can be read (`000707`), nor from before an older version wrote to the table.
 - `BEFORE` a statement of a transaction that is open or was rolled back gives the last committed version, and `BEFORE` a block or a `CALL` the one from before it. Snowflake goes one further back.
 - `SNOWMOCK-0001` where the log can't tell the rows: an old row has no value for a column that is `NOT NULL` now (`100072` on Snowflake, and only when the query reads the column) or whose default is a sequence, a column's type is narrower now (also when the old values fit), or another session has rewritten rows of an open transaction since.
@@ -139,5 +139,5 @@ On 2027-01-01 and 2027-01-02, in `crates/service/tests/recorded_time_travel/`. `
 - `UNDROP` has no period, and the history of a dropped table stays.
 - A value with a subquery that reads a table or a query of a `WITH` is `SNOWMOCK-0001`, one with two columns too (`002096` on Snowflake), and a subquery without rows is a `NULL` (`001015`).
 - The text of `001015` and `001007` has the value as it was written, in capitals where Snowflake has them: not what Snowflake makes of a subquery or a cast. `001857` doesn't say where the stream stands.
-- The syntax error of a malformed clause names `at` or `before`, without the place. Behind other clauses of a `CREATE TABLE` the clause is `SNOWMOCK-0001`, where Snowflake has a syntax error, and so is a malformed one behind `CLONE`. `CREATE VIEW` and `CREATE STREAM` take a malformed one, and `CREATE VIEW` a value with an unknown function (`002139`): the view can't be read.
+- The syntax error of a malformed clause names `at` or `before`, without the place. `CREATE TABLE … LIKE … AT` is `SNOWMOCK-0001`, a syntax error on Snowflake. `CREATE VIEW` and `CREATE STREAM` take a malformed one, and `CREATE VIEW` a value with an unknown function (`002139`): the view can't be read.
 - `CREATE STREAM … AT | BEFORE` is taken with a value that Snowflake refuses (`000707`, `000709`, `091930`).

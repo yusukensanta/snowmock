@@ -396,3 +396,32 @@ fn a_statement_that_waits_after_a_commit() {
         }
     }
 }
+
+/// The `BEGIN` of the transaction that a `CREATE` has committed is what was there before,
+/// also when that waits for a stream afterwards.
+#[test]
+fn a_statement_that_waits_still_knows_what_it_has_committed() {
+    let f = fixture("C_BEGAN");
+    for waits in [false, true] {
+        f.then("create or replace table C_BEGAN_O (id int)");
+        f.then("insert into C_BEGAN values (3)");
+        let busy = waits.then(|| f.busy_stream("C_BEGAN_S"));
+        let session = f.other_session();
+        session.then("insert into C_BEGAN_O values (1)");
+        let begin = session.run("begin").query_id;
+        session.then("insert into C_BEGAN_O values (2)");
+        let create = std::thread::spawn(move || {
+            session.then(&format!(
+                "create or replace table C_BEGAN_N as select o.id from C_BEGAN_O \
+                 at (statement => '{begin}') o where exists (select 1 from C_BEGAN_S)"
+            ));
+        });
+        if waits {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!create.is_finished());
+        }
+        drop(busy);
+        create.join().unwrap();
+        assert_eq!(ids(&f, "C_BEGAN_N"), [1], "{waits}");
+    }
+}

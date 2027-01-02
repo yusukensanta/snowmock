@@ -2120,7 +2120,9 @@ impl Service {
         };
         let transaction = match session.naming {
             // A `BEGIN` has it afterwards, a `COMMIT` had it before.
-            Naming::Transaction => began.transaction.or(session.txn.mark().ok().flatten()),
+            Naming::Begin | Naming::Transaction => {
+                began.transaction.or(session.txn.mark().ok().flatten())
+            }
             _ => None,
         };
         let ran = Ran {
@@ -2523,9 +2525,9 @@ fn decide_transaction(sql: &str, compiled: &Compiled, mode: Mode) -> SfResult<()
 /// 2027-01-02). Blocks and calls don't come here, and are taken.
 fn naming(compiled: &Compiled) -> Naming {
     match compiled {
+        Compiled::Begin => Naming::Begin,
         // Also one that changed no row (recorded 2027-01-02).
-        Compiled::Begin
-        | Compiled::EndTransaction { .. }
+        Compiled::EndTransaction { .. }
         | Compiled::Insert { .. }
         | Compiled::InsertOverwrite { .. }
         | Compiled::MultiInsert(_)

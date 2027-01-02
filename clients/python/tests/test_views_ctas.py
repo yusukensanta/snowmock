@@ -242,11 +242,15 @@ def test_a_clone_has_the_rows_and_changes_alone(cur):
     assert cur.fetchone() == ("Table COPIED successfully created.",)
     cur.execute("insert into copied (note) values ('c')")
     cur.execute("delete from origin")
+    deleted = cur.sfqid
     cur.execute("select id, note from copied order by id")
     assert cur.fetchall() == [(1, "a"), (2, "b"), (3, "c")]
+    cur.execute("create table travelled clone origin before (statement => %s)", (deleted,))
+    cur.execute("select note from travelled order by id")
+    assert cur.fetchall() == [("a",), ("b",)]
     with pytest.raises(DatabaseError) as err:
-        cur.execute("create table travelled clone origin at (offset => -60)")
-    assert "not supported by snowmock" in err.value.msg
+        cur.execute("create table travelled2 clone origin at (offset => -86400)")
+    assert err.value.errno == 707
 
 
 def test_a_cloned_schema_has_its_own_tables(cur):

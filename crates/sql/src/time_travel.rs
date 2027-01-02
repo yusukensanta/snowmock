@@ -201,6 +201,33 @@ pub(crate) fn settle(tree: &mut impl VisitMut) -> SfResult<()> {
     }
 }
 
+/// `SELECT * FROM <table> <version>`, for the source of a `CLONE` in the statement `sql`.
+///
+/// # Errors
+/// Those of [`settle`], and `SNOWMOCK-0001` for another clause than `AT` and `BEFORE`.
+pub(crate) fn read_at(table: &ObjectName, version: &TableVersion, sql: &str) -> SfResult<SqlQuery> {
+    struct Name<'a>(&'a ObjectName, &'a TableVersion);
+    impl VisitorMut for Name<'_> {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, version, .. } = factor {
+                name.clone_from(self.0);
+                *version = Some(self.1.clone());
+            }
+            // Not those of the value.
+            ControlFlow::Break(())
+        }
+    }
+    if !matches!(version, TableVersion::Function(_)) {
+        return Err(SfError::not_supported("CLONE with CHANGES"));
+    }
+    let mut query = crate::pivot::template("SELECT * FROM T")?;
+    let _ = VisitMut::visit(&mut query, &mut Name(table, version));
+    settle(&mut query)?;
+    Ok(SqlQuery::new(query, sql))
+}
+
 pub(crate) fn unexpected(word: &str) -> SfError {
     SfError::new(
         "001003",

@@ -389,18 +389,16 @@ fn copy_grants_takes_those_of_the_replaced_table_else_the_sources() {
 fn what_snowmock_cannot_clone_is_refused() {
     let s = Session::new();
     s.run("create table s (a int)");
+    s.run("create stream st on table s");
     for sql in [
-        "create table x clone s at (offset => -60)",
-        "create table x clone s before (statement => '01a')",
-        "create or replace transient table x clone s AT(timestamp => '2026-01-01'::timestamp)",
+        "create table x clone s at (stream => 'st')",
+        "create table x like s at (offset => 0)",
         "create table x clone s cluster by (a)",
         "create table x cluster by (a) clone s",
         "create table x clone s change_tracking = true",
         "create table x (a int) clone s",
         "create table x like s clone s",
         "create table x clone s as select 1",
-        "create table x clone s comment = 'c' at(offset => -60)",
-        "create table x clone s copy grants before(offset => -60)",
     ] {
         assert_eq!(s.code(sql), "SNOWMOCK-0001", "{sql}");
     }
@@ -408,6 +406,8 @@ fn what_snowmock_cannot_clone_is_refused() {
         "create table x clone",
         "create table x clone 'a'",
         "create table x clone (a int)",
+        "create table x clone s comment = 'c' at(offset => 0)",
+        "create table x clone s copy grants before(offset => 0)",
     ] {
         assert_eq!(s.code(sql), "001003", "{sql}");
     }

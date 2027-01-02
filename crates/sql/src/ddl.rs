@@ -94,10 +94,10 @@ fn with_options(ct: &CreateTable, sql: &str, compiled: Compiled) -> Compiled {
 
 /// Refuses what the parser would not report about the `CLONE` of a
 /// `CREATE TABLE`: it drops the clause when no name follows, which would make
-/// an empty table, and it has no `AT` and `BEFORE`.
+/// an empty table, and it takes `AT` and `BEFORE` also behind other clauses.
 ///
 /// # Errors
-/// `001003` without a name, `SNOWMOCK-0001` for Time Travel.
+/// `001003` for both.
 pub(crate) fn check_clone(sql: &str) -> SfResult<()> {
     let starts_with_create = after_comments(sql)
         .get(..6)
@@ -171,14 +171,19 @@ pub(crate) fn check_clone(sql: &str) -> SfResult<()> {
         rest.next();
         rest.next();
     }
-    let travels = rest
-        .next()
-        .is_some_and(|t| word(t, "AT") || word(t, "BEFORE"))
-        && rest.next() == Some(&Token::LParen);
-    if travels {
-        return Err(SfError::not_supported(
-            "CREATE TABLE ... CLONE ... AT | BEFORE",
-        ));
+    let travels = |t: &Token| word(t, "AT") || word(t, "BEFORE");
+    // Directly behind the source, once.
+    rest.next_if(|t| travels(t));
+    let mut depth = 0_usize;
+    while let Some(token) = rest.next() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && travels(token) && rest.peek() == Some(&&Token::LParen) => {
+                return Err(crate::time_travel::unexpected("("));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -724,7 +729,7 @@ fn create_table(
 ) -> SfResult<Compiled> {
     crate::unkept::table(ct, has_other_options(ct))?;
     if let Some(source) = &ct.clone {
-        return create_table_clone(ct, source);
+        return create_table_clone(ct, source, sql);
     }
     if let Some(query) = &ct.query {
         if ct.like.is_some() {
@@ -769,11 +774,8 @@ fn create_table(
 
 /// `CREATE TABLE name CLONE source`. Besides its mode and kind it can give a
 /// comment and a retention time.
-fn create_table_clone(ct: &CreateTable, source: &ObjectName) -> SfResult<Compiled> {
-    // `AT` or `BEFORE` behind another clause, where [`check_clone`] doesn't look.
-    let clause = if ct.version.is_some() {
-        "AT | BEFORE"
-    } else if ct.query.is_some() {
+fn create_table_clone(ct: &CreateTable, source: &ObjectName, sql: &str) -> SfResult<Compiled> {
+    let clause = if ct.query.is_some() {
         "AS SELECT"
     } else if ct.like.is_some() {
         "LIKE"
@@ -789,6 +791,10 @@ fn create_table_clone(ct: &CreateTable, source: &ObjectName) -> SfResult<Compile
             kind: table_kind(ct),
             comment: table_comment(ct),
             source: obj_name(source, 3)?,
+            version: (ct.version.as_ref())
+                .map(|version| crate::time_travel::read_at(source, version, sql))
+                .transpose()?
+                .map(Box::new),
         });
     };
     Err(SfError::not_supported(format!(
