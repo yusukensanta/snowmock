@@ -14,7 +14,8 @@
 //!   needs its padding; line feeds in it don't count, and nor do bits after the
 //!   last byte.
 //! - `TO_BINARY` reads `HEX`, `BASE64` or `UTF-8`, in any case, and doesn't count
-//!   spaces in the first two.
+//!   spaces in the first two. `TO_VARCHAR` of a binary value writes them (recorded
+//!   2027-01-02, #1716).
 //!
 //! The lengths of the results are in [`crate::text_lengths`].
 
@@ -33,11 +34,12 @@ use datafusion::scalar::ScalarValue;
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
-use snowmock_core::SfError;
+use snowmock_core::{SfError, SfResult};
 
 use crate::byte_funcs::{ARRAY_BYTES, too_much};
 use crate::int_args::{MAX_STRING, constant_number};
 use crate::mixed_bytes::{invalid_arguments, type_names, written};
+use crate::null_args;
 use crate::sized::from_hex;
 use crate::variant::Kind;
 use crate::week::{arity_error, sf};
@@ -66,6 +68,8 @@ enum Does {
     Base64Encode,
     Base64Decode(Form, Try),
     ToBinary(Try),
+    /// `TO_VARCHAR` of a binary value with a format.
+    BinaryText,
 }
 
 /// Whether a value that can't be read is NULL and not an error.
@@ -73,7 +77,7 @@ type Try = bool;
 
 /// Each function: its name, its other name, what it does, and the least and the
 /// most arguments it takes.
-const FUNCTIONS: [(&str, &[&str], Does, usize, usize); 20] = [
+const FUNCTIONS: [(&str, &[&str], Does, usize, usize); 21] = [
     ("md5", &["md5_hex"], Does::Md5(Form::Hex), 1, 1),
     ("md5_binary", &[], Does::Md5(Form::Binary), 1, 1),
     ("md5_number_upper64", &[], Does::Md5(Form::Upper), 1, 1),
@@ -142,7 +146,18 @@ const FUNCTIONS: [(&str, &[&str], Does, usize, usize); 20] = [
     ),
     ("to_binary", &[], Does::ToBinary(false), 1, 2),
     ("try_to_binary", &[], Does::ToBinary(true), 1, 2),
+    (BINARY_TEXT, &[], Does::BinaryText, 2, 2),
 ];
+
+const BINARY_TEXT: &str = "snowmock_binary_text";
+
+/// `value`, which is binary, as the text that `format` says, for `TO_VARCHAR`.
+pub(crate) fn binary_text(value: Expr, format: Expr) -> Result<Expr> {
+    let Some(function) = functions().find(|f| f.name() == BINARY_TEXT) else {
+        return internal_err!("{BINARY_TEXT} is unknown");
+    };
+    Ok(null_args::wrap(Arc::new(function)).call(vec![value, format]))
+}
 
 /// The functions to register in every engine session.
 pub(crate) fn functions() -> impl Iterator<Item = ScalarUDF> {
@@ -185,6 +200,9 @@ impl ExprPlanner for Planner {
         let value = &expr.args[0];
         let ty = value.type_of(schema)?;
         if let Some(kind @ (Kind::Object | Kind::Array)) = Kind::of(&ty) {
+            if matches!(does, Does::ToBinary(_)) {
+                return Err(no_binary(&name, &expr.args));
+            }
             return Err(invalid_arguments(&name, &kind.sf_type().to_string()));
         }
         match does {
@@ -217,14 +235,15 @@ impl ExprPlanner for Planner {
                     expr.args[1] = lit(ScalarValue::Int64(length));
                 }
             }
-            Does::ToBinary(true) if Kind::of(&ty).is_some() => {
+            Does::ToBinary(true) if Kind::of(&ty).is_some() || ty.is_null() => {
+                let source = if ty.is_null() { "NULL" } else { "VARIANT" };
                 let length = snowmock_sql::CAST_BINARY_LENGTH;
                 return Err(sf(SfError::new(
                     "001065",
                     "22023",
                     format!(
                         "SQL compilation error:\nFunction TRY_CAST cannot be used with arguments \
-                         of types VARIANT and BINARY({length})"
+                         of types {source} and BINARY({length})"
                     ),
                 )));
             }
@@ -239,24 +258,27 @@ impl ExprPlanner for Planner {
                     lit(false),
                 ])));
             }
-            Does::ToBinary(_) if (ty.is_bytes() || Kind::of(&ty).is_some()) && given > 1 => {
+            Does::ToBinary(_)
+                if (ty.is_bytes() || ty.is_null() || Kind::of(&ty).is_some()) && given > 1 =>
+            {
                 return Err(arity_error(&name, 1, given));
             }
             Does::ToBinary(_) if !ty.is_bytes() && !is_text(&ty) => {
-                return Err(sf(SfError::new(
-                    "001007",
-                    "22023",
-                    format!(
-                        "SQL compilation error:\ninvalid type [{name}({})] for parameter \
-                         'TO_BINARY'",
-                        written(value)
-                    ),
-                )));
+                return Err(no_binary(&name, &expr.args));
             }
             _ => {}
         }
         Ok(PlannerResult::Original(expr))
     }
+}
+
+/// `001007` for `name`, `TO_BINARY` or its `TRY_` form, of a value of another type.
+fn no_binary(name: &str, args: &[Expr]) -> DataFusionError {
+    let args: Vec<String> = args.iter().map(written).collect();
+    let call = format!("{name}({})", args.join(", "));
+    let message =
+        format!("SQL compilation error:\ninvalid type [{call}] for parameter 'TO_BINARY'");
+    sf(SfError::new("001007", "22023", message))
 }
 
 /// `SHA2` with a size it doesn't have.
@@ -345,7 +367,7 @@ impl ScalarUDFImpl for Encoding {
                 Form::Binary => DataType::Binary,
                 Form::Upper | Form::Lower => DataType::Decimal128(38, 0),
             },
-            Does::HexEncode | Does::Base64Encode => DataType::Utf8,
+            Does::HexEncode | Does::Base64Encode | Does::BinaryText => DataType::Utf8,
             Does::ToBinary(_) => DataType::Binary,
         })
     }
@@ -563,6 +585,10 @@ impl Encoding {
             }
             Does::Base64Decode(..) => Alphabet::new(args.text(1, row))
                 .and_then(|a| a.decode(args.text(0, row).unwrap_or_default())),
+            Does::BinaryText => {
+                let text = written_as(value, args.text(1, row).unwrap_or_default());
+                return text.map(|text| Some(Value::Text(text))).map_err(sf);
+            }
             Does::ToBinary(_) => match args.text(0, row) {
                 // A binary value.
                 None => Ok(value.to_vec()),
@@ -607,14 +633,29 @@ impl Encoding {
             }
             Err(Unread::Hex) => illegal("100115", "hex", text),
             Err(Unread::Base64) => illegal("100114", "base64", text),
-            Err(Unread::Format(format)) => SfError::new(
-                "100153",
-                "22013",
-                format!("Invalid binary format string '{format}'"),
-            ),
+            Err(Unread::Format(format)) => no_format(&format),
         };
         if tries { Ok(None) } else { Err(sf(error)) }
     }
+}
+
+/// `bytes` as the text that `format` says.
+fn written_as(bytes: &[u8], format: &str) -> SfResult<String> {
+    match format.to_ascii_uppercase().as_str() {
+        "HEX" => Ok(snowmock_core::civil::hex_text(bytes)),
+        "BASE64" => Ok(to_base64(bytes)),
+        "UTF-8" | "UTF8" => String::from_utf8(bytes.to_vec()).map_err(|_| {
+            let bytes = snowmock_core::civil::hex_text(bytes);
+            let message = format!("Invalid UTF8 detected in binary value '{bytes}'");
+            SfError::new("100146", "22000", message)
+        }),
+        _ => Err(no_format(format)),
+    }
+}
+
+fn no_format(format: &str) -> SfError {
+    let message = format!("Invalid binary format string '{format}'");
+    SfError::new("100153", "22013", message)
 }
 
 /// Fails when `SHA2` has no hash of the size in its second argument.
@@ -801,6 +842,7 @@ pub(crate) fn length(name: &str, bytes: u64, characters: u64, line: Option<u64>)
         | "base64_decode_binary"
         | "try_base64_decode_string"
         | "try_base64_decode_binary" => characters / 4 * 3,
+        BINARY_TEXT => u64::from(snowmock_sql::CAST_VARCHAR_LENGTH),
         "to_binary" | "try_to_binary" => u64::from(snowmock_sql::CAST_BINARY_LENGTH),
         _ => return None,
     })

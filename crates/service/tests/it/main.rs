@@ -15,6 +15,7 @@ mod as_resource;
 mod as_variant_only;
 mod at_before_names;
 mod atomic;
+mod binary_formats;
 mod bit_widths;
 mod bitmap_functions;
 mod boolean_comparisons;

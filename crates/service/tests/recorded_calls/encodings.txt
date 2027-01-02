@@ -133,15 +133,10 @@ TRY_TO_BINARY(b) => ["0102FF","-",""] BINARY[LOB]
 TRY_TO_BINARY('ab', NULL) => ["-","-","-"] BINARY[LOB]
 TO_BINARY(' 0a ') => ["0A","0A","0A"] BINARY[LOB]
 TO_VARCHAR(b, 'hex') => ["0102FF","-",""] VARCHAR[LOB]
-snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
 TO_VARCHAR(b, 'base64') => ["AQL/","-",""] VARCHAR[LOB]
-snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
 TO_CHAR(x'6162', 'utf-8') => ["ab","ab","ab"] VARCHAR[LOB]
-snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_CHAR] expected 1, got 2
 TO_VARCHAR(x'FF', 'utf-8') => ERR 100146 22000 Invalid UTF8 detected in binary value 'FF'
-snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
 TO_VARCHAR(b, 'foo') => ERR 100153 22013 Invalid binary format string 'foo'
-snowmock: ERR 939 22023 SQL compilation error: error line\ntoo many arguments for function [TO_VARCHAR] expected 1, got 2
 TO_BINARY(u, u) => ERR 100153 22013 Invalid binary format string 'ab'
 SPACE(3) => ["   ","   ","   "] VARCHAR(134217728)[LOB]
 SPACE(0) => ["","",""] VARCHAR(134217728)[LOB]
