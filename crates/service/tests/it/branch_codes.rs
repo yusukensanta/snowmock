@@ -85,3 +85,32 @@ fn the_texts_name_the_parameter_and_both_types() {
         assert!(message.ends_with(text), "{sql}: {message}");
     }
 }
+
+/// A minus that is left out of the statement's plan fails nothing (#1716).
+#[test]
+fn a_minus_that_is_never_evaluated_fails_nothing() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+
+    svc.execute(&token, "create database d").unwrap();
+    for sql in [
+        "with q as (select -true) select 1",
+        "with q as (select -current_date) select 2",
+        "explain select -true",
+        "create view d.public.w as select -true as x",
+    ] {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    }
+    let error = svc
+        .execute(&token, "select -true, nocol")
+        .unwrap_err()
+        .error;
+    assert_eq!(error.code, "000904", "{}", error.message);
+}

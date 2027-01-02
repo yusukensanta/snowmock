@@ -41,20 +41,24 @@ use crate::typing::TypeOf as _;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{
-    Cast, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-    lit,
+    Cast, ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility, lit,
 };
+use datafusion::optimizer::AnalyzerRule;
 use snowmock_core::SfError;
 
 use crate::arith::{Fixed, MAX_PRECISION, Operand, Parsed, operand, parse_number, string_literal};
 use crate::bitwise;
 use crate::cast::numeric_not_recognized;
 use crate::float_step;
+use crate::ltz;
 use crate::mixed_bytes;
 use crate::round_types::{Scale, result_type as round_type, scale_of};
 
@@ -410,6 +414,42 @@ fn signed(x: Expr) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(crate::sign::function(), vec![x]))
 }
 
+/// Fails on the minus of a value Snowflake has none for. The engine refuses the
+/// same ones, in words that don't say the type, so this is an analyzer rule that
+/// runs before its type coercion: it fails nothing that the engine would not,
+/// such as a minus that is only planned, described or explained.
+#[derive(Debug)]
+pub(crate) struct Negations;
+
+impl AnalyzerRule for Negations {
+    fn name(&self) -> &'static str {
+        "snowmock_negations"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.apply_with_subqueries(|node| {
+            let schema = ltz::input_schema(node)?;
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    if let Expr::Negative(arg) = e
+                        && matches!(
+                            arg.type_of(&schema)?,
+                            DataType::Boolean
+                                | DataType::Date32
+                                | DataType::Time64(_)
+                                | DataType::Binary
+                        )
+                    {
+                        let types = mixed_bytes::type_name(arg, &schema)?;
+                        return Err(mixed_bytes::invalid_arguments("NEGATE", &types));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        Ok(plan)
+    }
+}
 /// `-x`: a string is read as a `FLOAT` (recorded 2026-12-20, #268); anything
 /// else is the engine's own negation.
 fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawScalarExpr>> {
@@ -420,15 +460,6 @@ fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawSca
         arg.type_of(schema)?,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
-    // The engine refuses these with words that don't say the type (recorded
-    // 2027-01-02, #1716).
-    if matches!(
-        arg.type_of(schema)?,
-        DataType::Boolean | DataType::Date32 | DataType::Time64(_) | DataType::Binary
-    ) {
-        let types = mixed_bytes::type_name(arg, schema)?;
-        return Err(mixed_bytes::invalid_arguments("NEGATE", &types));
-    }
     // `-NULL` is a `NUMBER(18,0)` (recorded 2027-01-01, #1716).
     let to = if text {
         Some(DataType::Float64)
