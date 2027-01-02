@@ -51,6 +51,10 @@ fn a_property_fails_with_snowflakes_code() {
         ("create table e (a int) comment 'x'", "001003"),
         ("create table e (a int) ()", "001003"),
         ("create table e (a int) (b int)", "001003"),
+        (
+            "create table e (a int) enable_data_compaction = true enable_data_compaction = true",
+            "001424",
+        ),
         ("create table e (a int), comment = 'c'", "001003"),
         (
             "create table e (a int) cluster by (a), comment = 'c'",
