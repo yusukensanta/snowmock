@@ -74,7 +74,7 @@ release-please drops notes without an error when the block is malformed, so keep
 
 - `README.md` and `README.ja.md`: the same text in English and in Japanese. Change both in the same PR, section for section; the English one leads.
 - `docs/design.md`: goals, architecture, state of each milestone, order of work. Update it when one of them changes. Crate responsibilities are in each crate's `lib.rs` doc comment.
-- `docs/coverage.md`: state of every command and function, generated from the registry. After a registry change, run `cargo xtask registry coverage`.
+- `docs/coverage.md`: state of every command and function and the pass rate of the conformance cases, generated. After a change to the registry, the cases or `failing.txt`, run `cargo xtask registry coverage`.
 - `docs/compatibility.md`: known differences from Snowflake and recorded findings, summarising the internals notes.
 - `docs/adr/`: architecture decisions. Add one for any decision that would surprise a newcomer.
 - `docker/`: Dockerfile with `WITH_*` build-arg toggles, `docker-bake.hcl` variants.

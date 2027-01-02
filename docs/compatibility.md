@@ -362,7 +362,10 @@ Codes and SQLSTATEs follow recordings where a note says so; elsewhere they are s
 
 The cases in `clients/conformance/cases/` are statements with Snowflake's recorded answers ([ADR 0021](adr/0021-conformance-cases.md)). Those that fail are listed in `clients/conformance/failing.txt` under these names:
 
-- **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`).
+- **dual-without-a-database**: in a session without a current database, `SELECT 1 FROM DUAL` is refused with `090105`. Snowflake runs it (recorded in such a session).
+- **refused-with-another-code**: Snowflake refuses the statement with an error of its own, and snowmock with `SNOWMOCK-0001`: branches of a `UNION` with different numbers of columns (`001789`); an `ORDER BY` position past the last column (`002024`); a subquery with two columns where one value is needed (`002096`, `001044`).
+- **types-in-a-recursive-query**: a column that the recursive branch takes from another table or `WITH` query has the type `NUMBER(38,0)`. Snowflake gives it the type that holds those of both branches, here `NUMBER(1,0)` (#1594). The values are the same.
+- **using-over-a-list-of-values**: `JOIN … USING` and `NATURAL JOIN` between two `VALUES` lists with column aliases join them. Snowflake doesn't find the aliases and fails with `002004`, or `001080` for `SELECT *` over a `NATURAL JOIN`. Over tables both work the same.
 
 ## Findings from recordings
 
@@ -417,6 +420,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - When the two scales differ, a sum has at least three digits before the point: `1.5 + 1` is `NUMBER(4,1)`. This isn't in the documentation.
   - Beside an untyped `NULL`, a sum with a `NUMBER(p,s)` is `NUMBER(max(p,18)+1, s)`, and a string or `VARIANT` isn't read (#1716).
   - `+ - * / % ||`, `AND`, `OR`, `NOT` and unary minus over types that Snowflake doesn't take there fail with `001044`; up to v0.25.0 most failed with `SNOWMOCK-0001` (#1716). Timestamps subtracted from each other are still `SNOWMOCK-0001`: Snowflake gives an `INTERVAL`. The types in the message are those the engine has after its coercion, which can differ from the ones Snowflake names.
+  - So do `SUM`, `AVG`, `STDDEV`, `STDDEV_POP`, the variances and `REGR_R2` over a boolean, date, time, timestamp, binary value, `OBJECT` or `ARRAY` (#1716).
   - Branches of `CASE`, `IFF` and `COALESCE` that don't go together fail with `001038` (`001010` for a `TIME` beside a timestamp), and so does a comparison or `IN` of an `ARRAY` or `OBJECT` with another type; up to v0.25.0 most failed with `SNOWMOCK-0001` (#1716).
   - Division or modulo by zero fails with `100051`. Up to v0.14.13 that of a `FLOAT` gave `inf` or `NaN`.
   - A `FLOAT`'s remainder is `x - trunc(x / y) * y`, so `1.0 % 0.1` is 0. Up to v0.25.0 it was 0.09999999999999995.

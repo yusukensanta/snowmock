@@ -133,7 +133,7 @@ pub(crate) fn check(root: &Path) -> anyhow::Result<()> {
     let mut problems = problems(root, &entries);
     problems.extend(crate::conformance::problems(root)?);
     if problems.is_empty() {
-        crate::coverage::check(root, &entries)?;
+        crate::coverage::check(root, &entries, &crate::conformance::counts(root)?)?;
         println!("registry: {} entries OK", entries.len());
         return Ok(());
     }

@@ -83,7 +83,7 @@ The section "Conformance cases that fail" in `docs/compatibility.md` has an entr
 
 **Suites.** `core` holds what somebody who uses a driver writes first, and only `core` counts for M3 and v1.0. Recordings for later milestones (#1700) go into suites of their own (`time_travel`, `streams`, `tasks`, …) in the same form. They are replayed in the same way and counted apart.
 
-**The runner** is a test of `snowmock-service` and runs without a network, each case in a fresh service. `cargo xtask registry coverage` writes the pass rate of each area into `docs/coverage.md`. This and the recording procedure come in pull requests after the one of the runner (#1701).
+**The runner** is a test of `snowmock-service` and runs without a network, each case in a fresh service. `cargo xtask registry coverage` writes the pass rate of each area into `docs/coverage.md`. The recording procedure comes in a later pull request (#1701).
 
 **Recording** is a stored procedure, which `scripts/record/` holds. It takes the text of a case file without answers and gives all answers in one call. It runs with the caller's rights, since it sets session parameters. It replaces the schema's name with `~` and cuts the sentence of an error that names a role.
 

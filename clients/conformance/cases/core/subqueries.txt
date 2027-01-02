@@ -1,0 +1,73 @@
+# Subqueries in the SELECT list, in WHERE, in FROM and in HAVING.
+@recorded 2027-01-01T17:33:30Z 10.44.109 REC_DB.REC_SCHEMA
+
+== subqueries.scalar
+> SELECT (SELECT MAX(x) FROM VALUES (1), (4) t(x)) AS m, (SELECT 1 WHERE FALSE) AS n
+columns [["M","NUMBER(1,0)",true],["N","NUMBER(1,0)",true]]
+row ["4",null]
+
+== subqueries.scalar_many_rows
+> SELECT (SELECT x FROM VALUES (1), (2) t(x)) AS a
+error ["90150","22000","Single-row subquery returns more than one row."]
+
+== subqueries.in
+> SELECT x FROM VALUES (1), (2), (3) t(x) WHERE x IN (SELECT y FROM VALUES (2), (3), (9) u(y)) ORDER BY x
+columns [["X","NUMBER(1,0)",false]]
+row ["2"]
+row ["3"]
+> SELECT x FROM VALUES (1), (2), (3) t(x) WHERE x NOT IN (SELECT y FROM VALUES (2), (NULL) u(y)) ORDER BY x
+columns [["X","NUMBER(1,0)",false]]
+> SELECT x, y FROM VALUES (1, 'a'), (2, 'b') t(x, y) WHERE (x, y) IN (SELECT 2, 'b')
+columns [["X","NUMBER(1,0)",false],["Y","VARCHAR(1)",false]]
+row ["2","b"]
+
+== subqueries.exists
+> SELECT x FROM VALUES (1), (2), (3) t(x) WHERE EXISTS (SELECT 1 FROM VALUES (2), (3) u(y) WHERE u.y = t.x) ORDER BY x
+columns [["X","NUMBER(1,0)",false]]
+row ["2"]
+row ["3"]
+> SELECT x FROM VALUES (1), (2), (3) t(x) WHERE NOT EXISTS (SELECT 1 FROM VALUES (2), (3) u(y) WHERE u.y = t.x) ORDER BY x
+columns [["X","NUMBER(1,0)",false]]
+row ["1"]
+
+== subqueries.correlated_aggregate
+> SELECT x, (SELECT COUNT(*) FROM VALUES (1), (1), (2) u(y) WHERE u.y = t.x) AS n FROM VALUES (1), (2), (3) t(x) ORDER BY x
+columns [["X","NUMBER(1,0)",false],["N","NUMBER(18,0)",true]]
+row ["1","2"]
+row ["2","1"]
+row ["3","0"]
+> SELECT x, (SELECT SUM(y) FROM VALUES (1), (1), (2) u(y) WHERE u.y = t.x) AS s FROM VALUES (1), (2), (3) t(x) ORDER BY x
+columns [["X","NUMBER(1,0)",false],["S","NUMBER(13,0)",true]]
+row ["1","2"]
+row ["2","2"]
+row ["3",null]
+
+== subqueries.any_all
+> SELECT x FROM VALUES (1), (2), (3) t(x) WHERE x > ANY (SELECT y FROM VALUES (1), (2) u(y)) ORDER BY x
+columns [["X","NUMBER(1,0)",false]]
+row ["2"]
+row ["3"]
+> SELECT x FROM VALUES (1), (2), (3) t(x) WHERE x > ALL (SELECT y FROM VALUES (1), (2) u(y)) ORDER BY x
+columns [["X","NUMBER(1,0)",false]]
+row ["3"]
+
+== subqueries.from_needs_no_alias
+> SELECT a + 1 AS b FROM (SELECT 1 AS a)
+columns [["B","NUMBER(2,0)",false]]
+row ["2"]
+
+== subqueries.nested
+> SELECT MAX(s) AS m FROM (SELECT g, SUM(x) AS s FROM (SELECT g, x * 2 AS x FROM VALUES ('a', 1), ('a', 2), ('b', 9) t(g, x)) GROUP BY g)
+columns [["M","NUMBER(14,0)",true]]
+row ["18"]
+
+== subqueries.in_having
+> SELECT g, SUM(x) AS s FROM VALUES ('a', 1), ('a', 2), ('b', 9) t(g, x) GROUP BY g HAVING SUM(x) > (SELECT 5)
+columns [["G","VARCHAR(1)",false],["S","NUMBER(13,0)",true]]
+row ["b","9"]
+
+== subqueries.two_columns
+> SELECT (SELECT 1, 2) AS a
+error ["2096","42601","SQL compilation error: error line 1 at position 8\nUnsupported: Scalar subquery with multi-column SELECT clause."]
+> SELECT 1 WHERE 1 IN (SELECT 1, 2)
+error ["1044","42P13","SQL compilation error: error line 1 at position 17\nInvalid argument types for function '=': (NUMBER(1,0), ROW(NUMBER(1,0), NUMBER(1,0)))"]

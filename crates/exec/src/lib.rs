@@ -16,6 +16,7 @@
 //! for each job over a channel; that works from any thread without nesting
 //! runtimes. Callers in async code should call it from a blocking task.
 
+mod aggregate_errors;
 mod aggregates;
 mod alias_columns;
 mod all_of_one;
@@ -2053,11 +2054,12 @@ fn engine_error(e: &DataFusionError) -> SfError {
     if text.contains("async functions should not be called directly") {
         return SfError::not_supported("SYSTEM$WAIT in this place");
     }
-    let text = instants::with_names(&text);
-    if let Some(error) = operand_errors::error(&text) {
+    // `operand_errors` reads the names of the types, `aggregate_errors` the engine's.
+    let named = instants::with_names(&text);
+    if let Some(error) = operand_errors::error(&named).or_else(|| aggregate_errors::error(&text)) {
         return error;
     }
-    SfError::not_supported(format!("this query in the engine ({text})"))
+    SfError::not_supported(format!("this query in the engine ({named})"))
 }
 
 /// Converts a result to snowmock values. A column that is a plain table

@@ -55,8 +55,6 @@ Can not convert parameter 'T.X' of type [BINARY(8388608)] into expected type [VA
 > SELECT IFF(n = 1, x, v:a) r FROM ~t ORDER BY n
 ERR 1038 22023 SQL compilation error:
 Can not convert parameter 'GET(T.V, 'a')' of type [VARIANT] into expected type [BINARY(8388608)]
-snowmock: ERR 1038 22023 SQL compilation error:
-Can not convert parameter 'get(~T.V,Utf8("a"))' of type [VARIANT] into expected type [BINARY(8388608)]
 
 > SELECT v || x r FROM ~t ORDER BY n
 ERR 1044 42P13 SQL compilation error: error line 1 at position 9
