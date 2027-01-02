@@ -125,6 +125,7 @@ mod number_text;
 mod number_texts;
 mod number_write;
 mod on_subqueries;
+mod operand_errors;
 mod opposite;
 mod order_by_all;
 mod outer_refs;
@@ -1419,6 +1420,7 @@ fn register_aliased(ctx: &SessionContext) -> SfResult<()> {
     ctx.register_udaf(copied);
     ctx.register_udaf(sum.as_ref().clone());
     ctx.register_udf(null_args::wrap(Arc::new(text_search::position())));
+    ctx.register_udf(null_args::wrap(Arc::new(text_search::translate())));
     let length = ctx.udf("character_length").map_err(|e| engine_error(&e))?;
     ctx.register_udf(length.as_ref().clone().with_aliases(["len"]));
     // Also under the names just given.
@@ -2050,6 +2052,9 @@ fn engine_error(e: &DataFusionError) -> SfError {
     // The engine runs an async function in a few places only.
     if text.contains("async functions should not be called directly") {
         return SfError::not_supported("SYSTEM$WAIT in this place");
+    }
+    if let Some(error) = operand_errors::error(&text) {
+        return error;
     }
     let text = instants::with_names(&text);
     SfError::not_supported(format!("this query in the engine ({text})"))

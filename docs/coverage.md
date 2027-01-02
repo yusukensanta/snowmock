@@ -2126,7 +2126,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`TO_VARIANT`](https://docs.snowflake.com/en/sql-reference/functions/to_variant) | Emulated |
 | [`TO_XML`](https://docs.snowflake.com/en/sql-reference/functions/to_xml) | Not supported |
 | [`TRANSFORM`](https://docs.snowflake.com/en/sql-reference/functions/transform) | Emulated |
-| [`TRANSLATE`](https://docs.snowflake.com/en/sql-reference/functions/translate) | Works |
+| [`TRANSLATE`](https://docs.snowflake.com/en/sql-reference/functions/translate) | Emulated |
 | [`TRANSLATE (SNOWFLAKE.CORTEX)`](https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex) | Not supported |
 | [`TRIM`](https://docs.snowflake.com/en/sql-reference/functions/trim) | Works |
 | [`TRUE_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_true_count) | Not supported |
@@ -2195,7 +2195,7 @@ The state of every Snowflake command and function in snowmock. The links go to S
 | [`WAREHOUSE_LOAD_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/warehouse_load_history) | Not supported |
 | [`WAREHOUSE_METERING_HISTORY`](https://docs.snowflake.com/en/sql-reference/functions/warehouse_metering_history) | Not supported |
 | [`WIDTH_BUCKET`](https://docs.snowflake.com/en/sql-reference/functions/width_bucket) | Emulated |
-| [`XMLGET`](https://docs.snowflake.com/en/sql-reference/functions/xmlget) | Not supported |
+| [`XMLGET`](https://docs.snowflake.com/en/sql-reference/functions/xmlget) | Stored only |
 | [`YEAR / DAY / WEEK / MONTH / QUARTER`](https://docs.snowflake.com/en/sql-reference/functions/year) | Emulated |
 | [`ZEROIFNULL`](https://docs.snowflake.com/en/sql-reference/functions/zeroifnull) | Emulated |
 | [`ZERO_COUNT (system data metric function)`](https://docs.snowflake.com/en/sql-reference/functions/dmf_zero_count) | Not supported |

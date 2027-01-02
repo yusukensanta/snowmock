@@ -288,7 +288,7 @@ fn reads(name: &str, place: usize) -> Option<As> {
     if let "regr_valx" | "regr_valy" = name {
         return (place == usize::from(name == "regr_valx")).then_some(As::Float);
     }
-    if name == "width_bucket" && place == 3 {
+    if let ("width_bucket", 3) | ("xmlget", 2) = (name, place) {
         return Some(As::Fixed);
     }
     if FLOAT.contains(&name) {
@@ -487,7 +487,8 @@ fn compared(
     }))
 }
 
-/// `left op right` over a semi-structured value, for a comparison.
+/// `left op right` over a semi-structured value, for a comparison. `IS NOT DISTINCT
+/// FROM` is `DECODE`'s here; the planner has `EQUAL_NULL` and the like ([`casting`]).
 pub(super) fn comparison(
     left: &Expr,
     op: Operator,
@@ -497,22 +498,31 @@ pub(super) fn comparison(
     if !is_comparison(op) {
         return Ok(None);
     }
-    // This operator is `DECODE`'s, which has a rule of its own on Snowflake and
-    // compares as `VARIANT`s. The planner has `EQUAL_NULL` and the like ([`casting`]).
-    let casts = op != Operator::IsNotDistinctFrom;
-    Ok(compared(left, right, schema, casts)?
-        .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
+    if op == Operator::IsNotDistinctFrom {
+        decoding(left, op, right, schema)
+    } else {
+        casting(left, op, right, schema)
+    }
 }
 
-/// [`comparison`], where a `VARIANT` on the right is cast also for `IS NOT DISTINCT FROM`.
+/// A comparison that casts a `VARIANT` on the right as [`sides`] does.
 fn casting(left: &Expr, op: Operator, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
     Ok(compared(left, right, schema, true)?
         .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
 }
 
-/// [`comparison`], where a `VARIANT` on the right isn't cast to the left side's type.
-fn as_variants(left: &Expr, op: Operator, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
-    Ok(compared(left, right, schema, false)?
+/// The comparison of `DECODE` and `CASE x WHEN`, which casts as `=` does but for a
+/// `BOOLEAN` value without a column that may be `TRUE`: Snowflake matches only the
+/// text `true` with that one, and the two are compared as `VARIANT`s here (recorded
+/// 2027-01-02, #1716).
+fn decoding(left: &Expr, op: Operator, right: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    // A value that is evaluated once stands in for one of columns (`decode.rs`).
+    let once = matches!(left, Expr::ScalarFunction(f) if f.func.name() == crate::decode::SUBJECT);
+    let constant = !once
+        && left.column_refs().is_empty()
+        && left.type_of(schema)? == DataType::Boolean
+        && !matches!(left, Expr::Literal(ScalarValue::Boolean(Some(false)), _));
+    Ok(compared(left, right, schema, !constant)?
         .map(|(l, r)| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))))
 }
 
@@ -877,8 +887,7 @@ pub(crate) fn case(mut case: Case, schema: &DFSchema) -> Result<Case> {
     if compared && let Some(operand) = case.expr.clone() {
         let mut whens = Vec::new();
         for (when, _) in &case.when_then_expr {
-            // On Snowflake `CASE x WHEN` has the rule of `DECODE`, not that of `=`.
-            whens.push(as_variants(&operand, Operator::Eq, when, schema)?);
+            whens.push(decoding(&operand, Operator::Eq, when, schema)?);
         }
         // All of them, or the operand stays for the ones that are left.
         if whens.iter().all(Option::is_some) {
@@ -1018,8 +1027,8 @@ impl ExprPlanner for Planner {
             }
             _ => return Ok(PlannerResult::Original(expr)),
         };
-        // `<=>` is `EQUAL_NULL` and `IS [NOT] DISTINCT FROM`, which cast as `=` does.
-        // `DECODE` comes here only on a second try, with its search marked.
+        // `<=>` is `EQUAL_NULL` and `IS [NOT] DISTINCT FROM`, which always cast as `=`
+        // does. `DECODE` comes here only on a second try, with its search marked.
         let decodes = matches!(&expr.right, Expr::ScalarFunction(f)
             if f.func.name() == As::Kept.marker());
         let planned = if expr.op == B::Spaceship && !decodes {

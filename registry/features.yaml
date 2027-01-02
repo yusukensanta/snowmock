@@ -1563,7 +1563,7 @@
 - { id: 'fn.to_variant', kind: function, name: 'TO_VARIANT', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_variant', level: L2, crate: snowmock-exec, internals_note: docs/internals/semi-structured.md }
 - { id: 'fn.to_xml', kind: function, name: 'TO_XML', docs: 'https://docs.snowflake.com/en/sql-reference/functions/to_xml', level: L0, crate: null }
 - { id: 'fn.transform', kind: function, name: 'TRANSFORM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/transform', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
-- { id: 'fn.translate', kind: function, name: 'TRANSLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate', level: L0, measured: same, crate: null }
+- { id: 'fn.translate', kind: function, name: 'TRANSLATE', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.translate_snowflake_cortex', kind: function, name: 'TRANSLATE (SNOWFLAKE.CORTEX)', docs: 'https://docs.snowflake.com/en/sql-reference/functions/translate-snowflake-cortex', level: L0, crate: null }
 - { id: 'fn.trim', kind: function, name: 'TRIM', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trim', level: L0, measured: same, crate: null }
 - { id: 'fn.trunc', kind: function, name: 'TRUNCATE , TRUNC', docs: 'https://docs.snowflake.com/en/sql-reference/functions/trunc', level: L2, crate: snowmock-exec, internals_note: docs/internals/casts.md }
@@ -1615,7 +1615,7 @@
 - { id: 'fn.warehouse_load_history', kind: function, name: 'WAREHOUSE_LOAD_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/warehouse_load_history', level: L0, crate: null }
 - { id: 'fn.warehouse_metering_history', kind: function, name: 'WAREHOUSE_METERING_HISTORY', docs: 'https://docs.snowflake.com/en/sql-reference/functions/warehouse_metering_history', level: L0, crate: null }
 - { id: 'fn.width_bucket', kind: function, name: 'WIDTH_BUCKET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/width_bucket', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
-- { id: 'fn.xmlget', kind: function, name: 'XMLGET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/xmlget', level: L0, crate: null }
+- { id: 'fn.xmlget', kind: function, name: 'XMLGET', docs: 'https://docs.snowflake.com/en/sql-reference/functions/xmlget', level: L1, crate: snowmock-exec }
 - { id: 'fn.year', kind: function, name: 'YEAR / DAY / WEEK / MONTH / QUARTER', docs: 'https://docs.snowflake.com/en/sql-reference/functions/year', level: L2, crate: snowmock-exec, internals_note: docs/internals/weeks.md }
 - { id: 'fn.zeroifnull', kind: function, name: 'ZEROIFNULL', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zeroifnull', level: L2, crate: snowmock-exec, internals_note: docs/internals/functions.md }
 - { id: 'fn.zipf', kind: function, name: 'ZIPF', docs: 'https://docs.snowflake.com/en/sql-reference/functions/zipf', level: L2, crate: snowmock-exec, internals_note: docs/internals/generated-data.md }
