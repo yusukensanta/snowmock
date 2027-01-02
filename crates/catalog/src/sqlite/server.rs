@@ -66,6 +66,15 @@ impl Server {
         Ok(shown.as_ref().map(|(number, _)| with(*number, transaction)))
     }
 
+    /// The transaction of this server that has the mark `mark` in the log.
+    pub(super) fn transaction_of(&self, mark: i64) -> SfResult<Option<u32>> {
+        let shown = self.shown.lock().map_err(|_| poisoned())?;
+        let own = shown.as_ref().is_some_and(|(n, _)| *n == number_of(mark));
+        Ok(u32::try_from(mark & i64::from(u32::MAX))
+            .ok()
+            .filter(|_| own))
+    }
+
     /// [`Self::mark`] for an entry that is about to be written: shows the other
     /// servers that this one runs.
     pub(super) fn mark_to_write(&self, conn: &Connection, transaction: u32) -> SfResult<i64> {

@@ -19,7 +19,20 @@ So far a clause is read and checked, and only the version of now can be read: `O
 - `CREATE VIEW` and a description of a view ignore the values, and a request that only describes a statement does so when a bind is missing: the columns are those of now in every version.
 - `CLONE` with a clause is `SNOWMOCK-0001`. `CREATE STREAM` keeps the clause, and the stream can't be read.
 
-`time_travel.rs` also tells a clause from an alias: `at` and `before` are names where no bracket follows, and behind a table in a query a bracket after them has to hold one key, `=>` and a value (`001003`). Up to v0.26.0 a table with the alias `at` or `before` without `AS` was a syntax error.
+### The log of a table's changes
+
+Written by both stores and not by the service yet ([ADR 0022](../adr/0022-time-travel-from-a-log-of-changes.md)), so no history is kept so far.
+
+- **What is logged** (`history.rs` in `snowmock-catalog`): for each change the paths of the partitions that it added, all that the catalog has of those it took out, and their places in the list. For a change of the columns, the keys or the name, what these were before. That the table was dropped or restored. An `INSERT` also moves the sequence of an identity column: that alone is no change of the table.
+- **Undoing** (`TableHistory::undone`): an old version is the current list with the changes of later versions undone, the last one first. Where a later change that stays has rewritten what an undone one added, no list has the one without the other, and there is no answer.
+- **Who changes it** (`Author`): the statement, its time and the mark of its transaction are a matter of the thread. A change without an author isn't logged and ends the history of its table, which begins anew with the next one.
+- **Versions and times** (`Moment`): a change outside a transaction gets the next version in its own commit. Those of a transaction get one together, by `settle_changes`; DDL doesn't wait for it. The time is the later of the clock and the last version's. A `ROLLBACK` takes the transaction's changes out of the log, with the writes that undid them, but for a table that it couldn't undo.
+- **Where**: `table_histories`, `table_changes`, `changed_partitions` and `history_clock` (`sqlite/history.rs`); the memory store has the same. A history follows its table through a rename, and goes with the kept version while the table is dropped.
+- **An older version** works on the same directory and ignores the tables. Its writes are noticed by triggers, which SQLite keeps in the file: a partition added or removed and a change of the columns, the keys or the name raise a counter of the history. This version puts it back at the end of each of its own transactions. A history whose counter has moved isn't read, and begins anew with the next write or start. The hidden names of a dropped schema or database don't count.
+- **A server that starts** commits what a stopped one left open, at the time of the start, and leaves that of a running one alone, as in the [log of added rows](micro-partitions.md#the-log-of-added-rows).
+- Every change of the store now takes SQLite's write lock first and waits for another server there. One that read first and then wrote failed at once.
+
+`time_travel.rs` in `snowmock-sql` also tells a clause from an alias: `at` and `before` are names where no bracket follows, and behind a table in a query a bracket after them has to hold one key, `=>` and a value (`001003`). Up to v0.26.0 a table with the alias `at` or `before` without `AS` was a syntax error.
 
 ## Recorded on Snowflake
 
