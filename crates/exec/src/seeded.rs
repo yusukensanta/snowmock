@@ -141,17 +141,19 @@ fn any_arguments(volatility: Volatility) -> Signature {
     Signature::one_of(any, volatility)
 }
 
+/// Whether `expr` has a `SEQn`, which must be reached by every row.
+pub(crate) fn has_counter(expr: &Expr) -> Result<bool> {
+    expr.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if Width::of(f.func.name()).is_some())))
+}
+
 /// Fails for a `SEQn` that not every row reaches. On Snowflake it counts all rows,
 /// and the engine gives a branch only its own.
 /// The sides of an `AND` or `OR` after the first are such branches too. In a
 /// `condition`, that of a `WHERE`, Snowflake has the second half of a range count the
 /// rows that the first leaves, and the engine doesn't.
 fn no_counter_in_a_branch(expr: &Expr, condition: bool) -> Result<()> {
-    let counts = |e: &Expr| {
-        e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if Width::of(f.func.name()).is_some())))
-    };
     let refuse = |branch: &Expr| {
-        if counts(branch)? {
+        if has_counter(branch)? {
             return Err(DataFusionError::External(Box::new(SfError::not_supported(
                 "a SEQ1, SEQ2, SEQ4 or SEQ8 in a branch of a conditional, an AND or an OR",
             ))));
