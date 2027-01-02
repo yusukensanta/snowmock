@@ -527,9 +527,10 @@ impl<'a> Run<'a> {
         if self.opened && self.session.txn.is_open() {
             // The session's store, which has its temporary tables too (#1614).
             let session = &*self.session;
-            let store =
-                crate::txn::Recording::new(&self.service.catalog, &session.txn, &session.temporary);
-            session.txn.close(&store)?;
+            let by = crate::txn::By::nobody(&self.service.clock);
+            let catalog = &self.service.catalog;
+            let store = crate::txn::Recording::new(catalog, &session.txn, &session.temporary, by);
+            session.txn.close(&store, &self.service.clock)?;
             // Whatever else went wrong (recorded), but for what snowmock doesn't have.
             return match end {
                 Err(error) if error.code.starts_with("SNOWMOCK") => Err(error),

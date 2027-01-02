@@ -1,0 +1,57 @@
+//! Types that don't go together, in a conditional or beside an `ARRAY` or an `OBJECT`,
+//! have Snowflake's codes (recorded 2027-01-01, #1716). What ran before still runs.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use snowmock_core::{Timestamp, VirtualClock};
+use snowmock_service::{Credentials, RequestedContext, Service};
+
+#[test]
+fn types_that_do_not_go_together_have_snowflakes_codes() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    let run = |sql: &str| svc.execute(&token, sql);
+    run("create database d").unwrap();
+    run(
+        "create table t (n int, s varchar, b boolean, d date, tm time, ts timestamp_ntz, \
+         bi binary, a array, o object, v variant)",
+    )
+    .unwrap();
+
+    for (expr, code) in [
+        ("iff(true, n, bi)", "001038"),
+        ("case when true then bi else d end", "001038"),
+        ("coalesce(n, bi)", "001038"),
+        ("coalesce(d, tm)", "001038"),
+        ("iff(true, tm, ts)", "001010"),
+        ("coalesce(ts, tm)", "001010"),
+        ("n in (o)", "001038"),
+        ("s in (a)", "001038"),
+        ("decode(n, o, 1, 0)", "001038"),
+        ("a = o", "001038"),
+    ] {
+        let error = run(&format!("select {expr} from t")).unwrap_err().error;
+        assert_eq!(error.code, code, "{expr}: {}", error.message);
+        if code == "001010" {
+            assert_eq!(error.sqlstate, "42846", "{expr}");
+        }
+    }
+    for expr in [
+        "v in (o)",
+        "a in (a)",
+        "o = v",
+        "decode(a, null, 1, 0)",
+        "coalesce(n, v)",
+        "iff(true, d, ts)",
+    ] {
+        run(&format!("select {expr} from t")).unwrap_or_else(|e| panic!("{expr}: {}", e.error));
+    }
+}
