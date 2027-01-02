@@ -1,0 +1,1096 @@
+=== plain: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+8 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+{"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
+{"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#03", "case": "small.session", "file": "10_small.sql", "sql": "SELECT 'boom' FROM t", "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== dry run: record.py --dry-run
+--- the account gets
+--- left on the account
+--- exit status
+0
+--- printed
+10_small.sql  (schema S_SMALL): 2 cases, 8 statements
+  small.values                                         5
+  small.session                                        3
+total: 1 files, 2 cases, 8 statements
+--- printed as errors
+
+=== one case: record.py --connection trial --only small.session --statement-timeout 7
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 7
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+--- printed as errors
+10_small.sql: 1 cases
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+3 statements recorded (0 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": ["small.session"], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+{"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#03", "case": "small.session", "file": "10_small.sql", "sql": "SELECT 'boom' FROM t", "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "summary", "statements": 3, "errors": 0, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== the connection of the environment: record.py
+--- the account gets
+1 login  {"account": "env", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "private_key_file_pwd": "pass", "user": "me"}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+8 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+{"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
+{"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#03", "case": "small.session", "file": "10_small.sql", "sql": "SELECT 'boom' FROM t", "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== the default connection, with a passphrase: record.py
+--- the account gets
+1 login  {"connection_name": "other", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30, "private_key_file_pwd": "pass"}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+8 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+{"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
+{"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#03", "case": "small.session", "file": "10_small.sql", "sql": "SELECT 'boom' FROM t", "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== a local snowmock: record.py --host 127.0.0.1 --port 1 --out out.jsonl
+--- the account gets
+1 login  {"account": "snowmock", "enable_server_session_keep_alive_auto_detection": false, "host": "127.0.0.1", "login_timeout": 30, "password": "tester", "port": 1, "protocol": "http", "user": "tester"}
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+8 statements recorded (1 answered with an error, which is often the point) -> out.jsonl
+--- out.jsonl
+{"kind": "meta", "format": 1, "target": "snowmock", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": null, "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+{"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
+{"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#03", "case": "small.session", "file": "10_small.sql", "sql": "SELECT 'boom' FROM t", "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== a local snowmock without --out: record.py --host 127.0.0.1
+--- the account gets
+--- left on the account
+--- exit status
+2
+--- printed
+--- printed as errors
+record.py: error: --out is required with --host (recordings/ is for answers of a real account)
+
+=== a file that exists: record.py --connection trial --out out.jsonl
+--- the account gets
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+out.jsonl exists; pass --force to overwrite it or --out for another name
+--- out.jsonl
+old
+
+=== a file that exists, with --force: record.py --connection trial --out out.jsonl --force
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+8 statements recorded (1 answered with an error, which is often the point) -> out.jsonl
+--- out.jsonl
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+{"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
+{"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#03", "case": "small.session", "file": "10_small.sql", "sql": "SELECT 'boom' FROM t", "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== a larger warehouse: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+Warehouse HOUSE_WH is Small, not X-Small. Use an X-Small one, or pass --any-warehouse-size.
+
+=== a larger warehouse that is allowed: record.py --connection trial --any-warehouse-size
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+0
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+8 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+{"kind": "statement", "id": "small.values#01", "case": "small.values", "file": "10_small.sql", "sql": "CREATE TABLE t (id INT)", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.values#02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'TYPED'", "result": {"columns": [{"name": "N", "type": "FIXED", "precision": 5, "scale": 2, "internal_size": null, "display_size": null, "nullable": true}, {"name": "F", "type": "REAL", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "D", "type": "DATE", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "TS", "type": "TIMESTAMP_NTZ", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "B", "type": "BINARY", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "BO", "type": "BOOLEAN", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "X", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["1.50", "0.1", "2024-02-29", "2024-02-29T01:02:03.400000", "00ff", "true", null]], "rowcount": 1, "reprs": [["Decimal('1.50')", "0.1", "datetime.date(2024, 2, 29)", "datetime.datetime(2024, 2, 29, 1, 2, 3, 400000)", "b'\\x00\\xff'", "True", null]]}}
+{"kind": "statement", "id": "small.values#03.01", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 'NAMES'", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["JANE_DOE, Jane, JANE_LOGIN, jane.doe@example.com, BIG_ROLE, Big Role, HOUSE_WH, AB12345, MYACCT, MYORG, myorg-myacct and my-host", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#03.02", "case": "small.values", "file": "10_small.sql", "sql": "SELECT 2", "volatile": true, "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "statement", "id": "small.values#04", "case": "small.values", "file": "10_small.sql", "sql": "SELECT * FROM no_such_table WHERE db = '{{DB}}'", "error": {"errno": 3001, "sqlstate": "42501", "message": "SQL access control error:\nInsufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)", "class": "Error"}}
+{"kind": "statement", "id": "small.session#01", "case": "small.session", "file": "10_small.sql", "sql": "ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+{"kind": "statement", "id": "small.session#03", "case": "small.session", "file": "10_small.sql", "sql": "SELECT 'boom' FROM t", "result": {"columns": [{"name": "A", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "CLIENT_IP", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}, {"name": "N", "type": "FIXED", "precision": 9, "scale": 0, "internal_size": null, "display_size": null, "nullable": true}, {"name": "QUERY_ID", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["a", "10.1.2.3", "7", "01c976f7-c805-b936-0006-11ba0022232e"]], "rowcount": 1, "reprs": [[null, null, "7", null]]}}
+{"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== a larger warehouse beside one with almost its name: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+Warehouse HOUSE_WH is Large, not X-Small. Use an X-Small one, or pass --any-warehouse-size.
+
+=== no warehouse: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+The connection has no warehouse. Name an existing X-Small one in connections.toml (warehouse = ...) or in SNOWFLAKE_WAREHOUSE. This script does not create warehouses.
+
+=== a warehouse whose size can't be read: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 failed SHOW WAREHOUSES LIKE 'HOUSE_WH'
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+warning: could not read the warehouse size: 3001 (42501): SQL access control error:
+Insufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)
+Could not find out the size of warehouse HOUSE_WH (SHOW WAREHOUSES failed or gave no row for it). Use a role that can see the warehouse, or pass --any-warehouse-size if you know its size.
+
+=== a warehouse that can't run: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 failed SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+Warehouse HOUSE_WH could not run a query (SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))): 3001 (42501): SQL access control error:
+Insufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)
+Nothing was created. Is the warehouse suspended without AUTO_RESUME, or may the role not use it?
+
+=== the database is refused: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 failed CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+  runner statement failed (create the throwaway database): CREATE DATABASE SNOWMOCK_RECORD_00000001: SQL access control error:
+Insufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+Traceback ...
+RuntimeError: cannot continue: create the throwaway database failed
+--- recordings/<date>-round1.jsonl
+3 lines, the last:
+{"kind": "summary", "statements": 0, "errors": 0, "runner_errors": 1, "dropped_database": true, "finished_at": "<time>"}
+
+=== the drop is refused: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     ALTER SESSION UNSET WEEK_START
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ROLLBACK
+1 failed DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+2 ok     ROLLBACK
+2 failed DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+2
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+  small.session: 3 statements, 0 errors
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+drop failed: SQL access control error:
+Insufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)
+drop failed: SQL access control error:
+Insufficient privileges of BIG_ROLE on 'MYACCT' (01c976f7-c805-b936-0006-11ba0022232e)
+
+!!! Could not drop the database. Run this yourself:
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+
+8 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+10 lines, the last:
+{"kind": "summary", "statements": 8, "errors": 1, "runner_errors": 0, "dropped_database": false, "finished_at": "<time>"}
+
+=== the connection is lost: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+10_small.sql: 1 cases
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+Traceback ...
+RuntimeError: 20 statements in a row failed without an SQL error; is the connection gone?
+--- recordings/<date>-round1.jsonl
+22 lines, the last:
+{"kind": "summary", "statements": 20, "errors": 0, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== the connection is gone: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   ROLLBACK
+1 lost   DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+2 ok     ROLLBACK
+2 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+2 closed
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+10_small.sql: 1 cases
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+drop failed: the connection is gone
+Traceback ...
+RuntimeError: 20 statements in a row failed without an SQL error; is the connection gone?
+--- recordings/<date>-round1.jsonl
+22 lines, the last:
+{"kind": "summary", "statements": 20, "errors": 0, "runner_errors": 0, "dropped_database": true, "finished_at": "<time>"}
+
+=== the connection is gone, and no other to have: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   SELECT 'boom' FROM t
+1 lost   ROLLBACK
+1 lost   DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+2 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 closed
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+1
+--- printed
+--- printed as errors
+10_small.sql: 1 cases
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+drop failed: the connection is gone
+drop failed: 250001 (08001): Failed to connect as JANE_DOE
+
+!!! Could not drop the database. Run this yourself:
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+
+Traceback ...
+RuntimeError: 20 statements in a row failed without an SQL error; is the connection gone?
+--- recordings/<date>-round1.jsonl
+22 lines, the last:
+{"kind": "summary", "statements": 20, "errors": 0, "runner_errors": 0, "dropped_database": false, "finished_at": "<time>"}
+
+=== SIGINT in a statement: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGINT
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (Ctrl-C)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+7 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+9 lines, the last:
+{"kind": "summary", "statements": 7, "errors": 1, "runner_errors": 0, "interrupted": true, "dropped_database": true, "finished_at": "<time>"}
+
+=== SIGTERM in a statement: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGTERM
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (SIGTERM)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+7 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+9 lines, the last:
+{"kind": "summary", "statements": 7, "errors": 1, "runner_errors": 0, "interrupted": true, "dropped_database": true, "finished_at": "<time>"}
+
+=== SIGHUP in a statement: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+--- recordings/<date>-round1.jsonl
+8 lines, the last:
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+
+=== CLOSED+SIGHUP in a statement: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- CLOSED+SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+--- recordings/<date>-round1.jsonl
+8 lines, the last:
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+
+=== two signals at once: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGINT+SIGTERM
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (SIGTERM)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+7 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+9 lines, the last:
+{"kind": "summary", "statements": 7, "errors": 1, "runner_errors": 0, "interrupted": true, "dropped_database": true, "finished_at": "<time>"}
+
+=== SIGINT when the database is made: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- SIGINT
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+interrupted (Ctrl-C)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+0 statements recorded (0 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+2 lines, the last:
+{"kind": "summary", "statements": 0, "errors": 0, "runner_errors": 0, "interrupted": true, "dropped_database": true, "finished_at": "<time>"}
+
+=== SIGTERM when the database is made: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- SIGTERM
+1 ok     ROLLBACK
+1 ok     DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001
+1 closed
+--- left on the account
+--- exit status
+1
+--- printed
+--- printed as errors
+interrupted (SIGTERM)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+0 statements recorded (0 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+2 lines, the last:
+{"kind": "summary", "statements": 0, "errors": 0, "runner_errors": 0, "interrupted": true, "dropped_database": true, "finished_at": "<time>"}
+
+=== SIGHUP when the database is made: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+--- recordings/<date>-round1.jsonl
+1 lines, the last:
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+
+=== CLOSED+SIGHUP when the database is made: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+- CLOSED+SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+--- recordings/<date>-round1.jsonl
+1 lines, the last:
+{"kind": "meta", "format": 1, "target": "snowflake", "round": 1, "only": [], "started_at": "<time>", "current_version": "10.0.0", "warehouse_size": "X-Small", "database": "SNOWMOCK_RECORD_00000001", "connector": "0.0.0", "python": "<version>"}
+
+=== SIGINT again in the clean-up: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGINT
+1 ok     ROLLBACK
+- SIGINT
+1 closed
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+2
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (Ctrl-C)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+drop interrupted (KeyboardInterrupt)
+
+!!! Could not drop the database. Run this yourself:
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+
+7 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+9 lines, the last:
+{"kind": "summary", "statements": 7, "errors": 1, "runner_errors": 0, "interrupted": true, "dropped_database": false, "finished_at": "<time>"}
+
+=== SIGTERM again in the clean-up: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGINT
+1 ok     ROLLBACK
+- SIGTERM
+1 closed
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+2
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (Ctrl-C)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+drop interrupted (SIGTERM)
+
+!!! Could not drop the database. Run this yourself:
+    DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+
+7 statements recorded (1 answered with an error, which is often the point) -> <tmp>/recordings/<date>-round1.jsonl
+--- recordings/<date>-round1.jsonl
+9 lines, the last:
+{"kind": "summary", "statements": 7, "errors": 1, "runner_errors": 0, "interrupted": true, "dropped_database": false, "finished_at": "<time>"}
+
+=== SIGHUP again in the clean-up: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGINT
+1 ok     ROLLBACK
+- SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (Ctrl-C)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+--- recordings/<date>-round1.jsonl
+8 lines, the last:
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+
+=== CLOSED+SIGHUP again in the clean-up: record.py --connection trial
+--- the account gets
+1 login  {"connection_name": "trial", "enable_server_session_keep_alive_auto_detection": false, "login_timeout": 30}
+1 ok     SELECT CURRENT_WAREHOUSE()
+1 ok     SHOW WAREHOUSES LIKE 'HOUSE_WH'
+1 ok     SELECT COUNT(*) FROM TABLE(GENERATOR(ROWCOUNT => 1))
+1 ok     SELECT CURRENT_VERSION()
+1 ok     CREATE DATABASE SNOWMOCK_RECORD_00000001
+1 ok     ALTER SESSION SET TIMEZONE = 'UTC'
+1 ok     ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 120
+1 ok     CREATE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     CREATE TABLE t (id INT)
+1 ok     SELECT 'TYPED'
+1 ok     SELECT 'NAMES'
+1 ok     SELECT 2
+1 failed SELECT * FROM no_such_table WHERE db = 'SNOWMOCK_RECORD_00000001'
+1 ok     USE SCHEMA SNOWMOCK_RECORD_00000001.S_SMALL
+1 ok     ALTER SESSION SET WEEK_START = 1, TIMEZONE = 'Asia/Tokyo'
+1 ok     BEGIN
+1 ok     SELECT 'boom' FROM t
+- SIGINT
+1 ok     ROLLBACK
+- CLOSED+SIGHUP
+--- left on the account
+DATABASE SNOWMOCK_RECORD_00000001
+--- exit status
+-1
+--- printed
+--- printed as errors
+10_small.sql: 2 cases
+  small.values: 5 statements, 1 errors
+interrupted (Ctrl-C)
+dropping SNOWMOCK_RECORD_00000001; if this does not finish, run: DROP DATABASE IF EXISTS SNOWMOCK_RECORD_00000001;
+--- recordings/<date>-round1.jsonl
+8 lines, the last:
+{"kind": "statement", "id": "small.session#02", "case": "small.session", "file": "10_small.sql", "sql": "BEGIN", "result": {"columns": [{"name": "status", "type": "TEXT", "precision": null, "scale": null, "internal_size": 16777216, "display_size": null, "nullable": true}], "rows": [["Statement executed successfully."]], "rowcount": 1}}
+

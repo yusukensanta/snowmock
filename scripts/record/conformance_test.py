@@ -1,8 +1,10 @@
 """Tests `ask` and `fill` of conformance.py: python3 scripts/record/conformance_test.py"""
 
+import inspect
 import re
 import unittest
 
+import common
 import conformance
 
 FILE = """# About.
@@ -35,6 +37,13 @@ class Conformance(unittest.TestCase):
         self.assertRegex(sql, r"CALL RECORD_CASES\('SNOWMOCK_TRIAL', 'SNOWMOCK_RECORD_[0-9A-F]{8}', \$\$")
         names = {re.search(r"SNOWMOCK_RECORD_[0-9A-F]{8}", conformance.ask(FILE, "SNOWMOCK_TRIAL", []))[0] for _ in range(5)}
         self.assertEqual(len(names), 5)
+
+    def test_the_body_takes_the_same_names_as_the_scripts(self):
+        # Each checks for itself: the body is sent to the account, and nothing vouches there for what calls it.
+        of_schema, of_database = (re.search(rf"!/\^(.*)\$/\.test\({name}\)", conformance.BODY.read_text())[1] for name in ("NAME", "IN_DATABASE"))
+        self.assertEqual(of_schema, "SNOWMOCK_RECORD_[0-9A-F]{8}")
+        self.assertRegex(common.run_name(), rf"^{of_schema}$")
+        self.assertIn(f'r"{of_database}", database', inspect.getsource(conformance.ask))
 
     def test_ask_takes_some_cases(self):
         sql = conformance.ask(FILE, "SNOWMOCK_TRIAL", ["a.two"])

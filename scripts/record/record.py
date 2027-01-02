@@ -22,15 +22,14 @@ import json
 import os
 import platform
 import re
-import secrets
 import signal
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[1]
-CASES = HERE / "cases"
+from common import ID, Interrupted, interrupt, recording, run_name
+
+CASES = Path(__file__).resolve().parent / "cases"
 FORMAT_VERSION = 1
 # Rows kept per statement. No case comes near it; it only bounds a mistake.
 MAX_ROWS = 2000
@@ -530,25 +529,18 @@ def check_warehouse(conn, allow_any_size: bool) -> str | None:
     return size
 
 
-class Interrupted(BaseException):
-    """SIGTERM. Not an Exception, so that no `except Exception` takes it for a statement's error."""
-
-
 def record(args, files: dict[str, list[Case]], out_path: Path) -> int:
     import snowflake.connector
 
     target = "snowmock" if args.host else "snowflake"
-    database = "SNOWMOCK_RECORD_" + secrets.token_hex(4).upper()
+    database = run_name()
     conn = connect(args)
     size = None if args.host else check_warehouse(conn, args.any_warehouse_size)
     created = False
     counts = {"statements": 0, "errors": 0, "runner_errors": 0}
     lost = 0
 
-    def stop(signum, _frame):
-        raise Interrupted(signal.Signals(signum).name)
-
-    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGTERM, interrupt)
 
     with out_path.open("w", encoding="utf-8") as out:
 
@@ -693,7 +685,6 @@ def drop_database(args, conn, database: str) -> bool:
 # Comparing two outputs
 # --------------------------------------------------------------------------
 
-UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 # Columns of SHOW and DESCRIBE output that hold the time something happened.
 NOW_COLUMNS = {
     "created_on",
@@ -734,7 +725,7 @@ def normalise_text(text: str | None, database: str | None) -> str | None:
         return None
     if database:
         text = re.sub(re.escape(database), "<DB>", text, flags=re.I)
-    return UUID.sub("<UUID>", text)
+    return ID.sub("<UUID>", text)
 
 
 def outcome_of(line: dict, database: str | None, ignore: set[str]) -> dict:
@@ -874,7 +865,7 @@ def main() -> int:
     if out_path is None:
         if args.host:
             parser.error("--out is required with --host (recordings/ is for answers of a real account)")
-        out_path = REPO / "recordings" / f"{dt.datetime.now(dt.UTC):%Y-%m-%d}-round{args.round}.jsonl"
+        out_path = recording(f"round{args.round}")
     if out_path.exists() and not args.force:
         sys.exit(f"{out_path} exists; pass --force to overwrite it or --out for another name")
     out_path.parent.mkdir(parents=True, exist_ok=True)

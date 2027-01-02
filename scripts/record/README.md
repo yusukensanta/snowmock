@@ -363,6 +363,22 @@ The tests: `node scripts/record/conformance_test.js` and `python3 scripts/record
 
 A `$$` can't stand in a case. A case must not turn a `FLOAT` or a `TIMESTAMP_TZ` into text itself (`f::VARCHAR`, `'a' || f`): snowmock writes the text that a driver's session gets ([casts](../../docs/internals/casts.md)).
 
+## Changing the scripts
+
+`runs_test.py` holds `record.py`, `driver.py` and `milestones.py` to what they send to an
+account, print, write and leave behind, also after a signal, a refused statement or a lost
+connection. It needs no account and no connector: `stand_in.py` takes their place. CI runs it.
+
+```sh
+python3 scripts/record/runs_test.py                            # compares with expected_runs/
+python3 scripts/record/runs_test.py --write                    # after a change that is meant; then read the diff
+python3 scripts/record/runs_test.py --against <scripts/record of another checkout>   # over all real cases too
+```
+
+Of `driver.py`, CI runs the parts `session`, `stages` and `grants`, and `--against` the three
+with binds too. The parts `arrow`, `slow` and `rest` read what only the connector has: run
+those against a local snowmock.
+
 ## Running the same cases against snowmock
 
 Start snowmock (`cargo run -p snowmock-server`, or the Docker image), then:
