@@ -65,6 +65,13 @@ fn a_stage_takes_and_refuses_the_words_as_snowflake_does() {
             ("file_format = (type = nope)", "001008"),
             ("encryption = (type = 'nope')", "001008"),
             ("directory = (nope = true)", "001006"),
+            ("directory = (enable = 1)", "001008"),
+            ("copy_options = (max_file_size = 10)", "002307"),
+            (
+                "file_format = (type = csv) file_format = (type = json)",
+                "002308",
+            ),
+            ("file_format = (skip_header = 1 skip_header = 2)", "002308"),
         ],
     );
 }
@@ -82,6 +89,8 @@ fn a_file_format_takes_and_refuses_the_words_as_snowflake_does() {
             "field_delimiter = none compression = 'gzip'",
             "type = json strip_outer_array = true null_if = 'x'",
             "type = parquet binary_as_text = false",
+            "parse_header = true skip_header = 0 binary_format = utf8",
+            "comment = 'a' comment = 'b' type = csv",
         ],
         &[
             ("garbage", "001003"),
@@ -99,6 +108,12 @@ fn a_file_format_takes_and_refuses_the_words_as_snowflake_does() {
             ("skip_blank_lines = 'true'", "001008"),
             ("compression = nope", "001008"),
             ("type = json skip_header = 1", "002135"),
+            ("strip_outer_array = true", "002135"),
+            ("type = csv binary_as_text = true", "002135"),
+            ("type = csv header = true", "001006"),
+            ("type = csv type = json", "002308"),
+            ("binary_format = nosuch", "002104"),
+            ("parse_header = true skip_header = 1", "002350"),
         ],
     );
 }
