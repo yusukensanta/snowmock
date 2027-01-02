@@ -193,6 +193,7 @@ mod variant_medians;
 mod variant_on_the_right;
 mod variant_recorded;
 mod variant_scales;
+mod variant_text_length;
 mod variant_typed;
 mod view_columns;
 mod view_create_checks;
