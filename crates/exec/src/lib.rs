@@ -16,6 +16,7 @@
 //! for each job over a channel; that works from any thread without nesting
 //! runtimes. Callers in async code should call it from a blocking task.
 
+mod aggregate_errors;
 mod aggregates;
 mod alias_columns;
 mod all_of_one;
@@ -2053,7 +2054,7 @@ fn engine_error(e: &DataFusionError) -> SfError {
     if text.contains("async functions should not be called directly") {
         return SfError::not_supported("SYSTEM$WAIT in this place");
     }
-    if let Some(error) = operand_errors::error(&text) {
+    if let Some(error) = operand_errors::error(&text).or_else(|| aggregate_errors::error(&text)) {
         return error;
     }
     let text = instants::with_names(&text);
