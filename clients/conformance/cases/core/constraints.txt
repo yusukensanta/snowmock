@@ -1,0 +1,21 @@
+# Keys, which Snowflake stores and doesn't check.
+@recorded 2027-01-01T17:40:04Z 10.44.109 REC_DB.REC_SCHEMA
+
+== constraints.not_enforced
++ CREATE OR REPLACE TABLE ~t (a INT PRIMARY KEY, b INT UNIQUE)
+> INSERT INTO ~t VALUES (1, 1), (1, 1)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["2"]
+> SELECT COUNT(*) AS n FROM ~t
+columns [["N","NUMBER(18,0)",false]]
+row ["2"]
+
+== constraints.foreign_key
++ CREATE OR REPLACE TABLE ~p (a INT PRIMARY KEY)
++ CREATE OR REPLACE TABLE ~c (a INT REFERENCES ~p (a))
+> INSERT INTO ~c VALUES (5)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~c
+columns [["A","NUMBER(38,0)",true]]
+row ["5"]

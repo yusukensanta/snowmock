@@ -1,0 +1,314 @@
+# Tables, views and sequences: made, changed, described and dropped.
+@recorded 2027-01-01T17:39:06Z 10.44.109 REC_DB.REC_SCHEMA
+
+== ddl.create_table
+> CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR)
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table T successfully created."]
+> CREATE TABLE ~t (a INT)
+error ["2002","42710","SQL compilation error:\nObject '~T' already exists."]
+> CREATE TABLE IF NOT EXISTS ~t (z INT)
+columns [["status","VARCHAR(16777216)",true]]
+row ["T already exists, statement succeeded."]
+> DROP TABLE ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["T successfully dropped."]
+> DROP TABLE IF EXISTS ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["Drop statement executed successfully (T already dropped)."]
+
+== ddl.drop_table_twice
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR)
++ DROP TABLE ~t
+> DROP TABLE ~t
+error ["2003","42S02","SQL compilation error:\nTable '~T' does not exist or not authorized."]
+
+== ddl.describe_table
++ CREATE OR REPLACE TABLE ~t (id INT NOT NULL PRIMARY KEY, name VARCHAR(50) DEFAULT 'x' COMMENT 'the name', amount NUMBER(12,2), at TIMESTAMP_NTZ, v VARIANT, b BOOLEAN, u VARCHAR UNIQUE)
+> DESCRIBE TABLE ~t
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["ID","NUMBER(38,0)","COLUMN","N",null,"Y","N",null,null,null,null,null,null]
+row ["NAME","VARCHAR(50)","COLUMN","Y","'x'","N","N",null,null,"the name",null,null,null]
+row ["AMOUNT","NUMBER(12,2)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["AT","TIMESTAMP_NTZ(9)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["V","VARIANT","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["B","BOOLEAN","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["U","VARCHAR(16777216)","COLUMN","Y",null,"N","Y",null,null,null,null,null,null]
+> DESC TABLE ~t
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["ID","NUMBER(38,0)","COLUMN","N",null,"Y","N",null,null,null,null,null,null]
+row ["NAME","VARCHAR(50)","COLUMN","Y","'x'","N","N",null,null,"the name",null,null,null]
+row ["AMOUNT","NUMBER(12,2)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["AT","TIMESTAMP_NTZ(9)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["V","VARIANT","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["B","BOOLEAN","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["U","VARCHAR(16777216)","COLUMN","Y",null,"N","Y",null,null,null,null,null,null]
+> DESCRIBE TABLE ~nothing
+error ["2003","42S02","SQL compilation error:\nTable '~NOTHING' does not exist or not authorized."]
+
+== ddl.create_table_as
+> CREATE OR REPLACE TABLE ~t AS SELECT 1 AS a, 'abc' AS b, 1.5 AS c, CURRENT_DATE() AS d, TRUE AS e
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table T successfully created."]
+> DESCRIBE TABLE ~t
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["A","NUMBER(1,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["B","VARCHAR(3)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["C","NUMBER(2,1)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["D","DATE","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["E","BOOLEAN","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+> CREATE OR REPLACE TABLE ~u (x, y) AS SELECT a, b FROM ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table U successfully created."]
+> SELECT * FROM ~u
+columns [["X","NUMBER(1,0)",true],["Y","VARCHAR(3)",true]]
+row ["1","abc"]
+
+== ddl.create_table_as_unnamed
+> CREATE OR REPLACE TABLE ~t AS SELECT 1
+error ["2022","42601","SQL compilation error:\nMissing column specification"]
+> SELECT * FROM ~t
+error ["2003","42S02","SQL compilation error:\nObject '~T' does not exist or not authorized."]
+
+== ddl.create_table_as_duplicate_name
+> CREATE OR REPLACE TABLE ~t AS SELECT 1 AS a, 2 AS a
+error ["2025","42S21","SQL compilation error:\nduplicate column name 'A'"]
+
+== ddl.create_like
++ CREATE OR REPLACE TABLE ~t (a INT NOT NULL, b VARCHAR(3) DEFAULT 'q')
++ INSERT INTO ~t VALUES (1, 'x')
+> CREATE OR REPLACE TABLE ~l LIKE ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table L successfully created."]
+> DESCRIBE TABLE ~l
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["A","NUMBER(38,0)","COLUMN","N",null,"N","N",null,null,null,null,null,null]
+row ["B","VARCHAR(3)","COLUMN","Y","'q'","N","N",null,null,null,null,null,null]
+> SELECT COUNT(*) AS n FROM ~l
+columns [["N","NUMBER(18,0)",false]]
+row ["0"]
+
+== ddl.view
++ CREATE OR REPLACE TABLE ~t (a INT, b VARCHAR(5))
++ INSERT INTO ~t VALUES (1, 'x'), (2, 'y')
+> CREATE OR REPLACE VIEW ~v AS SELECT a, b FROM ~t WHERE a > 1
+columns [["status","VARCHAR(16777216)",true]]
+row ["View V successfully created."]
+> SELECT * FROM ~v
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(5)",true]]
+row ["2","y"]
+> DESCRIBE VIEW ~v
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["A","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+row ["B","VARCHAR(5)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+> INSERT INTO ~v VALUES (3, 'z')
+error ["1759","42601","SQL compilation error:\nINSERT statement's target must be a table"]
+> DROP VIEW ~v
+columns [["status","VARCHAR(16777216)",true]]
+row ["V successfully dropped."]
+
+== ddl.view_columns
+> CREATE OR REPLACE VIEW ~v (p, q) AS SELECT 1, 'a'
+columns [["status","VARCHAR(16777216)",true]]
+row ["View V successfully created."]
+> SELECT * FROM ~v
+columns [["P","NUMBER(1,0)",false],["Q","VARCHAR(1)",false]]
+row ["1","a"]
+> SELECT GET_DDL('VIEW', '~v') AS d
+columns [["D","VARCHAR(134217728)",false]]
+row ["create or replace view V(\n\tP,\n\tQ\n) as SELECT 1, 'a';"]
+
+== ddl.view_of_missing_table
+> CREATE OR REPLACE VIEW ~v AS SELECT * FROM ~nothing
+error ["2003","42S02","SQL compilation error:\nObject '~NOTHING' does not exist or not authorized."]
+
+== ddl.alter_add_drop_column
++ CREATE OR REPLACE TABLE ~t (a INT)
++ INSERT INTO ~t VALUES (1)
+> ALTER TABLE ~t ADD COLUMN b VARCHAR(5) DEFAULT 'n'
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT * FROM ~t
+columns [["A","NUMBER(38,0)",true],["B","VARCHAR(5)",true]]
+row ["1","n"]
+> ALTER TABLE ~t DROP COLUMN a
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT * FROM ~t
+columns [["B","VARCHAR(5)",true]]
+row ["n"]
+> ALTER TABLE ~t DROP COLUMN zz
+error ["1431","42601","SQL compilation error:\ncolumn 'ZZ' does not exist"]
+> ALTER TABLE ~t ADD COLUMN b INT
+error ["1430","42601","SQL compilation error:\ncolumn 'B' already exists"]
+
+== ddl.alter_rename
++ CREATE OR REPLACE TABLE ~t (a INT)
+> ALTER TABLE ~t RENAME COLUMN a TO b
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT b FROM ~t
+columns [["B","NUMBER(38,0)",true]]
+> ALTER TABLE ~t RENAME TO ~t9
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT COUNT(*) AS n FROM ~t9
+columns [["N","NUMBER(18,0)",false]]
+row ["0"]
+> DROP TABLE ~t9
+columns [["status","VARCHAR(16777216)",true]]
+row ["T9 successfully dropped."]
+
+== ddl.alter_column_type
++ CREATE OR REPLACE TABLE ~t (a NUMBER(5,0), b VARCHAR(5))
+> ALTER TABLE ~t ALTER COLUMN b SET DATA TYPE VARCHAR(10)
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> ALTER TABLE ~t ALTER COLUMN b SET DATA TYPE VARCHAR(3)
+error ["40050","22000","SQL compilation error: cannot change column B from type VARCHAR(10) to VARCHAR(3) because reducing the byte-length of a varchar is not supported.\n"]
+> ALTER TABLE ~t MODIFY COLUMN a NUMBER(10,0)
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> ALTER TABLE ~t ALTER COLUMN a SET DATA TYPE VARCHAR(5)
+error ["2108","22000","SQL compilation error: cannot change column A from type NUMBER(10,0) to VARCHAR(5)\n"]
+> ALTER TABLE ~t ALTER COLUMN a SET NOT NULL
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> DESCRIBE TABLE ~t
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["A","NUMBER(10,0)","COLUMN","N",null,"N","N",null,null,null,null,null,null]
+row ["B","VARCHAR(10)","COLUMN","Y",null,"N","N",null,null,null,null,null,null]
+
+== ddl.sequence
+> CREATE OR REPLACE SEQUENCE ~sq START 10 INCREMENT 2
+columns [["status","VARCHAR(16777216)",true]]
+row ["Sequence SQ successfully created."]
+@any ["A"]
+> SELECT ~sq.NEXTVAL AS a
+columns [["A","NUMBER(19,0)",false]]
+row ["10"]
+@any ["A"]
+> SELECT ~sq.NEXTVAL AS a
+columns [["A","NUMBER(19,0)",false]]
+row ["12"]
+> DROP SEQUENCE ~sq
+columns [["status","VARCHAR(16777216)",true]]
+row ["SQ successfully dropped."]
+
+== ddl.undrop
++ CREATE OR REPLACE TABLE ~t (a INT)
++ INSERT INTO ~t VALUES (4)
+> DROP TABLE ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["T successfully dropped."]
+> SELECT * FROM ~t
+error ["2003","42S02","SQL compilation error:\nObject '~T' does not exist or not authorized."]
+> UNDROP TABLE ~t
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table T successfully restored."]
+> SELECT * FROM ~t
+columns [["A","NUMBER(38,0)",true]]
+row ["4"]
+
+== ddl.temporary_table
+> CREATE OR REPLACE TEMPORARY TABLE ~tt (a INT)
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table TT successfully created."]
+> INSERT INTO ~tt VALUES (1)
+columns [["number of rows inserted","NUMBER(19,0)",false]]
+row ["1"]
+> SELECT * FROM ~tt
+columns [["A","NUMBER(38,0)",true]]
+row ["1"]
+> DROP TABLE ~tt
+columns [["status","VARCHAR(16777216)",true]]
+row ["TT successfully dropped."]
+
+== ddl.transient_table
+> CREATE OR REPLACE TRANSIENT TABLE ~tr (a INT) COMMENT = 'short'
+columns [["status","VARCHAR(16777216)",true]]
+row ["Table TR successfully created."]
+> DROP TABLE ~tr
+columns [["status","VARCHAR(16777216)",true]]
+row ["TR successfully dropped."]
+
+== ddl.get_ddl
++ CREATE OR REPLACE TABLE ~t (a INT NOT NULL, b VARCHAR(10) DEFAULT 'x', c NUMBER(5,2) COMMENT 'money')
+> SELECT GET_DDL('TABLE', '~t') AS d
+columns [["D","VARCHAR(134217728)",false]]
+row ["create or replace TABLE T (\n\tA NUMBER(38,0) NOT NULL,\n\tB VARCHAR(10) DEFAULT 'x',\n\tC NUMBER(5,2) COMMENT 'money'\n);"]
+
+== ddl.comment
++ CREATE OR REPLACE TABLE ~t (a INT)
+> COMMENT ON TABLE ~t IS 'hello'
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> COMMENT ON COLUMN ~t.a IS 'col'
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> DESCRIBE TABLE ~t
+columns [["name","VARCHAR(16777216)",true],["type","VARCHAR(16777216)",true],["kind","VARCHAR(16777216)",true],["null?","VARCHAR(16777216)",true],["default","VARCHAR(16777216)",true],["primary key","VARCHAR(16777216)",true],["unique key","VARCHAR(16777216)",true],["check","VARCHAR(16777216)",true],["expression","VARCHAR(16777216)",true],["comment","VARCHAR(16777216)",true],["policy name","VARCHAR(16777216)",true],["privacy domain","OBJECT",true],["write default","VARCHAR(16777216)",true]]
+row ["A","NUMBER(38,0)","COLUMN","Y",null,"N","N",null,null,"col",null,null,null]
+
+== ddl.swap
++ CREATE OR REPLACE TABLE ~t (a INT)
++ CREATE OR REPLACE TABLE ~u (b INT)
+> ALTER TABLE ~t SWAP WITH ~u
+columns [["status","VARCHAR(16777216)",true]]
+row ["Statement executed successfully."]
+> SELECT b FROM ~t
+columns [["B","NUMBER(38,0)",true]]
+
+== ddl.reserved_column_name
+> CREATE OR REPLACE TABLE ~t (select INT)
+error ["1003","42000","SQL compilation error:\nsyntax error line 1 at position 58 unexpected 'select'."]
+
+== ddl.bad_column_definitions
+> CREATE OR REPLACE TABLE ~t (a NOSUCHTYPE)
+error ["2040","42601","SQL compilation error:\nUnsupported data type 'NOSUCHTYPE'."]
+> CREATE OR REPLACE TABLE ~t (a INT, a INT)
+error ["2025","42S21","SQL compilation error:\nduplicate column name 'A'"]
+> CREATE OR REPLACE TABLE ~t (a NUMBER(39,0))
+error ["1811","42601","SQL compilation error: error line 1 at position 67\nInvalid number precision: 39. Must be between 0 and 38."]
+
+== ddl.sql_udf
+> CREATE OR REPLACE FUNCTION ~plus1(x INT) RETURNS INT AS 'x + 1'
+columns [["status","VARCHAR(16777216)",true]]
+row ["Function PLUS1 successfully created."]
+> SELECT ~plus1(4) AS a
+columns [["A","NUMBER(2,0)",false]]
+row ["5"]
+> DROP FUNCTION ~plus1(INT)
+columns [["status","VARCHAR(16777216)",true]]
+row ["PLUS1 successfully dropped."]
+
+== ddl.drop_wrong_kind
++ CREATE OR REPLACE TABLE ~t (a INT)
+> DROP VIEW ~t
+error ["2203","02000","SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'."]
+> CREATE OR REPLACE VIEW ~t AS SELECT 1 AS a
+error ["1998","42710","SQL compilation error:\nObject 'T' already exists as TABLE"]
+
+== ddl.drop_missing
+> DROP SEQUENCE ~nothing
+error ["2003","02000","SQL compilation error:\nSequence '~NOTHING' does not exist or not authorized."]
+> DROP SCHEMA REC_DB.NO_SUCH_SCHEMA
+error ["2003","02000","SQL compilation error:\nSchema 'REC_DB.NO_SUCH_SCHEMA' does not exist or not authorized."]
+> DROP STAGE ~nothing
+error ["2003","02000","SQL compilation error:\nStage '~NOTHING' does not exist or not authorized."]
+> DROP FUNCTION ~nothing(INT)
+error ["2003","02000","SQL compilation error:\nFunction '~NOTHING' does not exist or not authorized."]
+> DROP TABLE REC_DB.NO_SUCH_SCHEMA.T
+error ["2003","02000","SQL compilation error:\nSchema 'REC_DB.NO_SUCH_SCHEMA' does not exist or not authorized."]
+
+== ddl.drop_missing_table_or_view
+> DROP TABLE ~nothing
+error ["2003","42S02","SQL compilation error:\nTable '~NOTHING' does not exist or not authorized."]
+> DROP VIEW ~nothing
+error ["2003","42S02","SQL compilation error:\nView '~NOTHING' does not exist or not authorized."]
+
+== ddl.alter_and_describe_missing
+> ALTER TABLE ~nothing ADD COLUMN a INT
+error ["2003","42S02","SQL compilation error:\nTable '~NOTHING' does not exist or not authorized."]
+> DESCRIBE VIEW ~nothing
+error ["2003","42S02","SQL compilation error:\nView '~NOTHING' does not exist or not authorized."]
