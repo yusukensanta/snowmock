@@ -332,8 +332,11 @@ fn event_condition(value: &mut Expr, schema: &DFSchema) -> Result<bool> {
     let ty = value.type_of(schema)?;
     let container = matches!(Kind::of(&ty), Some(Kind::Array | Kind::Object));
     if is_temporal(&ty) || is_timestamp_tz(&ty) || ty == DataType::Binary || container {
-        let shown =
-            crate::sf_type_of(&ty).map_or_else(|_| ty.to_string(), |shown| shown.to_string());
+        // A difference of two timestamps is no type of snowmock's.
+        let shown = match crate::sf_type_of(&ty) {
+            Ok(shown) => shown.to_string(),
+            Err(_) => "INTERVAL DAY(9) TO SECOND(9)".into(),
+        };
         return Err(sf(
             "001044",
             "42P13",
