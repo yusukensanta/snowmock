@@ -1194,18 +1194,17 @@ fn unlike_containers(expr: &Expr, schema: &DFSchema) -> Result<Option<DataFusion
         if of == Some(Kind::Variant) || operand.get_type(schema)? == DataType::Null {
             continue;
         }
-        let Some(first_kind) = first else {
-            first = Some(of);
+        let Some((first_kind, first_operand)) = first else {
+            first = Some((of, operand));
             continue;
         };
         if of != first_kind {
-            let to = first_kind.map_or_else(
-                || "the other type".to_string(),
-                |of| format!("{:?}", of.sf_type()).to_uppercase(),
-            );
             let message = format!(
-                "SQL compilation error:\nCan not convert parameter '{}' into expected type [{to}]",
-                shown(operand)
+                "SQL compilation error:\nCan not convert parameter '{}' of type [{}] into \
+                 expected type [{}]",
+                mixed_bytes::written(operand),
+                mixed_bytes::type_name(operand, schema)?,
+                mixed_bytes::type_name(first_operand, schema)?
             );
             let error = SfError::new("001038", "22023", message);
             return Ok(Some(DataFusionError::External(Box::new(error))));

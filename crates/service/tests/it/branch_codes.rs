@@ -55,3 +55,66 @@ fn types_that_do_not_go_together_have_snowflakes_codes() {
         run(&format!("select {expr} from t")).unwrap_or_else(|e| panic!("{expr}: {}", e.error));
     }
 }
+
+/// The texts of those errors, as the account writes them (recorded 2027-01-02).
+#[test]
+fn the_texts_name_the_parameter_and_both_types() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+
+    for (sql, text) in [
+        (
+            "select 1 in (object_construct('a', 1))",
+            "Can not convert parameter 'OBJECT_CONSTRUCT('a', 1)' of type [OBJECT] into expected \
+             type [NUMBER(1,0)]",
+        ),
+        (
+            "select coalesce(current_time, '2024-01-01'::timestamp_ntz)",
+            "incompatible types: [TIME(9)] and [TIMESTAMP_NTZ(9)]",
+        ),
+        ("select - true", "function 'NEGATE': (BOOLEAN)"),
+        ("select - current_date", "function 'NEGATE': (DATE)"),
+    ] {
+        let message = svc.execute(&token, sql).unwrap_err().error.message;
+        assert!(message.ends_with(text), "{sql}: {message}");
+    }
+}
+
+/// A minus that is left out of the statement's plan fails nothing (#1716).
+#[test]
+fn a_minus_that_is_never_evaluated_fails_nothing() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+
+    svc.execute(&token, "create database d").unwrap();
+    for sql in [
+        "with q as (select -true) select 1",
+        "with q as (select -current_date) select 2",
+        "explain select -true",
+        "create view d.public.w as select -true as x",
+    ] {
+        svc.execute(&token, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.error));
+    }
+    let error = svc
+        .execute(&token, "select -true, nocol")
+        .unwrap_err()
+        .error;
+    assert_eq!(error.code, "000904", "{}", error.message);
+    // A statement that fails for something else keeps that error.
+    let sql = "select -x from (select true x union all select 2)";
+    let error = svc.execute(&token, sql).unwrap_err().error;
+    assert_eq!(error.code, "SNOWMOCK-0001", "{}", error.message);
+}
