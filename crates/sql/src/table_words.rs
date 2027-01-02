@@ -296,7 +296,11 @@ fn second_column_list<'a>(tokens: &[&'a TokenWithSpan], mut at: usize) -> Option
 }
 
 /// The properties that a table is given once only (recorded 2027-01-01).
-const ONCE: [&str; 2] = ["COMMENT", "DATA_RETENTION_TIME_IN_DAYS"];
+const ONCE: [&str; 3] = [
+    "COMMENT",
+    "DATA_RETENTION_TIME_IN_DAYS",
+    "ENABLE_DATA_COMPACTION",
+];
 
 fn written_twice(key: &str) -> SfError {
     SfError::new(

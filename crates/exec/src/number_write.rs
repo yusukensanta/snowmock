@@ -74,9 +74,7 @@ fn parse(text: &str, kind: &str) -> Result<Option<Written>> {
         filled,
         small,
     };
-    // Of a `FLOAT` in hexadecimal too little is recorded.
-    let float_hex = kind == "REAL" && matches!(written.format.digits, Digits::Hex { .. });
-    if !written.recorded() || !spelled(&bare) || float_hex {
+    if !written.recorded() || !spelled(&bare) {
         return Err(unknown(text));
     }
     Ok(Some(written))
@@ -333,6 +331,17 @@ impl Written {
     /// value too large for the format, or none at all, fills it with `#`s.
     fn write_float(&self, x: f64) -> Option<String> {
         let minus = x.is_sign_negative() && !x.is_nan();
+        // No `FLOAT` is written in hexadecimal, not even 0 (recorded 2027-01-01,
+        // #1716): every place is a `#`, beside the sign that `S` asks for.
+        if let Digits::Hex { lower, .. } = &self.format.digits {
+            let sign = |items: &[Item]| {
+                let asked = items.contains(&Item::Sign);
+                asked.then_some(if minus { "-" } else { "+" })
+            };
+            let before = sign(&self.format.before).unwrap_or_default();
+            let after = sign(&self.format.after).unwrap_or_default();
+            return Some(format!("{before}{}{after}", "#".repeat(lower.len())));
+        }
         if let Digits::Minimal { exponent: true } = self.format.digits
             && x.is_finite()
         {
