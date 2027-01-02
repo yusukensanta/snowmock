@@ -261,6 +261,8 @@ impl VisitorMut for Normalize<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        // Before it is a list of values that wants its column named.
+        crate::dual::factor(factor);
         // Before anything rewrites the values that it is named by.
         crate::pivot_values::name(factor);
         flatten::factor(factor);

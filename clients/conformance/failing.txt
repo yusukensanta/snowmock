@@ -2,9 +2,6 @@
 # in docs/compatibility.md, "Conformance cases that fail". A case that passes has
 # to leave this list; then run `cargo xtask registry coverage` for the pass rate.
 
-== dual
-select.dual
-
 == functions-and-clauses-missing
 ddl.swap
 sampling.behind_values_without_parentheses

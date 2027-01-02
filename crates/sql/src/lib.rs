@@ -50,6 +50,7 @@ mod distinct_order;
 mod dml;
 mod dml_errors;
 mod double_dot;
+mod dual;
 mod dynamic;
 mod event_table_words;
 mod execute_immediate;
