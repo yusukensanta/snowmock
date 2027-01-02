@@ -575,7 +575,12 @@ impl Planner {
             Target::Time => matches!(ty, DataType::Time64(_)) || is_ntz_or_ltz(&ty),
             _ => whole || ty == DataType::Date32 || is_ntz_or_ltz(&ty),
         };
-        if !fits {
+        // A `TRY_` form refuses these as the plain one does (recorded 2027-01-02, #1716).
+        let collection = matches!(
+            crate::variant::Kind::of(&ty),
+            Some(crate::variant::Kind::Array | crate::variant::Kind::Object)
+        );
+        if !fits || (try_ && collection) {
             let message = format!(
                 "SQL compilation error:\ninvalid type [{name}({value})] for parameter '{}'",
                 target.function()

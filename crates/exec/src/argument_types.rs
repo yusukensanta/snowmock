@@ -35,6 +35,9 @@ use crate::{date_trunc, int_args, uuid_type, variant};
 enum Kind {
     /// `NUMBER`, `FLOAT`, text, `VARIANT` and NULL.
     Number,
+    /// What a [`Number`] takes, and a text of `UUID_STRING`, which `ABS` reads as a
+    /// number like any other (recorded 2027-01-02, #1716).
+    Numeral,
     /// Everything but `BINARY`, `ARRAY` and `OBJECT`.
     Text,
     /// What a [`Text`] takes, and `BINARY`.
@@ -43,13 +46,17 @@ enum Kind {
     Semi,
 }
 
-use Kind::{Bytes, Number, Semi, Text};
+use Kind::{Bytes, Number, Numeral, Semi, Text};
 
 /// The parameters of the function with this name in the engine, and how many of
 /// them it needs.
 fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
     Some(match name {
         "round" => (1, &[Number, Number, Text]),
+        "abs" | "chr" => (1, &[Numeral]),
+        "ascii" | "lower" | "upper" => (1, &[Text]),
+        "initcap" => (1, &[Text, Text]),
+        "character_length" | "octet_length" | "bit_length" | "reverse" => (1, &[Bytes]),
         "snowmock_ceil" | "snowmock_floor" => (1, &[Number, Number]),
         "atan2" | "log" | "power" => (2, &[Number, Number]),
         "date_from_parts" | "datefromparts" => (3, &[Number, Number, Number]),
@@ -104,8 +111,8 @@ impl Kind {
                 ty,
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView
             ),
-            Self::Number => {
-                let text = ty.is_string() && !uuid_type::is_uuid(ty);
+            Self::Number | Self::Numeral => {
+                let text = ty.is_string() && (self == Self::Numeral || !uuid_type::is_uuid(ty));
                 variant::Kind::of(ty).is_some() || *ty == DataType::Null || ty.is_numeric() || text
             }
         }
@@ -136,6 +143,9 @@ fn refused(name: &str, args: &[Expr], schema: &DFSchema) -> Result<DataFusionErr
     }
     let name = match name {
         "right" => "RIGHT2".to_string(),
+        "character_length" => "LENGTH".to_string(),
+        // Snowflake counts the bits by the bytes.
+        "bit_length" => "OCTET_LENGTH".to_string(),
         "btrim" => "TRIM".to_string(),
         name => name.trim_start_matches("snowmock_").to_ascii_uppercase(),
     };
