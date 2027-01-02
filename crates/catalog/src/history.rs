@@ -217,6 +217,18 @@ pub struct TableHistory {
 }
 
 impl TableHistory {
+    /// The last column id in an older version, of a definition or a partition.
+    #[must_use]
+    pub fn last_column_id(&self) -> u32 {
+        let of = |change: &TableChange| {
+            let defined = change.before.iter().flat_map(|before| &before.columns);
+            let written = change.removed.iter().flat_map(|(_, part)| &part.columns);
+            let last = defined.map(|column| column.id).max();
+            last.max(written.map(|stats| stats.id).max())
+        };
+        self.changes.iter().filter_map(of).max().unwrap_or(0)
+    }
+
     /// `current`, the table's partitions now, as they were without the changes that
     /// `stays` is false for. They are undone in the reverse of the order in which
     /// they were made.
