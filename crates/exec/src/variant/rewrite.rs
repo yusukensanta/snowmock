@@ -602,6 +602,11 @@ fn window(w: &mut WindowFunction, schema: &DFSchema, zone: &str) -> Result<bool>
         .args
         .first()
         .map_or(Ok(None), |e| kind(e, schema))?;
+    if let Some(of @ (Kind::Object | Kind::Array)) = of
+        && matches!(w.fun.name(), "min" | "max")
+    {
+        return Err(unsupported(w.fun.name(), of));
+    }
     if of == Some(Kind::Variant) && matches!(w.fun.name(), "min" | "max") {
         let max = w.fun.name() == "max";
         w.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(extreme::function(max)));
