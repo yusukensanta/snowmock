@@ -1,0 +1,176 @@
+> create or replace table ~v2 (id int)
+ok
+
+> insert into ~v2 values (1)
+[{"#rows inserted":1}]
+
+> describe table ~v2
+ok
+
+> select * from ~v2 at (statement => '{q2}')
+ERR 713 22023 Statement {q2} cannot be used to specify time for time travel query.
+
+> explain select * from ~v2
+ok
+
+> select * from ~v2 at (statement => '{q4}')
+ERR 713 22023 Statement {q4} cannot be used to specify time for time travel query.
+
+> create or replace table ~v3 (id int)
+ok
+
+> drop table ~v3
+[{"status":"V3 successfully dropped."}]
+
+> select * from ~v2 at (statement => '{q7}')
+ERR 713 22023 Statement {q7} cannot be used to specify time for time travel query.
+
+> undrop table ~v3
+[{"status":"Table V3 successfully restored."}]
+
+> select * from ~v2 at (statement => '{q9}')
+ERR 713 22023 Statement {q9} cannot be used to specify time for time travel query.
+
+> comment on table ~v3 is 'x'
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 at (statement => '{q11}')
+ERR 713 22023 Statement {q11} cannot be used to specify time for time travel query.
+
+> use schema snowmock_claude_db.verify_tt
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 at (statement => '{q13}')
+ERR 713 22023 Statement {q13} cannot be used to specify time for time travel query.
+
+> unset nothing
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 at (statement => '{q15}')
+ERR 713 22023 Statement {q15} cannot be used to specify time for time travel query.
+
+> execute immediate 'select 1'
+[{"1":1}]
+
+> select * from ~v2 at (statement => '{q17}')
+[{"ID":1}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 at (statement => '{q19}')
+[{"ID":1}]
+
+> commit
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 at (statement => '{q21}')
+[{"ID":1}]
+
+> create or replace sequence ~sq
+ok
+
+> select * from ~v2 at (statement => '{q23}')
+ERR 713 22023 Statement {q23} cannot be used to specify time for time travel query.
+
+> drop sequence ~sq
+[{"status":"SQ successfully dropped."}]
+
+> select * from ~v2 at (statement => '{q25}')
+ERR 713 22023 Statement {q25} cannot be used to specify time for time travel query.
+
+> create or replace temporary stage ~stg
+ok
+
+> select * from ~v2 at (statement => '{q27}')
+ERR 713 22023 Statement {q27} cannot be used to specify time for time travel query.
+
+> copy into @~stg/x from ~v2
+[{"input_bytes":2,"output_bytes":22,"rows_unloaded":1}]
+
+> select * from ~v2 at (statement => '{q29}')
+[{"ID":1}]
+
+> list @~stg
+ok
+
+> select * from ~v2 at (statement => '{q31}')
+ERR 713 22023 Statement {q31} cannot be used to specify time for time travel query.
+
+> copy into ~v2 from @~stg/x
+[{"error_limit":1,"errors_seen":0,"file":"stg/x_0_0_0.csv.gz","first_error":null,"first_error_character":null,"first_error_column_name":null,"first_error_line":null,"rows_loaded":1,"rows_parsed":1,"status":"LOADED"}]
+
+> select * from ~v2 at (statement => '{q33}')
+[{"ID":1},{"ID":1}]
+
+> select * from ~v2 before (statement => '{q33}')
+[{"ID":1}]
+
+> call system$wait(0)
+[{"SYSTEM$WAIT":"waited 0 seconds"}]
+
+> select * from ~v2 at (statement => '{q36}')
+[{"ID":1},{"ID":1}]
+
+> create or replace function ~fq() returns int as '1'
+ok
+
+> select * from ~v2 at (statement => '{q38}')
+ERR 713 22023 Statement {q38} cannot be used to specify time for time travel query.
+
+> drop function ~fq()
+[{"status":"FQ successfully dropped."}]
+
+> select * from ~v2 at (statement => '{q40}')
+ERR 713 22023 Statement {q40} cannot be used to specify time for time travel query.
+
+> create or replace table ~v4 like ~v2
+ok
+
+> select * from ~v2 at (statement => '{q42}')
+ERR 713 22023 Statement {q42} cannot be used to specify time for time travel query.
+
+> alter table ~v4 set comment = 'y'
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 at (statement => '{q44}')
+ERR 713 22023 Statement {q44} cannot be used to specify time for time travel query.
+
+> comment on table ~v2 is 'z'
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 before (statement => '{q46}')
+ERR 713 22023 Statement {q46} cannot be used to specify time for time travel query.
+
+> create or replace stream ~v2s on table ~v2
+ok
+
+> select * from ~v2 at (statement => '{q48}')
+ERR 713 22023 Statement {q48} cannot be used to specify time for time travel query.
+
+> drop stream ~v2s
+[{"status":"V2S successfully dropped."}]
+
+> truncate table ~v4
+[{"status":"Statement executed successfully."}]
+
+> select * from ~v2 at (statement => '{q51}')
+[{"ID":1},{"ID":1}]
+
+> execute immediate 'insert into ~v2 values (5)'
+[{"#rows inserted":1}]
+
+> select * from ~v2 before (statement => '{q53}') order by id
+[{"ID":1},{"ID":1}]
+
+> select * from ~v2 at (statement => '{q53}') order by id
+[{"ID":1},{"ID":1},{"ID":5}]
+
+> drop table ~v2
+[{"status":"V2 successfully dropped."}]
+
+> drop table ~v3
+[{"status":"V3 successfully dropped."}]
+
+> drop table ~v4
+[{"status":"V4 successfully dropped."}]

@@ -229,7 +229,7 @@ pub use stored::{
     tag_clauses, tag_columns, task_clauses,
 };
 pub use task::TaskAlter;
-pub use time_travel::{VersionClause, VersionKey};
+pub use time_travel::{VersionClause, VersionKey, version_table};
 pub use types::sf_type as type_of;
 pub use unnamed::{is_hidden_alias, without_hidden};
 pub use variable::count_mismatch as variable_count_mismatch;

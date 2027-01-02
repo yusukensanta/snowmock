@@ -1,18 +1,20 @@
 //! `AT` and `BEFORE` in statements that `recorded_time_travel` doesn't have. None
 //! of them may read the table of now in place of an old version.
+//! What the versions are is in `old_versions`.
 
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use snowmock_core::{Timestamp, VirtualClock};
+use snowmock_core::{Timestamp, Value, VirtualClock};
 use snowmock_service::{Credentials, RequestedContext, Service};
 
 struct Session(Service, String, VirtualClock);
 
 impl Session {
-    /// A table `T` with one row, made an hour ago.
+    /// A table `T` that got its second row a moment ago, an hour after the first.
+    /// `WAS` is what it was.
     fn new() -> Self {
         let clock = VirtualClock::starting_at(Timestamp::from_micros(1_798_761_600_000_000));
         let svc = Service::new(Arc::new(clock.clone()));
@@ -25,14 +27,18 @@ impl Session {
         for sql in [
             "create database d",
             "create table t (id int, v variant)",
-            "insert into t select 1, null",
+            "insert into t select 1, 1::variant",
             "create table u (id int, v variant)",
             "create view w as select id from t",
             "create stage s",
+            "create table was as select * from t",
+            "create view wwas as select id from was",
         ] {
             assert_eq!(this.code(sql), "ran", "{sql}");
         }
         this.2.advance_micros(3_600_000_000);
+        assert_eq!(this.code("insert into t select 2, 2::variant"), "ran");
+        this.2.advance_micros(1_000_000);
         this
     }
 
@@ -43,11 +49,41 @@ impl Session {
         }
     }
 
-    fn rows(&self, sql: &str) -> usize {
+    fn answer(&self, sql: &str) -> Vec<Vec<Value>> {
         let out = self.0.execute(&self.1, sql);
-        out.unwrap_or_else(|e| panic!("{sql}: {}", e.error))
-            .rows
-            .len()
+        out.unwrap_or_else(|e| panic!("{sql}: {}", e.error)).rows
+    }
+
+    fn rows(&self, sql: &str) -> usize {
+        self.answer(sql).len()
+    }
+
+    /// The answer of a statement of [`READS`], and what it left in `U`, `$X` and the
+    /// stage.
+    fn all_of(&self, sql: &str) -> Vec<Vec<Vec<Value>>> {
+        for reset in [
+            "truncate table u",
+            "insert into u (id) values (1), (2)",
+            "set x = 0",
+            "remove @s",
+        ] {
+            assert_eq!(self.code(reset), "ran", "{reset}");
+        }
+        let mut all = vec![self.answer(sql)];
+        // In any order.
+        all[0].sort_by_key(|row| format!("{row:?}"));
+        if sql.starts_with("copy") {
+            // The unload tells the sizes of its files.
+            all[0].clear();
+        }
+        for left in [
+            "select * from u order by id",
+            "select $x",
+            "select $1 from @s order by 1",
+        ] {
+            all.push(self.answer(left));
+        }
+        all
     }
 }
 
@@ -66,49 +102,76 @@ const READS: [&str; 24] = [
     "select * from t ? x natural join t y",
     "select * from t ? x, lateral flatten(input => x.v, outer => true)",
     "select * from t ? pivot (max(v) for id in (any)) p",
-    "select id from t ? start with id = 1 connect by prior id = id + 1",
+    "select id from t ? start with id = 1 connect by prior id = id - 1",
     "with c as (select * from t ?) select * from c",
     "with recursive c as (select id from t ? union all select id + 1 from c where id < 3) select * from c",
     "select id from u union all select id from t ?",
     "set x = (select max(id) from t ?)",
     "insert into u select * from t ?",
     "insert all into u select * from t ?",
-    "update u set id = 1 from t ? x where x.id = u.id",
+    "update u set id = 9 from t ? x where x.id = u.id",
     "delete from u using t ? x where x.id = u.id",
-    "merge into u using t ? x on x.id = u.id when not matched then insert (id) values (x.id)",
+    "merge into u using t ? x on x.id = u.id when matched then update set id = 8",
     "copy into @s/x from (select * from t ?)",
 ];
 
 #[test]
 fn an_old_version_is_never_the_one_of_now() {
     let s = Session::new();
-    for sql in READS {
+    for read in READS {
+        let was = read
+            .replace("from t ?", "from was t")
+            .replace("using t ?", "using was t");
+        let was = was
+            .replace("join t ?", "join was t")
+            .replace("w ?", "wwas w");
+        // An alias of its own stands behind the clause.
+        let was = was.replace("was t x", "was x").replace("was t y", "was y");
+        let old = s.all_of(&read.replace('?', "at (offset => -60)"));
+        assert_eq!(old, s.all_of(&was), "{read}\n{was}");
+        assert_ne!(old, s.all_of(&read.replace('?', "")), "{read}");
         for (clause, code) in [
-            ("at (offset => -60)", "SNOWMOCK-0001"),
             ("before (offset => -7200)", "000707"),
             ("at (offset => 1)", "002038"),
             ("at (offset => 0)", "ran"),
         ] {
-            let sql = sql.replace('?', clause);
+            s.answer("remove @s");
+            let sql = read.replace('?', clause);
             assert_eq!(s.code(&sql), code, "{sql}");
         }
     }
-    for clause in ["at (offset => -60)", "at (offset => 1)"] {
-        let sql = format!("create table made as select * from t {clause}");
-        assert_ne!(s.code(&sql), "ran", "{sql}");
-        assert_eq!(s.code("select * from made"), "002003");
-    }
+    assert_eq!(
+        s.code("create table made as select * from t at (offset => 1)"),
+        "002038"
+    );
+    assert_eq!(s.code("select * from made"), "002003");
+    s.answer("create table made as select * from t at (offset => -60)");
+    assert_eq!(s.rows("select * from made"), 1);
 }
 
 #[test]
-fn one_clause_of_now_does_not_let_an_old_one_through() {
+fn each_table_has_its_own_version() {
     let s = Session::new();
-    for sql in [
-        "select * from t at (offset => 0) x join t at (offset => -60) y on true",
-        "select * from t x join t at (offset => -60) y on true",
-        "select * from (select * from t at (offset => -60)) x join w at (offset => 0) y on true",
+    for (sql, rows) in [
+        (
+            "select * from t at (offset => 0) x join t at (offset => -60) y on true",
+            2,
+        ),
+        ("select * from t x join t at (offset => -60) y on true", 2),
+        (
+            "select * from t at (offset => -60) x join t at (offset => -61) y on true",
+            1,
+        ),
+        (
+            "select * from (select * from t at (offset => -60)) x join w at (offset => 0) y on true",
+            2,
+        ),
+        (
+            "select * from t minus select * from t at (offset => -60)",
+            1,
+        ),
     ] {
-        assert_eq!(s.code(sql), "SNOWMOCK-0001", "{sql}");
+        assert_eq!(s.rows(sql), rows, "{sql}");
     }
 }
 
@@ -124,9 +187,6 @@ fn a_view_keeps_its_clause_and_one_behind_it_wins() {
         assert_eq!(s.code(sql), "ran", "{sql}");
     }
     for (sql, code) in [
-        ("select * from old", "SNOWMOCK-0001"),
-        ("select * from outer_old", "SNOWMOCK-0001"),
-        ("insert into u select * from old", "SNOWMOCK-0001"),
         ("select * from bad", "002038"),
         ("describe view old", "ran"),
         (
@@ -144,32 +204,36 @@ fn a_view_keeps_its_clause_and_one_behind_it_wins() {
     ] {
         assert_eq!(s.code(sql), code, "{sql}");
     }
-    for sql in [
-        "select * from old at (offset => 0)",
-        "select * from outer_old at (offset => 0)",
-        "select * from bad before (offset => 0)",
-        "select * from named",
-        "select * from named at (offset => 0)",
+    for (sql, rows) in [
+        ("select * from old", 1),
+        ("select * from outer_old", 1),
+        ("select * from old at (offset => 0)", 2),
+        ("select * from outer_old at (offset => 0)", 2),
+        ("select * from bad before (offset => 0)", 2),
+        ("select * from bad before (offset => -60)", 1),
+        ("select * from named", 2),
+        ("select * from named at (offset => 0)", 2),
+        ("select * from named at (offset => -60)", 1),
     ] {
-        assert_eq!(s.rows(sql), 1, "{sql}");
+        assert_eq!(s.rows(sql), rows, "{sql}");
     }
 }
 
+/// Neither in its body nor in a view that the body reads.
 #[test]
 fn a_function_that_reads_an_old_version_fails() {
     let s = Session::new();
-    for body in [
-        "select max(id) from t at (offset => -60)",
-        "select max(id) from old",
+    for sql in [
+        "create view old as select * from t at (offset => -60)",
+        "create function f() returns int as 'select max(id) from old'",
+        "create function g() returns int as 'select max(id) from t'",
     ] {
-        s.code("create or replace view old as select * from t at (offset => -60)");
-        let create = format!("create or replace function f() returns int as '{body}'");
-        let created = s.code(&create);
-        assert!(
-            created == "SNOWMOCK-0001" || s.code("select f()") == "SNOWMOCK-0001",
-            "{body}: {created}"
-        );
+        assert_eq!(s.code(sql), "ran", "{sql}");
     }
+    assert_eq!(s.rows("select 1 where g() = 2"), 1);
+    assert_eq!(s.code("select f()"), "SNOWMOCK-0001");
+    let sql = "create function h() returns int as 'select max(id) from t at (offset => -60)'";
+    assert!(s.code(sql) == "SNOWMOCK-0001" || s.code("select h()") == "SNOWMOCK-0001");
 }
 
 /// The value is not that of a table or view that has the name of a `WITH`.
@@ -211,7 +275,9 @@ fn a_function_in_a_view_reads_the_table_of_now() {
         "select * from vf at (offset => 5)",
         "select * from vg at (offset => 5)",
     ] {
-        assert_eq!(s.rows(sql), 1, "{sql}");
+        // One row, or the two of now.
+        let now = if sql.contains("vg") { 2 } else { 1 };
+        assert_eq!(s.rows(sql), now, "{sql}");
     }
 }
 

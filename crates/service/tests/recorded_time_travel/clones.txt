@@ -150,12 +150,9 @@ snowmock: ERR SNOWMOCK-0001
 
 > create or replace table ~c9 as select * from ~c at (statement => '{q1}')
 ok
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c9
 [{"ID":1,"X":5}]
-snowmock: ERR 2003 42S02 SQL compilation error:
-Object '~C9' does not exist or not authorized.
 
 > create or replace table ~c9 like ~c at (statement => '{q1}')
 ERR 1003 42000 SQL compilation error:

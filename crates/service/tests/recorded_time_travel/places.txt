@@ -18,11 +18,9 @@ ok
 
 > select a.id, a.v, b.w from ~n at (statement => '{q1}') a join ~m before (statement => '{q5}') b on a.id = b.id
 [{"ID":1,"V":"a","W":"x"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select a.id, a.v, b.w from ~n at (statement => '{q1}') as a join ~m before (statement => '{q5}') as b on a.id = b.id
 [{"ID":1,"V":"a","W":"x"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select a.id from ~n a at (statement => '{q1}')
 ERR 1003 42000 SQL compilation error:
@@ -30,19 +28,15 @@ syntax error line 1 at position 50 unexpected 'at'.
 
 > select now.id from ~n now left join ~n at (statement => '{q1}') was on now.id = was.id where was.id is null
 [{"ID":2}]
-snowmock: ERR SNOWMOCK-0001
 
 > select n.id from ~n at (statement => '{q1}')
 [{"ID":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select (select count(*) from ~n at (statement => '{q1}')) c
 [{"C":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from (select * from ~n at (statement => '{q1}'))
 [{"ID":1,"V":"a"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from (select * from ~n) at (statement => '{q1}')
 ERR 1003 42000 SQL compilation error:
@@ -50,34 +44,27 @@ syntax error line 1 at position 75 unexpected '=>'.
 
 > with c as (select * from ~n at (statement => '{q1}')) select * from c
 [{"ID":1,"V":"a"}]
-snowmock: ERR SNOWMOCK-0001
 
 > with c as (select * from ~n) select * from c at (statement => '{q1}')
 [{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
 
 > insert into ~m select * from ~n at (statement => '{q1}')
 [{"#rows inserted":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~m order by id, w
 [{"ID":1,"W":"a"},{"ID":1,"W":"y"}]
-snowmock: [{"ID":1,"W":"y"}]
 
 > select * from ~n at (statement => '{q1}') minus select * from ~n
 []
-snowmock: ERR SNOWMOCK-0001
 
 > update ~n set v = s.v from ~n at (statement => '{q1}') s where ~n.id = s.id
 [{"#multi-joined rows updated":0,"#rows updated":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > merge into ~n t using (select * from ~n at (statement => '{q1}')) s on t.id = s.id when matched then update set v = 'm'
 [{"#rows updated":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > delete from ~n using ~n at (statement => '{q1}') s where ~n.id = s.id
 [{"#rows deleted":1}]
-snowmock: ERR SNOWMOCK-0001
 
 > insert into ~n at (statement => '{q1}') values (3,'c')
 ERR 1003 42000 SQL compilation error:
@@ -96,22 +83,18 @@ ok
 
 > select * from ~vw
 [{"ID":1,"V":"a"}]
-snowmock: ERR SNOWMOCK-0001
 
 > create or replace view ~vp as select * from ~n
 ok
 
 > select * from ~vp at (statement => '{q1}')
 [{"ID":1,"V":"a"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~vp at (offset => 0)
 [{"ID":2,"V":"b"}]
-snowmock: [{"ID":1,"V":"a"},{"ID":2,"V":"b"}]
 
 > select * from ~n at (statement => '{q1}') sample (100)
 [{"ID":1,"V":"a"}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~n sample (100) at (statement => '{q1}')
 ERR 1003 42000 SQL compilation error:
@@ -119,4 +102,3 @@ syntax error line 1 at position 58 unexpected 'at'.
 
 > select * from ~n order by id
 [{"ID":2,"V":"b"}]
-snowmock: [{"ID":1,"V":"a"},{"ID":2,"V":"b"}]

@@ -11,7 +11,7 @@ use snowmock_core::{Clock, SfError, SfResult, SfType, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, Grantee, NewOwner, Revoke, Securable};
-use crate::history::{Definition, Moment, TablePast, TransactionEnd};
+use crate::history::{Definition, Moment, NamedChange, TablePast, TransactionEnd};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
     Changed, ColumnDef, CreateMode, Created, Database, Schema, Table, TableSettings,
@@ -2734,14 +2734,19 @@ impl MetadataStore for SqliteStore {
         mark: u32,
         clock: &dyn Clock,
         end: TransactionEnd<'_>,
-    ) -> SfResult<()> {
+    ) -> SfResult<Option<Moment>> {
         let conn = self.conn()?;
         if !history::has_open(&conn, &self.server, mark)? {
-            return Ok(());
+            return Ok(None);
         }
         let tx = self.begin(&conn)?;
-        history::settle(&tx, &self.server, mark, clock, &end)?;
-        tx.commit().map_err(|e| sql_err(&e))
+        let committed = history::settle(&tx, &self.server, mark, clock, &end)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        Ok(committed)
+    }
+
+    fn named_change(&self, statement: &str) -> SfResult<Option<NamedChange>> {
+        history::named(&*self.conn()?, statement)
     }
 
     fn last_moment(&self) -> SfResult<Moment> {

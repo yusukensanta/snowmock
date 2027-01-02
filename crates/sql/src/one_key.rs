@@ -41,6 +41,7 @@ pub fn written_names(message: &str) -> String {
         INNER_SUFFIX,
         HIDING_SUFFIX,
         crate::calls::BODY_SUFFIX,
+        crate::time_travel::VERSION_SUFFIX,
     ] {
         while let Some(at) = text.find(suffix) {
             let rest = &text[at + suffix.len()..];

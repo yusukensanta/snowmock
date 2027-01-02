@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering};
 
 use snowmock_catalog::constraint::Renamed;
 use snowmock_catalog::{
-    CreateMode, Created, MemoryStore, MetadataStore, ObjectKey, PartitionMeta, Table, TableKind,
-    TableVersion, TransactionEnd, already_exists, does_not_exist,
+    CreateMode, Created, MemoryStore, MetadataStore, Moment, NamedChange, ObjectKey, PartitionMeta,
+    Table, TableKind, TableVersion, TransactionEnd, already_exists, does_not_exist,
     grant::{self, Grant, Securable},
 };
 use snowmock_core::{Clock, SfError, SfResult, Timestamp};
@@ -134,8 +134,23 @@ impl Tables {
         mark: u32,
         clock: &dyn Clock,
         end: TransactionEnd<'_>,
-    ) -> SfResult<()> {
+    ) -> SfResult<Option<Moment>> {
         self.store.settle_changes(mark, clock, end)
+    }
+
+    /// What tells these tables from those of other sessions.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The last version of a temporary table. They count apart from the others.
+    pub(crate) fn last_moment(&self) -> SfResult<Moment> {
+        self.store.last_moment()
+    }
+
+    /// What the log of these tables has of a statement.
+    pub(crate) fn named_change(&self, statement: &str) -> SfResult<Option<NamedChange>> {
+        self.store.named_change(statement)
     }
 
     /// The store of what `key` is, if that is a temporary table.

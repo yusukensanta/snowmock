@@ -8,8 +8,8 @@ use snowmock_core::{Clock, SfError, SfResult, Timestamp};
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, NewOwner, Revoke};
 use crate::history::{
-    Author, Definition, Moment, TableChange, TableEvent, TableHistory, TablePast, TransactionEnd,
-    difference,
+    Author, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory, TablePast,
+    TransactionEnd, difference,
 };
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
@@ -1704,7 +1704,7 @@ impl MetadataStore for MemoryStore {
         mark: u32,
         clock: &dyn Clock,
         end: TransactionEnd<'_>,
-    ) -> SfResult<()> {
+    ) -> SfResult<Option<Moment>> {
         let mut dbs = self.lock()?;
         let mut dropped = self.lock_dropped()?;
         let mut committed = None;
@@ -1742,7 +1742,24 @@ impl MetadataStore for MemoryStore {
                 }
             }
         }
-        Ok(())
+        Ok(committed)
+    }
+
+    fn named_change(&self, statement: &str) -> SfResult<Option<NamedChange>> {
+        let mut dbs = self.lock()?;
+        let mut dropped = self.lock_dropped()?;
+        let mut found: Option<NamedChange> = None;
+        for (_, entry) in all_schemas(&mut dbs, &mut dropped) {
+            let kept = entry.dropped.iter().filter_map(|d| d.history.as_ref());
+            let histories = entry.histories.values().flatten().chain(kept);
+            for change in histories.flat_map(|history| &history.changes) {
+                if change.statement.as_deref() != Some(statement) {
+                    continue;
+                }
+                found = Some(NamedChange::with(change, found));
+            }
+        }
+        Ok(found)
     }
 
     fn last_moment(&self) -> SfResult<Moment> {

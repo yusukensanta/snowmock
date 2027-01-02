@@ -28,8 +28,8 @@ pub mod typed;
 
 pub use grant::{CurrentGrants, Grant, Grantee, NewOwner, Revoke, Securable};
 pub use history::{
-    Author, Definition, Moment, TableChange, TableEvent, TableHistory, TablePast, TransactionEnd,
-    Writing,
+    Author, Definition, Moment, NamedChange, TableChange, TableEvent, TableHistory, TablePast,
+    TransactionEnd, Writing,
 };
 pub use load::{History, LoadedFile, Partitions};
 pub use memory::MemoryStore;

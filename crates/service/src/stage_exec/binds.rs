@@ -53,6 +53,7 @@ impl Service {
             large: &self.large,
             turn: Cell::new(None),
             held: RefCell::default(),
+            versions: RefCell::default(),
             staging: Some(Staging::new(&session.user, &self.stages, Mode::Execute)),
             texts: snowmock_exec::Texts::Session,
             copy_grants: false,
