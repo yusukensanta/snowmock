@@ -38,8 +38,18 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
 fn taken_nowhere(left: &str, op: &str, right: &str) -> bool {
     let of = |names: &[&str], ty: &str| names.iter().any(|name| ty.starts_with(name));
     let semi = |ty| of(&["Struct(\"array\"", "Struct(\"object\""], ty);
-    let temporal = |ty| of(&["Date32", "Time64", "Timestamp", "TIMESTAMP"], ty);
-    let other = |ty| of(&["Boolean", "Binary", "FixedSizeBinary"], ty);
+    // A `TIMESTAMP` with nine digits of a second is bytes of a fixed size (ADR 0016).
+    let temporal = |ty| {
+        let names = [
+            "Date32",
+            "Time64",
+            "Timestamp",
+            "TIMESTAMP",
+            "FixedSizeBinary",
+        ];
+        of(&names, ty)
+    };
+    let other = |ty| of(&["Boolean", "Binary"], ty);
     semi(left)
         || semi(right)
         || other(left)
@@ -133,6 +143,7 @@ mod tests {
             "Cannot coerce arithmetic expression Utf8 + Utf8 to valid types",
             r#"Cannot coerce arithmetic expression Struct("variant": Utf8) + Date32 to"#,
             "Cannot coerce arithmetic expression Timestamp(ns) + Int64 to valid types",
+            r#"Cannot coerce arithmetic expression FixedSizeBinary(16) - Struct("tz": Utf8) to"#,
             "table 'x' not found",
         ] {
             assert!(error(text).is_none(), "{text}");

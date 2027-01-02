@@ -36,7 +36,6 @@ fn an_operator_over_types_it_does_not_take_has_snowflakes_code() {
         "null and a",
         "ts or null",
         "not a",
-        "-a",
         "-b",
         "d + d",
     ] {
@@ -48,8 +47,13 @@ fn an_operator_over_types_it_does_not_take_has_snowflakes_code() {
         );
     }
     // What stays: a difference of two timestamps is an INTERVAL on Snowflake.
-    let error = run("select ts - ts from t").unwrap_err().error;
-    assert_eq!(error.code, "SNOWMOCK-0001");
+    run("create table u (ts timestamp_ntz, ltz timestamp_ltz, tz timestamp_tz)").unwrap();
+    for expr in [
+        "ts - ts", "ts - ltz", "ts - tz", "tz - ts", "ltz - tz", "tz - tz",
+    ] {
+        let error = run(&format!("select {expr} from u")).unwrap_err().error;
+        assert_eq!(error.code, "SNOWMOCK-0001", "{expr}");
+    }
     for expr in [
         "n + s",
         "d + n",
