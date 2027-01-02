@@ -1,8 +1,7 @@
+import { RELEASE_NOTES } from '../addresses.ts';
 import { latestDate } from '../dates.ts';
 import type { Item, Parsed } from '../types.ts';
 import { tableRows } from './tables.ts';
-
-const PAGE = 'https://docs.snowflake.com/en/release-notes';
 
 /** The behavior change announcements page: one item per monthly bundle. */
 export function parseBundles(text: string): Parsed {
@@ -27,7 +26,7 @@ export function parseBundles(text: string): Parsed {
       source: 'behavior-bundle',
       id,
       title: `${id} behavior change bundle`,
-      url: linked ? `${PAGE}/bcr-bundles/${id}_bundle` : `${PAGE}/behavior-changes`,
+      url: linked ? `${RELEASE_NOTES}/bcr-bundles/${id}_bundle` : `${RELEASE_NOTES}/behavior-changes`,
       date,
       pending,
     });
