@@ -124,12 +124,9 @@ TO_NUMBER('12', 38, 37) => ERR 100039 22003 Numeric value '12' is out of range
 TO_NUMBER(NULL, 5, 2) => ["-","-","-"] NUMBER(5,2)[SB1]
 TO_DOUBLE(NULL) => ["-","-","-"] FLOAT[DOUBLE]
 TO_NUMBER(NULL::DATE) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(SYSTEM$NULL_TO_DATE(NULL))] for parameter 'TO_NUMBER'
-snowmock: ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(NULL)] for parameter 'TO_NUMBER'
 TO_NUMBER(NULL::VARCHAR, 3) => ["-","-","-"] NUMBER(3,0)[SB1]
 TO_NUMBER(5, 1+1) => ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found '1 + 1'
-snowmock: ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found 'snowmock_add(Int64(1),Int64(1),Int64(2),Int64(0))'
 TO_NUMBER(5, 3::INT) => ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found 'CAST(3 AS NUMBER(38,0))'
-snowmock: ERR 1015 22023 SQL compilation error:\nargument 2 to function TO_NUMBER needs to be constant, found 'Int64(3)'
 TO_NUMBER(5, 3.0) => ["5","5","5"] NUMBER(3,0)[SB1]
 TO_NUMBER('123456', 3) => ERR 100039 22003 Numeric value '123456' is out of range
 TO_NUMBER(123456, 3) => ERR 100046 22003 Number out of representable range: type FIXED[SB4](3,0){not null}, value 123456
@@ -154,7 +151,6 @@ TO_NUMBER(PARSE_JSON('[1]')) => ERR 100071 22000 Failed to cast variant value [1
 TO_NUMBER(PARSE_JSON('"1234"'), 3) => ERR 100071 22000 Failed to cast variant value "1234" to FIXED
 TO_DOUBLE(PARSE_JSON('"abc"')) => ERR 100071 22000 Failed to cast variant value "abc" to REAL
 TO_NUMBER(ARRAY_CONSTRUCT(1)) => ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(ARRAY_CONSTRUCT(1))] for parameter 'TO_NUMBER'
-snowmock: ERR 1007 22023 SQL compilation error:\ninvalid type [TO_NUMBER(ARRAY_CONSTRUCT(INT64(1)))] for parameter 'TO_NUMBER'
 TRY_TO_NUMBER(5) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types NUMBER(1,0) and NUMBER(38,0)
 TRY_TO_NUMBER(5.5::FLOAT) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types FLOAT and NUMBER(38,0)
 TRY_TO_NUMBER(NULL) => ERR 1065 22023 SQL compilation error:\nFunction TRY_CAST cannot be used with arguments of types NULL and NUMBER(38,0)

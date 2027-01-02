@@ -325,6 +325,53 @@ fn what_is_no_date_is_named() {
              identifier or a string literal.",
         ),
         (
+            "trunc(s, 'mon' || s || 'th')",
+            "error: Date/time component ['mon' || T.S || 'th' ]for function TRUNC needs to be an \
+             identifier or a string literal.",
+        ),
+        (
+            "trunc(v, 1 + i * 2)",
+            "error: Date/time component [TO_CHAR(1 + (T.I * 2)) ]for function TRUNC needs to be an \
+             identifier or a string literal.",
+        ),
+        // What isn't shown doesn't hide that an operand is an operation. Snowflake has
+        // `identity(T.I + 1)` here, and for the DIV0 below `SCALED_ROUND_INT_DIV0`.
+        (
+            "trunc(s, ((i + 1)::int * 2)::varchar)",
+            "error: Date/time component [TO_CHAR((T.I + 1) * 2) ]for function TRUNC needs to be \
+             an identifier or a string literal.",
+        ),
+        (
+            "trunc(s, div0(i, 2)::varchar)",
+            "error: Date/time component [TO_CHAR(DIV0(T.I, 2)) ]for function TRUNC needs to be \
+             an identifier or a string literal.",
+        ),
+        (
+            "trunc(v, (1 + i) * 2 - (i - 1))",
+            "error: Date/time component [TO_CHAR(((1 + T.I) * 2) - (T.I - 1)) ]for function TRUNC \
+             needs to be an identifier or a string literal.",
+        ),
+        (
+            "trunc(v, (i + 1) * f - (f - -i))",
+            "error: Date/time component [TO_CHAR(((T.I + 1) * T.F) - (T.F - NEGATE(T.I))) ]for \
+             function TRUNC needs to be an identifier or a string literal.",
+        ),
+        (
+            "trunc(s, coalesce(s, 'a') || left(s, i))",
+            "error: Date/time component [IFNULL(T.S, 'a') || LEFT(T.S, T.I) ]for function TRUNC \
+             needs to be an identifier or a string literal.",
+        ),
+        (
+            "trunc(s, i::varchar)",
+            "error: Date/time component [TO_CHAR(T.I) ]for function TRUNC needs to be an \
+             identifier or a string literal.",
+        ),
+        (
+            "trunc(s, trim(upper(s)))",
+            "error: Date/time component [TRIM(UPPER(T.S)) ]for function TRUNC needs to be an \
+             identifier or a string literal.",
+        ),
+        (
             "trunc(v, 'month')",
             "error:\nFunction TRUNC does not support VARIANT argument type",
         ),

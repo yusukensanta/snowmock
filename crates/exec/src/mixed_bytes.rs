@@ -130,7 +130,7 @@ pub(crate) fn type_name(expr: &Expr, schema: &DFSchema) -> Result<String> {
 /// `expr` as Snowflake's errors show it, as far as the engine still knows how
 /// it was written.
 pub(crate) fn written(expr: &Expr) -> String {
-    let expr = crate::variant::unkept(expr);
+    let expr = shown(expr);
     if let Some(values) = tuple(expr) {
         let values: Vec<_> = values.iter().map(written).collect();
         return format!("ROW({})", values.join(", "));
@@ -157,6 +157,15 @@ pub(crate) fn written(expr: &Expr) -> String {
             Some(relation) => format!("{}.{}", relation.table(), c.name),
             None => c.name.clone(),
         },
+        Expr::ScalarFunction(f) => called(f.func.name(), &f.args),
+        Expr::BinaryExpr(b) => {
+            let operator = b.op.to_string();
+            let (left, right) = (operand(&b.left, &operator), operand(&b.right, &operator));
+            format!("{left} {operator} {right}")
+        }
+        Expr::Negative(value) => format!("NEGATE({})", written(value)),
+        Expr::Not(value) => format!("NOT({})", written(value)),
+        Expr::Cast(cast) => converted(&cast.expr, cast.field.data_type()),
         other => {
             let plain = other.clone().transform_up(|e| {
                 Ok(match widths::untagged(&e) {
@@ -169,6 +178,180 @@ pub(crate) fn written(expr: &Expr) -> String {
                 |t| t.data.schema_name().to_string(),
             )
         }
+    }
+}
+
+/// `expr` without what is around it and not shown: what only snowmock and the engine
+/// put there, and the casts that [`converted`] leaves out.
+fn shown(mut expr: &Expr) -> &Expr {
+    loop {
+        let inner = widths::untagged(crate::variant::unkept(expr));
+        let inner = match inner {
+            Expr::Alias(alias) => &*alias.expr,
+            Expr::Cast(cast) if is_left_out(&cast.expr, cast.field.data_type()) => &*cast.expr,
+            Expr::ScalarFunction(f) => match f.args.first() {
+                Some(value) if is_wrapper(f.func.name()) => value,
+                _ => inner,
+            },
+            _ => inner,
+        };
+        if std::ptr::eq(inner, expr) {
+            return expr;
+        }
+        expr = inner;
+    }
+}
+
+/// Whether an error shows nothing of a cast of `value` to `ty`. One between numbers
+/// shows only around a literal: the engine adds others.
+fn is_left_out(value: &Expr, ty: &DataType) -> bool {
+    if ty.is_integer() || matches!(ty, DataType::Decimal128(..)) {
+        return !matches!(value, Expr::Literal(..));
+    }
+    !(ty.is_string() || matches!(ty, DataType::Float64 | DataType::Date32))
+}
+
+/// Whether the engine's function `name` stands around a value without a trace in the
+/// statement, or as a cast to a type whose form in an error isn't recorded.
+fn is_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "snowmock_nullable"
+            | "snowmock_iff_condition"
+            | "snowmock_condition"
+            | "snowmock_kept"
+            | "snowmock_widen"
+            | "snowmock_variant_ltz"
+            | "snowmock_plus"
+            | "snowmock_time_scale"
+            | "snowmock_timestamp_scale"
+            | "snowmock_timestamp_tz"
+            | "snowmock_to_ltz"
+    ) || name.starts_with("snowmock_") && name.ends_with("_arg")
+}
+
+/// A cast of `value` to `ty` as the function that Snowflake makes of it.
+/// [`shown`] has dropped the others.
+fn converted(value: &Expr, ty: &DataType) -> String {
+    let (is_null, is_literal) = match value {
+        Expr::Literal(value, _) => (value.is_null(), true),
+        _ => (false, false),
+    };
+    let value = written(value);
+    let (null, function) = match ty {
+        ty if ty.is_string() => ("TEXT", "TO_CHAR"),
+        DataType::Float64 => ("REAL", "TO_DOUBLE"),
+        DataType::Date32 => ("DATE", "TO_DATE"),
+        ty if ty.is_integer() || matches!(ty, DataType::Decimal128(..)) => {
+            let (p, s) = match ty {
+                DataType::Decimal128(p, s) => (*p, *s),
+                _ => (38, 0),
+            };
+            return match (is_null, is_literal) {
+                (true, _) => "SYSTEM$NULL_TO_FIXED(NULL)".to_string(),
+                (_, true) => format!("CAST({value} AS NUMBER({p},{s}))"),
+                _ => value,
+            };
+        }
+        _ => return value,
+    };
+    if is_null {
+        format!("SYSTEM$NULL_TO_{null}(NULL)")
+    } else {
+        format!("{function}({value})")
+    }
+}
+
+/// The operator that the engine's function `name` stands for.
+fn infix(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "snowmock_add" => "+",
+        "snowmock_subtract" => "-",
+        "snowmock_multiply" => "*",
+        "snowmock_divide" | "snowmock_divide_cut" | "snowmock_float_divide" => "/",
+        "snowmock_modulo" | "snowmock_float_modulo" => "%",
+        "snowmock_concat" => "||",
+        _ => return None,
+    })
+}
+
+/// `expr` as an operand of `operator`: another operation is in parentheses, but for a
+/// chain of one operator that has no order.
+fn operand(expr: &Expr, operator: &str) -> String {
+    let own = match shown(expr) {
+        Expr::ScalarFunction(f) => infix(f.func.name()).map(str::to_string),
+        Expr::BinaryExpr(b) => Some(b.op.to_string()),
+        _ => None,
+    };
+    let text = written(expr);
+    // `a AND b AND c` is a chain too.
+    let chain = |own: &str| own == operator && matches!(own, "||" | "AND" | "OR");
+    match own {
+        Some(own) if !chain(&own) => format!("({text})"),
+        _ => text,
+    }
+}
+
+/// A call of the engine's function `name`, without the names that only snowmock has
+/// (recorded 2027-01-02, #1716).
+fn called(name: &str, args: &[Expr]) -> String {
+    if let Some(operator) = infix(name) {
+        // What follows the two of an arithmetic operator is the type of its result.
+        let operands = if operator == "||" {
+            args
+        } else {
+            args.get(..2).unwrap_or(args)
+        };
+        let operands: Vec<_> = operands.iter().map(|e| operand(e, operator)).collect();
+        return operands.join(&format!(" {operator} "));
+    }
+    // The rest are the length and whether a value that doesn't fit is NULL, or nothing
+    // that was written.
+    match (name, args) {
+        ("snowmock_cast_varchar", [value, ..]) => return format!("TO_CHAR({})", written(value)),
+        ("snowmock_cast_binary", [value, ..]) => return format!("TO_BINARY({})", written(value)),
+        // Here the rest is the type of the result.
+        ("snowmock_div0" | "snowmock_float_div0", [x, y, ..]) => {
+            return format!("DIV0({}, {})", written(x), written(y));
+        }
+        ("snowmock_div0null" | "snowmock_float_div0null", [x, y, ..]) => {
+            return format!("DIV0NULL({}, {})", written(x), written(y));
+        }
+        ("snowmock_date_add", [value, amount, part]) => {
+            return format!(
+                "DATEADD({}, {}, {})",
+                plain(part),
+                written(amount),
+                written(value)
+            );
+        }
+        ("snowmock_date_diff", [from, to, part]) => {
+            return format!(
+                "DATEDIFF({}, {}, {})",
+                plain(part),
+                written(from),
+                written(to)
+            );
+        }
+        _ => {}
+    }
+    let name = match name {
+        "btrim" => "TRIM".to_string(),
+        "character_length" => "LENGTH".to_string(),
+        "snowmock_neg" => "NEGATE".to_string(),
+        "coalesce" if args.len() == 2 => "IFNULL".to_string(),
+        "snowmock_trunc_part" => "DATE_TRUNC".to_string(),
+        name => name.trim_start_matches("snowmock_").to_ascii_uppercase(),
+    };
+    let args: Vec<_> = args.iter().map(written).collect();
+    format!("{name}({})", args.join(", "))
+}
+
+/// The part of a date, a word in the statement and a text here.
+fn plain(part: &Expr) -> String {
+    match part {
+        Expr::Literal(ScalarValue::Utf8(Some(part)), _) => part.to_uppercase(),
+        other => written(other),
     }
 }
 

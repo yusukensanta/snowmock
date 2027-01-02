@@ -294,7 +294,6 @@ DATEADD('foo', 1, '2024-02-28'::date) => ERR 2151 22023 SQL compilation error: [
 DATEADD(NULL, 1, '2024-02-28'::date) => - NULL[LOB]
 DATEADD(1, 1, '2024-02-28'::date) => ERR 2150 42601 SQL compilation error: Date/time component [1 ]for function DATEADD needs to be an identifier or a string literal.
 DATEADD('d'||'ay', 1, '2024-02-28'::date) => ERR 2150 42601 SQL compilation error: Date/time component ['d' || 'ay' ]for function DATEADD needs to be an identifier or a string literal.
-snowmock: ERR 2150 42601 SQL compilation error: Date/time component [snowmock_concat(Utf8("d"),Utf8("ay")) ]for function DATEADD needs to be an identifier or a string literal.
 DATEADD(t.day, 1, '2024-02-28'::date) => 2024-02-29 DATE[SB4]
 DATEADD(day, 1) => ERR 938 22023 SQL compilation error: error line 1 at position 15\nnot enough arguments for function [DATEADD('DAY', 1)], expected 3, got 2
 DATEADD(day) => ERR 938 22023 SQL compilation error: error line 1 at position 15\nnot enough arguments for function [DATEADD('DAY')], expected 3, got 1
@@ -342,7 +341,6 @@ DATEDIFF("day", '2024-02-28'::date, '2024-03-01'::date) => 2 NUMBER(9,0)[SB4]
 DATEDIFF('foo', '2024-02-28'::date, '2024-03-01'::date) => ERR 2151 22023 SQL compilation error: ['foo'] is not a valid date/time component for function DATEDIFF.
 DATEDIFF(NULL, '2024-02-28'::date, '2024-03-01'::date) => - NULL[LOB]
 DATEDIFF('d'||'ay', '2024-02-28'::date, '2024-03-01'::date) => ERR 2150 42601 SQL compilation error: Date/time component ['d' || 'ay' ]for function DATEDIFF needs to be an identifier or a string literal.
-snowmock: ERR 2150 42601 SQL compilation error: Date/time component [snowmock_concat(Utf8("d"),Utf8("ay")) ]for function DATEDIFF needs to be an identifier or a string literal.
 DATEDIFF('2024-02-28'::date, '2024-03-01'::date) => ERR 938 22023 SQL compilation error: error line 1 at position 15\nnot enough arguments for function [DATEDIFF(CAST('2024-02-28' AS DATE), CAST('2024-03-01' AS DATE))], expected 3, got 2
 DATEDIFF() => ERR 938 22023 SQL compilation error: error line 1 at position 15\nnot enough arguments for function [DATEDIFF()], expected 3, got 0
 DATEDIFF(day, '2024-02-28'::date, '2024-03-01'::date, 1) => ERR 939 22023 SQL compilation error: error line 1 at position 15\ntoo many arguments for function [DATEDIFF('DAY', CAST('2024-02-28' AS DATE), CAST('2024-03-01' AS DATE), 1)] expected 3, got 4
