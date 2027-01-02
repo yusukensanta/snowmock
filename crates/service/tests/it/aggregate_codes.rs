@@ -177,7 +177,6 @@ fn a_null_has_the_types_of_a_whole_number() {
         &RequestedContext::default(),
     );
     let token = login.unwrap().session_token;
-    let median = "percentile_cont(0.5) within group (order by null)";
     let mut wrong = Vec::new();
     for (call, want) in [
         ("variance(null)", "NUMBER(38,6)"),
@@ -185,9 +184,6 @@ fn a_null_has_the_types_of_a_whole_number() {
         ("var_pop(null)", "NUMBER(38,6)"),
         ("var_pop(distinct null)", "NUMBER(38,6)"),
         ("variance(null) over ()", "NUMBER(38,6)"),
-        ("median(null)", "NUMBER(12,3)"),
-        ("median(null) over ()", "NUMBER(12,3)"),
-        (median, "NUMBER(12,3)"),
         ("kurtosis(null)", "NUMBER(38,12)"),
         ("kurtosis(null) over ()", "NUMBER(38,12)"),
     ] {

@@ -135,10 +135,6 @@ impl AggregateUDFImpl for Median {
         {
             return Ok(vec![DataType::Decimal128(MAX_PRECISION, 0)]);
         }
-        // A `NULL` is a whole number, and its median has that type.
-        if types == [DataType::Null] {
-            return Ok(vec![DataType::Decimal128(9, 0)]);
-        }
         // Refused below, where the column's scale is known.
         if let [ty] = types
             && unordered(ty)
