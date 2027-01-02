@@ -162,12 +162,23 @@ fn concat(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
 /// missing in the `GROUP BY`, as on Snowflake in `TRUNC(s, NULL)` (recorded 2027-01-01,
 /// #1716).
 pub(crate) fn unread(args: &[Expr], null: ScalarValue) -> Expr {
+    instead(args, null, false)
+}
+
+/// [`unread`] for a function that needs its columns in the `GROUP BY` all the same, as
+/// `MOD(s, NULL)`.
+pub(crate) fn unread_columns(args: &[Expr], null: ScalarValue) -> Expr {
+    instead(args, null, true)
+}
+
+fn instead(args: &[Expr], null: ScalarValue, columns: bool) -> Expr {
     let counts = |expr: &&Expr| {
         let found = expr.exists(|e| {
-            Ok(matches!(
-                e,
-                Expr::AggregateFunction(_) | Expr::WindowFunction(_)
-            ))
+            Ok(match e {
+                Expr::AggregateFunction(_) | Expr::WindowFunction(_) => true,
+                Expr::Column(_) => columns,
+                _ => false,
+            })
         });
         found.unwrap_or(true)
     };
@@ -177,7 +188,7 @@ pub(crate) fn unread(args: &[Expr], null: ScalarValue) -> Expr {
     }
     // A NULL written as a text has no type beside other values, which a column of texts
     // has.
-    let null = lit(if matches!(null, ScalarValue::Utf8(None)) {
+    let null = lit(if !columns && matches!(null, ScalarValue::Utf8(None)) {
         ScalarValue::Null
     } else {
         null
