@@ -6,6 +6,19 @@
 
 use snowmock_core::SfError;
 
+/// The statistics whose refusal of a type is `001007`.
+const STATISTICS: [&str; 9] = [
+    "corr",
+    "covar_pop",
+    "covar_samp",
+    "regr_slope",
+    "regr_intercept",
+    "regr_syy",
+    "regr_sxx",
+    "regr_avgx",
+    "regr_avgy",
+];
+
 /// `001044` if `text` is the engine refusing the type of `SUM`, `AVG`, `STDDEV`,
 /// `STDDEV_POP`, a variance or `REGR_R2`. `SUM` and `AVG` add, and Snowflake names `SUM`
 /// for both (`AVG` with `DISTINCT`, which the engine doesn't say). The others multiply a
@@ -21,7 +34,7 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
             return Some(invalid("SUM", &[refused(type_at(rest))?]));
         }
     }
-    for (name, reads) in STATISTICS {
+    for (name, reads) in STATISTICS.map(|name| (name, crate::stat_args::reads(name))) {
         if let Some(rest) = after(&format!("call to '{name}' function: coercion from ")) {
             let types = listed(rest)?;
             // With another number of arguments, the count is what is wrong.
@@ -30,7 +43,7 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
             }
             return types
                 .into_iter()
-                .zip(reads)
+                .zip(reads?)
                 .filter(|(_, read)| *read)
                 .find_map(|(ty, _)| refused(ty))
                 .map(unread);
@@ -57,20 +70,6 @@ pub(crate) fn error(text: &str) -> Option<SfError> {
         "coercion failed with: Error during planning: a variance of ",
     )?))?)
 }
-
-/// The statistics of two columns, and which of the two each reads as a number; of the
-/// other it only asks whether it is there.
-const STATISTICS: [(&str, [bool; 2]); 9] = [
-    ("corr", [true, true]),
-    ("covar_pop", [true, true]),
-    ("covar_samp", [true, true]),
-    ("regr_slope", [true, true]),
-    ("regr_intercept", [true, true]),
-    ("regr_syy", [true, true]),
-    ("regr_sxx", [false, true]),
-    ("regr_avgx", [false, true]),
-    ("regr_avgy", [true, false]),
-];
 
 /// The types that `coercion from` lists, before the signature.
 fn listed(text: &str) -> Option<Vec<&str>> {

@@ -67,6 +67,11 @@ pub(crate) use array_union::{NAME as ARRAY_UNION_AGG, function as array_union_ag
 pub(crate) use construct::{ARRAY_AGG, array_agg_distinct};
 pub(crate) use rewrite::rewrite;
 
+/// `expr` as it is before it is read as a function takes it.
+pub(crate) fn unread(expr: &datafusion::logical_expr::Expr) -> &datafusion::logical_expr::Expr {
+    implicit::unmarked(expr)
+}
+
 /// `function`, an aggregate that makes an array or an object, as a correlated scalar
 /// subquery has it: NULL for an outer row without a match (recorded 2026-12-26).
 pub(crate) fn alone(function: &AggregateUDF) -> Option<AggregateUDF> {
