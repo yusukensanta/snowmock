@@ -5,7 +5,7 @@
 //! computes in 256 bits, at the result's scale, so that no value is lost. A
 //! median that does not fit the result fails `100046`, and a result scale past
 //! 38 fails `001814`, as on Snowflake (recorded 2026-12-23). A string's median
-//! is that of [`crate::percentile`], and that of a type without a middle is `001010`
+//! is that of [`crate::percentile`], and that of a date, time, timestamp, binary value, object or array is `001010`
 //! (recorded 2026-12-27 and 2027-01-02). Other types go to the engine unchanged.
 
 use std::cmp::min;

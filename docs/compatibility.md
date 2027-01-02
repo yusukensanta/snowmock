@@ -429,6 +429,7 @@ These recorded behaviours are easy to get wrong, so each is listed here with the
   - Beside an untyped `NULL`, a sum with a `NUMBER(p,s)` is `NUMBER(max(p,18)+1, s)`, and a string or `VARIANT` isn't read (#1716).
   - `+ - * / % ||`, `AND`, `OR`, `NOT` and unary minus over types that Snowflake doesn't take there fail with `001044`; up to v0.25.0 most failed with `SNOWMOCK-0001` (#1716). Timestamps subtracted from each other are still `SNOWMOCK-0001`: Snowflake gives an `INTERVAL`. The types in the message are those the engine has after its coercion, which can differ from the ones Snowflake names.
   - So do `SUM`, `AVG`, `STDDEV`, `STDDEV_POP`, the variances and `REGR_R2` over a boolean, date, time, timestamp, binary value, `OBJECT` or `ARRAY` (#1716).
+  - `MEDIAN` and `PERCENTILE_CONT` of a date, time, timestamp, binary value, `OBJECT` or `ARRAY` are `001010` (#1716).
   - Branches of `CASE`, `IFF` and `COALESCE` that don't go together fail with `001038` (`001010` for a `TIME` beside a timestamp), and so does a comparison or `IN` of an `ARRAY` or `OBJECT` with another type; up to v0.25.0 most failed with `SNOWMOCK-0001` (#1716).
   - `CORR`, `COVAR_*`, `REGR_SLOPE`, `REGR_INTERCEPT` and `REGR_SYY` of such a value are `001007`, as are `REGR_SXX`, `REGR_AVGX` and `REGR_AVGY` where they read it as a number (#1716).
   - Division or modulo by zero fails with `100051`. Up to v0.14.13 that of a `FLOAT` gave `inf` or `NaN`.
