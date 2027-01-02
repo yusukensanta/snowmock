@@ -113,7 +113,7 @@ On 2027-01-01 and 2027-01-02, in `crates/service/tests/recorded_time_travel/`. `
 
 - `CREATE SCHEMA … CLONE … AT` makes the tables that were there at that time, under their names then: one that was renamed has its old name, one that was dropped since is back, one that was made since is missing. A foreign key names the parent as it was called then.
 - The other objects are those of then too (recorded 2027-01-02 for views, sequences, file formats, functions, stages and streams): a replaced one has its old definition, and a rename is undone. A comment of a view that was changed since is the one of today. So is the position of a sequence: after one `NEXTVAL` the clone goes on at 101, which is where Snowflake's next cached values begin.
-- An offset and a statement say the version like a time does, and the history of the clone begins when it is made (`000707` before that).
+- An offset and a statement say the version like a time does, and the history of the clone begins when it is made (`000707` before that). The source keeps its own.
 - A table whose retention doesn't reach back that far makes the statement fail with `000707`, which names the table. `IGNORE TABLES WITH INSUFFICIENT DATA RETENTION` leaves it out. A time before the schema was made is `000707` for the schema.
 
 **Streams**

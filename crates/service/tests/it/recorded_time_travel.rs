@@ -159,6 +159,7 @@ recorded! {
     schema_clone_by_statement
     schema_clone_errors
     schema_clone_objects
+    schema_clone_source
     schema_clones
     statements
     streams

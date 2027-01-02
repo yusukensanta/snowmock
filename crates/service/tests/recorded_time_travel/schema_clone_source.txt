@@ -1,0 +1,29 @@
+> create or replace table ~sa_t (id int, w int)
+ok
+
+> insert into ~sa_t values (1, 10)
+[{"#rows inserted":1}]
+
+> update ~sa_t set w = 11
+[{"#multi-joined rows updated":0,"#rows updated":1}]
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt
+ok
+
+> select * from ~sa_t at (statement => '{q1}')
+[{"ID":1,"W":10}]
+
+> select * from ~sa_t before (statement => '{q2}')
+[{"ID":1,"W":10}]
+
+> select * from snowmock_claude_db.verify_tt_clone.sa_t
+[{"ID":1,"W":11}]
+
+> select * from snowmock_claude_db.verify_tt_clone.sa_t at (statement => '{q1}')
+ERR 707 02000 Time travel data is not available for table SA_T. The requested time is either beyond the allowed time travel period or before the object creation time.
+
+> create or replace schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (statement => '{q2}')
+ok
+
+> select * from ~sa_t at (statement => '{q1}')
+[{"ID":1,"W":10}]
