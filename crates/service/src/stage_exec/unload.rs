@@ -16,7 +16,7 @@ use snowmock_sql::stage::Unload;
 
 use super::{
     Bind, CatalogExec, CatalogObject, Column, Compiled, Mode, OptionValue, Options, Output,
-    SfError, SfResult, SfType, Stage, StageStore, Transaction, Transfer, Value, bound, character,
+    SfError, SfResult, SfType, Stage, StageStore, Transacting, Transfer, Value, bound, character,
     column, csv_format, invalid, json_format, number, parquet_format, refuse_bound_format, select,
     text, transaction,
 };
@@ -805,7 +805,7 @@ fn is_given(value: &OptionValue, binds: &BTreeMap<usize, Bind>) -> bool {
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
-    around: (&str, &StageStore, &Transaction),
+    around: (&str, &StageStore, Transacting<'_>),
     mode: Mode,
     query_id: &str,
 ) -> SfResult<(Output, Option<Transfer>)> {

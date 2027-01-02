@@ -30,7 +30,7 @@ use crate::Mode;
 use crate::catalog_exec::{CatalogExec, Output, SUCCESS};
 use crate::stage_exec::{self, Transfer};
 use crate::temporary::is_temporary;
-use crate::txn::Transaction;
+use crate::txn::Transacting;
 
 /// The session's user and account.
 #[derive(Clone, Copy)]
@@ -46,7 +46,7 @@ pub(crate) struct Who<'a> {
 pub(crate) fn run(
     exec: &mut CatalogExec<'_>,
     compiled: Compiled,
-    around: (&str, &StageStore, &Transaction),
+    around: (&str, &StageStore, Transacting<'_>),
     mode: Mode,
     account: &str,
 ) -> SfResult<(Output, Option<Transfer>)> {

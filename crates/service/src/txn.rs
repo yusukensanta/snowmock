@@ -24,13 +24,13 @@ use snowmock_catalog::grant::{self, Securable};
 use snowmock_catalog::model::not_to_restore;
 use snowmock_catalog::sequence;
 use snowmock_catalog::{
-    Added, CatalogObject, CreateMode, Created, Database, DroppedVersion, History, LoadedFile,
-    MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamId, StreamOffset,
-    StreamRead, StreamRows, Table,
+    Added, Author, CatalogObject, CreateMode, Created, Database, DroppedVersion, History,
+    LoadedFile, MetadataStore, ObjectKey, PartitionMeta, Partitions, Schema, StreamId,
+    StreamOffset, StreamRead, StreamRows, Table, TransactionEnd, Writing,
 };
 use snowmock_core::cancel::commit;
 use snowmock_core::engine_locks::Held;
-use snowmock_core::{Cancel, SfError, SfResult, Timestamp};
+use snowmock_core::{Cancel, Clock, SfError, SfResult, Timestamp};
 
 use crate::stream_turns::{Key, StreamTurn};
 use crate::temporary::Temporary;
@@ -358,23 +358,42 @@ impl Transaction {
         Ok(changes.any(|change| !change.logged.is_empty()))
     }
 
-    /// Ends the transaction and keeps its changes. When `store` can't give
+    /// Whether it has changed a permanent table, and a temporary one.
+    fn changed(&self) -> SfResult<(bool, bool)> {
+        let changes = self.changes.lock().map_err(|_| poisoned())?;
+        let of = |temporary| {
+            let mut changes = changes.iter().flat_map(BTreeMap::values);
+            changes.any(|change| change.temporary == temporary)
+        };
+        Ok((of(false), of(true)))
+    }
+
+    /// Ends the transaction and keeps its changes, which become a version of their
+    /// tables. When `store` can't give
     /// its rows to the streams, it stays open.
-    pub(crate) fn commit(&self, store: &dyn MetadataStore) -> SfResult<()> {
+    pub(crate) fn commit(&self, store: &dyn MetadataStore, clock: &dyn Clock) -> SfResult<()> {
         if let Some(mark) = self.mark()? {
-            let logged = self.logged()?;
-            if self.consumed.lock().map_err(|_| poisoned())?.is_empty() {
+            let (logged, (changed, in_memory)) = (self.logged()?, self.changed()?);
+            let consumed = !self.consumed.lock().map_err(|_| poisoned())?.is_empty();
+            let settle = || {
                 if logged {
                     store.settle_added(mark, &[])?;
                 }
-            } else {
-                // Both or neither, or a `ROLLBACK` after a failure finds half.
-                store.atomically(&mut || {
-                    if logged {
-                        store.settle_added(mark, &[])?;
-                    }
-                    store.settle_streams(mark, &[]).map(drop)
-                })?;
+                if consumed {
+                    store.settle_streams(mark, &[])?;
+                }
+                if changed {
+                    store.settle_changes(mark, clock, TransactionEnd::Committed)?;
+                }
+                Ok(())
+            };
+            // All or nothing, or a `ROLLBACK` after a failure finds a part.
+            if logged || consumed || changed {
+                store.atomically(&mut || settle())?;
+            }
+            // What is in memory can't be put back, so it comes last.
+            if in_memory {
+                store.settle_temporary_changes(mark, clock, TransactionEnd::Committed)?;
             }
         }
         *self.changes.lock().map_err(|_| poisoned())? = None;
@@ -385,8 +404,21 @@ impl Transaction {
     /// Ends the transaction and takes its changes back out of `store`. A
     /// table that is gone by now is left alone. When `store` can't be
     /// written, it stays open.
-    pub(crate) fn rollback(&self, store: &dyn MetadataStore) -> SfResult<()> {
+    pub(crate) fn rollback(
+        &self,
+        store: &dyn MetadataStore,
+        clock: &Arc<dyn Clock>,
+    ) -> SfResult<()> {
         let (mark, logged) = (self.mark()?, self.logged()?);
+        // What undoes the changes is the transaction's too, whatever store it goes
+        // through, and leaves the log with them.
+        let _writing = Author {
+            statement: None,
+            nameable: false,
+            transaction: mark,
+            clock: Arc::clone(clock),
+        }
+        .enter();
         let Some(changes) = self.changes.lock().map_err(|_| poisoned())?.take() else {
             return Ok(());
         };
@@ -424,7 +456,9 @@ impl Transaction {
                 let back = consumed.iter().filter(|c| !stays(c, &kept));
                 let back: Vec<StreamId> = back.map(|c| c.stream.clone()).collect();
                 left = store.settle_streams(mark, &back)?;
-                Ok(())
+                let kept: Vec<Timestamp> = kept.iter().map(|k| k.made).collect();
+                let end = TransactionEnd::RolledBack { kept: &kept };
+                store.settle_changes(mark, clock.as_ref(), end)
             })
         };
         if done.is_err() && store.keeps_all_or_nothing() {
@@ -436,10 +470,20 @@ impl Transaction {
         let stay = consumed.iter().filter(|c| stays(c, &kept));
         let stay: Vec<String> = stay.map(|c| c.stream.key.qualified()).collect();
         drop(consumed);
+        let undone = done.and_then(|()| {
+            // Those in memory can't be put back, so they are undone last.
+            Self::undo(store, &changes, true, &mut kept)?;
+            let in_memory = changes.values().any(|change| change.temporary);
+            let Some(mark) = mark.filter(|_| in_memory) else {
+                return Ok(());
+            };
+            let kept: Vec<Timestamp> = kept.iter().map(|k| k.made).collect();
+            let end = TransactionEnd::RolledBack { kept: &kept };
+            store.settle_temporary_changes(mark, clock.as_ref(), end)
+        });
+        // While it has its mark, which the stores ask for.
         self.end();
-        done?;
-        // Those in memory can't be put back, so they are undone last.
-        Self::undo(store, &changes, true, &mut kept)?;
+        undone?;
         let left: Vec<String> = left.iter().map(|s| s.key.qualified()).collect();
         let mut why = Vec::new();
         if !kept.is_empty() {
@@ -472,13 +516,18 @@ impl Transaction {
     /// Rolls the transaction back when nobody is there to try it again, and so
     /// ends it in any case. When it can't be undone its rows stay in the
     /// tables, and the streams get them now or at the next start.
-    pub(crate) fn close(&self, store: &dyn MetadataStore) -> SfResult<()> {
+    pub(crate) fn close(&self, store: &dyn MetadataStore, clock: &Arc<dyn Clock>) -> SfResult<()> {
         // What was cancelled is the block, and not this: half of it would be
         // worse than either.
         let _never_cancelled = Cancel::default().enter();
-        let done = self.rollback(store);
-        if self.is_open() && self.commit(store).is_err() {
+        let done = self.rollback(store, clock);
+        if self.is_open() && self.commit(store, clock.as_ref()).is_err() {
             self.abandon();
+            // The session can live on, and its temporary tables have what they have.
+            if let Some(mark) = self.mark()? {
+                let end = TransactionEnd::Committed;
+                store.settle_temporary_changes(mark, clock.as_ref(), end)?;
+            }
             *self.changes.lock().map_err(|_| poisoned())? = None;
             self.end();
         }
@@ -581,6 +630,32 @@ pub(crate) struct Recording<'a> {
     inner: &'a dyn MetadataStore,
     txn: &'a Transaction,
     temporary: &'a Temporary,
+    by: By<'a>,
+}
+
+/// The transaction of a session, and the clock that says when it ends.
+pub(crate) type Transacting<'a> = (&'a Transaction, &'a Arc<dyn Clock>);
+
+/// Who writes through a [`Recording`], for the log of the tables' changes (ADR 0022).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct By<'a> {
+    /// For the time of each change, which isn't that of the statement's start.
+    pub clock: &'a Arc<dyn Clock>,
+    /// The statement's id, when it has one by now.
+    pub statement: Option<&'a str>,
+    /// Whether `AT (STATEMENT => …)` can name it.
+    pub nameable: bool,
+}
+
+impl<'a> By<'a> {
+    /// Nobody that `AT` can name.
+    pub(crate) fn nobody(clock: &'a Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            statement: None,
+            nameable: false,
+        }
+    }
 }
 
 impl<'a> Recording<'a> {
@@ -588,12 +663,26 @@ impl<'a> Recording<'a> {
         inner: &'a Arc<dyn MetadataStore>,
         txn: &'a Transaction,
         temporary: &'a Temporary,
+        by: By<'a>,
     ) -> Self {
         Self {
             inner: inner.as_ref(),
             txn,
             temporary,
+            by,
         }
+    }
+
+    /// Makes the changes of this thread this statement's. Every method that changes a
+    /// table calls it: a statement can call them on threads of its own.
+    fn writing(&self) -> SfResult<Writing> {
+        let author = Author {
+            statement: self.by.statement.map(str::to_string),
+            nameable: self.by.nameable,
+            transaction: self.txn.mark()?,
+            clock: Arc::clone(self.by.clock),
+        };
+        Ok(author.enter())
     }
 
     /// The store that has `table`: the session's for a temporary one.
@@ -714,21 +803,25 @@ impl MetadataStore for Recording<'_> {
     }
     fn create_database(&self, db: Database, mode: CreateMode) -> SfResult<Created> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         self.inner.create_database(db, mode)
     }
     fn drop_database(&self, name: &str) -> SfResult<bool> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         self.inner.drop_database(name)
     }
     fn undrop_database(&self, name: &str) -> SfResult<()> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         self.inner.undrop_database(name)
     }
     fn undrop_schema(&self, database: &str, name: &str) -> SfResult<()> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         self.inner.undrop_schema(database, name)
     }
@@ -740,6 +833,7 @@ impl MetadataStore for Recording<'_> {
     }
     fn create_schema(&self, schema: Schema, mode: CreateMode) -> SfResult<Created> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         self.inner.create_schema(schema, mode)
     }
@@ -759,6 +853,7 @@ impl MetadataStore for Recording<'_> {
 
     fn drop_schema(&self, database: &str, name: &str) -> SfResult<bool> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         self.inner.drop_schema(database, name)
     }
@@ -770,6 +865,7 @@ impl MetadataStore for Recording<'_> {
     }
     fn create_table(&self, table: Table, mode: CreateMode) -> SfResult<Created> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         match self.temporary.tables.create(self.inner, table, mode)? {
             Ok(created) => Ok(created),
@@ -783,6 +879,7 @@ impl MetadataStore for Recording<'_> {
         parts: Vec<PartitionMeta>,
     ) -> SfResult<Created> {
         commit()?;
+        let _writing = self.writing()?;
         // The rows go where the table went, also when a temporary table hides
         // a permanent one of its name; and nobody changes it in between.
         let _writes = Writes::hold()?;
@@ -805,6 +902,7 @@ impl MetadataStore for Recording<'_> {
         at: Timestamp,
     ) -> SfResult<bool> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         let table = (database, schema, name);
         // The name is the temporary view's.
@@ -821,6 +919,7 @@ impl MetadataStore for Recording<'_> {
         amend: &mut dyn FnMut(&mut DroppedVersion),
     ) -> SfResult<bool> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         // Another session can't drop a temporary table of this one.
         self.inner.amend_dropped(table, created_on, amend)
@@ -838,6 +937,7 @@ impl MetadataStore for Recording<'_> {
     }
     fn undrop_table(&self, database: &str, schema: &str, name: &str) -> SfResult<()> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         let table = (database, schema, name);
         if self.undrops_temporary(database, schema, name)? {
@@ -906,6 +1006,7 @@ impl MetadataStore for Recording<'_> {
     }
     fn update_table(&self, old_name: (&str, &str, &str), table: Table) -> SfResult<()> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         let tables = &self.temporary.tables;
         match tables.update(self.inner, old_name, table)? {
@@ -1008,6 +1109,7 @@ impl MetadataStore for Recording<'_> {
         added: Added,
     ) -> SfResult<()> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         let added = self.marked(table, added)?;
         let logged = added.paths().to_vec();
@@ -1023,6 +1125,7 @@ impl MetadataStore for Recording<'_> {
         added: Added,
     ) -> SfResult<bool> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         let added = self.marked(table, added)?;
         let logged = added.paths().to_vec();
@@ -1084,10 +1187,18 @@ impl MetadataStore for Recording<'_> {
     fn settle_changes(
         &self,
         mark: u32,
-        at: Timestamp,
-        end: snowmock_catalog::TransactionEnd<'_>,
+        clock: &dyn Clock,
+        end: TransactionEnd<'_>,
     ) -> SfResult<()> {
-        self.inner.settle_changes(mark, at, end)
+        self.inner.settle_changes(mark, clock, end)
+    }
+    fn settle_temporary_changes(
+        &self,
+        mark: u32,
+        clock: &dyn Clock,
+        end: TransactionEnd<'_>,
+    ) -> SfResult<()> {
+        self.temporary.tables.settle_changes(mark, clock, end)
     }
     fn last_moment(&self) -> SfResult<snowmock_catalog::Moment> {
         self.inner.last_moment()
@@ -1122,6 +1233,7 @@ impl MetadataStore for Recording<'_> {
         history: History,
     ) -> SfResult<bool> {
         commit()?;
+        let _writing = self.writing()?;
         let _writes = Writes::hold()?;
         let partitions = match partitions {
             Partitions::Append { parts, added } => Partitions::Append {

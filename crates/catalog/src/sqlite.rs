@@ -7,7 +7,7 @@ use std::thread::{self, ThreadId};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use snowmock_core::{SfError, SfResult, SfType, Timestamp};
+use snowmock_core::{Clock, SfError, SfResult, SfType, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, Grantee, NewOwner, Revoke, Securable};
@@ -2729,13 +2729,18 @@ impl MetadataStore for SqliteStore {
         }))
     }
 
-    fn settle_changes(&self, mark: u32, at: Timestamp, end: TransactionEnd<'_>) -> SfResult<()> {
+    fn settle_changes(
+        &self,
+        mark: u32,
+        clock: &dyn Clock,
+        end: TransactionEnd<'_>,
+    ) -> SfResult<()> {
         let conn = self.conn()?;
         if !history::has_open(&conn, &self.server, mark)? {
             return Ok(());
         }
         let tx = self.begin(&conn)?;
-        history::settle(&tx, &self.server, mark, at, &end)?;
+        history::settle(&tx, &self.server, mark, clock, &end)?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 

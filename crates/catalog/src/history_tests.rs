@@ -1,7 +1,9 @@
 //! The log of the tables' changes (ADR 0022), in each store.
 
+use std::sync::Arc;
+
 use rusqlite::Connection;
-use snowmock_core::{SfType, Timestamp};
+use snowmock_core::{SfType, Timestamp, VirtualClock};
 
 use crate::{
     Added, Author, ColumnDef, CreateMode, Database, History, Identity, MemoryStore, MetadataStore,
@@ -14,6 +16,10 @@ const T: (&str, &str, &str) = ("D", "S", "T");
 
 fn time(at: i64) -> Timestamp {
     Timestamp::from_micros(at)
+}
+
+fn clock(at: i64) -> Arc<VirtualClock> {
+    Arc::new(VirtualClock::starting_at(time(at)))
 }
 
 fn table(name: &str, made: i64) -> Table {
@@ -89,7 +95,7 @@ fn by<R>(statement: &str, at: i64, run: impl FnOnce() -> R) -> R {
         statement: Some(statement.into()),
         nameable: statement != "made",
         transaction: None,
-        at: time(at),
+        clock: clock(at),
     }
     .enter();
     run()
@@ -101,7 +107,7 @@ fn within<R>(mark: u32, at: i64, run: impl FnOnce() -> R) -> R {
         statement: Some(format!("of {mark}")),
         nameable: true,
         transaction: Some(mark),
-        at: time(at),
+        clock: clock(at),
     }
     .enter();
     run()
@@ -302,7 +308,7 @@ fn transactions(store: &dyn MetadataStore) {
     assert_eq!(altered.version, before.version + 1);
 
     store
-        .settle_changes(1, time(40), TransactionEnd::Committed)
+        .settle_changes(1, &*clock(40), TransactionEnd::Committed)
         .unwrap();
     let committed = store.last_moment().unwrap();
     assert_eq!(
@@ -323,7 +329,7 @@ fn transactions(store: &dyn MetadataStore) {
         replace(store, T, "bc");
     });
     let end = TransactionEnd::RolledBack { kept: &[] };
-    store.settle_changes(2, time(50), end).unwrap();
+    store.settle_changes(2, &*clock(50), end).unwrap();
     assert_eq!(store.last_moment().unwrap(), committed);
     assert_eq!(past(store, T).1.changes.len(), 3);
     let (now, history) = past(store, other);
@@ -337,7 +343,7 @@ fn transactions(store: &dyn MetadataStore) {
         replace(store, other, "x");
     });
     let end = TransactionEnd::RolledBack { kept: &[time(10)] };
-    store.settle_changes(3, time(61), end).unwrap();
+    store.settle_changes(3, &*clock(61), end).unwrap();
     let kept = store.last_moment().unwrap();
     assert_eq!((kept.version, kept.time), (committed.version + 1, time(61)));
     let (_, history) = past(store, T);
@@ -345,7 +351,7 @@ fn transactions(store: &dyn MetadataStore) {
     assert_eq!(past(store, other).1.changes.len(), 2);
     // One that has changed nothing.
     store
-        .settle_changes(4, time(70), TransactionEnd::Committed)
+        .settle_changes(4, &*clock(70), TransactionEnd::Committed)
         .unwrap();
     assert_eq!(store.last_moment().unwrap(), kept);
 }
@@ -407,7 +413,7 @@ fn dropped(store: &dyn MetadataStore) {
         assert!(amended.unwrap());
     });
     let end = TransactionEnd::RolledBack { kept: &[] };
-    store.settle_changes(7, time(72), end).unwrap();
+    store.settle_changes(7, &*clock(72), end).unwrap();
     by("undrop", 73, || store.undrop_table("D", "S", "T").unwrap());
     let (now, history) = past(store, T);
     assert_eq!(now.partitions, parts("a"));
@@ -442,6 +448,22 @@ fn dropped(store: &dyn MetadataStore) {
     });
     assert_eq!(store.last_moment().unwrap(), last);
     assert_eq!(store.past(("D", "S", "SHORT")).unwrap(), None);
+}
+
+/// The time is that of the change, and not that of the statement's start.
+fn waited(store: &dyn MetadataStore) {
+    filled(store);
+    let clock = clock(20);
+    let author = Author {
+        statement: None,
+        nameable: true,
+        transaction: None,
+        clock: clock.clone(),
+    };
+    let _writing = author.enter();
+    clock.advance_micros(5);
+    add(store, T, "a");
+    assert_eq!(store.last_moment().unwrap().time, time(25));
 }
 
 fn unclaimed(store: &dyn MetadataStore) {
@@ -489,7 +511,14 @@ fn unclaimed(store: &dyn MetadataStore) {
 /// Each on a store of its own, of both kinds.
 #[test]
 fn every_store_keeps_the_same_log() {
-    for run in [versions, definitions, transactions, dropped, unclaimed] {
+    for run in [
+        versions,
+        definitions,
+        transactions,
+        dropped,
+        unclaimed,
+        waited,
+    ] {
         run(&MemoryStore::new());
         run(&SqliteStore::in_memory().unwrap());
     }
@@ -639,9 +668,9 @@ fn a_running_server_keeps_its_open_transactions() {
     // The other one has a transaction with this number too.
     within(1, 31, || add(&second, T, "b"));
     let end = TransactionEnd::RolledBack { kept: &[] };
-    second.settle_changes(1, time(32), end).unwrap();
+    second.settle_changes(1, &*clock(32), end).unwrap();
     first
-        .settle_changes(1, time(33), TransactionEnd::Committed)
+        .settle_changes(1, &*clock(33), TransactionEnd::Committed)
         .unwrap();
     let (_, history) = past(&second, T);
     assert_eq!(history.changes.len(), 1);
