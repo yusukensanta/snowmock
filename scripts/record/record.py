@@ -401,6 +401,29 @@ ENV_OPTIONS = {
 }
 
 
+def key_file_of(name: str, home: Path | None = None) -> str | None:
+    """The key file of a connection in connections.toml or config.toml, when its path begins with `~`.
+
+    Connector 5 doesn't put the home directory in its place ("Could not read
+    private key file"), where connector 4 did. Nothing else of the file is read here.
+    """
+    import tomllib
+
+    home = home or Path(os.environ.get("SNOWFLAKE_HOME") or "~/.snowflake").expanduser()
+    for file, inside in (("connections.toml", False), ("config.toml", True)):
+        try:
+            with open(home / file, "rb") as f:
+                found = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if inside:
+            found = found.get("connections", {})
+        path = found.get(name, {}).get("private_key_file") if isinstance(found, dict) else None
+        if isinstance(path, str):
+            return str(Path(path).expanduser()) if path.startswith("~") else None
+    return None
+
+
 def connect(args, **extra):
     import snowflake.connector
 
@@ -436,6 +459,9 @@ def connect(args, **extra):
     # at all, so the name set in the environment is passed like --connection.
     name = args.connection or os.environ.get("SNOWFLAKE_DEFAULT_CONNECTION_NAME")
     if name:
+        key_file = key_file_of(name)
+        if key_file:
+            named["private_key_file"] = key_file
         return snowflake.connector.connect(connection_name=name, **named)
     if os.environ.get("SNOWFLAKE_ACCOUNT"):
         options = {key: os.environ[env] for key, env in ENV_OPTIONS.items() if os.environ.get(env)}
