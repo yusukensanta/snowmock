@@ -540,6 +540,12 @@ fn statistics_of_two_read_a_variant() {
         ),
         ("select covar_pop(parse_json('\"abc\"'), 1)", "ERR 100071"),
         ("select regr_slope(1, parse_json('[1]'))", "ERR 100071"),
+        // A `SEQ4` stays where every row reaches it.
+        (
+            "select regr_avgx(a, seq4()), covar_pop(seq4(), a) from (select column1 a from \
+             values (1), (2), (3))",
+            "1, 0.6666666666666666",
+        ),
         // Only there or not, whatever it is.
         (
             "select regr_sxx(d, i), regr_avgx(v, i), regr_avgy(i, d) from (select current_date \

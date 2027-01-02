@@ -136,8 +136,12 @@ fn wrap(name: &str, args: &mut [Expr]) -> Result<()> {
         let guarded = |arg: &mut Expr, read: bool, other: Expr| -> Result<Expr> {
             let arg = std::mem::take(arg);
             // The guard reads the other a second time, which a volatile one answers
-            // differently.
-            if read && !other.is_volatile() {
+            // differently. A `RANDOM` or `SEQn` that not every row reaches gives other
+            // values, or none.
+            let stays = |e: &Expr| -> Result<bool> {
+                Ok(e.is_volatile() || crate::seeded::has_counter(e)?)
+            };
+            if read && !stays(&arg)? && !stays(&other)? {
                 when(other.is_not_null(), arg).end()
             } else {
                 Ok(arg)
