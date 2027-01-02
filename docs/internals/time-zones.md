@@ -35,7 +35,7 @@ A call with constants is computed while the statement is planned, so a filter wi
 - After 2099, where the tz database's changes end, summer time goes on by the rule of 2099, as on Snowflake (recorded 2026-12-28). `offset` in `date_trunc.rs` looks an instant up in a year from 2088 to 2099 that has the same days on the same weekdays. Up to v0.18.0 there was none after 2099.
 - A `TIMESTAMP_TZ` holds its offset in whole minutes. For the offsets with seconds of before about 1970, its text is off by these seconds. So is its wall clock where it was made of another timestamp in a `VARIANT`, as on Snowflake: `'0001-01-01'::TIMESTAMP_NTZ::VARIANT::TIMESTAMP_TZ` is 58 seconds past midnight in Los Angeles, and midnight without the `VARIANT` (recorded 2026-12-28).
 - Arguments with names (`source_timezone => …`) are another syntax error than Snowflake's `000945`. A cast of a `TIMESTAMP_TZ` to a number, a boolean or a `BINARY` is `SNOWMOCK-0001`, not `001007`.
-- `SUBSTR` and most other functions of text don't take a `TIMESTAMP_TZ`; a cast to `VARCHAR` around it helps. What else fails with this type is in [casts](casts.md) (#221).
+- What fails with this type is in [casts](casts.md) (#221).
 
 ## Try it
 

@@ -23,6 +23,7 @@ use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion::logical_expr::{Expr, lit};
 
+use crate::args::arity;
 use crate::instants::Stamp;
 use crate::mixed_bytes::{invalid_arguments, type_name, type_names};
 use crate::typing::TypeOf as _;
@@ -56,6 +57,12 @@ fn parameters(name: &str) -> Option<(usize, &'static [Kind])> {
         "lpad" | "rpad" => (2, &[Bytes, Number, Bytes]),
         "position" => (2, &[Bytes, Bytes, Number]),
         "replace" | "regexp_like" => (2, &[Text, Text, Text]),
+        "contains" | "startswith" | "endswith" => (2, &[Bytes, Bytes]),
+        "jarowinkler_similarity" => (2, &[Text, Text]),
+        "editdistance" => (2, &[Text, Text, Number]),
+        "hex_encode" | "sha2" | "sha2_binary" => (1, &[Bytes, Number]),
+        "base64_encode" => (1, &[Bytes, Number, Text]),
+        "btrim" | "ltrim" | "rtrim" => (1, &[Text, Text]),
         "translate" => (3, &[Text, Text, Text]),
         "split_part" => (3, &[Text, Text, Number]),
         "regexp_count" => (2, &[Text, Text, Number, Text]),
@@ -116,6 +123,7 @@ fn refused(name: &str, args: &[Expr], schema: &DFSchema) -> Result<DataFusionErr
     }
     let name = match name {
         "right" => "RIGHT2".to_string(),
+        "btrim" => "TRIM".to_string(),
         name => name.trim_start_matches("snowmock_").to_ascii_uppercase(),
     };
     Ok(invalid_arguments(&name, &types(args)?))
@@ -126,6 +134,12 @@ fn check(name: &str, args: &[Expr], schema: &DFSchema) -> Result<()> {
     let Some((least, parameters)) = parameters(name) else {
         return Ok(());
     };
+    // The engine has no message of Snowflake's for these.
+    if matches!(name, "btrim" | "ltrim" | "rtrim") && args.len() > parameters.len() {
+        let written = name.trim_start_matches('b').to_ascii_uppercase();
+        let error = arity(&written, parameters.len(), args.len());
+        return Err(DataFusionError::External(Box::new(error)));
+    }
     // A wrong number of arguments is the function's own error, and comes first.
     if !(least..=parameters.len()).contains(&args.len()) {
         return Ok(());

@@ -51,7 +51,6 @@ EDITDISTANCE('abc','abd',PARSE_JSON('1')) => ["1","1","1"] NUMBER(9,0)
 EDITDISTANCE('a') => ERR 938 22023 SQL compilation error: error line 1 at position N\nnot enough arguments for function [EDITDISTANCE('a')], expected 2, got 1
 EDITDISTANCE('a','b',1,2) => ERR 939 22023 SQL compilation error: error line 1 at position N\ntoo many arguments for function [EDITDISTANCE('a')] expected 3, got 4
 EDITDISTANCE(TO_BINARY('AB'),TO_BINARY('CD')) => ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'EDITDISTANCE': (BINARY(67108864), BINARY(67108864))
-snowmock: ERR 1044 42P13 SQL compilation error: error line 1 at position N\nInvalid argument types for function 'EDITDISTANCE': (BINARY(8388608), BINARY(8388608))
 EDITDISTANCE('abc','xyz',99999999999999999999) => ERR 100038 22018 Numeric value '99999999999999999999' is not recognized
 REGEXP_SUBSTR('abcabd','ab.') => ["abc","abc","abc"] VARCHAR(6)
 REGEXP_SUBSTR('abcabd','ab.',2) => ["abd","abd","abd"] VARCHAR(6)

@@ -1,6 +1,6 @@
 //! A statement's text for the engine's second try at planning it.
 //!
-//! The engine doesn't ask its planners about `NOT`, `TRIM`, `POSITION` and
+//! The engine doesn't ask its planners about `NOT`, `POSITION` and
 //! `IS DISTINCT FROM`, so it fails when one of them has a `VARIANT` operand.
 //! [`mark_arguments`] writes them in a form that it does ask about.
 
