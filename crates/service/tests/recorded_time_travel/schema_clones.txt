@@ -30,20 +30,15 @@ ok
 
 > create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (timestamp => '{t3} +0000'::timestamp_tz)
 ERR 707 02000 Time travel data is not available for table SC_ZERO. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
 
 > create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (timestamp => '{t3} +0000'::timestamp_tz) ignore tables with insufficient data retention
 ok
-snowmock: ERR SNOWMOCK-0001
 
 > select table_name from snowmock_claude_db.information_schema.tables where table_schema = 'VERIFY_TT_CLONE' and table_name like 'SC%' order by 1
 [{"TABLE_NAME":"SC_A"},{"TABLE_NAME":"SC_GONE"}]
-snowmock: []
 
 > select * from snowmock_claude_db.verify_tt_clone.sc_a
 [{"ID":1,"V":"a"}]
-snowmock: ERR 2003 42S02 SQL compilation error:
-Object 'SNOWMOCK_CLAUDE_DB.VERIFY_TT_CLONE.SC_A' does not exist or not authorized.
 
 > select * from snowmock_claude_db.verify_tt_clone.sc_b
 ERR 2003 42S02 SQL compilation error:

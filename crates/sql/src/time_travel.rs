@@ -228,6 +228,15 @@ pub(crate) fn read_at(table: &ObjectName, version: &TableVersion, sql: &str) -> 
     Ok(SqlQuery::new(query, sql))
 }
 
+/// The same for a `clause` that wasn't parsed yet.
+pub(crate) fn read_clause(clause: &str, sql: &str) -> SfResult<SqlQuery> {
+    let query = crate::pivot::template(&format!("SELECT * FROM T {clause}"));
+    let word = clause.split('(').next().unwrap_or_default().trim();
+    let mut query = query.map_err(|_| unexpected(word))?;
+    settle(&mut query)?;
+    Ok(SqlQuery::new(query, sql))
+}
+
 pub(crate) fn unexpected(word: &str) -> SfError {
     SfError::new(
         "001003",

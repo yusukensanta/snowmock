@@ -148,3 +148,14 @@ def test_binds_inside_the_new_aggregates(server_side):
     sql = """select percentile_disc(0.5) within group (order by column1 * ?), listagg(column1, ?)
              within group (order by column1) from values (1), (3)"""
     assert server_side.execute(sql, (2, "-")).fetchall() == [(2, "1-3")]
+
+
+@pytest.mark.parametrize(("server_side", "mark"), [("qmark", "?"), ("numeric", ":1")], indirect=["server_side"])
+def test_the_version_of_a_schema_clone_is_a_bind(server_side, mark):
+    cur = server_side
+    cur.execute("create or replace schema then_source")
+    cur.execute("create table then_source.t as select 1 id")
+    then = cur.execute("select 1").sfqid
+    cur.execute("insert into then_source.t values (2)")
+    cur.execute(f"create or replace schema then_clone clone then_source at (statement => {mark})", (then,))
+    assert cur.execute("select id from then_clone.t").fetchall() == [(1,)]

@@ -15,7 +15,7 @@ use snowmock_core::Timestamp;
 
 use crate::constraint::Renamed;
 use crate::grant::{Grant, NewOwner, Revoke};
-use crate::history::{Moment, NamedChange, TablePast, TransactionEnd};
+use crate::history::{Moment, NamedChange, SchemaPast, TablePast, TransactionEnd};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{CreateMode, Created, Database, Schema, Table};
 use crate::object::{CatalogObject, ObjectKey};
@@ -249,6 +249,14 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         database: Option<&str>,
         schema: Option<&str>,
     ) -> SfResult<Vec<CatalogObject>>;
+    /// The objects of a storage type that are in a schema or were dropped from it, each
+    /// with when that was. One that was replaced counts as dropped.
+    fn object_pasts(
+        &self,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<(CatalogObject, Option<Timestamp>)>>;
     /// Drops an object, keeping it for `UNDROP`. Returns whether it existed.
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool>;
     /// Restores the most recently dropped version. Errors with 002002 if a live
@@ -382,6 +390,9 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
     ) -> SfResult<Option<Moment>> {
         Ok(None)
     }
+    /// The permanent tables that are in a schema or were in it, each with its past, all
+    /// from one read. Those in a schema that is dropped aren't among them.
+    fn schema_pasts(&self, database: &str, schema: &str) -> SfResult<Vec<SchemaPast>>;
     /// The mark of the open transaction of whoever reads through this store.
     fn open_transaction(&self) -> SfResult<Option<u32>> {
         Ok(None)

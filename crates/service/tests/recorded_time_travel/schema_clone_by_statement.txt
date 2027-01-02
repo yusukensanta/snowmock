@@ -1,0 +1,71 @@
+> create or replace table ~so_p (id int, constraint so_k primary key (id))
+ok
+
+> create or replace table ~so_f (id int references ~so_p (id))
+ok
+
+> create or replace table ~so_x (id int)
+ok
+
+> create or replace view ~so_v as select 1 as a
+ok
+
+> create or replace view ~so_w as select 1 as a
+ok
+
+> insert into ~so_x values (1)
+[{"#rows inserted":1}]
+
+> insert into ~so_x values (2)
+[{"#rows inserted":1}]
+
+> insert into ~so_x values (3)
+[{"#rows inserted":1}]
+
+> alter table ~so_p rename to ~so_q
+[{"status":"Statement executed successfully."}]
+
+> create or replace view ~so_v as select 2 as b
+ok
+
+> drop view ~so_w
+[{"status":"SO_W successfully dropped."}]
+
+> create or replace view ~so_u as select 3 as c
+ok
+
+> drop table ~so_x
+[{"status":"SO_X successfully dropped."}]
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (statement => '{q6}')
+ok
+
+> select * from snowmock_claude_db.verify_tt_clone.so_x order by 1
+[{"ID":1},{"ID":2}]
+
+> select table_name, table_type from snowmock_claude_db.information_schema.tables where table_schema = 'VERIFY_TT_CLONE' and table_name like 'SO%' order by 1
+[{"TABLE_NAME":"SO_F","TABLE_TYPE":"BASE TABLE"},{"TABLE_NAME":"SO_P","TABLE_TYPE":"BASE TABLE"},{"TABLE_NAME":"SO_V","TABLE_TYPE":"VIEW"},{"TABLE_NAME":"SO_W","TABLE_TYPE":"VIEW"},{"TABLE_NAME":"SO_X","TABLE_TYPE":"BASE TABLE"}]
+
+> select * from snowmock_claude_db.verify_tt_clone.so_v
+[{"A":1}]
+
+> show imported keys in table snowmock_claude_db.verify_tt_clone.so_f
+ok
+
+> select "pk_schema_name", "pk_table_name", "fk_schema_name", "fk_table_name" from table(result_scan('{q17}'))
+[{"fk_schema_name":"VERIFY_TT_CLONE","fk_table_name":"SO_F","pk_schema_name":"VERIFY_TT_CLONE","pk_table_name":"SO_P"}]
+
+> create or replace schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt before (statement => '{q6}')
+ok
+
+> select * from snowmock_claude_db.verify_tt_clone.so_x order by 1
+[{"ID":1}]
+
+> create or replace view ~so_x as select 9 as z
+ok
+
+> create or replace schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (statement => '{q6}')
+ok
+
+> select table_name, table_type from snowmock_claude_db.information_schema.tables where table_schema = 'VERIFY_TT_CLONE' and table_name like 'SO%' order by 1
+[{"TABLE_NAME":"SO_F","TABLE_TYPE":"BASE TABLE"},{"TABLE_NAME":"SO_P","TABLE_TYPE":"BASE TABLE"},{"TABLE_NAME":"SO_V","TABLE_TYPE":"VIEW"},{"TABLE_NAME":"SO_W","TABLE_TYPE":"VIEW"},{"TABLE_NAME":"SO_X","TABLE_TYPE":"BASE TABLE"}]

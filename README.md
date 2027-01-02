@@ -16,7 +16,7 @@ English | [日本語](README.ja.md)
 snowmock is a local emulator of [Snowflake](https://www.snowflake.com), written in Rust. It speaks the Snowflake driver protocol, so the official drivers connect to it without changes. You need no account and spend no credits.
 
 > [!WARNING]
-> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, DML, stages and loading, semi-structured data, scripting and many `SELECT` queries work. Time Travel works in queries and clones of a table, and transactions are not isolated from other sessions. Check [what works](#what-works) before you build on it.
+> **snowmock is an early release (0.x) and covers a small part of Snowflake.** Tables, views, DML, stages and loading, semi-structured data, scripting and many `SELECT` queries work. Time Travel works in queries and in clones of tables and schemas, and transactions are not isolated from other sessions. Check [what works](#what-works) before you build on it.
 
 ## Quick start
 
@@ -169,7 +169,7 @@ snow object list table -c snowmock --database d --schema s
 | Streams | A `SELECT` reads an append-only stream on a table, and a statement that writes consumes it; of the others only the definition is kept ([note](docs/internals/micro-partitions.md#the-log-of-added-rows)) |
 | Tasks, dynamic tables, materialized views, policies | `CREATE` succeeds, but they have no effect and can't be read or run |
 | External stages (`URL`) | Definitions only: nothing reaches cloud storage, so their files can't be listed, loaded or queried ([decision](docs/adr/0017-external-stages-are-definitions.md)) |
-| Time Travel (`AT`, `BEFORE`) | In queries, by time, offset or statement, within the retention period, and in `CREATE TABLE … CLONE`; not yet in the clone of a schema or with a stream. `UNDROP` of a table, schema or database works |
+| Time Travel (`AT`, `BEFORE`) | In queries, by time, offset or statement, within the retention period, and in the `CLONE` of a table or a schema; not yet of a database or with a stream. `UNDROP` of a table, schema or database works |
 | Geospatial types and functions (other than `HAVERSINE`) | Not yet |
 
 ### When something isn't supported

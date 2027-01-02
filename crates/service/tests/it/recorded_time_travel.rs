@@ -156,7 +156,9 @@ recorded! {
     retention_of_a_schema
     retention_of_a_table
     rolled_back
+    schema_clone_by_statement
     schema_clone_errors
+    schema_clone_objects
     schema_clones
     statements
     streams

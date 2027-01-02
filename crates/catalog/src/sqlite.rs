@@ -12,7 +12,7 @@ use snowmock_core::{Clock, SfError, SfResult, SfType, Timestamp};
 
 use crate::constraint::{Renamed, follow};
 use crate::grant::{self, Grant, Grantee, NewOwner, Revoke, Securable};
-use crate::history::{Definition, Moment, NamedChange, TablePast, TransactionEnd};
+use crate::history::{Definition, Moment, NamedChange, SchemaPast, TablePast, TransactionEnd};
 use crate::load::{History, LoadedFile, Partitions};
 use crate::model::{
     Changed, ColumnDef, CreateMode, Created, Database, Schema, Table, TableSettings,
@@ -2475,6 +2475,31 @@ impl MetadataStore for SqliteStore {
         raws.into_iter().map(object_from_raw).collect()
     }
 
+    fn object_pasts(
+        &self,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<(CatalogObject, Option<Timestamp>)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {OBJECT_COLUMNS}, dropped_on AS gone FROM objects \
+                 WHERE kind = ?1 AND database = ?2 AND schema = ?3 ORDER BY id"
+            ))
+            .map_err(|e| sql_err(&e))?;
+        let raws: Vec<(RawObject, Option<i64>)> = stmt
+            .query_map([kind, database, schema], |r| {
+                Ok((row_object(r)?, r.get("gone")?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(|e| sql_err(&e))?;
+        let past = |(raw, gone): (RawObject, Option<i64>)| {
+            Ok((object_from_raw(raw)?, gone.map(Timestamp::from_micros)))
+        };
+        raws.into_iter().map(past).collect()
+    }
+
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
@@ -2740,6 +2765,65 @@ impl MetadataStore for SqliteStore {
             partitions: read_partitions(&tx, of, [database, schema, name])?,
             history: history::read(&tx, &self.server, table)?,
         }))
+    }
+
+    fn schema_pasts(&self, database: &str, schema: &str) -> SfResult<Vec<SchemaPast>> {
+        let conn = self.conn()?;
+        let tx = Transaction::reading(&conn)?;
+        let was_in = |link: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM table_histories h JOIN table_changes c ON c.history = h.id \
+                 WHERE {link} AND c.old_database = ?1 AND c.old_schema = ?2)"
+            )
+        };
+        let shown = "char(1) NOT IN (substr(t.database, 1, 1), substr(t.schema, 1, 1))";
+        let here = "t.database = ?1 AND t.schema = ?2";
+        let read = |sql: &str| -> SfResult<Vec<(i64, Option<i64>, RawTable)>> {
+            let mut stmt = tx.prepare(sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt.query_map([database, schema], |r| {
+                Ok((r.get("found")?, r.get("gone")?, row_table(r)?))
+            });
+            rows.and_then(Iterator::collect).map_err(|e| sql_err(&e))
+        };
+        let mut found = Vec::new();
+        let linked = was_in("h.database = t.database AND h.schema = t.schema AND h.tbl = t.name");
+        let live = format!(
+            "SELECT {TABLE_COLUMNS}, 0 AS found, NULL AS gone FROM tables t \
+             WHERE {shown} AND ({here} OR {linked}) ORDER BY t.database, t.schema, t.name"
+        );
+        for (_, _, raw) in read(&live)? {
+            let table = table_from_raw(raw)?;
+            let name = (&*table.database, &*table.schema, &*table.name);
+            let of = "FROM partitions WHERE database = ?1 AND schema = ?2 AND tbl = ?3";
+            found.push(SchemaPast {
+                past: TablePast {
+                    partitions: read_partitions(&tx, of, [name.0, name.1, name.2])?,
+                    history: history::read(&tx, &self.server, name)?,
+                    table,
+                },
+                dropped_on: None,
+            });
+        }
+        let linked = was_in("h.dropped = t.id");
+        let kept = format!(
+            "SELECT {TABLE_COLUMNS}, t.id AS found, dropped_on AS gone FROM dropped_tables t \
+             WHERE {shown} AND ({here} OR {linked}) ORDER BY t.id"
+        );
+        for (id, gone, raw) in read(&kept)? {
+            found.push(SchemaPast {
+                past: TablePast {
+                    table: table_from_raw(raw)?,
+                    partitions: read_partitions(
+                        &tx,
+                        "FROM dropped_partitions WHERE dropped = ?1",
+                        [id],
+                    )?,
+                    history: history::read_kept(&tx, &self.server, id)?,
+                },
+                dropped_on: gone.map(Timestamp::from_micros),
+            });
+        }
+        Ok(found)
     }
 
     fn settle_changes(

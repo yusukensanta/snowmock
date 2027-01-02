@@ -76,7 +76,7 @@ The table's definition, its list, the log and the time from which it is known ar
 
 ### Schemas
 
-A clone of a schema takes the tables that had a name in it at that version: the live ones and the kept ones, by the logged names and the logged `DROP`s and `UNDROP`s. A table that was dropped at that time and restored since isn't among them (not recorded).
+A clone of a schema takes the tables that had a name in it at that version: the live ones and the kept ones, by the logged names and the logged `DROP`s and `UNDROP`s. A table that was dropped at that time and restored since isn't among them (not recorded). The other objects are those of then as well (recorded 2027-01-02): the store keeps the dropped and replaced ones with their times already. Their renames aren't logged, so a renamed one keeps its name of today; a log of them would be a decision of its own.
 
 ### Retention
 
@@ -105,7 +105,7 @@ A clone of a schema takes the tables that had a name in it at that version: the 
 2. The log is written, and the histories begin: first in the stores, then by the service (both done). `dropped_container_times` comes with what reads it, in step 4.
 3. Queries read it, with the errors of the retention period (done).
 4. Cleaning the log (done), `UNDROP` outside the period, `SHOW TABLES HISTORY`.
-5. `CLONE … AT` of a table (done), then of a schema.
+5. `CLONE … AT` of a table, then of a schema (both done).
 
 ## For the maintainer
 

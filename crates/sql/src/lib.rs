@@ -676,6 +676,11 @@ pub struct ContainerClone {
     pub comment: Option<String>,
     /// What is cloned.
     pub source: ObjName,
+    /// For a schema, a query that reads a table with the `AT` or `BEFORE` behind the
+    /// source, which says what version is cloned.
+    pub version: Option<Box<SqlQuery>>,
+    /// `IGNORE TABLES WITH INSUFFICIENT DATA RETENTION`.
+    pub ignore_tables: bool,
 }
 
 /// A `CREATE <type> … CLONE` of an object type that can be copied.

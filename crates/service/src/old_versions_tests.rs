@@ -609,6 +609,414 @@ fn a_clone_has_a_column_that_was_wider_when_it_went() {
     }
 }
 
+/// A clone of a schema has the tables that it had, and the other objects of today.
+#[test]
+fn a_schema_is_cloned_as_it_was() {
+    for s in Server::each() {
+        for sql in [
+            "create schema s",
+            "create schema other",
+            "create table s.stays (id int)",
+            "insert into s.stays values (1)",
+            "create table s.renamed (id int, w int)",
+            "insert into s.renamed values (1, 2)",
+            "create table s.replaced (id int)",
+            "insert into s.replaced values (1)",
+            "create table s.moved as select 1 id",
+            "create table s.gone as select 1 id",
+            "create table s.twice as select 1 id",
+            "create table other.comes as select 1 id",
+            "create table s.away as select 1 id",
+            "drop table s.away",
+            "create view s.v as select count(*) n from s.stays",
+        ] {
+            s.run(sql);
+        }
+        let then = s.run("select 1");
+        for sql in [
+            "insert into s.stays values (2)",
+            "alter table s.renamed rename to s.called",
+            "alter table s.called rename column w to x",
+            "create or replace table s.replaced (id int, new int)",
+            "alter table s.moved rename to other.moved",
+            "drop table s.gone",
+            "drop table s.twice",
+            "undrop table s.twice",
+            "drop table s.twice",
+            "create table s.twice as select 2 id",
+            "alter table other.comes rename to s.comes",
+            "undrop table s.away",
+            "create table s.late as select 1 id",
+            "create temporary table s.stays (temp int)",
+        ] {
+            s.run(sql);
+        }
+        s.run(&format!(
+            "create schema c clone s at (statement => '{then}')"
+        ));
+        let tables = "select listagg(table_name, ' ') within group (order by table_name) \
+                      from information_schema.tables where table_schema = 'C' and table_type = 'BASE TABLE'";
+        assert_eq!(s.get(tables), "GONE MOVED RENAMED REPLACED STAYS TWICE");
+        for (table, rows) in [
+            ("stays", "1"),
+            ("renamed", "1|2"),
+            ("replaced", "1"),
+            ("moved", "1"),
+            ("gone", "1"),
+            ("twice", "1"),
+        ] {
+            assert_eq!(s.get(&format!("select * from c.{table}")), rows, "{table}");
+        }
+        assert_eq!(s.get("select w from c.renamed"), "2");
+        // A clone of now is the one without the clause.
+        s.run("create or replace schema c clone s at (offset => 0)");
+        let now = s.get(tables);
+        s.run("create or replace schema c clone s");
+        assert_eq!(s.get(tables), now);
+        assert_eq!(now, "AWAY CALLED COMES LATE REPLACED STAYS TWICE");
+        assert_eq!(s.get("select * from c.stays order by id"), "1 2");
+    }
+}
+
+#[test]
+fn a_schema_clone_that_can_not_be_made_leaves_nothing() {
+    for s in Server::each() {
+        s.run("create schema s");
+        s.run("create table s.p (id int primary key)");
+        s.run("create table s.f (id int references s.p (id))");
+        let keyed = s.run("select 1");
+        s.run("alter table s.p rename to s.q");
+        let clone = |clause: &str| s.get(&format!("create schema c clone s {clause}"));
+        let at = format!("at (statement => '{keyed}')");
+        // The key follows the parent back to its name of then.
+        assert_eq!(clone(&at), "Schema C successfully created.");
+        s.run("alter table s.q rename to s.p");
+        assert_eq!(s.get("select count(*) from c.p"), "0");
+        s.run("drop schema c");
+        for (clause, code) in [
+            ("at (offset => 1)", "002038"),
+            ("at (offset => -86400)", "000707"),
+            ("before (statement => 'x')", "000709"),
+            ("at (stream => 'x')", "091111"),
+            ("at (nothing => 1)", "001003"),
+            ("at ()", "001003"),
+            ("at (offset => 0) ignore hybrid tables", "SNOWMOCK-0001"),
+            ("comment = 'x' at (offset => 0)", "SNOWMOCK-0001"),
+        ] {
+            assert_eq!(clone(clause), code, "{clause}");
+            assert_eq!(s.get("use schema c"), "002003", "{clause}");
+        }
+        assert_eq!(
+            s.get("create schema c clone none at (offset => 1)"),
+            "002003"
+        );
+        assert_eq!(s.get("create schema s clone s at (offset => 1)"), "002002");
+        s.run("create schema if not exists s clone s at (offset => 1)");
+        assert_eq!(
+            s.get("create database e clone d at (offset => 0)"),
+            "SNOWMOCK-0001"
+        );
+        // A text with quotes, a variable, and the clause before a comment.
+        s.run("set at = 0");
+        s.run("create schema c clone s at (offset => $at) comment = 'it''s (at)'");
+        let text = "create schema c2 clone s at (statement => 'it''s (\\\\ 1')";
+        assert_eq!(s.get(text), "000709");
+    }
+}
+
+/// What another session made while the statement ran that is named.
+#[test]
+fn a_schema_clone_has_what_was_made_during_a_statement() {
+    for s in Server::each() {
+        s.run("create schema s");
+        s.run("create table s.a (id int)");
+        s.run("create table s.t as select 1 id");
+        let other = s.other();
+        s.run("begin");
+        let insert = s.run("insert into s.a values (1)");
+        for sql in [
+            "create or replace table s.t as select 2 id",
+            "create table s.n (id int)",
+        ] {
+            s.as_(&other, sql).unwrap();
+        }
+        s.run("commit");
+        s.run("insert into s.t values (3)");
+        s.run(&format!(
+            "create schema c clone s at (statement => '{insert}')"
+        ));
+        assert_eq!(s.get("select * from c.t"), "2");
+        assert_eq!(s.get("select * from c.a"), "1");
+        assert_eq!(s.get("select * from c.n"), "");
+        // So has a query.
+        let query = format!("select * from s.t at (statement => '{insert}')");
+        assert_eq!(s.get(&query), "2");
+    }
+}
+
+#[test]
+fn a_schema_clone_keeps_keys_or_fails() {
+    for s in Server::each() {
+        for (change, answer) in [
+            ("drop table s.p", "1"),
+            ("create or replace table s.p (other int)", "1"),
+            ("alter table s.p rename to other.p", "1"),
+            ("alter table s.p rename column id to id2", "SNOWMOCK-0001"),
+            ("drop table s.f", "1"),
+        ] {
+            s.run("create or replace schema other");
+            s.run("create or replace schema s");
+            s.run("create table s.p (id int primary key)");
+            s.run("create table s.f (id int references s.p (id))");
+            let then = s.run("select 1");
+            s.run(change);
+            let sql = format!("create or replace schema c clone s at (statement => '{then}')");
+            let made = s.get(&sql);
+            if answer == "1" {
+                s.run("show imported keys in table c.f");
+                let keys = "select count(*), max(\"pk_schema_name\") from table(result_scan(last_query_id()))";
+                assert_eq!(s.get(keys), "1|C", "{change}: {made}");
+            } else {
+                assert_eq!(made, answer, "{change}");
+            }
+        }
+    }
+}
+
+/// The foreign keys that were dead then, and parents that another table has the name of.
+#[test]
+fn a_schema_clone_finds_the_parent_by_its_key() {
+    for s in Server::each() {
+        for (before, after, options, answer) in [
+            ("drop table s.p", "", "", "0"),
+            ("create or replace table s.p (other int)", "", "", "0"),
+            (
+                "create or replace table s.p (id int, constraint k primary key (id))",
+                "",
+                "",
+                "0",
+            ),
+            (
+                "create table s.q (id int)",
+                "drop table s.p; alter table s.q rename to s.p",
+                "",
+                "1",
+            ),
+            (
+                "select 1",
+                "alter table s.p rename constraint k to k2",
+                "",
+                "SNOWMOCK-0001",
+            ),
+            (
+                "alter table s.p set data_retention_time_in_days = 0",
+                "",
+                "ignore tables with insufficient data retention",
+                "SNOWMOCK-0001",
+            ),
+        ] {
+            s.run("create or replace schema s");
+            s.run("create table s.p (id int, constraint k primary key (id))");
+            s.run("create table s.f (id int references s.p (id))");
+            s.run(before);
+            let then = s.run("select 1");
+            for sql in after.split("; ").filter(|sql| !sql.is_empty()) {
+                s.run(sql);
+            }
+            let made = s.get(&format!(
+                "create or replace schema c clone s at (statement => '{then}') {options}"
+            ));
+            if answer.len() == 1 {
+                s.run("show imported keys in table c.f");
+                let keys = "select count(*) from table(result_scan(last_query_id()))";
+                assert_eq!(s.get(keys), answer, "{before}; {after}: {made}");
+            } else {
+                assert_eq!(made, answer, "{before}; {after}");
+            }
+        }
+    }
+}
+
+/// A clone's keys have one time, and so have those of one `CREATE TABLE`.
+#[test]
+fn a_schema_clone_tells_keys_of_one_time_apart() {
+    for s in Server::each() {
+        s.run("create schema s");
+        s.run("create schema other");
+        s.run("create table s.p (id int primary key, u int unique)");
+        s.run("create table other.p (id int primary key)");
+        s.run("create table s.f (id int primary key references s.p (id))");
+        s.run("create table s.g (id int primary key references other.p (id))");
+        s.run("create database d2 clone d");
+        let keys = |from: &str, table: &str| {
+            s.run(&format!(
+                "create or replace schema d.c clone {from} at (offset => 0)"
+            ));
+            s.run(&format!("show imported keys in table d.c.{table}"));
+            s.get("select count(*) from table(result_scan(last_query_id()))")
+        };
+        assert_eq!(
+            (keys("d2.s", "f"), keys("d2.s", "g")),
+            ("1".into(), "1".into())
+        );
+        s.run("drop table d2.s.p");
+        assert_eq!(
+            (keys("d2.s", "f"), keys("d2.s", "g")),
+            ("0".into(), "1".into())
+        );
+        s.run("alter table d.s.p drop primary key");
+        assert_eq!(keys("d.s", "f"), "0");
+    }
+}
+
+#[test]
+fn a_schema_clone_of_two_times() {
+    for s in Server::each() {
+        s.run("create schema s");
+        s.run("create table s.x as select 1 id");
+        s.run("create table s.g as select 1 id");
+        s.run("grant select on table s.g to role public");
+        s.run("grant select on table s.x to role public");
+        let then = s.run("select 1");
+        s.run("drop table s.x");
+        s.run("create view s.x as select 2 id");
+        s.run("alter table s.g rename to s.h");
+        s.run("create table s.g (other int)");
+        s.run(&format!(
+            "create schema c clone s at (statement => '{then}')"
+        ));
+        assert_eq!(s.get("select * from c.x"), "1");
+        let grants = |table: &str| {
+            s.run(&format!("show grants on table {table}"));
+            s.get("select count_if(\"privilege\" = 'SELECT') from table(result_scan(last_query_id()))")
+        };
+        // The grants of the table, which has another name now. Of one that is gone, none.
+        assert_eq!(grants("c.g"), "1");
+        assert_eq!(grants("c.x"), "0");
+    }
+}
+
+/// The other objects are those of then too, and only the present ones have grants. A
+/// rename of one isn't in a log.
+#[test]
+fn a_schema_clone_has_the_objects_of_then() {
+    for s in Server::each() {
+        s.run("create schema s");
+        s.run("create view s.v as select 1 a");
+        s.run("create view s.gone as select 1 a");
+        s.run("create view s.stays as select 1 a");
+        s.run("create temporary view s.own as select 1 a");
+        for view in ["v", "gone", "stays"] {
+            s.run(&format!("grant select on view s.{view} to role public"));
+        }
+        let then = s.run("select 1");
+        s.run("create or replace view s.v as select 2 a");
+        s.run("grant select on view s.v to role public");
+        s.run("drop view s.gone");
+        s.run("create pipe s.later as copy into s.t from @s.g");
+        let clone = format!("create or replace schema c clone s at (statement => '{then}')");
+        s.run(&clone);
+        assert_eq!(
+            s.get("select (select a from c.v), (select a from c.gone)"),
+            "1|1"
+        );
+        assert_eq!(s.get("select * from c.own"), "002003");
+        let grants = |view: &str| {
+            s.run(&format!("show grants on view c.{view}"));
+            s.get("select count_if(\"privilege\" = 'SELECT') from table(result_scan(last_query_id()))")
+        };
+        assert_eq!(
+            [grants("v"), grants("gone"), grants("stays")],
+            ["0", "0", "1"]
+        );
+        s.run("drop pipe s.later");
+        // The DDL that ends a transaction comes after its statements.
+        s.run("create table s.t (id int)");
+        s.run("begin");
+        let insert = s.run("insert into s.t values (1)");
+        s.run("create or replace view s.v as select 3 a");
+        for (word, rows) in [("at", "1|2"), ("before", "0|2")] {
+            s.run(&format!(
+                "create or replace schema c clone s {word} (statement => '{insert}')"
+            ));
+            let both = "select (select count(*) from c.t), (select a from c.v)";
+            assert_eq!(s.get(both), rows, "{word}");
+        }
+        // A default of now, whose sequence was made later. One that is gone is no matter.
+        s.run("create sequence s.lost");
+        s.run("create table s.l (id int default s.lost.nextval)");
+        s.run("drop sequence s.lost");
+        s.run("create sequence s.late");
+        s.run("create or replace table s.t (id int default s.late.nextval)");
+        let early = s.run("select 1");
+        s.run("create or replace sequence s.later");
+        s.run("alter table s.t alter column id set default s.later.nextval");
+        let sql = format!("create or replace schema c clone s at (statement => '{early}')");
+        assert_eq!(s.get(&sql), "SNOWMOCK-0001");
+        s.run("create or replace schema c clone s at (offset => 0)");
+        // Nor the one that took the name of a lost one.
+        s.run("create or replace table s.t (id int)");
+        let early = s.run("select 1");
+        let sql = format!("create or replace schema c clone s at (statement => '{early}')");
+        s.run(&sql);
+        s.run("create sequence s.lost");
+        assert_eq!(s.get(&sql), "SNOWMOCK-0001");
+        s.run("drop table s.l");
+        s.run("create or replace schema c clone s at (offset => 0)");
+        // Two of one name: it can't be told which one was `GONE`.
+        s.run("alter view s.stays rename to s.gone");
+        assert_eq!(s.get(&clone), "SNOWMOCK-0001");
+    }
+}
+
+/// What the log doesn't reach back to is not a table that wasn't there.
+#[test]
+fn a_schema_clone_fails_for_a_table_whose_log_is_cleaned() {
+    for s in Server::each() {
+        s.run("create schema s data_retention_time_in_days = 3");
+        s.run("create table s.t (id int) data_retention_time_in_days = 1");
+        s.run("insert into s.t values (1)");
+        s.clock.advance_micros(HOUR);
+        s.run("drop table s.t");
+        s.clock.advance_micros(30 * HOUR);
+        s.run("undrop table s.t");
+        s.run("insert into s.t values (2)");
+        let clone = "create schema c clone s at (offset => -110000)";
+        assert_eq!(s.get(clone), "000707");
+        s.run(&format!(
+            "{clone} ignore tables with insufficient data retention"
+        ));
+        assert_eq!(s.get("select * from c.t"), "002003");
+    }
+}
+
+/// The periods of the tables count, and their own before the schema's.
+#[test]
+fn a_schema_clone_looks_at_each_period() {
+    for s in Server::each() {
+        s.run("create schema s data_retention_time_in_days = 3");
+        s.run("create table s.long as select 1 id");
+        s.run("create table s.short (id int) data_retention_time_in_days = 1");
+        s.run("insert into s.short values (1)");
+        s.clock.advance_micros(30 * HOUR);
+        s.run("insert into s.long values (2)");
+        let clone = |rest: &str| {
+            s.get(&format!(
+                "create or replace schema c clone s at (offset => -100000) {rest}"
+            ))
+        };
+        assert_eq!(clone(""), "000707");
+        clone("ignore tables with insufficient data retention");
+        assert_eq!(s.get("select * from c.long"), "1");
+        assert_eq!(s.get("select * from c.short"), "002003");
+        // Nothing of the table that is younger than the schema's own days helps.
+        s.clock.advance_micros(50 * HOUR);
+        let sql = "create schema c2 clone s at (offset => -270000) \
+                   ignore tables with insufficient data retention";
+        assert_eq!(s.get(sql), "000707");
+    }
+}
+
 #[test]
 fn a_statement_can_be_named_whatever_it_did() {
     for s in Server::each() {

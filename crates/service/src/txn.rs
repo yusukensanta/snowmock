@@ -1078,6 +1078,15 @@ impl MetadataStore for Recording<'_> {
         self.temporary
             .among(self.inner, (kind, database, schema), found)
     }
+    /// Without those of the session.
+    fn object_pasts(
+        &self,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<(CatalogObject, Option<Timestamp>)>> {
+        self.inner.object_pasts(kind, database, schema)
+    }
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
         commit()?;
         if self.hides_view(key)? {
@@ -1216,6 +1225,13 @@ impl MetadataStore for Recording<'_> {
         end: TransactionEnd<'_>,
     ) -> SfResult<Option<Moment>> {
         self.temporary.tables.settle_changes(mark, clock, end)
+    }
+    fn schema_pasts(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<snowmock_catalog::SchemaPast>> {
+        self.inner.schema_pasts(database, schema)
     }
     fn open_transaction(&self) -> SfResult<Option<u32>> {
         self.txn.mark()
