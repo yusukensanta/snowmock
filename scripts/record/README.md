@@ -321,7 +321,9 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
 
    The role owns the schemas that it makes, so it needs nothing for them. It can't drop the database.
 
-   Your other roles must not count beside it. A `USE SECONDARY ROLES NONE` in a request of its own doesn't last until the next one, so switch them off for the user while you record, and note the old value first (`DESCRIBE USER <you>`): `ALTER USER <you> SET DEFAULT_SECONDARY_ROLES = ()`. The recorder stops when it finds a secondary role, or an administrator's role as the one that calls.
+   Your other roles must not count beside it. A `USE SECONDARY ROLES NONE` in a request of its own doesn't last until the next one, so switch them off for the user while you record, and note the old value first (`DESCRIBE USER <you>`): `ALTER USER <you> SET DEFAULT_SECONDARY_ROLES = ()`. The recorder stops when it finds a secondary role, or a calling role whose name doesn't start with `SNOWMOCK_`. It can't see what that role may do, so that is yours to keep small.
+
+   Nothing else bounds how long a case runs and what it costs, so set a limit for the user too, after noting its old value (`SHOW PARAMETERS LIKE 'STATEMENT_TIMEOUT_IN_SECONDS' FOR USER <you>`): `ALTER USER <you> SET STATEMENT_TIMEOUT_IN_SECONDS = 600`.
 2. Write the cases without answers, under a line `@recorded <time> <CURRENT_VERSION()> REC_DB.REC_SCHEMA`.
 3. Print the statement for all cases of a file or for those named, send it, and save the one value that comes back as `answers.json`:
 
@@ -331,12 +333,13 @@ The cases in `clients/conformance/cases/` ([ADR 0021](../../docs/adr/0021-confor
    ```
 
 4. Run the runner, and read the file through before you commit it.
-5. With the role `SNOWMOCK_RECORDER`, look whether a schema is left in the database (see below). Then drop the database and the role, and give your user its secondary roles back.
+5. With the role `SNOWMOCK_RECORDER`, look whether a schema is left in the database (see below). Then drop the database and the role, and give your user its secondary roles and its timeout back.
 
 What the statement does on the account (`conformance.js`):
 
-- **Starts** only when the role is no administrator's and no secondary role is on, the name of the schema is one that `ask` made and no schema has it, and the database is empty: no schema but `PUBLIC` and `INFORMATION_SCHEMA`, and no table, view, sequence, stage, function or procedure, as far as the role can see.
+- **Starts** only when the name of the role starts with `SNOWMOCK_` and no secondary role is on, the name of the schema is one that `ask` made and no schema has it, and the database is empty: no schema but `PUBLIC` and `INFORMATION_SCHEMA`, and no table, view, sequence, stage, function or procedure, as far as the role can see.
 - **Creates** for each case a schema `SNOWMOCK_RECORD_<8 random hex digits>` in the database, and in it the tables, views and sequences of the case.
+- **Checks** after that that the session is in the new schema, so that a name without a schema can't mean another one; if not, it runs no case.
 - **Drops** that schema after the case, also when something fails, and no other one. The first case that fails ends the run.
 - **Takes** only these statements, and refuses all others before it sends anything:
   - `SELECT` and `WITH … SELECT`; `SET` and `UNSET` of a variable; `BEGIN`, `COMMIT`, `ROLLBACK`
@@ -352,7 +355,7 @@ It doesn't take code in a string, as reading can't tell what that does: `EXECUTE
 
 The check of the statements reads their text. The empty database and the role are what protects the account.
 
-It stops, and gives no answers at all, at an answer with the name of the user, the role, the warehouse, the account or the organization, at a value it can't read, at a type without a form, and at a parameter that the account or the user sets to another value than Snowflake's default. It doesn't know other names, so read the answers before you commit them. The files say `REC_DB` and `REC_SCHEMA` for the database and the schema. While it records, the schema is the current one, which it isn't in the runner: write every name with `~`.
+It stops, and gives no answers at all, at an answer with the name of the user, the role, the warehouse, the account or the organization, at a value it can't read, at a type without a form, and at a parameter that the account or the user sets to another value than Snowflake's default. It doesn't know other names, so read the answers before you commit them. A message of the recorder itself can hold the name of a role, a database or a schema: don't paste it into an issue. The files say `REC_DB` and `REC_SCHEMA` for the database and the schema. While it records, the schema is the current one, which it isn't in the runner: write every name with `~`.
 
 The tests: `node scripts/record/conformance_test.js` and `python3 scripts/record/conformance_test.py`.
 

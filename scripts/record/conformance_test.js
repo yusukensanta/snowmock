@@ -11,7 +11,7 @@ const NAMES = {U: 'THE_USER', R: 'THE_ROLE', W: 'THE_WAREHOUSE', A: 'THE_ACCOUNT
 
 // A stand-in for the account. It keeps what it is sent and knows which schemas exist.
 // `results`: statement => {columns: [[name, type, nullable]], rows}. `fail`: statement => whether it fails.
-const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = {}, parameters = [], results = {}, fail = () => false, role = 'SMALL', secondary = '{"roles":"","value":""}', scanned = (rows) => rows} = {}) => {
+const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = {}, parameters = [], results = {}, fail = () => false, role = 'SNOWMOCK_RECORDER', place = () => ({D: DB, S: NAME}), secondary = '{"roles":"","value":""}', scanned = (rows) => rows} = {}) => {
   const a = {sent: [], schemas: [...schemas], variables: [], ids: []};
   const answer = (sql) => {
     a.sent.push(sql);
@@ -24,6 +24,7 @@ const account = ({schemas = ['PUBLIC', 'INFORMATION_SCHEMA'], objects = {}, para
     if (sql === 'SHOW VARIABLES') return a.variables.map((name) => ({name}));
     if (sql.startsWith('SHOW PARAMETERS')) return parameters;
     if (sql.startsWith('SELECT CURRENT_USER()')) return [NAMES];
+    if (sql.startsWith('SELECT CURRENT_DATABASE()')) return [place()];
     if (sql.startsWith('SELECT CURRENT_ROLE()')) return [{R: role, S: secondary}];
     if ((m = /^DESCRIBE RESULT '(\d+)'$/.exec(sql))) return results[a.ids[m[1]]].columns.map(([, type]) => ({type}));
     if ((m = /RESULT_SCAN\('(\d+)'\)\)$/.exec(sql))) return scanned(results[a.ids[m[1]]].rows).map((r) => [...r, ...r]);
@@ -127,7 +128,7 @@ const untouched = (a, why, ...args) => {
 untouched(account({schemas: ['PUBLIC', NAME]}), /exists already/);
 untouched(account({schemas: ['PUBLIC', 'OTHER']}), /isn't empty: it has other schemas/);
 for (const kind of ['OBJECTS', 'SEQUENCES', 'STAGES', 'USER FUNCTIONS', 'USER PROCEDURES']) {
-  for (const role of ['ACCOUNTADMIN', 'SYSADMIN']) untouched(account({role}), /can do too much/, NAME);
+  for (const role of ['ACCOUNTADMIN', 'SYSADMIN', 'EVERYDAY_ROLE', 'MY_SNOWMOCK_ROLE', null]) untouched(account({role}), /isn't one for this/, NAME);
 for (const secondary of ['{"roles":"A,B","value":"ALL"}', null, '', 'ALL', '{}']) untouched(account({secondary}), /Secondary roles are on, or can't be read/, NAME);
 untouched(account({objects: {[kind]: ['X']}}), new RegExp(`isn't empty: it has ${kind}`));
 }
@@ -193,6 +194,12 @@ a.record(setup('SELECT 1'));
 assert(a.sent.indexOf('UNSET "OLD"') < a.sent.indexOf('SELECT 1') && a.sent.includes('ALTER SESSION UNSET WEEK_START'));
 assert(!a.sent.some((s) => s.includes('AUTOCOMMIT')));
 assert.throws(() => account().record('== a.b\n@session two\n+ SELECT 1'), /one session/);
+// When the session isn't in the new schema, no case runs, and the schema is dropped.
+for (const place of [{D: 'USERS_OWN', S: 'PUBLIC'}, {D: DB, S: 'PUBLIC'}, {D: 'USERS_OWN', S: NAME}, {D: null, S: null}]) {
+  a = account({results: {'SELECT 1': ONE}, place: () => place});
+  assert.throws(() => a.record('== a.b\n> SELECT 1'), /The session isn't in the new schema/);
+  assert(!a.sent.includes('SELECT 1') && !a.schemas.includes(NAME));
+}
 // Each case has its own schema, and the first one that fails ends the run.
 a = account({results: {'SELECT 1': ONE, 'SELECT 2': ONE}});
 assert.deepStrictEqual(a.record('== a.b\n> SELECT 1\n\n== a.c\n> SELECT 2').map(([id]) => id), ['a.b', 'a.c']);

@@ -185,7 +185,8 @@ const record = () => {
   // The role has to be a small one, and the only one. Secondary roles would add all others that
   // the user has. What isn't the answer for none counts as some.
   const [[role, secondary]] = list('SELECT CURRENT_ROLE() R, CURRENT_SECONDARY_ROLES() S', 'R', 'S');
-  if (/^(ACCOUNTADMIN|ORGADMIN|GLOBALORGADMIN|SECURITYADMIN|SYSADMIN|USERADMIN)$/.test(role)) throw new Error(`The role ${role} can do too much for this`);
+  // A name of its own kind: the everyday role of whoever calls isn't the one made for this.
+  if (!/^SNOWMOCK_/.test(role)) throw new Error(`The role ${role} isn't one for this: its name has to start with SNOWMOCK_`);
   let none = false;
   try { none = JSON.parse(secondary).roles === ''; } catch (e) { /* not the answer for none */ }
   if (!none) throw new Error(`Secondary roles are on, or can't be read: ${secondary}`);
@@ -201,7 +202,14 @@ const record = () => {
   // Each case has a schema of its own. Only one that this run made is dropped:
   // CREATE SCHEMA fails when there is one of the name.
   let made = false;
-  const make = () => { run(`CREATE SCHEMA ${SCHEMA}`); made = true; };
+  const make = () => {
+    run(`CREATE SCHEMA ${SCHEMA}`);
+    made = true;
+    // A name without its database or schema has to mean one in here, and not in the place
+    // where the session was before. `refusal` counts on it.
+    const [[database, schema]] = list('SELECT CURRENT_DATABASE() D, CURRENT_SCHEMA() S', 'D', 'S');
+    if (database !== IN_DATABASE || schema !== NAME) throw new Error(`The session isn't in the new schema, but in ${database}.${schema}`);
+  };
   const unmake = () => {
     // An error here must not keep the schema.
     try { run('ROLLBACK'); } finally {
