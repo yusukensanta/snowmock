@@ -58,3 +58,31 @@ fn a_null_safe_comparison_casts_as_a_comparison_does() {
         assert_eq!(error.code, "100071", "{sql}");
     }
 }
+
+/// The mark on a `DECODE`'s search changes nothing else, also in a statement that
+/// is planned a second time for its `NOT v`.
+#[test]
+fn a_decode_planned_twice_keeps_its_answers() {
+    let clock = Arc::new(VirtualClock::starting_at(Timestamp::from_micros(0)));
+    let svc = Service::new(clock);
+    let credentials = Credentials {
+        account: Some("acme".into()),
+        user: Some("tester".into()),
+    };
+    let login = svc.login(&credentials, &RequestedContext::default());
+    let token = login.unwrap().session_token;
+    svc.execute(&token, "create database d").unwrap();
+    svc.execute(&token, "create table t (u uuid, d date, v variant)")
+        .unwrap();
+    svc.execute(
+        &token,
+        "insert into t select uuid_string(), '2026-01-01', to_variant(false)",
+    )
+    .unwrap();
+
+    let result = svc.execute(&token, "select decode(u, u, 1, 0), not v from t");
+    assert_eq!(result.unwrap().rows.len(), 1);
+    let error = svc.execute(&token, "select decode(d, 1, 'a'), not v from t");
+    let message = error.unwrap_err().error.message;
+    assert!(!message.contains("snowmock_"), "{message}");
+}

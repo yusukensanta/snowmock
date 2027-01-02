@@ -46,7 +46,7 @@ pub(crate) use arrays::invalid_types;
 pub(crate) use functions::{
     CELL, SCALAR, convert, scalar_call, to_call, to_variant_call, values, values_of_scale,
 };
-pub(crate) use implicit::{VARIANT_TEXT, columns_for_stars};
+pub(crate) use implicit::{VARIANT_TEXT, columns_for_stars, is_kept, unkept};
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;

@@ -977,6 +977,8 @@ fn check(expr: &Expr, schema: &DFSchema) -> Result<()> {
             | Expr::ScalarSubquery(_)
             | Expr::GroupingSet(_) => {}
             Expr::BinaryExpr(b) if compares(b.op) => {}
+            // The mark on a side of a comparison, which is taken out later.
+            Expr::ScalarFunction(f) if crate::variant::is_kept(f.func.name()) => {}
             Expr::InSubquery(s)
                 if s.subquery
                     .subquery

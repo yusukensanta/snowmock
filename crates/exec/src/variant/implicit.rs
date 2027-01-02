@@ -48,11 +48,14 @@ use datafusion::sql::sqlparser::ast::BinaryOperator;
 use snowmock_core::Value;
 
 use super::compare::key_call;
-use super::functions::{is_binary, json_type, scalar_call, to_kind_call, to_variant_call};
+use super::functions::{
+    is_binary, json_type, scalar_call, sized_call, to_kind_call, to_variant_call,
+};
 use super::rewrite::{kind, target};
 use super::{Kind, extreme};
-use crate::argument_types::unread_columns;
+use crate::argument_types::{holds_aggregate, unread_columns};
 use crate::concat;
+use crate::int_args::constant_value;
 use crate::mixed_bytes;
 use crate::timestamp_tz::{self, is_timestamp_tz};
 
@@ -118,7 +121,8 @@ impl As {
         match self {
             Self::Text => scalar_call(value, "VARCHAR"),
             Self::Float => cast(scalar_call(value, "REAL"), DataType::Float64),
-            Self::Fixed => scalar_call(value, "FIXED"),
+            // 18 digits (recorded 2027-01-02, #1716).
+            Self::Fixed => sized_call(value, 18, 0),
             Self::Boolean => cast(scalar_call(value, "BOOLEAN"), DataType::Boolean),
             Self::Ordered => ordered_function().call(vec![value]),
             Self::Kept => value,
@@ -302,6 +306,14 @@ fn reads(name: &str, place: usize) -> Option<As> {
     })
 }
 
+/// Whether the function `name` reads its argument at `place` as a text.
+pub(crate) fn reads_as_text(name: &str, place: usize) -> bool {
+    // `BIT_LENGTH` has no `VARIANT` rule of its own. `TRIM` is planned without a planner.
+    // The side that `BITAND` and its like pad on reads a `VARIANT` as text, but is
+    // no text to convert to.
+    name == "bit_length" || !name.starts_with("bit") && reads(name, place) == Some(As::Text)
+}
+
 fn variant_text() -> HashMap<String, String> {
     HashMap::from([(VARIANT_TEXT.to_owned(), "true".to_owned())])
 }
@@ -369,12 +381,8 @@ fn aggregate_reads(name: &str) -> Option<As> {
         | "kurtosis"
         | "approx_percentile"
         | "approx_percentile_accumulate" => Some(As::Float),
-        "string_agg"
-        | "listagg"
-        | "bitand_agg"
-        | "bitor_agg"
-        | "bitxor_agg"
-        | "bitmap_construct_agg" => Some(As::Text),
+        "bitand_agg" | "bitor_agg" | "bitxor_agg" | "bitmap_construct_agg" => Some(As::Fixed),
+        "string_agg" | "listagg" => Some(As::Text),
         _ => None,
     }
 }
@@ -525,7 +533,9 @@ fn is_constant_number(expr: &Expr) -> bool {
 
 /// Beside a NULL without a type, a function of numbers doesn't read a text or a
 /// `VARIANT`: `MOD('abc', NULL)` is NULL (recorded 2027-01-01, #1716). `DIV0NULL`
-/// and `ZEROIFNULL` make a 0 of that NULL.
+/// and `ZEROIFNULL` make a 0 of that NULL. An argument that holds an aggregate is read:
+/// `MOD(MAX(s), NULL)` fails for the text `abc` (recorded 2027-01-02), but not with
+/// `ROUND`, `TRUNC`, `CEIL` or `FLOOR`.
 fn nulls_of_numbers(name: &str, args: &mut [Expr], schema: &DFSchema) {
     let is_fixed = match reads(name, 0) {
         Some(As::Float) if !matches!(name, "div0null" | "zeroifnull") => false,
@@ -533,12 +543,29 @@ fn nulls_of_numbers(name: &str, args: &mut [Expr], schema: &DFSchema) {
         _ => return,
     };
     let types: Vec<Option<DataType>> = args.iter().map(|a| a.type_of(schema).ok()).collect();
-    if !types.contains(&Some(DataType::Null)) {
+    let untyped = types.contains(&Some(DataType::Null));
+    // The digits of a `FLOAT` aren't looked at beside a NULL with a type either.
+    let wide = |(place, ty): (usize, &Option<DataType>)| {
+        ty.as_ref().is_some_and(DataType::is_floating) && reads(name, place) == Some(As::Fixed)
+    };
+    let is_null = |arg: &Expr| {
+        !holds_aggregate(arg) && constant_value(arg).is_some_and(|value| value.is_null())
+    };
+    if !(untyped || types.iter().enumerate().any(wide) && args.iter().any(is_null)) {
         return;
     }
-    for (arg, ty) in args.iter_mut().zip(types.iter().flatten()) {
+    let rounds = matches!(name, "round" | "trunc" | "snowmock_ceil" | "snowmock_floor");
+    let is_read = |arg: &Expr| !rounds && holds_aggregate(arg);
+    for (place, (arg, ty)) in args.iter_mut().zip(types.iter().flatten()).enumerate() {
         let is_variant = Kind::of(ty) == Some(Kind::Variant);
         let null = match is_fixed {
+            // A text among bits is read by the function, which counts its digits.
+            true if !is_variant && is_read(arg) => continue,
+            _ if is_read(arg) && ty.is_floating() => continue,
+            _ if ty.is_floating() && reads(name, place) == Some(As::Fixed) => {
+                ScalarValue::Float64(None)
+            }
+            _ if !untyped => continue,
             _ if !is_variant && !is_text(ty) => continue,
             false => ScalarValue::Float64(None),
             // A constant number keeps its digits, which the result has.
@@ -549,6 +576,14 @@ fn nulls_of_numbers(name: &str, args: &mut [Expr], schema: &DFSchema) {
             }
             true => ScalarValue::Utf8(None),
         };
+        // What is read is read for its error alone.
+        if is_read(arg) {
+            let value = std::mem::replace(arg, lit(ScalarValue::Null));
+            *arg = match reads(name, place) {
+                Some(how) if is_variant => how.read(value),
+                _ => cast(value, DataType::Float64),
+            };
+        }
         *arg = unread_columns(std::slice::from_ref(arg), null);
     }
 }
@@ -561,9 +596,9 @@ fn arithmetic(left: &mut Expr, right: &mut Expr, schema: &DFSchema) {
         return;
     }
     // Beside `NULL` a `VARIANT` isn't read, so one that is no number doesn't fail
-    // (recorded 2027-01-01, #1716).
+    // (recorded 2027-01-01, #1716), but for what holds an aggregate (2027-01-02).
     let is_null = |e: &Expr| matches!(e, Expr::Literal(value, _) if value.data_type().is_null());
-    let is_variant = |e: &Expr| semi(e, schema) == Some(Kind::Variant);
+    let is_variant = |e: &Expr| semi(e, schema) == Some(Kind::Variant) && !holds_aggregate(e);
     if is_null(left) && is_variant(right) || is_variant(left) && is_null(right) {
         // As a string, which the arithmetic then reads beside `NULL` (`arith.rs`).
         read_variant(left, As::Text, schema);
@@ -1138,6 +1173,22 @@ pub(super) fn markers() -> impl Iterator<Item = ScalarUDF> {
 /// Whether `name` is a marker's.
 pub(super) fn is_marker(name: &str) -> bool {
     As::ALL.iter().any(|how| how.marker() == name)
+}
+
+/// Whether `name` is the marker of [`As::Kept`].
+pub(crate) fn is_kept(name: &str) -> bool {
+    name == As::Kept.marker()
+}
+
+/// `expr` without the marker of [`As::Kept`], for what reads a side of a
+/// comparison before the markers are taken out.
+pub(crate) fn unkept(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::ScalarFunction(f) if f.func.name() == As::Kept.marker() => {
+            f.args.first().unwrap_or(expr)
+        }
+        other => other,
+    }
 }
 
 /// `sql` for a second try, with the markers in it.
