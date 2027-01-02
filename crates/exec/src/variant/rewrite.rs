@@ -1259,6 +1259,7 @@ fn check_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
                 )?;
             }
             Expr::ScalarFunction(f) if f.func.name() == "hash" => {}
+            Expr::ScalarFunction(f) if f.func.name() == crate::stat_args::PRESENCE => {}
             Expr::AggregateFunction(f) if collects(f.func.name()) => {}
             Expr::AggregateFunction(f) if crate::summaries::takes_values(f.func.name()) => {}
             Expr::WindowFunction(w) if crate::summaries::takes_values(w.fun.name()) => {}
