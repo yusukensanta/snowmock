@@ -1075,6 +1075,23 @@ impl MetadataStore for Recording<'_> {
     fn logged_partitions(&self, table: (&str, &str, &str)) -> SfResult<Vec<PartitionMeta>> {
         self.at(table)?.logged_partitions(table)
     }
+    fn begin_histories(&self, at: Timestamp) -> SfResult<()> {
+        self.inner.begin_histories(at)
+    }
+    fn past(&self, table: (&str, &str, &str)) -> SfResult<Option<snowmock_catalog::TablePast>> {
+        self.at(table)?.past(table)
+    }
+    fn settle_changes(
+        &self,
+        mark: u32,
+        at: Timestamp,
+        end: snowmock_catalog::TransactionEnd<'_>,
+    ) -> SfResult<()> {
+        self.inner.settle_changes(mark, at, end)
+    }
+    fn last_moment(&self) -> SfResult<snowmock_catalog::Moment> {
+        self.inner.last_moment()
+    }
     fn settle_added(&self, mark: u32, undone: &[String]) -> SfResult<()> {
         commit()?;
         self.inner.settle_added(mark, undone)

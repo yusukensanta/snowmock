@@ -8,6 +8,7 @@
 
 pub mod constraint;
 pub mod grant;
+pub mod history;
 pub mod information_schema;
 pub mod load;
 pub mod memory;
@@ -26,6 +27,10 @@ pub mod stream_log;
 pub mod typed;
 
 pub use grant::{CurrentGrants, Grant, Grantee, NewOwner, Revoke, Securable};
+pub use history::{
+    Author, Definition, Moment, TableChange, TableEvent, TableHistory, TablePast, TransactionEnd,
+    Writing,
+};
 pub use load::{History, LoadedFile, Partitions};
 pub use memory::MemoryStore;
 pub use model::{
@@ -38,6 +43,10 @@ pub use partition::{ColumnStats, PartitionMeta};
 pub use sqlite::SqliteStore;
 pub use store::{DroppedVersion, MetadataStore, TableVersion, TextChange};
 pub use stream_log::{Added, StreamId, StreamOffset, StreamRead, StreamRows};
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod history_tests;
 
 /// Conformance tests every [`MetadataStore`] must pass, run against each implementation.
 #[cfg(test)]
