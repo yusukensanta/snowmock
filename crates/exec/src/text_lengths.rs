@@ -20,6 +20,8 @@
 //! | `NULLIF` | the same, but `VARCHAR(0)` for a `NULL` first argument |
 //! | `LPAD`, `RPAD`, `REPLACE`, `REPEAT`, `REGEXP_REPLACE`, `TRANSLATE` | 134217728 |
 //!
+//! A `VARIANT` read as text is a `VARCHAR(134217728)` (recorded 2027-01-01, #1716).
+//!
 //! A binary result has a length too (recorded on Snowflake, #260): `||`,
 //! `CONCAT` and `CONCAT_WS` add them up as above, where a `NULL` literal counts
 //! as `BINARY(67108864)`; `GREATEST`, `LEAST` and `NULLIF` take the longest.

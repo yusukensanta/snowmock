@@ -876,8 +876,17 @@ impl ScalarUDFImpl for Function {
         );
         let nullable = !keeps || args.arg_fields.iter().any(|f| f.is_nullable());
         let field = Field::new(self.name(), ty, nullable);
+        // A `VARIANT` read as text has the greatest length (recorded 2027-01-01, #1716).
+        let text = self.which == Which::Scalar
+            && args
+                .scalar_arguments
+                .get(1)
+                .copied()
+                .flatten()
+                .is_some_and(|to| matches!(to.try_as_str(), Some(Some("VARCHAR"))));
         Ok(Arc::new(match self.which {
             Which::ToJson => sized::longest(field),
+            _ if text => sized::longest(field),
             _ => field,
         }))
     }

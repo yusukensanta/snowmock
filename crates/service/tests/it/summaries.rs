@@ -424,3 +424,41 @@ fn median_and_variance_take_no_distinct() {
         ),
     ]);
 }
+
+/// `CORR`, `COVAR_*` and `REGR_*` read a text as a number, and `REGR_COUNT` has 18 digits
+/// (recorded 2027-01-02, #1716).
+#[test]
+fn statistics_of_two_read_a_text_as_a_number() {
+    let from = "from (select 1 x, ' 2 ' z union all select 2, '3e0')";
+    check(&[
+        (
+            &format!(
+                "select corr(x, z), covar_pop(x, z), regr_slope(z, x), regr_intercept(x, z), \
+                 regr_avgx(x, z) {from}"
+            ),
+            "1, 0.25, 1, -1, 2.5",
+        ),
+        (&format!("select corr(x, z) over () {from} limit 1"), "1"),
+        (
+            &format!(
+                "select regr_count(x, z), system$typeof(regr_count(x, z)), \
+                 system$typeof(regr_count(x, z) + 1) {from}"
+            ),
+            "2, NUMBER(18,0), NUMBER(19,0)",
+        ),
+        (&format!("select corr(x, ',') {from}"), "ERR 100038"),
+        // `REGR_COUNT` only asks whether a value is there, so any text counts.
+        (
+            "select regr_count(s, x) from (select 'abc' s, 1 x union all select '2', 3 union \
+             all select null, 4)",
+            "2",
+        ),
+        (
+            &format!(
+                "select system$typeof(c), system$typeof(c + 1) from \
+                 (select regr_count(x, x) over () c {from}) limit 1"
+            ),
+            "NUMBER(18,0), NUMBER(19,0)",
+        ),
+    ]);
+}
