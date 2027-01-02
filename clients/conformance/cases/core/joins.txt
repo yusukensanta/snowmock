@@ -1,0 +1,183 @@
+# Joins of every kind, their columns and their keys.
+@recorded 2027-01-01T17:33:30Z 10.44.109 REC_DB.REC_SCHEMA
+
+== joins.inner
++ CREATE OR REPLACE TABLE ~c (id INT, name VARCHAR(10))
++ CREATE OR REPLACE TABLE ~o (id INT, cid INT, amount NUMBER(8,2))
++ INSERT INTO ~c VALUES (1, 'ann'), (2, 'bob'), (3, 'cy')
++ INSERT INTO ~o VALUES (10, 1, 5.5), (11, 1, 7), (12, 2, 1.25), (13, 9, 3), (14, NULL, 2)
+> SELECT c.name, o.amount FROM ~c c JOIN ~o o ON c.id = o.cid ORDER BY o.id
+columns [["NAME","VARCHAR(10)",true],["AMOUNT","NUMBER(8,2)",true]]
+row ["ann","5.50"]
+row ["ann","7.00"]
+row ["bob","1.25"]
+> SELECT c.name, o.amount FROM ~c c INNER JOIN ~o o ON c.id = o.cid AND o.amount > 5 ORDER BY o.id
+columns [["NAME","VARCHAR(10)",true],["AMOUNT","NUMBER(8,2)",true]]
+row ["ann","5.50"]
+row ["ann","7.00"]
+
+== joins.left
++ CREATE OR REPLACE TABLE ~c (id INT, name VARCHAR(10))
++ CREATE OR REPLACE TABLE ~o (id INT, cid INT, amount NUMBER(8,2))
++ INSERT INTO ~c VALUES (1, 'ann'), (2, 'bob'), (3, 'cy')
++ INSERT INTO ~o VALUES (10, 1, 5.5), (12, 2, 1.25), (13, 9, 3), (14, NULL, 2)
+> SELECT c.id, o.id, o.amount FROM ~c c LEFT JOIN ~o o ON c.id = o.cid ORDER BY c.id
+columns [["ID","NUMBER(38,0)",true],["ID","NUMBER(38,0)",true],["AMOUNT","NUMBER(8,2)",true]]
+row ["1","10","5.50"]
+row ["2","12","1.25"]
+row ["3",null,null]
+> SELECT c.name FROM ~c c LEFT OUTER JOIN ~o o ON c.id = o.cid WHERE o.id IS NULL
+columns [["NAME","VARCHAR(10)",true]]
+row ["cy"]
+
+== joins.right
+> SELECT a.x, b.y FROM VALUES (1), (2) a(x) RIGHT JOIN VALUES (2), (3) b(y) ON a.x = b.y ORDER BY b.y
+columns [["X","NUMBER(1,0)",true],["Y","NUMBER(1,0)",false]]
+row ["2","2"]
+row [null,"3"]
+
+== joins.full
+> SELECT a.x, b.y FROM VALUES (1), (2), (NULL) a(x) FULL OUTER JOIN VALUES (2), (3), (NULL) b(y) ON a.x = b.y ORDER BY a.x, b.y
+columns [["X","NUMBER(1,0)",true],["Y","NUMBER(1,0)",true]]
+row ["1",null]
+row ["2","2"]
+row [null,"3"]
+row [null,null]
+row [null,null]
+
+== joins.cross
+> SELECT a.x, b.y FROM VALUES (1), (2) a(x) CROSS JOIN VALUES ('p'), ('q') b(y) ORDER BY 1, 2
+columns [["X","NUMBER(1,0)",false],["Y","VARCHAR(1)",false]]
+row ["1","p"]
+row ["1","q"]
+row ["2","p"]
+row ["2","q"]
+> SELECT a.x, b.y FROM VALUES (1), (2) a(x), VALUES ('p'), ('q') b(y) WHERE a.x = 2 ORDER BY 1, 2
+columns [["X","NUMBER(1,0)",false],["Y","VARCHAR(1)",false]]
+row ["2","p"]
+row ["2","q"]
+
+== joins.using_over_values
+> SELECT * FROM VALUES (1, 'a'), (2, 'b') l(id, v) JOIN VALUES (2, 'x'), (3, 'y') r(id, w) USING (id)
+error ["2004","42601","SQL compilation error:\nInvalid identifier ID"]
+> SELECT id, v, w FROM VALUES (1, 'a'), (2, 'b') l(id, v) LEFT JOIN VALUES (2, 'x'), (3, 'y') r(id, w) USING (id) ORDER BY id
+error ["2004","42601","SQL compilation error:\nInvalid identifier ID"]
+> SELECT id, v, w FROM VALUES (1, 'a'), (2, 'b') l(id, v) FULL JOIN VALUES (2, 'x'), (3, 'y') r(id, w) USING (id) ORDER BY id
+error ["2004","42601","SQL compilation error:\nInvalid identifier ID"]
+
+== joins.natural_over_values
+> SELECT * FROM VALUES (1, 'a'), (2, 'b') l(id, v) NATURAL JOIN VALUES (2, 'x'), (3, 'y') r(id, w)
+error ["1080","42601","SQL compilation error: error line 1 at position 0\nSELECT with no columns"]
+
+== joins.self
+> SELECT a.x, b.x FROM VALUES (1), (2), (3) a(x) JOIN VALUES (1), (2), (3) b(x) ON a.x < b.x ORDER BY 1, 2
+columns [["X","NUMBER(1,0)",false],["X","NUMBER(1,0)",false]]
+row ["1","2"]
+row ["1","3"]
+row ["2","3"]
+
+== joins.three_tables
+> SELECT a.x, b.y, c.z FROM VALUES (1), (2) a(x) JOIN VALUES (1, 10), (2, 20) b(x, y) ON a.x = b.x LEFT JOIN VALUES (10, 'ten') c(y, z) ON b.y = c.y ORDER BY a.x
+columns [["X","NUMBER(1,0)",false],["Y","NUMBER(2,0)",false],["Z","VARCHAR(3)",true]]
+row ["1","10","ten"]
+row ["2","20",null]
+
+== joins.star_of_both
+> SELECT * FROM VALUES (1, 'a') l(id, v) JOIN VALUES (1, 'x') r(id, w) ON l.id = r.id
+columns [["ID","NUMBER(1,0)",false],["V","VARCHAR(1)",false],["ID","NUMBER(1,0)",false],["W","VARCHAR(1)",false]]
+row ["1","a","1","x"]
+> SELECT r.*, l.v FROM VALUES (1, 'a') l(id, v) JOIN VALUES (1, 'x') r(id, w) ON l.id = r.id
+columns [["ID","NUMBER(1,0)",false],["W","VARCHAR(1)",false],["V","VARCHAR(1)",false]]
+row ["1","x","a"]
+
+== joins.null_keys
+> SELECT COUNT(*) AS n FROM VALUES (NULL), (1) a(x) JOIN VALUES (NULL), (1) b(x) ON a.x = b.x
+columns [["N","NUMBER(18,0)",false]]
+row ["1"]
+> SELECT COUNT(*) AS n FROM VALUES (NULL), (1) a(x) JOIN VALUES (NULL), (1) b(x) ON a.x IS NOT DISTINCT FROM b.x
+columns [["N","NUMBER(18,0)",false]]
+row ["2"]
+
+== joins.string_to_number_keys
+> SELECT a.x, b.y FROM VALUES (1), (2) a(x) JOIN VALUES ('1'), ('02') b(y) ON a.x = b.y ORDER BY a.x
+columns [["X","NUMBER(1,0)",false],["Y","VARCHAR(2)",false]]
+row ["1","1"]
+row ["2","02"]
+
+== joins.lateral
+> SELECT a.x, b.y FROM VALUES (1), (2) a(x), LATERAL (SELECT a.x * 10 AS y) b ORDER BY a.x
+columns [["X","NUMBER(1,0)",false],["Y","NUMBER(3,0)",true]]
+row ["1","10"]
+row ["2","20"]
+> SELECT a.x, b.m FROM VALUES (1), (2) a(x), LATERAL (SELECT MAX(y) AS m FROM VALUES (1, 5), (1, 7), (2, 3) t(k, y) WHERE t.k = a.x) b ORDER BY a.x
+columns [["X","NUMBER(1,0)",false],["M","NUMBER(1,0)",true]]
+row ["1","7"]
+row ["2","3"]
+
+== joins.asof
+> SELECT t.ts, t.v, q.p FROM VALUES (5, 'a'), (10, 'b') t(ts, v) ASOF JOIN VALUES (4, 40), (9, 90), (11, 110) q(ts, p) MATCH_CONDITION (t.ts >= q.ts) ORDER BY t.ts
+columns [["TS","NUMBER(2,0)",false],["V","VARCHAR(1)",false],["P","NUMBER(3,0)",true]]
+row ["5","a","40"]
+row ["10","b","90"]
+
+== joins.derived_tables
+> SELECT a.g, a.s, b.n FROM (SELECT g, SUM(x) AS s FROM VALUES ('a', 1), ('a', 2), ('b', 3) t(g, x) GROUP BY g) a JOIN (SELECT 'a' AS g, 9 AS n) b ON a.g = b.g
+columns [["G","VARCHAR(1)",false],["S","NUMBER(13,0)",true],["N","NUMBER(1,0)",false]]
+row ["a","3","9"]
+
+== joins.ambiguous
+> SELECT id FROM VALUES (1) l(id) JOIN VALUES (1) r(id) ON l.id = r.id
+error ["2028","42601","SQL compilation error:\nambiguous column name 'ID'"]
+
+== joins.duplicate_alias
+> SELECT 1 FROM VALUES (1) l(id) JOIN VALUES (1) l(id) ON l.id = l.id
+error ["2027","42601","SQL compilation error:\nduplicate alias 'L'"]
+
+== joins.update_from_join
++ CREATE OR REPLACE TABLE ~a (id INT, v VARCHAR(10))
++ INSERT INTO ~a VALUES (1, 'x'), (2, 'y')
+> UPDATE ~a a SET v = s.v FROM (SELECT 2 AS id, 'new' AS v) s WHERE a.id = s.id
+columns [["number of rows updated","NUMBER(19,0)",false],["number of multi-joined rows updated","NUMBER(19,0)",false]]
+row ["1","0"]
+> SELECT * FROM ~a ORDER BY id
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(10)",true]]
+row ["1","x"]
+row ["2","new"]
+
+== joins.inequality_left
+> SELECT a.x, b.y FROM VALUES (1), (5) a(x) LEFT JOIN VALUES (2), (3) b(y) ON a.x > b.y ORDER BY a.x, b.y
+columns [["X","NUMBER(1,0)",false],["Y","NUMBER(1,0)",true]]
+row ["1",null]
+row ["5","2"]
+row ["5","3"]
+
+== joins.using
++ CREATE OR REPLACE TABLE ~l (id INT, v VARCHAR(5))
++ CREATE OR REPLACE TABLE ~r (id INT, w VARCHAR(5))
++ INSERT INTO ~l VALUES (1, 'a'), (2, 'b')
++ INSERT INTO ~r VALUES (2, 'x'), (3, 'y')
+> SELECT * FROM ~l JOIN ~r USING (id)
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(5)",true],["W","VARCHAR(5)",true]]
+row ["2","b","x"]
+> SELECT id, v, w FROM ~l LEFT JOIN ~r USING (id) ORDER BY id
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(5)",true],["W","VARCHAR(5)",true]]
+row ["1","a",null]
+row ["2","b","x"]
+> SELECT id, v, w FROM ~l FULL JOIN ~r USING (id) ORDER BY id
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(5)",true],["W","VARCHAR(5)",true]]
+row ["1","a",null]
+row ["2","b","x"]
+row ["3",null,"y"]
+
+== joins.natural
++ CREATE OR REPLACE TABLE ~l (id INT, v VARCHAR(5))
++ CREATE OR REPLACE TABLE ~r (id INT, w VARCHAR(5))
++ INSERT INTO ~l VALUES (1, 'a'), (2, 'b')
++ INSERT INTO ~r VALUES (2, 'x'), (3, 'y')
+> SELECT * FROM ~l NATURAL JOIN ~r
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(5)",true],["W","VARCHAR(5)",true]]
+row ["2","b","x"]
+> SELECT * FROM ~l NATURAL LEFT JOIN ~r ORDER BY id
+columns [["ID","NUMBER(38,0)",true],["V","VARCHAR(5)",true],["W","VARCHAR(5)",true]]
+row ["1","a",null]
+row ["2","b","x"]
