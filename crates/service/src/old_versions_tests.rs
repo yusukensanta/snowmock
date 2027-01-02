@@ -477,6 +477,139 @@ fn an_id_that_was_given_again_ends_what_can_be_read() {
 }
 
 #[test]
+fn a_clone_is_the_table_of_then() {
+    for s in Server::each() {
+        for kind in ["", "temporary"] {
+            s.run(&format!(
+                "create or replace {kind} table t (id int, w int default 7, gone int)"
+            ));
+            let first = s.run("insert into t values (1, 2, 3)");
+            s.run("insert into t values (2, 3, 4)");
+            s.run("alter table t rename column w to x");
+            s.run("alter table t drop column gone");
+            s.run("delete from t where id = 1");
+            s.run("alter table t add column late int default 9");
+            let clone = |clause: &str| {
+                s.get(&format!(
+                    "create or replace {kind} table c clone t {clause}"
+                ))
+            };
+            clone(&format!("at (statement => '{first}')"));
+            assert_eq!(s.get("select id, w, gone from c"), "1|2|3", "{kind}");
+            // It is a table of its own, which takes new rows and columns.
+            s.run("insert into c (id) values (5)");
+            s.run("alter table c add column late int");
+            assert_eq!(s.get("select * from c order by id"), "1|2|3|- 5|7|-|-");
+            assert_eq!(s.get("select * from t order by id"), "2|3|9");
+            clone("at (offset => 0)");
+            assert_eq!(s.get("select * from c"), "2|3|9");
+            // A wrong value leaves what is there.
+            assert_eq!(clone("at (offset => 1)"), "002038");
+            assert_eq!(clone("before (statement => 'x')"), "000709");
+            assert_eq!(clone("at (offset => -86400)"), "000707");
+            assert_eq!(clone("at (stream => 'none')"), "091111");
+            assert_eq!(s.get("select * from c"), "2|3|9");
+            // A value is computed, and has variables.
+            s.run(&format!("set first = '{first}'"));
+            clone("at (statement => $first)");
+            clone("before (timestamp => dateadd(hour, 0, current_timestamp()))");
+            s.run("drop table t");
+            s.run("drop table c");
+        }
+        s.run("create table t (id int)");
+        s.run("insert into t values (1), (null)");
+        let first = s.run("select 1");
+        s.run("delete from t where id is null");
+        s.run("alter table t alter column id set not null");
+        let sql = format!("create table c clone t at (statement => '{first}')");
+        assert_eq!(s.get(&sql), "SNOWMOCK-0001");
+        assert_eq!(
+            s.get("explain create table c clone t at (offset => 1)"),
+            "002038"
+        );
+        s.run("explain create table c clone t at (offset => 0)");
+        assert_eq!(s.get("select * from c"), "002003");
+        s.run("create view v as select * from t");
+        assert_eq!(s.get("create table c clone v at (offset => 1)"), "002118");
+        assert_eq!(
+            s.get("create table c clone t at (offset => 0) at (offset => 0)"),
+            "001003"
+        );
+        assert_eq!(
+            s.get("create table c clone t changes (information => default) at (offset => 0)"),
+            "001003"
+        );
+        // `at` and `before` are names elsewhere.
+        s.run("create table at clone t");
+        s.run("create table c clone at comment = 'at (x)'");
+    }
+}
+
+/// What others have in open transactions isn't cloned, and DDL ends the session's own.
+#[test]
+fn a_clone_of_then_has_what_was_committed() {
+    for s in Server::each() {
+        s.run("create table t (id int)");
+        s.run("insert into t values (1)");
+        let other = s.other();
+        s.as_(&other, "begin").unwrap();
+        s.as_(&other, "insert into t values (2)").unwrap();
+        s.run("create table c clone t at (offset => 0)");
+        assert_eq!(s.get("select * from c"), "1");
+        s.as_(&other, "create table c2 clone t at (offset => 0)")
+            .unwrap();
+        assert_eq!(s.get("select * from c2 order by 1"), "1 2");
+    }
+}
+
+/// A `CREATE` commits the open transaction before it reads the version.
+#[test]
+fn a_create_names_statements_of_the_transaction_that_it_commits() {
+    for s in Server::each() {
+        for create in [
+            "create or replace table c clone t",
+            "create or replace table c as select * from t",
+        ] {
+            s.run("create or replace table t (id int)");
+            s.run("insert into t values (1)");
+            for (named, rows) in [(0, "1"), (1, "1 2"), (2, "1 2")] {
+                s.run("delete from t where id = 2");
+                let begin = s.run("begin");
+                let insert = s.run("insert into t values (2)");
+                let nothing = s.run("update t set id = 0 where id = 99");
+                let id = [&begin, &insert, &nothing][named];
+                s.run(&format!("{create} at (statement => '{id}')"));
+                assert_eq!(
+                    s.get("select * from c order by id"),
+                    rows,
+                    "{create} {named}"
+                );
+                // Another statement afterwards: the transaction is over.
+                s.run(&format!("{create} at (statement => '{begin}')"));
+                assert_eq!(s.get("select * from c order by id"), "1 2", "{create}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clone_has_a_column_that_was_wider_when_it_went() {
+    for s in Server::each() {
+        s.run("create table t (id int, v varchar(5), n number(3))");
+        let first = s.run("insert into t values (1, 'a', 2)");
+        s.run("alter table t alter column v set data type varchar(50)");
+        s.run("alter table t alter column n set data type number(9)");
+        s.run("alter table t drop column v");
+        s.run("alter table t drop column n");
+        s.run(&format!(
+            "create table c clone t at (statement => '{first}')"
+        ));
+        assert_eq!(s.get("select * from c"), "1|a|2");
+        s.run("insert into c values (2, 'longer than five', 123456)");
+    }
+}
+
+#[test]
 fn a_statement_can_be_named_whatever_it_did() {
     for s in Server::each() {
         s.run("create table t (id int)");

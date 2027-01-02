@@ -90,7 +90,7 @@ Not recorded: all that a database gives (creating or altering one is an account-
 
 ## `CREATE TABLE … CLONE`
 
-`CREATE [OR REPLACE] [TRANSIENT | TEMPORARY] TABLE [IF NOT EXISTS] c CLONE s [COPY GRANTS]`, with a `COMMENT` or `DATA_RETENTION_TIME_IN_DAYS` of its own (`create_table_clone` in `catalog_exec.rs`).
+`CREATE [OR REPLACE] [TRANSIENT | TEMPORARY] TABLE [IF NOT EXISTS] c CLONE s [AT | BEFORE (…)] [COPY GRANTS]`, with a `COMMENT` or `DATA_RETENTION_TIME_IN_DAYS` of its own (`create_table_clone` in `catalog_exec.rs`). What a clone with `AT` or `BEFORE` has is in [time travel](time-travel.md).
 
 The clone is a new table in the catalog whose partition list names the **source's files**. Nothing is copied. This is what Snowflake calls a zero-copy clone ([CREATE … CLONE](https://docs.snowflake.com/en/sql-reference/sql/create-clone)), and it is safe here for two reasons: a file is never changed, and nothing removes a partition file. A statement that changes one of the two tables writes new files into that table's list only. Whoever adds garbage collection has to count the tables that list a file. The columns keep their ids, by which the files are read ([micro-partitions](micro-partitions.md)).
 
@@ -106,7 +106,7 @@ Recorded 2026-12-26:
 - **`COPY GRANTS`** needs no `OR REPLACE`. Over an existing table the clone has that table's grants only; a new one has the source's.
 - **Errors:** `002002` for a name that is taken, looked at before the source; `002003` for a missing source, also with `IF NOT EXISTS`; `002118` (`0A000`) for a view as the source; `002120` for a permanent clone of a transient table and `002119` of a temporary one, both only when the clone would be made. `CREATE OR REPLACE TABLE t CLONE t` is `002002`.
 
-Refused with `SNOWMOCK-0001`: `AT` and `BEFORE` (not built yet, [time travel](time-travel.md)), `CLUSTER BY` (Snowflake answers `Invalid clustering key` for a column the source has), columns, `LIKE`, a query, and the table options that are refused with `LIKE`.
+Refused with `SNOWMOCK-0001`: `CLUSTER BY` (Snowflake answers `Invalid clustering key` for a column the source has), columns, `LIKE`, a query, and the table options that are refused with `LIKE`.
 
 Not verified against Snowflake: the statement type id of a clone (snowmock reports that of `CREATE TABLE`), and a clone of a temporary table (each recorded statement ran in a session of its own).
 

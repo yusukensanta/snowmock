@@ -244,6 +244,14 @@ impl Cleaning {
 }
 
 impl TableHistory {
+    /// What the table was in the version without the changes that `stays` is false for;
+    /// `None` when it was as it is now.
+    #[must_use]
+    pub fn definition(&self, stays: &dyn Fn(&TableChange) -> bool) -> Option<&Definition> {
+        let mut undone = self.changes.iter().filter(|change| !stays(change));
+        undone.find_map(|change| change.before.as_ref())
+    }
+
     /// The last column id in an older version, of a definition or a partition.
     #[must_use]
     pub fn last_column_id(&self) -> u32 {

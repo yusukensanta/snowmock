@@ -148,7 +148,7 @@ This holds for `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `COPY`
 - An expression in a `VALUES` list that fails or that isn't simple is `002014` on Snowflake (`values (1 / 0)`, `values (repeat('x', 300))`). snowmock computes it, and reports what fails in it, except for the calls it refuses too ([casts](casts.md)).
 - Unsupported so far, reported as `SNOWMOCK-0001`:
   - `* RENAME …` over anything but a plain table, a join with `USING` or `NATURAL` whose columns are known, or a wildcard that also has an `ILIKE` or `REPLACE` (#145);
-  - the `CHANGES` clause, and `AT` and `BEFORE` with a stream or behind `CLONE` ([time travel](time-travel.md)).
+  - the `CHANGES` clause, and `AT` and `BEFORE` with a stream or behind the `CLONE` of a schema ([time travel](time-travel.md)).
 - `FOR UPDATE` fails with `000002` as on Snowflake (recorded, #354).
 - The engine's planner reads only the fields of the parsed statement that it knows, so a clause in any other field would be dropped without an error. `ignored.rs` in `snowmock-sql` refuses each such clause, in a query at any depth, the source of an `INSERT` and the query of a `SET`. Its patterns name every field of the parser's `Query`, `Select`, `Join` and of the three table factors that the engine plans (a table, a subquery, a function), so a parser update that adds a field to one of them doesn't compile until someone decides about it. Other types aren't covered: the types of an alias's columns (`t AS x (a INT)`) are still dropped.
 - Functions and operators are DataFusion's. Many match Snowflake's names and behaviour, but not all.

@@ -13,6 +13,7 @@ use snowmock_sql::stage::object_name;
 use snowmock_sql::{ObjName, SqlQuery, VersionClause, VersionKey, version_table};
 
 use crate::catalog_exec::CatalogExec;
+use crate::info_schema::missing;
 use crate::statements::Naming;
 use crate::streams;
 use crate::views::{Expanded, Full};
@@ -46,7 +47,7 @@ impl Asked {
 
 /// Which changes a version has.
 #[derive(Debug, Clone, Copy)]
-enum Cut {
+pub(crate) enum Cut {
     /// Those that are committed, and the session's own.
     Now,
     /// Those up to a time in nanoseconds since 1970, or `before` it, the session's own
@@ -81,13 +82,18 @@ fn nanos_of(time: Timestamp) -> i128 {
     i128::from(time.as_micros()) * 1000
 }
 
-/// The partitions of `past` with the changes that `cut` has.
+/// The partitions of `past` with the changes that `cut` has, for a read with `columns`.
 ///
 /// # Errors
 /// `SNOWMOCK-0001` for a version that the log can't give, and for one with a row
 /// that has no value for a column of today, and `000707` for one with rows
 /// that have a column of today by the id of another one.
-fn partitions(past: TablePast, cut: Cut, own: Option<u32>) -> SfResult<Vec<PartitionMeta>> {
+fn partitions(
+    past: TablePast,
+    columns: &[ColumnDef],
+    cut: Cut,
+    own: Option<u32>,
+) -> SfResult<Vec<PartitionMeta>> {
     let TablePast {
         table,
         partitions,
@@ -132,7 +138,7 @@ fn partitions(past: TablePast, cut: Cut, own: Option<u32>) -> SfResult<Vec<Parti
         } = table;
         return Err(not_available(&[database, schema, name]));
     }
-    for column in &table.columns {
+    for column in columns {
         let was = || {
             let all = before().flat_map(|definition| &definition.columns);
             all.filter(|was| was.id == column.id)
@@ -367,16 +373,7 @@ impl CatalogExec<'_> {
         versions: Versions,
         action: &str,
     ) -> SfResult<Option<(Full, Full)>> {
-        if clause.aggregate {
-            return Err(compilation(
-                "002083",
-                "42601",
-                &format!(
-                    "Invalid aggregate function in ON clause [{}]",
-                    clause.written
-                ),
-            ));
-        }
+        Self::check_no_aggregate(clause)?;
         let (sql, tables) = self.prepare(&clause.value, "SELECT", None)?;
         let Some(table) = &clause.table else {
             self.planned(&sql, tables)?;
@@ -411,19 +408,86 @@ impl CatalogExec<'_> {
         };
         let cut = self.cut(clause, &full, (&sql, tables))?;
         self.check_period(&past, cut, &full)?;
-        let columns = super::spec(&past.table);
-        let partitions = partitions(past, cut, self.store.open_transaction()?)?;
+        let table = past.table.clone();
+        let own = self.store.open_transaction()?;
+        let partitions = partitions(past, &table.columns, cut, own)?;
         let mut versions = self.versions.borrow_mut();
         let name = version_table(&full, versions.len());
         versions.push(OldVersion {
             input: TableInput {
                 name: name.clone(),
-                columns,
+                columns: super::spec(&table),
                 partitions,
             },
             full: full.clone(),
         });
         Ok(Some((name, full)))
+    }
+
+    /// The version that a `CLONE` asks for, which `query` reads. `None` when there is no
+    /// value for a bind of a statement that is only looked at.
+    pub(crate) fn version_to_clone(
+        &self,
+        query: &SqlQuery,
+        check_only: bool,
+    ) -> SfResult<Option<Cut>> {
+        let bound = match self.bound(query) {
+            Err(error) if check_only && error.code == "002049" => return Ok(None),
+            bound => bound?,
+        };
+        let clauses = bound.version_clauses()?;
+        let [clause] = clauses.as_slice() else {
+            return Err(SfError::internal("a CLONE without its clause"));
+        };
+        Self::check_no_aggregate(clause)?;
+        let Some(table) = &clause.table else {
+            return Ok(None);
+        };
+        let (d, s, t) = self.resolve_table(table, "CREATE TABLE")?;
+        if self.store.table(&d, &s, &t)?.is_none() {
+            // The statement finds that itself, unless one comes meanwhile.
+            return Err(missing(table));
+        }
+        let (sql, tables) = self.prepare(&clause.value, "SELECT", None)?;
+        self.cut(clause, &[d, s, t], (&sql, tables)).map(Some)
+    }
+
+    /// Makes `table` what a clone of its version `cut` is, and gives the partitions of
+    /// that. It has the columns, the names and the keys of then, and what the columns are
+    /// beside that is as now, for those that are still there (recorded 2027-01-01).
+    pub(crate) fn as_of(&self, table: &mut Table, cut: Cut) -> SfResult<Vec<PartitionMeta>> {
+        let full = [&table.database, &table.schema, &table.name].map(Clone::clone);
+        let past = self.store.past((&full[0], &full[1], &full[2]))?;
+        let past = past.ok_or_else(|| SfError::internal("a table that is gone"))?;
+        self.check_period(&past, cut, &full)?;
+        let own = self.store.open_transaction()?;
+        let stays = |change: &TableChange| cut.has(change, own);
+        let history = past.history.as_ref();
+        if let Some(was) = history.and_then(|history| history.definition(&stays)) {
+            // Of a column that is gone, what it was last counts (recorded 2027-01-02).
+            let later = history
+                .iter()
+                .flat_map(|history| history.changes.iter().rev());
+            let later = later.filter(|change| !stays(change));
+            let later: Vec<&ColumnDef> = later
+                .filter_map(|change| change.before.as_ref())
+                .flat_map(|was| &was.columns)
+                .collect();
+            let as_then = |then: &ColumnDef| {
+                let now = past.table.columns.iter().chain(later.iter().copied());
+                let now = now.into_iter().find(|now| now.id == then.id);
+                ColumnDef {
+                    name: then.name.clone(),
+                    // What its table's keys say.
+                    primary_key: then.primary_key,
+                    unique: then.unique,
+                    ..now.unwrap_or(then).clone()
+                }
+            };
+            table.columns = was.columns.iter().map(as_then).collect();
+            table.constraints.clone_from(&was.constraints);
+        }
+        partitions(past, &table.columns, cut, own)
     }
 
     /// Fails for a version from before what is known of the table, or from before the
@@ -458,6 +522,20 @@ impl CatalogExec<'_> {
             input.name.clone_from(&old.full);
         }
         input
+    }
+
+    fn check_no_aggregate(clause: &VersionClause) -> SfResult<()> {
+        if clause.aggregate {
+            return Err(compilation(
+                "002083",
+                "42601",
+                &format!(
+                    "Invalid aggregate function in ON clause [{}]",
+                    clause.written
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The value of a clause, which `sql` gives.
@@ -654,7 +732,12 @@ impl CatalogExec<'_> {
             return Ok(Cut::Ran(ran.at));
         }
         let made = committed.or_else(|| {
-            let (_, ended) = ran?;
+            let (ran, ended) = ran?;
+            // For the statement that commits a transaction on its way, as a `CREATE`, its
+            // `BEGIN` still is what was there before (recorded 2027-01-02).
+            if ran.naming == Naming::Begin && ran.transaction == self.streams.transaction.get() {
+                return None;
+            }
             ended[store].map(|moment| (moment.version, moment))
         });
         if before && let Some((_, moment)) = made {

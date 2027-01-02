@@ -105,7 +105,7 @@ A clone of a schema takes the tables that had a name in it at that version: the 
 2. The log is written, and the histories begin: first in the stores, then by the service (both done). `dropped_container_times` comes with what reads it, in step 4.
 3. Queries read it, with the errors of the retention period (done).
 4. Cleaning the log (done), `UNDROP` outside the period, `SHOW TABLES HISTORY`.
-5. `CLONE … AT` of a table, then of a schema.
+5. `CLONE … AT` of a table (done), then of a schema.
 
 ## For the maintainer
 

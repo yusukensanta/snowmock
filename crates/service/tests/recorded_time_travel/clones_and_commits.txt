@@ -1,0 +1,140 @@
+> create or replace table ~cl (a int, b int, v varchar(5))
+ok
+
+> insert into ~cl values (1, 2, 'a')
+[{"#rows inserted":1}]
+
+> alter table ~cl add column x int
+[{"status":"Statement executed successfully."}]
+
+> alter table ~cl cluster by (x)
+[{"status":"Statement executed successfully."}]
+
+> create or replace table ~cl1 clone ~cl at (statement => '{q1}')
+ok
+
+> describe table ~cl1
+A NUMBER(38,0) null
+B NUMBER(38,0) null
+V VARCHAR(5) null
+
+> show tables like 'CL1' in schema snowmock_claude_db.verify_tt
+ok
+
+> select "name", "cluster_by" from table(result_scan('{q6}'))
+[{"cluster_by":"LINEAR(x)","name":"CL1"}]
+
+> alter table ~cl rename column a to z
+[{"status":"Statement executed successfully."}]
+
+> alter table ~cl rename column b to a
+[{"status":"Statement executed successfully."}]
+
+> alter table ~cl cluster by (a)
+[{"status":"Statement executed successfully."}]
+
+> create or replace table ~cl2 clone ~cl at (statement => '{q1}')
+ok
+
+> show tables like 'CL2' in schema snowmock_claude_db.verify_tt
+ok
+
+> select "name", "cluster_by" from table(result_scan('{q12}'))
+[{"cluster_by":"LINEAR(a)","name":"CL2"}]
+
+> select * from ~cl2
+[{"A":1,"B":2,"V":"a"}]
+
+> alter table ~cl alter column v set data type varchar(50)
+[{"status":"Statement executed successfully."}]
+
+> alter table ~cl drop column v
+[{"status":"Statement executed successfully."}]
+
+> create or replace table ~cl3 clone ~cl at (statement => '{q1}')
+ok
+
+> describe table ~cl3
+A NUMBER(38,0) null
+B NUMBER(38,0) null
+V VARCHAR(50) null
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~cl values (7, 7, 7)
+[{"#rows inserted":1}]
+
+> update ~cl set a = a where a = 99
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> create or replace table ~cl4 clone ~cl at (statement => '{q19}')
+ok
+
+> select count(*) from ~cl4
+[{"COUNT(*)":1}]
+
+> create or replace table ~cl5 clone ~cl at (statement => '{q21}')
+ok
+
+> select count(*) from ~cl5
+[{"COUNT(*)":2}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~cl values (8, 8, 8)
+[{"#rows inserted":1}]
+
+> update ~cl set a = a where a = 99
+[{"#multi-joined rows updated":0,"#rows updated":0}]
+
+> create or replace table ~cl6 as select * from ~cl at (statement => '{q28}')
+ok
+
+> select count(*) from ~cl6
+[{"COUNT(*)":3}]
+
+> begin
+[{"status":"Statement executed successfully."}]
+
+> insert into ~cl values (9, 9, 9)
+[{"#rows inserted":1}]
+
+> create or replace table ~cl7 as select * from ~cl at (statement => '{q31}')
+ok
+
+> select count(*) from ~cl7
+[{"COUNT(*)":3}]
+
+> create or replace table ~cl8 clone ~cl changes (information => default) at (offset => 0)
+ERR 1003 42000 SQL compilation error:
+syntax error line 1 at position 103 unexpected '('.
+syntax error line 1 at position 116 unexpected '=>'.
+syntax error line 1 at position 126 unexpected ')'.
+syntax error line 1 at position 131 unexpected '('.
+syntax error line 1 at position 139 unexpected '=>'.
+
+> drop table ~cl
+[{"status":"CL successfully dropped."}]
+
+> drop table ~cl1
+[{"status":"CL1 successfully dropped."}]
+
+> drop table ~cl2
+[{"status":"CL2 successfully dropped."}]
+
+> drop table ~cl3
+[{"status":"CL3 successfully dropped."}]
+
+> drop table ~cl4
+[{"status":"CL4 successfully dropped."}]
+
+> drop table ~cl5
+[{"status":"CL5 successfully dropped."}]
+
+> drop table ~cl6
+[{"status":"CL6 successfully dropped."}]
+
+> drop table ~cl7
+[{"status":"CL7 successfully dropped."}]

@@ -31,6 +31,8 @@ pub(crate) struct Use {
     /// Those that the transaction had consumed that it has committed, and
     /// whether they gave it rows.
     committed: RefCell<Vec<(StreamId, bool)>>,
+    /// The mark of the transaction that the statement has committed before it ran.
+    pub transaction: Cell<Option<u32>>,
 }
 
 /// What a statement takes along when it starts over.
@@ -40,6 +42,7 @@ pub(crate) struct Again {
     pub turns: Vec<StreamTurn>,
     end: Option<u64>,
     committed: Vec<(StreamId, bool)>,
+    transaction: Option<u32>,
 }
 
 impl From<Reads> for Use {
@@ -59,6 +62,7 @@ impl Use {
             busy: RefCell::new(BTreeSet::new()),
             end: Cell::new(again.end),
             committed: RefCell::new(again.committed),
+            transaction: Cell::new(again.transaction),
         }
     }
 
@@ -84,6 +88,7 @@ impl Use {
             turns: Vec::new(),
             end: self.end.get(),
             committed: self.committed.take(),
+            transaction: self.transaction.get(),
         };
         Some((keys, again))
     }

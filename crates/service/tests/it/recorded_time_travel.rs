@@ -146,6 +146,7 @@ recorded! {
     clone_definitions
     clone_keys
     clones
+    clones_and_commits
     dropped_and_retention
     empty_changes
     merged_and_waited
