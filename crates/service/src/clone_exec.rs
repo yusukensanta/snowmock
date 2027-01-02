@@ -38,11 +38,17 @@ const CLONED: [&str; 9] = [
     "VIEW",
 ];
 
+/// Renames of objects other than tables aren't logged.
+fn renamed() -> SfError {
+    refused("an older version of a schema with two objects of one name, one of them renamed since,")
+}
+
 /// One schema of the source, as it was.
 struct Contents {
     schema: Schema,
     tables: Vec<Cloned>,
-    objects: Vec<CatalogObject>,
+    /// Each with whether it is there now, and has its grants.
+    objects: Vec<(CatalogObject, bool)>,
 }
 
 /// A table that is cloned.
@@ -356,8 +362,7 @@ impl CatalogExec<'_> {
         created.ok_or_else(|| SfError::internal("a clone was not made"))
     }
 
-    /// What a clone of `schema` will have: its tables in the version of `then`, if it has
-    /// one, and the objects that it has now.
+    /// What a clone of `schema` will have, in the version of `then` if it has one.
     ///
     /// # Errors
     /// `SNOWMOCK-0001` for what can't be cloned.
@@ -369,12 +374,30 @@ impl CatalogExec<'_> {
             Some((cut, ignore)) => self.older_tables(&schema, cut, ignore)?,
             None => self.tables_now(&database, &name)?,
         };
-        let mut objects: BTreeMap<ObjectKey, CatalogObject> = BTreeMap::new();
+        let mut objects: BTreeMap<ObjectKey, (CatalogObject, bool)> = BTreeMap::new();
+        let mut read = BTreeSet::new();
         for ty in OBJECT_TYPES.iter().filter(|t| t.scope == Scope::Schema) {
-            let found = self
-                .store
-                .objects(ty.storage_name(), Some(&database), Some(&name))?;
-            for mut object in found {
+            let kind = ty.storage_name();
+            // Some types are stored as one.
+            if !read.insert(kind) {
+                continue;
+            }
+            let found: Vec<(CatalogObject, bool)> = match then {
+                Some((cut, _)) if !matches!(cut, Cut::Now) => {
+                    let mut pasts = self.store.object_pasts(kind, &database, &name)?;
+                    pasts.retain(|(o, gone)| cut.had(self.now, o.created_on, *gone));
+                    pasts
+                        .into_iter()
+                        .map(|(o, gone)| (o, gone.is_none()))
+                        .filter(|(o, _)| !is_temporary(kind, &o.properties))
+                        .collect()
+                }
+                _ => {
+                    let found = self.store.objects(kind, Some(&database), Some(&name))?;
+                    found.into_iter().map(|object| (object, true)).collect()
+                }
+            };
+            for (mut object, is_live) in found {
                 // A temporary view, stage or file format stays behind; what
                 // it hides is cloned (recorded).
                 if is_temporary(ty.storage_name(), &object.properties) {
@@ -391,17 +414,36 @@ impl CatalogExec<'_> {
                 }
                 // An internal stage is left out, as by Snowflake.
                 if ty.storage_name() != "STAGE" || object.properties.contains_key("URL") {
-                    objects.insert(object.key.clone(), object);
+                    let old = objects.insert(object.key.clone(), (object, is_live));
+                    if old.is_some() {
+                        return Err(renamed());
+                    }
                 }
             }
         }
-        // In an older version they come from two times, and can have one name.
+        // One that was renamed since has its name of now, which another had then.
         let twice =
             |key: &ObjectKey| key.kind == "VIEW" && tables.iter().any(|c| c.table.name == key.name);
         if then.is_some() && objects.keys().any(twice) {
-            return Err(refused(
-                "an older version of a schema in which a view of now has the name of a table",
-            ));
+            return Err(renamed());
+        }
+        // A default is the one of now, which can read a sequence that came later.
+        if let Some((cut, _)) = then {
+            let pasts = self.store.object_pasts("SEQUENCE", &database, &name)?;
+            let later = |o: &CatalogObject| {
+                let mut of_name = pasts.iter().filter(|(p, _)| p.key == o.key);
+                !of_name.any(|(p, _)| cut.had(self.now, p.created_on, None))
+            };
+            let read = |o: &CatalogObject| {
+                let text = sequence::default_text([&database, &name, &o.key.name]);
+                let mut columns = tables.iter().flat_map(|c| &c.table.columns);
+                columns.any(|column| column.default.as_ref() == Some(&text))
+            };
+            if pasts.iter().any(|(o, _)| later(o) && read(o)) {
+                return Err(refused(
+                    "an older version of a schema with a default that reads a later sequence",
+                ));
+            }
         }
         // A stream's source has to be cloned with it, unless it is outside:
         // what Snowflake does otherwise isn't recorded.
@@ -409,7 +451,7 @@ impl CatalogExec<'_> {
             tables.iter().any(|c| c.table.name == source)
                 || objects.keys().any(|k| k.kind == "VIEW" && k.name == source)
         };
-        for stream in objects.values().filter(|o| o.key.kind == "STREAM") {
+        for (stream, _) in objects.values().filter(|(o, _)| o.key.kind == "STREAM") {
             let source = referred(stream).ok();
             let stays = source.is_none_or(|names| {
                 names
@@ -453,8 +495,8 @@ impl CatalogExec<'_> {
     /// Those of an older version.
     ///
     /// # Errors
-    /// `SNOWMOCK-0001` for a foreign key between two of them when the parent or its key had
-    /// other names then, or the parent is left out: the log has the names of today in it.
+    /// `SNOWMOCK-0001` for a foreign key between two of them when the key had another name or
+    /// other column names then, or the parent is left out: the log has the names of today.
     fn older_tables(&self, schema: &Schema, cut: Cut, ignore: bool) -> SfResult<Vec<Cloned>> {
         let found = self.tables_of_then(schema, cut, ignore)?;
         let mut kept = Vec::with_capacity(found.len());
@@ -481,9 +523,21 @@ impl CatalogExec<'_> {
                             && (name.is_none() || columns.iter().all(|c| k.columns.contains(c)))
                     })
                 };
-                let same = |parent: &OfThen| parent.table.name == to[2] && keys(parent, Some(key));
-                if in_schema && found.iter().any(same) {
-                    constraints.push(constraint.clone());
+                // It has the parent's name of now. When the table itself was dropped
+                // before the parent was renamed, that is the name of then.
+                let same = |parent: &&OfThen| keys(parent, Some(key));
+                let named = |parent: &&OfThen| in_schema && parent.table.name == to[2];
+                let parent = (found.iter().filter(same))
+                    .filter(|parent| parent.now == *to || named(parent))
+                    .max_by_key(|parent| (parent.now == *to, named(parent)));
+                if let Some(parent) = parent {
+                    let mut kept = constraint.clone();
+                    if let ConstraintKind::ForeignKey { table, .. } = &mut kept.kind {
+                        let of_then = &parent.table;
+                        *table =
+                            [&of_then.database, &of_then.schema, &of_then.name].map(Clone::clone);
+                    }
+                    constraints.push(kept);
                     continue;
                 }
                 // Whether it is there now: then its parent isn't cloned, or has changed.
@@ -529,8 +583,8 @@ impl CatalogExec<'_> {
         let sequences: BTreeMap<String, String> = contents
             .iter()
             .flat_map(|c| &c.objects)
-            .filter(|o| o.key.kind == "SEQUENCE")
-            .filter_map(|o| {
+            .filter(|(o, _)| o.key.kind == "SEQUENCE")
+            .filter_map(|(o, _)| {
                 let (d, s) = (o.key.database.as_deref()?, o.key.schema.as_deref()?);
                 let (to_d, to_s) = moved.to(d, s)?;
                 Some((
@@ -546,10 +600,10 @@ impl CatalogExec<'_> {
             let tasks: BTreeSet<String> = contents
                 .objects
                 .iter()
-                .filter(|o| o.key.kind == "TASK")
-                .map(|o| o.key.name.clone())
+                .filter(|(o, _)| o.key.kind == "TASK")
+                .map(|(o, _)| o.key.name.clone())
                 .collect();
-            for object in contents.objects {
+            for (object, is_live) in contents.objects {
                 let mut new = object.clone();
                 let (Some(d), Some(s)) = (&object.key.database, &object.key.schema) else {
                     continue;
@@ -567,7 +621,9 @@ impl CatalogExec<'_> {
                 }
                 let key = new.key.clone();
                 self.store.create_object(new, CreateMode::Fail)?;
-                self.regrant(grants, &object.owner, &object.key, &key)?;
+                if is_live {
+                    self.regrant(grants, &object.owner, &object.key, &key)?;
+                }
             }
             for Cloned {
                 mut table,

@@ -1,0 +1,93 @@
+> create or replace table ~sk_t (id int)
+ok
+
+> create or replace sequence ~sk_s start 1
+ok
+
+> create or replace sequence ~sk_s2
+ok
+
+> create or replace file format ~sk_ff type = csv
+ok
+
+> create or replace function ~sk_f() returns int as '1'
+ok
+
+> create or replace stream ~sk_r on table ~sk_t
+ok
+
+> create or replace stage ~sk_g url = 's3://snowmock-nowhere/a/'
+ok
+
+> create or replace view ~sk_v as select 1 as a
+ok
+
+> insert into ~sk_t values (1)
+[{"#rows inserted":1}]
+
+> select ~sk_s.nextval as n
+[{"N":1}]
+
+> create or replace file format ~sk_ff type = json
+ok
+
+> create or replace function ~sk_f() returns int as '2'
+ok
+
+> drop sequence ~sk_s2
+[{"status":"SK_S2 successfully dropped."}]
+
+> drop stream ~sk_r
+[{"status":"SK_R successfully dropped."}]
+
+> drop stage ~sk_g
+[{"status":"SK_G successfully dropped."}]
+
+> alter view ~sk_v rename to ~sk_w
+[{"status":"Statement executed successfully."}]
+
+> create or replace sequence ~sk_late
+ok
+
+> create schema snowmock_claude_db.verify_tt_clone clone snowmock_claude_db.verify_tt at (statement => '{q8}')
+ok
+
+> show objects in schema snowmock_claude_db.verify_tt_clone
+ok
+
+> select "name", "kind" from table(result_scan('{q18}')) where "name" like 'SK%' order by 1
+[{"kind":"TABLE","name":"SK_T"},{"kind":"VIEW","name":"SK_V"}]
+snowmock: [{"kind":"TABLE","name":"SK_T"},{"kind":"VIEW","name":"SK_W"}]
+
+> show sequences in schema snowmock_claude_db.verify_tt_clone
+ok
+
+> select "name" from table(result_scan('{q20}')) where "name" like 'SK%' order by 1
+[{"name":"SK_S"},{"name":"SK_S2"}]
+
+> show file formats in schema snowmock_claude_db.verify_tt_clone
+ok
+
+> select "name", "type" from table(result_scan('{q22}')) where "name" like 'SK%' order by 1
+[{"name":"SK_FF","type":"CSV"}]
+snowmock: ERR 904 42000 SQL compilation error: error line 0 at position 0
+invalid identifier 'type'
+
+> show streams in schema snowmock_claude_db.verify_tt_clone
+ok
+
+> select "name" from table(result_scan('{q24}')) where "name" like 'SK%' order by 1
+[{"name":"SK_R"}]
+
+> show stages in schema snowmock_claude_db.verify_tt_clone
+ok
+
+> select "name" from table(result_scan('{q26}')) where "name" like 'SK%' order by 1
+[{"name":"SK_G"}]
+
+> select snowmock_claude_db.verify_tt_clone.sk_f() as f
+[{"F":1}]
+
+> select snowmock_claude_db.verify_tt_clone.sk_s.nextval as n
+[{"N":101}]
+snowmock: [{"N":2}]

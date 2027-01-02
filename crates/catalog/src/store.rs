@@ -249,6 +249,14 @@ pub trait MetadataStore: Send + Sync + std::fmt::Debug {
         database: Option<&str>,
         schema: Option<&str>,
     ) -> SfResult<Vec<CatalogObject>>;
+    /// The objects of a storage type that are in a schema or were dropped from it, each
+    /// with when that was. One that was replaced counts as dropped.
+    fn object_pasts(
+        &self,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<(CatalogObject, Option<Timestamp>)>>;
     /// Drops an object, keeping it for `UNDROP`. Returns whether it existed.
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool>;
     /// Restores the most recently dropped version. Errors with 002002 if a live

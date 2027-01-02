@@ -1416,6 +1416,22 @@ impl MetadataStore for MemoryStore {
         Ok(found)
     }
 
+    fn object_pasts(
+        &self,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<(CatalogObject, Option<Timestamp>)>> {
+        let objects = self.lock_objects()?;
+        let here = objects.iter().filter(|e| {
+            let k = &e.object.key;
+            k.kind == kind
+                && k.database.as_deref() == Some(database)
+                && k.schema.as_deref() == Some(schema)
+        });
+        Ok(here.map(|e| (e.object.clone(), e.dropped_on)).collect())
+    }
+
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
         let mut dbs = self.lock()?;
         let mut dropped = self.lock_dropped()?;

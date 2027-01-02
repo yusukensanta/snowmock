@@ -688,10 +688,9 @@ fn a_schema_clone_that_can_not_be_made_leaves_nothing() {
         s.run("alter table s.p rename to s.q");
         let clone = |clause: &str| s.get(&format!("create schema c clone s {clause}"));
         let at = format!("at (statement => '{keyed}')");
-        // The key in the log names the table as it is called today.
-        assert_eq!(clone(&at), "SNOWMOCK-0001");
-        s.run("alter table s.q rename to s.p");
+        // The key follows the parent back to its name of then.
         assert_eq!(clone(&at), "Schema C successfully created.");
+        s.run("alter table s.q rename to s.p");
         assert_eq!(s.get("select count(*) from c.p"), "0");
         s.run("drop schema c");
         for (clause, code) in [
@@ -761,7 +760,7 @@ fn a_schema_clone_keeps_keys_or_fails() {
         for (change, answer) in [
             ("drop table s.p", "1"),
             ("create or replace table s.p (other int)", "1"),
-            ("alter table s.p rename to other.p", "SNOWMOCK-0001"),
+            ("alter table s.p rename to other.p", "1"),
             ("alter table s.p rename column id to id2", "SNOWMOCK-0001"),
             ("drop table s.f", "1"),
         ] {
@@ -881,13 +880,12 @@ fn a_schema_clone_of_two_times() {
         let then = s.run("select 1");
         s.run("drop table s.x");
         s.run("create view s.x as select 2 id");
-        let sql = format!("create schema c clone s at (statement => '{then}')");
-        // A table and a view of one name.
-        assert_eq!(s.get(&sql), "SNOWMOCK-0001");
-        s.run("drop view s.x");
         s.run("alter table s.g rename to s.h");
         s.run("create table s.g (other int)");
-        s.run(&sql);
+        s.run(&format!(
+            "create schema c clone s at (statement => '{then}')"
+        ));
+        assert_eq!(s.get("select * from c.x"), "1");
         let grants = |table: &str| {
             s.run(&format!("show grants on table {table}"));
             s.get("select count_if(\"privilege\" = 'SELECT') from table(result_scan(last_query_id()))")
@@ -895,6 +893,70 @@ fn a_schema_clone_of_two_times() {
         // The grants of the table, which has another name now. Of one that is gone, none.
         assert_eq!(grants("c.g"), "1");
         assert_eq!(grants("c.x"), "0");
+    }
+}
+
+/// The other objects are those of then too, and only the present ones have grants. A
+/// rename of one isn't in a log.
+#[test]
+fn a_schema_clone_has_the_objects_of_then() {
+    for s in Server::each() {
+        s.run("create schema s");
+        s.run("create view s.v as select 1 a");
+        s.run("create view s.gone as select 1 a");
+        s.run("create view s.stays as select 1 a");
+        s.run("create temporary view s.own as select 1 a");
+        for view in ["v", "gone", "stays"] {
+            s.run(&format!("grant select on view s.{view} to role public"));
+        }
+        let then = s.run("select 1");
+        s.run("create or replace view s.v as select 2 a");
+        s.run("grant select on view s.v to role public");
+        s.run("drop view s.gone");
+        s.run("create pipe s.later as copy into s.t from @s.g");
+        let clone = format!("create or replace schema c clone s at (statement => '{then}')");
+        s.run(&clone);
+        assert_eq!(
+            s.get("select (select a from c.v), (select a from c.gone)"),
+            "1|1"
+        );
+        assert_eq!(s.get("select * from c.own"), "002003");
+        let grants = |view: &str| {
+            s.run(&format!("show grants on view c.{view}"));
+            s.get("select count_if(\"privilege\" = 'SELECT') from table(result_scan(last_query_id()))")
+        };
+        assert_eq!(
+            [grants("v"), grants("gone"), grants("stays")],
+            ["0", "0", "1"]
+        );
+        s.run("drop pipe s.later");
+        // The DDL that ends a transaction comes after its statements.
+        s.run("create table s.t (id int)");
+        s.run("begin");
+        let insert = s.run("insert into s.t values (1)");
+        s.run("create or replace view s.v as select 3 a");
+        for (word, rows) in [("at", "1|2"), ("before", "0|2")] {
+            s.run(&format!(
+                "create or replace schema c clone s {word} (statement => '{insert}')"
+            ));
+            let both = "select (select count(*) from c.t), (select a from c.v)";
+            assert_eq!(s.get(both), rows, "{word}");
+        }
+        // A default of now, whose sequence was made later. One that is gone is no matter.
+        s.run("create sequence s.lost");
+        s.run("create table s.l (id int default s.lost.nextval)");
+        s.run("drop sequence s.lost");
+        s.run("create sequence s.late");
+        s.run("create or replace table s.t (id int default s.late.nextval)");
+        let early = s.run("select 1");
+        s.run("create or replace sequence s.later");
+        s.run("alter table s.t alter column id set default s.later.nextval");
+        let sql = format!("create or replace schema c clone s at (statement => '{early}')");
+        assert_eq!(s.get(&sql), "SNOWMOCK-0001");
+        s.run("create or replace schema c clone s at (offset => 0)");
+        // Two of one name: it can't be told which one was `GONE`.
+        s.run("alter view s.stays rename to s.gone");
+        assert_eq!(s.get(&clone), "SNOWMOCK-0001");
     }
 }
 

@@ -1078,6 +1078,15 @@ impl MetadataStore for Recording<'_> {
         self.temporary
             .among(self.inner, (kind, database, schema), found)
     }
+    /// Without those of the session.
+    fn object_pasts(
+        &self,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<(CatalogObject, Option<Timestamp>)>> {
+        self.inner.object_pasts(kind, database, schema)
+    }
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
         commit()?;
         if self.hides_view(key)? {

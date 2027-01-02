@@ -100,6 +100,26 @@ impl Cut {
         }
     }
 
+    /// Whether what was made and dropped then was there, for what has no log. The time of
+    /// a statement counts, and not that of its commit: the DDL that commits a transaction
+    /// has begun before that.
+    pub(crate) fn had(
+        self,
+        now: Timestamp,
+        made: Timestamp,
+        dropped_on: Option<Timestamp>,
+    ) -> bool {
+        let (at, before) = (
+            self.at(now),
+            matches!(self, Self::Time { before: true, .. }),
+        );
+        let by_then = |time: Timestamp| {
+            let time = nanos_of(time);
+            time < at || (time == at && !before)
+        };
+        by_then(made) && !dropped_on.is_some_and(by_then)
+    }
+
     /// Whether `history` reaches back that far.
     fn is_in(self, history: &TableHistory) -> bool {
         match self {

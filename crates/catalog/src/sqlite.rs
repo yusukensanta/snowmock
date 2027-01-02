@@ -2475,6 +2475,31 @@ impl MetadataStore for SqliteStore {
         raws.into_iter().map(object_from_raw).collect()
     }
 
+    fn object_pasts(
+        &self,
+        kind: &str,
+        database: &str,
+        schema: &str,
+    ) -> SfResult<Vec<(CatalogObject, Option<Timestamp>)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {OBJECT_COLUMNS}, dropped_on AS gone FROM objects \
+                 WHERE kind = ?1 AND database = ?2 AND schema = ?3 ORDER BY id"
+            ))
+            .map_err(|e| sql_err(&e))?;
+        let raws: Vec<(RawObject, Option<i64>)> = stmt
+            .query_map([kind, database, schema], |r| {
+                Ok((row_object(r)?, r.get("gone")?))
+            })
+            .and_then(Iterator::collect)
+            .map_err(|e| sql_err(&e))?;
+        let past = |(raw, gone): (RawObject, Option<i64>)| {
+            Ok((object_from_raw(raw)?, gone.map(Timestamp::from_micros)))
+        };
+        raws.into_iter().map(past).collect()
+    }
+
     fn drop_object(&self, key: &ObjectKey, at: Timestamp) -> SfResult<bool> {
         let conn = self.conn()?;
         let tx = self.begin(&conn)?;
