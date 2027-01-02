@@ -69,6 +69,7 @@ mod domains;
 mod encodings;
 mod events;
 mod exact_statistics;
+mod float_args;
 mod float_step;
 mod format_funcs;
 mod formats;
@@ -1500,6 +1501,8 @@ fn register_aggregates(ctx: &mut SessionContext) -> SfResult<()> {
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     // After the planners that look at an argument as it was written.
     ctx.register_expr_planner(Arc::new(cast_names::Planner))
+        .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
+    ctx.register_expr_planner(Arc::new(float_args::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
     ctx.register_expr_planner(Arc::new(whole_counts::Planner))
         .map_err(|e| SfError::internal(format!("register planner: {e}")))?;
