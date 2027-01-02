@@ -190,7 +190,7 @@ pub(crate) fn columns(store: &dyn MetadataStore, name: &Full) -> Option<Vec<Stri
 
 /// Whether `name` has nothing but the parts of a name and the points between
 /// them: no space, comment or `;` (recorded).
-fn is_plain_name(name: &str) -> bool {
+pub(crate) fn is_plain_name(name: &str) -> bool {
     let mut quoted = false;
     let plain = name.chars().all(|c| {
         quoted ^= c == '"';

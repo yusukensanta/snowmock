@@ -72,19 +72,23 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~c1 at (statement => '{q1}')
 ERR 707 02000 Time travel data is not available for table C1. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C1' does not exist or not authorized.
 
 > select * from ~c1 before (statement => '{q3}')
 ERR 713 22023 Statement {q3} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C1' does not exist or not authorized.
 
 > select * from ~c1 at (timestamp => '{t2} +0000'::timestamp_tz)
 ERR 707 02000 Time travel data is not available for table C1. The requested time is either beyond the allowed time travel period or before the object creation time.
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C1' does not exist or not authorized.
 
 > select * from ~c1 at (statement => '{q3}')
 ERR 713 22023 Statement {q3} cannot be used to specify time for time travel query.
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C1' does not exist or not authorized.
 
 > insert into ~c1 values (9,'c')
 [{"#rows inserted":1}]
@@ -93,7 +97,8 @@ Table '~C1' does not exist or not authorized.
 
 > select * from ~c1 before (statement => '{q21}')
 [{"ID":1,"V":"a"}]
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 2003 42S02 SQL compilation error:
+Object '~C1' does not exist or not authorized.
 
 > alter table ~c add column x int default 5
 [{"status":"Statement executed successfully."}]

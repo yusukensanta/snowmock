@@ -123,12 +123,10 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~st at (offset => 0)
 ERR 1857 01000 SQL compilation error: Cannot select from stream ST: Selecting from streams with time travel is not supported in line 14 position {3}
-snowmock: ERR SNOWMOCK-0001
+snowmock: ERR 1857 01000 SQL compilation error: Cannot select from stream ST: Selecting from streams with time travel is not supported
 
 > select id from ~s at (stream => 'VERIFY_TT.ST') order by id
 ERR 91111 02000 Stream 'VERIFY_TT.ST' not found.
-snowmock: ERR SNOWMOCK-0001
 
 > select id from ~s at (stream => 'ST') order by id
 ERR 91111 02000 Stream 'ST' not found.
-snowmock: ERR SNOWMOCK-0001

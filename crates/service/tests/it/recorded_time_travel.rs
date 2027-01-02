@@ -93,6 +93,12 @@ fn replay(name: &str) {
     for step in steps(&std::fs::read_to_string(path).unwrap()) {
         let (got, id) = match svc.execute(&token, &filled(&step.sql, &ids)) {
             Ok(out) if step.sql.starts_with("show ") => ("ok".to_string(), out.query_id),
+            // The breaks in its text are recorded as JSON writes them.
+            Ok(out) if step.sql.starts_with("select get_ddl") => {
+                let text = answer(&step.sql, &out);
+                let text = text.replace('\n', "\\n").replace('\t', "\\t");
+                (text, out.query_id)
+            }
             Ok(out) => (answer(&step.sql, &out), out.query_id),
             Err(e) => {
                 let code = e.error.code.trim_start_matches('0');
@@ -148,5 +154,6 @@ recorded! {
     timestamps
     transactions
     undrop
+    values
     views_and_kinds
 }

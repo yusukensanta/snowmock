@@ -291,9 +291,10 @@ fn values(sql: &str) -> SfResult<Values> {
     let marked = crate::stage::source::mark(sql)?;
     let sql = marked.as_ref();
     let mut statements = limits::parse(sql)?;
-    let (1, Some(Statement::Query(query))) = (statements.len(), statements.pop()) else {
+    let (1, Some(Statement::Query(mut query))) = (statements.len(), statements.pop()) else {
         return Err(syntax("expected a list of values"));
     };
+    crate::time_travel::settle(&mut *query)?;
     crate::ignored::check(&query)?;
     crate::types::check_casts(&query)?;
     crate::truth_tests::check(&query, sql)?;

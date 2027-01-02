@@ -1,6 +1,6 @@
 # ADR 0022: Time Travel walks back from the current table through a log of its changes
 
-Status: proposed (2027-01-01)
+Status: accepted (2027-01-02)
 
 ## Context
 

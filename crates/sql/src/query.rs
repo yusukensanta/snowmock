@@ -4113,6 +4113,12 @@ impl SqlQuery {
         columns: &ColumnsOf<'_>,
         budget: &Budget,
     ) -> snowmock_core::SfResult<String> {
+        // The engine would read the table as it is now.
+        if self.has_versions() {
+            return Err(snowmock_core::SfError::not_supported(
+                "AT or BEFORE in this place",
+            ));
+        }
         let mut merged = self.clone();
         crate::sample::rewrite(&mut merged.query, &self.ctes)?;
         // A sample is a random choice by now.

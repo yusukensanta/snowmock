@@ -85,7 +85,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~b before (offset => 0) order by id
 [{"ID":1},{"ID":2},{"ID":3},{"ID":4}]
-snowmock: ERR SNOWMOCK-0001
 
 > begin
 [{"status":"Statement executed successfully."}]

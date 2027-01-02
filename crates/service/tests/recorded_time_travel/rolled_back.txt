@@ -76,7 +76,6 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~k at (offset => 0) order by id
 [{"ID":1},{"ID":3},{"ID":4},{"ID":5}]
-snowmock: ERR SNOWMOCK-0001
 
 > commit
 [{"status":"Statement executed successfully."}]

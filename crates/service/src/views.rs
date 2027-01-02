@@ -914,9 +914,11 @@ mod tests {
             fails(&svc, &token, "create view dup as select id, id from orders").code,
             "002025"
         );
-        // What a subquery in FROM can't have, a view can't have either.
+        // An `AT` counts for the tables of the view, and this clock stands still.
         let sql = "select * from v at (offset => -10)";
-        assert_eq!(fails(&svc, &token, sql).code, "SNOWMOCK-0001", "{sql}");
+        assert_eq!(fails(&svc, &token, sql).code, "000707", "{sql}");
+        let sql = "select count(*) from v at (offset => 0)";
+        assert_eq!(rows(&svc, &token, sql), ["3"]);
     }
 
     /// A view's query is stored as it was written: a string literal means

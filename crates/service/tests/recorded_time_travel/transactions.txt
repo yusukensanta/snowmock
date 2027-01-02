@@ -27,11 +27,9 @@ snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (offset => 0) order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (timestamp => current_timestamp()) order by id
 [{"ID":1},{"ID":2},{"ID":3}]
-snowmock: ERR SNOWMOCK-0001
 
 > select * from ~x at (timestamp => '{t3} +0000'::timestamp_tz) order by id
 [{"ID":1},{"ID":2}]
