@@ -15,8 +15,10 @@ use arrow::datatypes::DataType;
 use datafusion::common::Column;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::AggregateFunction;
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawAggregateExpr};
+use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
+use datafusion::logical_expr::planner::{
+    ExprPlanner, PlannerResult, RawAggregateExpr, RawWindowExpr,
+};
 use datafusion::logical_expr::{Cast, Distinct, Expr, LogicalPlan, Projection};
 
 use crate::{sized, stored_paths};
@@ -29,7 +31,8 @@ pub(crate) struct Planner;
 
 impl ExprPlanner for Planner {
     fn plan_aggregate(&self, expr: RawAggregateExpr) -> Result<PlannerResult<RawAggregateExpr>> {
-        if expr.func.name() != "grouping" {
+        // `REGR_COUNT` counts too (recorded 2027-01-02, #1716).
+        if !matches!(expr.func.name(), "grouping" | "regr_count") {
             return Ok(PlannerResult::Original(expr));
         }
         let call = AggregateFunction::new_udf(
@@ -42,6 +45,23 @@ impl ExprPlanner for Planner {
         );
         Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
             Box::new(Expr::AggregateFunction(call)),
+            DataType::Decimal128(18, 0),
+        ))))
+    }
+
+    fn plan_window(&self, expr: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
+        if expr.func_def.name() != "regr_count" {
+            return Ok(PlannerResult::Original(expr));
+        }
+        let mut call = WindowFunction::new(expr.func_def, expr.args);
+        call.params.partition_by = expr.partition_by;
+        call.params.order_by = expr.order_by;
+        call.params.window_frame = expr.window_frame;
+        call.params.filter = expr.filter;
+        call.params.null_treatment = expr.null_treatment;
+        call.params.distinct = expr.distinct;
+        Ok(PlannerResult::Planned(Expr::Cast(Cast::new(
+            Box::new(Expr::WindowFunction(Box::new(call))),
             DataType::Decimal128(18, 0),
         ))))
     }

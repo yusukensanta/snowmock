@@ -2704,3 +2704,37 @@ fn functions_of_floats_read_strings_and_refuse_other_types() {
         );
     }
 }
+
+/// A colon behind a document is garbage, but for one that a value and more text
+/// follow (recorded 2027-01-01, #1716).
+#[test]
+fn check_json_names_a_colon_that_more_follows() {
+    let session = session();
+    let cases: Vec<(String, String)> = [
+        ("13:45:06", "misplaced colon, pos 3"),
+        ("1:45:06", "misplaced colon, pos 2"),
+        ("13 :45 :06", "misplaced colon, pos 4"),
+        ("\"a\":1:2", "misplaced colon, pos 4"),
+        ("13:45:", "misplaced colon, pos 3"),
+        ("1:2}", "misplaced colon, pos 2"),
+        ("1:2,3", "misplaced colon, pos 2"),
+        ("1:x:", "misplaced colon, pos 2"),
+        ("1:{\"a\":2}:3", "misplaced colon, pos 2"),
+        ("13:45:06.123", "misplaced colon, pos 3"),
+        ("01:02:03", "misplaced colon, pos 3"),
+        ("1:true x", "misplaced colon, pos 2"),
+        ("1:2", "garbage after valid input document"),
+        ("1:2.5", "garbage after valid input document"),
+        ("1:1e+5", "garbage after valid input document"),
+        ("1:2a", "garbage after valid input document"),
+        ("13:x", "garbage after valid input document"),
+        ("1::", "garbage after valid input document"),
+        ("1:,", "garbage after valid input document"),
+        ("{}:", "garbage after valid input document"),
+    ]
+    .iter()
+    .map(|(text, want)| (format!("check_json('{text}')"), format!("'{want}'")))
+    .collect();
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(e, w)| (&**e, &**w)).collect();
+    values(&session, "", &cases);
+}
