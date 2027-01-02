@@ -898,6 +898,8 @@ mod tests {
             ("99.99%", "12.5%", Some(1_250)),
             ("9.9EEEE", "-1.2e-2", Some(-120)),
             ("SXX", "-1A", Some(-260_000)),
+            // Recorded 2027-01-01: hexadecimal digits alone take no sign (#1716).
+            ("XX", "-FF", None),
         ] {
             assert_eq!(read(format, text), number, "{format} {text}");
         }
@@ -912,7 +914,6 @@ mod tests {
             ("TM9EEEE", "12"),
             ("$ 999", "$ 5"),
             (" 999", "-12"),
-            ("XX", "-FF"),
             (&format!("S{hex}"), minus.as_str()),
             (&hex, high.as_str()),
             ("B$999S", ""),
