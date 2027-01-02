@@ -78,6 +78,7 @@ mod grand_totals;
 mod group_keys;
 mod guard;
 mod guarded_filter;
+mod half_even;
 mod hash;
 mod held;
 mod hidden_aliases;
