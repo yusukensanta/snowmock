@@ -141,7 +141,8 @@ fn wrap(name: &str, args: &mut [Expr]) -> Result<()> {
             let stays = |e: &Expr| -> Result<bool> {
                 Ok(e.is_volatile() || crate::seeded::has_counter(e)?)
             };
-            if read && !stays(&arg)? && !stays(&other)? {
+            // `REGR_R2` reads both in every row.
+            if read && name != "regr_r2" && !stays(&arg)? && !stays(&other)? {
                 when(other.is_not_null(), arg).end()
             } else {
                 Ok(arg)
