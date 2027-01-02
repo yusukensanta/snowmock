@@ -55,6 +55,7 @@ use crate::arith::{Fixed, MAX_PRECISION, Operand, Parsed, operand, parse_number,
 use crate::bitwise;
 use crate::cast::numeric_not_recognized;
 use crate::float_step;
+use crate::mixed_bytes;
 use crate::round_types::{Scale, result_type as round_type, scale_of};
 
 /// The engine name of unary plus.
@@ -419,6 +420,15 @@ fn negate(expr: RawScalarExpr, schema: &DFSchema) -> Result<PlannerResult<RawSca
         arg.type_of(schema)?,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
+    // The engine refuses these with words that don't say the type (recorded
+    // 2027-01-02, #1716).
+    if matches!(
+        arg.type_of(schema)?,
+        DataType::Boolean | DataType::Date32 | DataType::Time64(_) | DataType::Binary
+    ) {
+        let types = mixed_bytes::type_name(arg, schema)?;
+        return Err(mixed_bytes::invalid_arguments("NEGATE", &types));
+    }
     // `-NULL` is a `NUMBER(18,0)` (recorded 2027-01-01, #1716).
     let to = if text {
         Some(DataType::Float64)
