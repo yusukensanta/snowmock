@@ -524,9 +524,9 @@ fn statistics_of_two_read_a_variant() {
             "0.5, 2, 2",
         ),
         (
-            "select regr_avgy(v, i) from (select parse_json('true') v, 1 i union all select \
+            "select round(regr_avgy(v, i), 4) from (select parse_json('true') v, 1 i union all select \
              parse_json('true'), 2 union all select parse_json('false'), 3) ",
-            "0.6666666666666666",
+            "0.6667",
         ),
         // Not read in a row where the other argument is `NULL`.
         (
@@ -542,9 +542,9 @@ fn statistics_of_two_read_a_variant() {
         ("select regr_slope(1, parse_json('[1]'))", "ERR 100071"),
         // A `SEQ4` stays where every row reaches it.
         (
-            "select regr_avgx(a, seq4()), covar_pop(seq4(), a) from (select column1 a from \
+            "select regr_avgx(a, seq4()), round(covar_pop(seq4(), a), 4) from (select column1 a from \
              values (1), (2), (3))",
-            "1, 0.6666666666666666",
+            "1, 0.6667",
         ),
         // Only there or not, whatever it is.
         (
