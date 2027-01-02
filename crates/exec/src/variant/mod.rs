@@ -69,6 +69,11 @@ pub(crate) use rewrite::rewrite;
 
 /// `function`, an aggregate that makes an array or an object, as a correlated scalar
 /// subquery has it: NULL for an outer row without a match (recorded 2026-12-26).
+/// `expr` as it is before it is read as a function takes it.
+pub(crate) fn unread(expr: &datafusion::logical_expr::Expr) -> &datafusion::logical_expr::Expr {
+    implicit::unmarked(expr)
+}
+
 pub(crate) fn alone(function: &AggregateUDF) -> Option<AggregateUDF> {
     match function.name() {
         ARRAY_UNION_AGG => Some(array_union_agg(true)),

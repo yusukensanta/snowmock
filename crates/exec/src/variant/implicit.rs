@@ -382,6 +382,15 @@ fn aggregate_reads(name: &str) -> Option<As> {
         | "corr"
         | "covar_pop"
         | "covar_samp"
+        | "regr_slope"
+        | "regr_intercept"
+        | "regr_r2"
+        | "regr_sxy"
+        | "regr_syy"
+        | "regr_sxx"
+        | "regr_avgx"
+        | "regr_avgy"
+        | "regr_count"
         | "skew"
         | "kurtosis"
         | "approx_percentile"
@@ -990,8 +999,12 @@ impl Planner {
         };
         // A cast is no `VARIANT`, and the engine leaves it out of the name by
         // which it tells two aggregates apart.
-        if !matches!(args.first(), Some(Expr::Cast(_) | Expr::Literal(..))) {
-            wrap_first(args, how);
+        let reads = crate::stat_args::reads(name).unwrap_or([true, false]);
+        for (arg, read) in args.iter_mut().zip(reads) {
+            if read && !matches!(arg, Expr::Cast(_) | Expr::Literal(..)) {
+                let inner = std::mem::replace(arg, lit(ScalarValue::Null));
+                *arg = argument_call(inner, how);
+            }
         }
     }
 }
@@ -1204,6 +1217,14 @@ fn argument_call(value: Expr, how: As) -> Expr {
 /// The markers, which [`second_text`] calls by name.
 pub(super) fn markers() -> impl Iterator<Item = ScalarUDF> {
     As::ALL.into_iter().map(argument_function)
+}
+
+/// `expr` without its marker: to ask whether a value is there doesn't read it.
+pub(super) fn unmarked(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::ScalarFunction(f) if is_marker(f.func.name()) => f.args.first().unwrap_or(expr),
+        _ => expr,
+    }
 }
 
 /// Whether `name` is a marker's.

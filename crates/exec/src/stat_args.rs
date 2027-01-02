@@ -3,8 +3,8 @@
 //! (recorded 2027-01-02, #1716). A text is passed through a function whose coercion asks
 //! for a `FLOAT`, so the engine adds the conversion, which reads the text as any implied
 //! conversion does. Every other argument stays as it is. `REGR_COUNT` only asks whether a
-//! value is there in its first argument, whatever the type, and converts the second only in
-//! the rows where the first is there.
+//! value is there in some of the arguments, whatever the type, and converts the others only
+//! in the rows where both are there.
 
 use std::sync::Arc;
 
@@ -21,6 +21,31 @@ use datafusion::logical_expr::{
 
 /// The name of the function that only tells whether a value is there, which any type has.
 pub(crate) const PRESENCE: &str = "snowmock_stat_presence";
+
+/// The statistics of two columns, and which of the two each reads as a number. Of the
+/// other it only asks whether a value is there.
+const STATISTICS: [(&str, [bool; 2]); 12] = [
+    ("corr", [true, true]),
+    ("covar_pop", [true, true]),
+    ("covar_samp", [true, true]),
+    ("regr_slope", [true, true]),
+    ("regr_intercept", [true, true]),
+    ("regr_r2", [true, true]),
+    ("regr_sxy", [true, true]),
+    ("regr_syy", [true, true]),
+    ("regr_sxx", [false, true]),
+    ("regr_avgx", [false, true]),
+    ("regr_avgy", [true, false]),
+    ("regr_count", [false, true]),
+];
+
+/// Which arguments of the aggregate `name` are read, if it is one of these.
+pub(crate) fn reads(name: &str) -> Option<[bool; 2]> {
+    STATISTICS
+        .iter()
+        .find(|(statistic, _)| *statistic == name)
+        .map(|(_, reads)| *reads)
+}
 
 /// Whether the aggregate `name` is one of these.
 fn takes_two(name: &str) -> bool {
@@ -100,17 +125,28 @@ fn call(arg: Expr, presence: bool) -> Expr {
 }
 
 fn wrap(name: &str, args: &mut [Expr]) -> Result<()> {
-    if name == "regr_count"
+    // One value twice is there or not at once, and the engine takes `DISTINCT` of it
+    // only as long as the two stay the same.
+    if let Some(reads) = reads(name)
         && let [y, x] = args
+        && y != x
     {
-        *y = call(std::mem::take(y), true);
-        // The guard reads `y` a second time, which a volatile one answers differently.
-        let read = if y.is_volatile() {
-            std::mem::take(x)
-        } else {
-            when(y.clone().is_not_null(), std::mem::take(x)).end()?
+        let there = |arg: &Expr| call(crate::variant::unread(arg).clone(), true);
+        let (there_y, there_x) = (there(y), there(x));
+        let guarded = |arg: &mut Expr, read: bool, other: Expr| -> Result<Expr> {
+            let arg = std::mem::take(arg);
+            // The guard reads the other a second time, which a volatile one answers
+            // differently.
+            if read && !other.is_volatile() {
+                when(other.is_not_null(), arg).end()
+            } else {
+                Ok(arg)
+            }
         };
-        *x = call(read, false);
+        let first = guarded(y, reads[0], there_x)?;
+        let second = guarded(x, reads[1], there_y)?;
+        *y = call(first, !reads[0]);
+        *x = call(second, !reads[1]);
         return Ok(());
     }
     for arg in args {

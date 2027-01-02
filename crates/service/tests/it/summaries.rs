@@ -493,3 +493,58 @@ fn statistics_of_two_read_a_text_as_a_number() {
         ),
     ]);
 }
+
+/// A `VARIANT` is read as a number where the statistic reads one, only in the rows where
+/// the other argument is there, and where it only asks whether a value is there any type
+/// does (recorded 2027-01-02, #1716).
+#[test]
+fn statistics_of_two_read_a_variant() {
+    let from = "from (select parse_json('5') v, 1 i union all select parse_json('\"7\"'), 2)";
+    let nulls = "from (select parse_json('5') v, 1 i union all select null, 20 union all \
+                 select parse_json('null'), 9 union all select parse_json('7'), 2)";
+    check(&[
+        (
+            &format!(
+                "select covar_pop(v, i), covar_pop(i, v), corr(v, i), corr(i, v), \
+                 covar_samp(i, v), regr_slope(v, i), regr_avgx(i, v), regr_avgy(v, i) {from}"
+            ),
+            "0.5, 0.5, 1, 1, 1, 2, 6, 6",
+        ),
+        (
+            &format!("select regr_slope(v, i) over () {from} limit 1"),
+            "2",
+        ),
+        (
+            &format!("select corr(v, v), regr_count(i, v) {from}"),
+            "1, 2",
+        ),
+        // A JSON `null` and a `NULL` are left out.
+        (
+            &format!("select covar_pop(v, i), regr_slope(v, i), regr_count(i, v) {nulls}"),
+            "0.5, 2, 2",
+        ),
+        (
+            "select regr_avgy(v, i) from (select parse_json('true') v, 1 i union all select \
+             parse_json('true'), 2 union all select parse_json('false'), 3) ",
+            "0.6666666666666666",
+        ),
+        // Not read in a row where the other argument is `NULL`.
+        (
+            "select covar_pop(v, i), covar_pop(i, v) from (select parse_json('\"abc\"') v, \
+             null::int i union all select parse_json('1'), 1)",
+            "0, 0",
+        ),
+        (
+            "select corr(i, s) is null from (select null::int i, 'abc' s union all select 1, '2')",
+            "Boolean(true)",
+        ),
+        ("select covar_pop(parse_json('\"abc\"'), 1)", "ERR 100071"),
+        ("select regr_slope(1, parse_json('[1]'))", "ERR 100071"),
+        // Only there or not, whatever it is.
+        (
+            "select regr_sxx(d, i), regr_avgx(v, i), regr_avgy(i, d) from (select current_date \
+             d, parse_json('\"abc\"') v, 1 i)",
+            "0, 1, 1",
+        ),
+    ]);
+}
