@@ -13,7 +13,7 @@ use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 
 use crate::instants::Stamp;
-use crate::typing::TypeOf as _;
+use crate::typing::{IsBytes as _, TypeOf as _};
 use crate::variant::implicit;
 
 #[derive(Debug)]
@@ -25,6 +25,15 @@ impl ExprPlanner for Planner {
         mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        // Bytes beside one of these are refused by types (`001044`), which name
+        // the types as written.
+        if expr
+            .args
+            .iter()
+            .any(|a| a.type_of(schema).is_ok_and(|t| t.is_bytes()))
+        {
+            return Ok(PlannerResult::Original(expr));
+        }
         for (place, arg) in expr.args.iter_mut().enumerate() {
             if !implicit::reads_as_text(expr.func.name(), place) {
                 continue;
